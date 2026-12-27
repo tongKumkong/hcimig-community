@@ -52,9 +52,8 @@
 // ("not known") and the copy engine compares the whole disk, as without
 // tracking. A wrong answer is the one thing it must never give.
 //
-// The event layouts are from Microsoft's documentation and have not yet been
-// seen from a real session (see event.go); the self-test is what checks them
-// on each machine.
+// The event layouts are from Microsoft's documentation (see event.go); the
+// self-test is what checks them on each machine.
 package wintrack
 
 import (
@@ -85,6 +84,9 @@ type Config struct {
 	// StillLimit bounds the search for a moment when nothing is written to a
 	// disk (see still). 0 = 2 s.
 	StillLimit time.Duration
+	// WayLimit bounds, at a step, the wait for the end of what is on its way to a
+	// disk (see ended). 0 = 5 s.
+	WayLimit time.Duration
 	// MaxPages bounds the memory of one generation of one disk, in pages of
 	// 512 bytes, 0 = maxPages. A generation that would need more keeps larger
 	// areas from then on (see bitmap). It is less when many disks are on record
@@ -106,6 +108,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.StillLimit <= 0 {
 		c.StillLimit = 2 * time.Second
+	}
+	if c.WayLimit <= 0 {
+		c.WayLimit = 5 * time.Second
 	}
 	if c.MaxPages <= 0 {
 		c.MaxPages = maxPages
@@ -157,9 +162,17 @@ type session interface {
 	// writes them through to the disk.
 	probeAreas(whole bool) ([]Area, error)
 	probeWrite(whole bool) error
-	flush() error                        // hand the session's buffers to the reader now
-	lost() (uint64, error)               // events and buffers the session lost so far
+	flush() error          // hand the session's buffers to the reader now
+	lost() (uint64, error) // events and buffers the session lost so far
+	// count has the system count what goes to its disks, until close: it does so
+	// only on demand. Without it written and underWay have no counters to read.
+	count() error
 	written(disk uint32) (uint64, error) // bytes the disk counts as written; error = no counters
+	// underWay: how many reads and writes the disk has been handed and has not
+	// ended at this moment; error = no counters. readMark reads markSize bytes of
+	// the disk itself, past every cache.
+	underWay(disk uint32) (uint32, error)
+	readMark(disk uint32, off uint64) error
 	// arrival names the disk that has this number now, by its place among all
 	// that arrived since the machine started ("" = not known). The number goes
 	// to the next disk when its disk is taken away.
@@ -178,7 +191,8 @@ type session interface {
 type gen struct {
 	own       *bitmap
 	lostStart uint64
-	cut       uint64 // the number of the cut that ended it
+	from, cut uint64 // the numbers of the cuts it began and ended with
+	step      bool   // ended by a Step: joined with the steps before it
 	bad       string // why it cannot be trusted; "" = trusted
 }
 
@@ -206,6 +220,18 @@ type disk struct {
 	looking bool
 	seen    []shown
 	lossy   bool
+
+	// Of a step with looks around its moment (Step). late: what was written since each of
+	// those before it began, up to the moment (0: not taken yet). soon: what ended after
+	// the moment and had begun when each of those after it was over (edge; 0: it is not).
+	// All of it is empty while no Step runs.
+	late, soon []look
+	moment     int64
+}
+
+type look struct {
+	edge int64
+	own  *bitmap
 }
 
 // shown is a write that the trace showed.
@@ -247,7 +273,14 @@ type Tracker struct {
 	disks  map[uint32]*disk
 	most   int // pages a generation may have now (share)
 	probes map[*probe]bool
-	bad    uint64 // lost-event records, records not understood, late events
+	mark   atomic.Pointer[mark] // the read that a step waits for
+	// The looks at what is on its way to the disks that a step waits for (ended);
+	// glancing: there are some. timed: the trace says rightly how long reads and
+	// writes took, as the last read of a step has shown.
+	glances  []*glance
+	glancing atomic.Bool
+	timed    bool
+	bad      uint64 // lost-event records, records not understood, late events
 	// What the session handed over, of any kind: said when the self-test
 	// fails, so the line tells a silent session from unread events.
 	recs, diskRecs atomic.Uint64
@@ -271,6 +304,12 @@ type Tracker struct {
 	logq chan string
 }
 
+// sinceStart: written lies after the start of a machine that has been up for so long (0:
+// not known, then it is taken to).
+func sinceStart(written, now time.Time, up time.Duration) bool {
+	return up <= 0 || !written.Before(now.Add(-up))
+}
+
 // privatePossible: a private kernel session exists from Windows 8 / Server
 // 2012 (6.2) on. A version that could not be asked (0.0) is treated as new:
 // the start's own answer decides then, as before.
@@ -284,6 +323,10 @@ func (t *Tracker) begin(s session) error {
 	t.mu.Lock()
 	t.s = s
 	t.mu.Unlock()
+	// As early as can be: what is on its way to a disk by now is not in the count.
+	if err := s.count(); err != nil {
+		t.logf("write tracking: Windows was asked to count what goes to its disks, and does not: %v", err)
+	}
 	if err := t.selfTest(); err != nil {
 		t.Close()
 		return err
@@ -336,6 +379,22 @@ func (t *Tracker) Record(r Record) {
 	if kind == recOther {
 		return
 	}
+	if kind == recRead {
+		m := t.mark.Load()
+		if m != nil && !m.is(ev) {
+			m = nil
+		}
+		if m != nil || t.glancing.Load() {
+			t.mu.Lock()
+			t.glanced(ev)
+			if m != nil {
+				m.seen, t.timed = true, ev.Took > 0 && ev.Time-ev.Took >= m.from
+				t.cond.Broadcast()
+			}
+			t.mu.Unlock()
+		}
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	switch kind {
@@ -376,6 +435,7 @@ func (t *Tracker) Record(r Record) {
 		}
 		return
 	}
+	t.glanced(ev)
 	for p := range t.probes {
 		p.see(ev)
 	}
@@ -408,6 +468,9 @@ func (t *Tracker) Record(r Record) {
 		}
 	}
 	off, n := ev.Offset, ev.Length
+	if d.late != nil {
+		d.looked(ev, sl/10, t.timed)
+	}
 	if d.pending != nil {
 		if ev.Time > d.pendingFrom-sl {
 			d.pending.own.mark(off, n)
@@ -418,6 +481,26 @@ func (t *Tracker) Record(r Record) {
 		return
 	}
 	d.cur.own.mark(off, n)
+}
+
+// looked takes a write for the looks around a step's moment. near is less than the slack,
+// as in glanced: these times are of one clock, and a look takes a few milliseconds. timed:
+// what the trace says of a write's beginning is right.
+func (d *disk) looked(ev Event, near int64, timed bool) {
+	if d.moment == 0 || ev.Time <= d.moment+near {
+		for _, l := range d.late {
+			if ev.Time > l.edge-near {
+				l.own.mark(ev.Offset, ev.Length)
+			}
+		}
+	}
+	if d.moment != 0 && ev.Time > d.moment-near {
+		for _, l := range d.soon {
+			if l.edge == 0 || !timed || ev.Took <= 0 || ev.Time-ev.Took <= l.edge+near {
+				l.own.mark(ev.Offset, ev.Length)
+			}
+		}
+	}
 }
 
 // Stopped tells the tracker that the session's reader ended. It answers
@@ -497,12 +580,32 @@ func (t *Tracker) roundTrip(whole bool, timeout time.Duration) string {
 	if err := t.s.probeWrite(whole); err != nil {
 		return "the test file could not be written: " + err.Error()
 	}
+	over, why := t.await(p.done, timeout)
+	if over {
+		t.mu.Lock()
+		_, why = p.judge(timeout.String())
+		t.mu.Unlock()
+	}
+	return why
+}
+
+// await has the session hand over its buffers until the trace has shown what is
+// waited for (shown, asked with t.mu held). over: it has not within timeout; why:
+// it never will.
+//
+// Windows hands over what a flush finds with the next flush (lab, Server 2008 R2 and
+// 2025, 2026-12-26: two for each of 400 marks). So the second one comes soon, and the
+// others less and less often.
+func (t *Tracker) await(shown func() bool, timeout time.Duration) (over bool, why string) {
 	deadline := time.Now().Add(timeout)
-	for {
-		if err := t.s.flush(); err != nil {
-			return "the trace session could not be flushed: " + err.Error()
+	for every := 8 * time.Millisecond; ; every *= 2 {
+		if every > 100*time.Millisecond {
+			every = 100 * time.Millisecond
 		}
-		step := time.Now().Add(100 * time.Millisecond)
+		if err := t.s.flush(); err != nil {
+			return false, "the trace session could not be flushed: " + err.Error()
+		}
+		step := time.Now().Add(every)
 		if step.After(deadline) {
 			step = deadline
 		}
@@ -512,22 +615,21 @@ func (t *Tracker) roundTrip(whole bool, timeout time.Duration) string {
 			t.mu.Unlock()
 		})
 		t.mu.Lock()
-		for !p.done() && t.readerErr == nil && !t.closing && time.Now().Before(step) {
+		for !shown() && t.readerErr == nil && !t.closing && time.Now().Before(step) {
 			t.cond.Wait()
 		}
-		ok, why := p.judge(timeout.String())
-		rerr, closing := t.readerErr, t.closing
+		ok, rerr, closing := shown(), t.readerErr, t.closing
 		t.mu.Unlock()
 		wake.Stop()
 		switch {
 		case ok:
-			return ""
+			return false, ""
 		case rerr != nil:
-			return rerr.Error()
+			return false, rerr.Error()
 		case closing:
-			return "write tracking has stopped"
+			return false, "write tracking has stopped"
 		case !time.Now().Before(deadline):
-			return why
+			return true, ""
 		}
 	}
 }
@@ -725,7 +827,15 @@ func (t *Tracker) Cut(num uint32) (string, error) {
 	return toks[0], errs[0]
 }
 
-// CutDisks cuts several disks at the same moment, T (one drain for all).
+// CutDisks cuts several disks at the same moment.
+func (t *Tracker) CutDisks(nums []uint32) ([]string, []error) {
+	t.cutMu.Lock()
+	defer t.cutMu.Unlock()
+	toks, errs, _, _ := t.cut(nums, false, nil, nil)
+	return toks, errs
+}
+
+// cut cuts several disks at the same moment, T (one drain for all; t.cutMu held).
 //
 // A write that completed before T is in the generation that ends, a write
 // that completed after it in the next one; the events carry the time of
@@ -743,11 +853,11 @@ func (t *Tracker) Cut(num uint32) (string, error) {
 // A pass makes two cuts: one before it takes its snapshots (its token, for
 // the next pass to ask from) and one after (so that its own answer covers
 // every write up to its snapshots). See internal/source/local_windows.go.
-func (t *Tracker) CutDisks(nums []uint32) ([]string, []error) {
-	t.cutMu.Lock()
-	defer t.cutMu.Unlock()
-	toks := make([]string, len(nums))
-	errs := make([]error, len(nums))
+//
+// step: for Step (step.go), which has other marks and also asks what had begun by
+// T (begun). before and after: called one after the other right before and right after T.
+func (t *Tracker) cut(nums []uint32, step bool, before, after []func()) (toks []string, errs []error, at time.Time, begun []begun) {
+	toks, errs, begun = make([]string, len(nums)), make([]error, len(nums)), newBegun(len(nums))
 	lpre, lerrPre := t.lostNowCut()
 	// What the trace has shown so far, noted before the counters are read.
 	shown := make([]uint64, len(nums))
@@ -773,9 +883,26 @@ func (t *Tracker) CutDisks(nums []uint32) ([]string, []error) {
 			counts[i], countErrs[i] = t.s.written(n)
 		}
 	}
-	T := t.s.now()
 	ds := make([]*disk, len(nums))
+	looks := func(what func(d *disk)) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		for _, n := range nums {
+			if d := t.disks[n]; d != nil {
+				what(d)
+			}
+		}
+	}
+	for _, read := range before {
+		looks(func(d *disk) { d.late = append(d.late, look{t.s.now(), newBitmap(t.most)}) })
+		read()
+	}
 	t.mu.Lock()
+	// With the lock: a write that is shown between T and the start of the next
+	// generation would be in the one that ends alone, although it ended after T.
+	// To a pass, which reads after its cut, that is the same; to a step it is not.
+	T := t.s.now()
+	at = time.Now()
 	for i, n := range nums {
 		d := t.disks[n]
 		switch {
@@ -791,20 +918,41 @@ func (t *Tracker) CutDisks(nums []uint32) ([]string, []error) {
 			ds[i] = d
 			d.pending = &gen{own: newBitmap(t.most), lostStart: lpre}
 			d.pendingFrom = T
+			if step {
+				d.moment = T
+			}
+			for range after {
+				d.soon = append(d.soon, look{0, newBitmap(t.most)})
+			}
 		}
 	}
 	t.mu.Unlock()
+	for p, read := range after {
+		read()
+		looks(func(d *disk) {
+			if p < len(d.soon) {
+				d.soon[p].edge = t.s.now()
+			}
+		})
+	}
 	why := ""
 	if lerrPre != nil {
 		why = "the trace session's lost counters could not be read: " + lerrPre.Error()
 	}
+	marked, trip := T, func() string { return t.roundTrip(false, t.cfg.DrainTimeout) }
+	if step {
+		for i, w := range t.ended(ds) {
+			begun[i].unseen = w
+		}
+		marked, trip = t.s.now(), func() string { return t.readTrip(ds) }
+	}
 	// The markers must be written after T plus the slack, so that their
 	// events are surely later than every event of the generation that ends.
-	for t.s.now() <= T+t.s.slack() {
+	for t.s.now() <= marked+t.s.slack() {
 		time.Sleep(time.Millisecond)
 	}
 	for round := 0; round < 2 && why == ""; round++ {
-		if w := t.roundTrip(false, t.cfg.DrainTimeout); w != "" {
+		if w := trip(); w != "" {
 			why = "the cut marker did not come back through the trace: " + w
 		}
 	}
@@ -823,8 +971,9 @@ func (t *Tracker) CutDisks(nums []uint32) ([]string, []error) {
 		g := d.cur
 		d.cur, d.pending = d.pending, nil
 		d.lastCut, d.hasCut = T, true
+		g.from = d.cuts
 		d.cuts++
-		g.cut = d.cuts
+		g.cut, g.step = d.cuts, step
 		switch {
 		case g.bad != "":
 		case why != "":
@@ -877,6 +1026,9 @@ func (t *Tracker) CutDisks(nums []uint32) ([]string, []error) {
 			errs[i] = fmt.Errorf("PhysicalDrive%d: %s", d.num, d.broken)
 			continue
 		}
+		if step {
+			begun[i].take(g, d.cur)
+		}
 		d.hist = append(d.hist, g)
 		if len(d.hist) > keepCuts {
 			d.hist = append([]*gen(nil), d.hist[len(d.hist)-keepCuts:]...)
@@ -884,7 +1036,7 @@ func (t *Tracker) CutDisks(nums []uint32) ([]string, []error) {
 		d.fit(t.most)
 		toks[i] = t.token(d, g.cut)
 	}
-	return toks, errs
+	return toks, errs, at, begun
 }
 
 // crossCheck compares the trace with the disk's own count of bytes written
@@ -949,6 +1101,13 @@ func (t *Tracker) token(d *disk, cut uint64) string {
 // another run of the agent (which includes any restart of the machine), too
 // old, or a generation in between cannot be trusted.
 func (t *Tracker) Since(num uint32, token string) ([]transfer.Extent, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.since(num, token)
+}
+
+// since is Since with t.mu held.
+func (t *Tracker) since(num uint32, token string) ([]transfer.Extent, error) {
 	f := strings.Split(token, "|")
 	if len(f) != 4 || f[0] != tokenPrefix {
 		return nil, errors.New("not a write-tracking token of this program")
@@ -960,8 +1119,6 @@ func (t *Tracker) Since(num uint32, token string) ([]transfer.Extent, error) {
 	if err != nil || !strings.HasPrefix(f[3], "cut=") {
 		return nil, errors.New("malformed write-tracking token")
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.readerErr != nil {
 		return nil, t.readerErr
 	}
@@ -984,7 +1141,7 @@ func (t *Tracker) Since(num uint32, token string) ([]transfer.Extent, error) {
 	if cut == d.cuts {
 		return []transfer.Extent{}, nil
 	}
-	if len(d.hist) == 0 || d.hist[0].cut > cut+1 {
+	if len(d.hist) == 0 || d.hist[0].from > cut {
 		return nil, errors.New("the token is too old: what was written since is no longer kept")
 	}
 	u := newBitmap(t.cfg.MaxPages)
@@ -997,10 +1154,7 @@ func (t *Tracker) Since(num uint32, token string) ([]transfer.Extent, error) {
 		}
 		u.or(g.own)
 	}
-	for u.runs() > maxExtents {
-		u.coarser()
-	}
-	return u.extents(d.size), nil
+	return u.named(d.size), nil
 }
 
 // Close stops the session. Later calls answer "not known".

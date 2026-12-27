@@ -27,12 +27,12 @@ func TestWaveHoldReasonFollowsTheScope(t *testing.T) {
 	m.mu.Lock()
 	hb := m.Jobs[w.jB]
 	hb.Name = "bravo-db-vm"
-	hb.State, hb.Check = "done", &AfterCheck{State: checkLook, Why: "bravo cutover check"}
+	hb.State, hb.Check = "done", &AfterCheck{State: checkPending}
 	ja := m.Jobs[w.jA]
 	at := time.Now().Add(-time.Second)
 	ja.State, ja.CutoverPlan = "synced", &at
 	m.Nodes[ja.SourceNode].LastSeen = time.Now()
-	m.waveHoldBy(hb, "bravo cutover check")
+	m.checkRow(hb, rowDisks, rowLook, "bravo cutover check")
 	if m.Waves["wave-alpha"].Hold == nil {
 		m.mu.Unlock()
 		t.Fatal("the wave was not held")

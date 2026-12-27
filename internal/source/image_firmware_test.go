@@ -98,6 +98,19 @@ func TestImageFirmwareFromDisk(t *testing.T) {
 	}
 }
 
+// Several images sent from one computer were several sources of one name, that computer's.
+func TestAnImageIsCalledLikeItsFile(t *testing.T) {
+	for file, want := range map[string]string{
+		"/exports/web01.raw": "web01", "/exports/web01-disk1.img": "web01-disk1", "/exports/db.old.raw": "db.old",
+		"/exports/web01/disk0.raw": "web01", "/exports/web01/Disk 2.img": "web01", "/exports/web01/disk": "web01", "/exports/web01/.raw": "web01",
+		"/disk0.raw": "disk0", "/dev/disk2": "disk2", "/dev/sdb": "sdb",
+	} {
+		if got := ImageName(filepath.FromSlash(file)); got != want {
+			t.Errorf("%s is called %q, want %q", file, got, want)
+		}
+	}
+}
+
 // Two images sent from one computer are two sources, whatever the files are called; the
 // same file sent again is the same one (the lab, 2026-12-25: the second image took the
 // place of the first and was written over its new VM).

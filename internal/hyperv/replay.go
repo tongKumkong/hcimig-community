@@ -22,14 +22,15 @@ import (
 //
 //	"rct-checkpoint": {"checkpoint_id": "<guid>", "checkpoint_type": "Recovery", "found": [...], "drives": [...]}
 //	"rct-convert":    {"ref_point": "Microsoft:<id>", "ids": ["<rct id>"], "disks": [{"path": "<file read>", "rct": "<rct id>", "matched": 1}]}
-//	"rct-changes":    {"offsets": ["4096"], "lengths": ["8192"], "processed": "<disk size>", "calls": 1}
+//	"rct-changes":    {"disks": [{"offsets": ["4096"], "lengths": ["8192"], "processed": "<disk size>", "calls": 1}]}
 //	"rct-destroy":    {"destroyed": true, "missing": false}
 //	"rct-list":       {"asked": true, "rps": [{"id": "Microsoft:<id>", "name": "hcimig-<job>-<UTC time>", "vm": "<vm id>", "vm_name": "<name>"}]}
 //
-// "rct-list" is asked before a copy goes by a reference point (it must
-// list that point, or the copy compares the disks whole) and by the host
-// check and the removals (points with hcimig's mark that are not on
-// record are left over from an earlier copy or job).
+// "rct-changes" has one answer per disk; {"gone": true} is the one for a disk
+// whose reference point is not on the host any more, and {"error": "..."} that for
+// one Hyper-V cannot answer for. "rct-list" is asked by the host check and the
+// removals (points with hcimig's mark that are not on record are left over from an
+// earlier copy or job).
 //
 // A copy paused or stopped part way, and the next copy that goes on from
 // it, use the same four answers (its checkpoint is converted, the next copy

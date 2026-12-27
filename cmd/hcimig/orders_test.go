@@ -177,6 +177,24 @@ func TestTheAgentNamesItsRecord(t *testing.T) {
 	}
 }
 
+// The order to end the record of the machine's writes waits for the end of a copy.
+func TestTheRecordEndsBetweenCopies(t *testing.T) {
+	c, st, sess, ended := &mgrClient{}, &agentBusy{}, "ab12", 0
+	end := func() { ended++; sess = "" }
+	c.record = func() string { return sess }
+	st.running, st.ctl = true, newPassCtl("j1", 3)
+	if recordOff(c, st, end); ended != 0 {
+		t.Fatal("a copy lost the record it goes by")
+	}
+	st.running, st.ctl = false, nil
+	if recordOff(c, st, end); ended != 1 {
+		t.Fatal("the record goes on")
+	}
+	if recordOff(c, st, end); ended != 1 {
+		t.Error("ended twice")
+	}
+}
+
 // An answer to a poll that is lost on the way is not waited for until the limit of every
 // request: an order may have been in it, and the manager gives it again.
 func TestALostAnswerIsAskedForAgain(t *testing.T) {

@@ -399,7 +399,7 @@ func hostUninstallByHand() {
 		fmt.Println("no host service runs here. If hcimig hyperv-host runs in a PowerShell window, close that window first.")
 	}
 	if ns != nil {
-		svc.spool = hostSpoolDirIn(systemCacheBase(), ns.Manager, ns.Name)
+		svc.spool = hostSpoolDirIn(systemCacheBase(), firstNonEmpty(ns.Given, ns.Manager), ns.Name)
 	}
 	af := &inventory.AgentFiles{OS: runtime.GOOS, Program: p.program, SystemDrive: strings.ToUpper(os.Getenv("SystemDrive")),
 		Dirs: []string{filepath.Join(systemCacheBase(), "hcimig")}}

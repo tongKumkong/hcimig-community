@@ -2,9 +2,12 @@ package nutanix
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+
+	"hcimig/internal/platform"
 )
 
 // One look at which Prism does not list the volume groups: their disks keep the
@@ -67,8 +70,13 @@ func TestReaderAsksForItsOwnVM(t *testing.T) {
 	if _, err := c.FindVM(ctx, "twin"); err == nil || !strings.Contains(err.Error(), "5 VMs are named") {
 		t.Fatalf("a name that five have: %v", err)
 	}
-	if _, err := c.FindVM(ctx, "nobody"); err == nil || !strings.Contains(err.Error(), "no VM named") {
+	var gone platform.NoVM
+	if _, err := c.FindVM(ctx, "nobody"); !errors.As(err, &gone) || !strings.Contains(err.Error(), "no VM named") {
 		t.Fatalf("%v", err)
+	}
+	// One that was deleted is asked for by its id, and not looked for in the list.
+	if n := calls(func() { _, err := c.FindVM(ctx, "00000000-0000-4000-8000-0000000000ff"); errors.As(err, &gone) }); len(n) != 1 || !strings.Contains(string(gone), "no VM with the UUID") {
+		t.Fatalf("%v, %q", n, gone)
 	}
 	look := func() int {
 		return len(calls(func() {
@@ -89,6 +97,6 @@ func TestReaderAsksForItsOwnVM(t *testing.T) {
 	}
 	c.last.at = c.last.at.Add(-lookLists)
 	if n := look(); n != whole {
-		t.Fatalf("%d calls after an hour", n)
+		t.Fatalf("%d calls after a week", n)
 	}
 }

@@ -23,8 +23,8 @@ package nutanix
 //
 // Proven on a real Prism Element (AOS 7.3.0.6): one question from the start
 // of the disk to its end. That a question may end before the disk does is in
-// the documentation and is how other programs ask; a cluster that refuses it
-// is asked in one question, as before.
+// the documentation and is how other programs ask; a cluster that refuses it,
+// or answers for all that follows, is asked in one question, as before.
 
 import (
 	"context"
@@ -99,6 +99,10 @@ type crtOddError struct{ msg string }
 
 func (e *crtOddError) Error() string { return "changed regions: " + e.msg }
 
+// errCrtNoEnd: the answer goes on behind the end that was asked for. Asked in
+// parts, such a cluster would name all that follows with every part.
+var errCrtNoEnd = errors.New("the cluster answers for the rest of the disk, whatever end is asked for")
+
 func crtOdd(format string, args ...interface{}) error {
 	return &crtOddError{fmt.Sprintf(format, args...)}
 }
@@ -168,10 +172,16 @@ func (c *Client) changedRegions(ctx context.Context, cur, ref string, size int64
 	}
 	a := &crtAsk{c: c, cur: cur, ref: ref, size: size, t: t, part: t.part, wait: t.wait, limit: crtAtOnce, lastOK: time.Now()}
 	a.cond = sync.NewCond(&a.mu)
-	err := a.run(ctx)
-	if IsStatus(err, 400, 422) && a.said.parts == 0 && size > t.part {
+	err := errCrtNoEnd
+	if !c.crtWhole.Load() {
+		err = a.run(ctx)
+	}
+	if err == errCrtNoEnd || IsStatus(err, 400, 422) && a.said.parts == 0 && size > t.part {
 		// Refused for a part of the disk: ask the way that was proven.
-		c.logf("nutanix: Prism refuses changed regions for a part of a disk (%v); asking about the whole disk in one question", err)
+		if err == errCrtNoEnd {
+			c.crtWhole.Store(true)
+		}
+		c.logf("nutanix: no changed regions for a part of a disk (%v); asking about the whole disk in one question", err)
 		t0 := time.Now()
 		a.ctx = ctx
 		ext, n, werr := a.ask(crtPart{end: size}, c.callTimeout)
@@ -300,6 +310,9 @@ func (a *crtAsk) ask(p crtPart, wait time.Duration) ([]transfer.Extent, int, err
 		}
 		if ans.Regions == nil && ans.NextOffset == nil && ans.FileSize == nil {
 			return nil, 0, crtOdd("the answer for %d-%d has no region_list, no next_offset and no file_size", start, p.end)
+		}
+		if l := len(ans.Regions); l > 0 && ans.Regions[l-1].Offset != nil && int64(*ans.Regions[l-1].Offset) > p.end+a.t.partMin {
+			return nil, 0, errCrtNoEnd // not one that only rounds the end up
 		}
 		if n += len(ans.Regions); n > a.t.regions {
 			// Counted over the pages: the first was a question about all.

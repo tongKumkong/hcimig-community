@@ -77,15 +77,18 @@ func TestTheBufferGrowsWithinLimits(t *testing.T) {
 		cpus, kb          int
 		total, free, want int // KiB; want 0: it stays as it is
 		old               bool
+		low               int // of a 32-bit kernel, half of it free
 	}{
-		{"four times as large", 16, 4 * mb, 256 << 20, 128 << 20, 16 * mb, false},
-		{"32 MiB for each CPU at the most", 8, 8 * mb, 256 << 20, 128 << 20, 32 * mb, false},
-		{"as large as it gets", 8, 32 * mb, 256 << 20, 128 << 20, 0, false},
-		{"a sixty-fourth of the memory", 2, 8 * mb, 2 << 20, 1 << 20, 16 * mb, false},
-		{"less than twice as large is not worth it", 2, 8 * mb, 3 << 19, 1 << 20, 0, false},
-		{"an eighth of what is free", 4, 8 * mb, 16 << 20, 400 * mb, 8*mb + 12800, false},
-		{"hardly anything free", 4, 8 * mb, 16 << 20, 100 * mb, 0, false},
-		{"a kernel that says only what is free", 4, 8 * mb, 16 << 20, 4 << 20, 32 * mb, true},
+		{"four times as large", 16, 4 * mb, 256 << 20, 128 << 20, 16 * mb, false, 0},
+		{"32 MiB for each CPU at the most", 8, 8 * mb, 256 << 20, 128 << 20, 32 * mb, false, 0},
+		{"as large as it gets", 8, 32 * mb, 256 << 20, 128 << 20, 0, false, 0},
+		{"a sixty-fourth of the memory", 2, 8 * mb, 2 << 20, 1 << 20, 16 * mb, false, 0},
+		{"less than twice as large is not worth it", 2, 8 * mb, 3 << 19, 1 << 20, 0, false, 0},
+		{"an eighth of what is free", 4, 8 * mb, 16 << 20, 400 * mb, 8*mb + 12800, false, 0},
+		{"hardly anything free", 4, 8 * mb, 16 << 20, 100 * mb, 0, false, 0},
+		{"a kernel that says only what is free", 4, 8 * mb, 16 << 20, 4 << 20, 32 * mb, true, 0},
+		{"32 bit: a sixty-fourth of the low part", 1, 4 * mb, 16 << 20, 12 << 20, 12800, false, 800 * mb},
+		{"32 bit: no room for more", 4, 8 * mb, 16 << 20, 12 << 20, 0, false, 800 * mb},
 	} {
 		dir := t.TempDir()
 		k := &tracefsInstance{dir: dir, proc: dir, kb: c.kb}
@@ -101,6 +104,9 @@ func TestTheBufferGrowsWithinLimits(t *testing.T) {
 		mem := fmt.Sprintf("MemTotal: %d kB\nMemFree: 1 kB\nMemAvailable: %d kB\n", c.total, c.free)
 		if c.old {
 			mem = fmt.Sprintf("MemTotal: %d kB\nMemFree: %d kB\n", c.total, c.free)
+		}
+		if c.low > 0 {
+			mem += fmt.Sprintf("HighTotal: %d kB\nLowTotal: %d kB\nLowFree: %d kB\n", c.total-c.low, c.low, c.low/2)
 		}
 		size := filepath.Join(dir, "buffer_size_kb")
 		for f, v := range map[string]string{filepath.Join(dir, "meminfo"): mem, size: "as it was"} {

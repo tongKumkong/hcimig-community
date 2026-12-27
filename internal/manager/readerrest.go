@@ -10,8 +10,9 @@ package manager
 //
 // Now it ends readerRestAfter after its migration, when nothing is left to do
 // on the source. The machine stays in the list. When its migration is not
-// finished any more (a person goes back) or it gets a new one, its reader is
-// started again, as for a VM that is added.
+// finished any more (a person goes back), it gets a new one, or its source is
+// to be shut down after all (oldoff.go), its reader is started again, as for a VM
+// that is added.
 
 import (
 	"errors"
@@ -57,7 +58,7 @@ func (m *Manager) readerRestTick() {
 				}
 			}
 		}
-		switch over := j != nil && j.State == "done" && !open[n.ID]; {
+		switch over := j != nil && j.State == "done" && !open[n.ID] && !j.Old.atWork(); {
 		case n.Rest != nil && !over && n.LastSeen.Sub(*n.Rest) > readerEnds:
 			// The order to end it was lost (the manager was started again
 			// just then): it still runs, and would not report anew.
@@ -65,7 +66,7 @@ func (m *Manager) readerRestTick() {
 		case n.Rest != nil && !over:
 			m.readerWake(c, n, now)
 		case n.Rest == nil && over && j.busy == "" && (j.SCP == nil || j.SCP.State == "done") && j.SourceLeft == nil && j.LeftAgain == nil &&
-			now.Sub(doneAt(j)) >= readerRestAfter && now.Sub(n.startedAt) >= readerRestAfter:
+			now.Sub(doneAt(j)) >= readerRestAfter && (n.restSoon || now.Sub(n.startedAt) >= readerRestAfter):
 			m.readerRest(c, n, j, now)
 		}
 	}
@@ -77,7 +78,7 @@ func (m *Manager) readerRest(c *Connection, n *Node, j *Job, now time.Time) {
 		return // nobody there to end it: when its collector or host reports
 	}
 	at := now.UTC()
-	n.Rest, n.woken, n.wokenErr = &at, time.Time{}, ""
+	n.Rest, n.woken, n.wokenErr, n.restSoon = &at, time.Time{}, "", false
 	m.endReader(c, n.VMRef)
 	j.logStep(trace.Info, "source.reader-end", trace.PhOK, fmt.Sprintf("the migration is finished and nothing is left to do on the source: its reader was ended, which gives its memory and its sign-in at %s back. It is started again by itself when it is needed", c.Name),
 		trace.F{"vm": n.VMRef, "connection": c.Name, "via": n.Via})
@@ -93,7 +94,14 @@ func (m *Manager) readerWake(c *Connection, n *Node, now time.Time) {
 			c = m.Conns[n.Conn]
 		}
 	}
-	if now.Sub(n.woken) < readerWakeAgain || c.Kind != "hyperv" && (c.password == "" || c.Refused != nil) {
+	if m.readAs(n) {
+		return
+	}
+	again := readerWakeAgain
+	if strings.Contains(m.readerSays(c, n.VMRef), collector.GoneMark) {
+		again = readerGoneMax
+	}
+	if now.Sub(n.woken) < again || c.Kind != "hyperv" && (c.password == "" || c.Refused != nil) {
 		return // without a sign-in: as soon as the connection has one
 	}
 	if n.woken.IsZero() {
@@ -116,6 +124,42 @@ func (m *Manager) readerWake(c *Connection, n *Node, now time.Time) {
 				trace.F{"vm": ref, "connection": c.Name, "error": said})
 		}
 	}()
+}
+
+// readAs: the VM of n, whose reader was ended, is read already as another source: it was
+// added once more under another name, for example after it was renamed on its platform. A
+// VM has one reader, so that of n would never report in, and a migration of n waited for
+// it for ever (the lab, 27 December). It goes on with the source that is read. When that
+// one has a migration of its own, this is said. m.mu held.
+func (m *Manager) readAs(n *Node) bool {
+	var o *Node
+	for _, x := range m.Nodes {
+		if x != n && x.Kind == "agent" && x.Conn == n.Conn && x.VMRef == n.VMRef && x.Rest == nil && x.online() && (o == nil || x.ID < o.ID) {
+			o = x
+		}
+	}
+	if o == nil {
+		return false
+	}
+	j := m.jobOfSource(n.ID)
+	if j == nil {
+		return true // nothing waits for it
+	}
+	if its := m.jobOfSource(o.ID); its != nil {
+		n.wokenErr = fmt.Sprintf("this VM is read as %q for another migration, %q. Finish or delete that one first", o.Name, its.Name)
+		return true
+	}
+	n.JobID, n.wokenErr = "", ""
+	for _, d := range m.Jobs { // its last finished one, as before j
+		if d.SourceNode == n.ID && d.State == "done" && (n.JobID == "" || doneAt(d).After(doneAt(m.Jobs[n.JobID]))) {
+			n.JobID = d.ID
+		}
+	}
+	j.SourceNode, o.JobID = o.ID, j.ID
+	j.logStep(trace.Info, "source.reader", trace.PhOK, fmt.Sprintf("this VM is read already as %q, the name under which it was added once more: this migration goes on with that source", o.Name),
+		trace.F{"node_id": o.ID, "was": n.ID, "vm": n.VMRef, "connection": n.Conn})
+	m.save()
+	return true
 }
 
 // noRoomError: the manager has no memory for one more reader of its own.

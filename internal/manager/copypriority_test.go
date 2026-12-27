@@ -9,8 +9,8 @@ import (
 	"hcimig/internal/inventory"
 )
 
-// copy_priority: low unless chosen, sent with every copy of a source that is
-// read from within a running machine, refused for the others.
+// copy_priority: low unless chosen, sent with every copy. The record says what it does
+// to this source: its own programs are concerned only where hcimig runs beside them.
 func TestCopyPrioritySetting(t *testing.T) {
 	m, _ := collectorManager(t, t.TempDir())
 	m.mu.Lock()
@@ -60,21 +60,28 @@ func TestCopyPrioritySetting(t *testing.T) {
 		t.Fatalf("back to low: %v", j.Params)
 	}
 	for _, c := range []struct {
-		mach *inventory.Machine
-		ok   bool
+		mach     *inventory.Machine
+		programs bool
 	}{
 		{&inventory.Machine{Platform: "windows"}, true}, {&inventory.Machine{Platform: "hyperv"}, true},
 		{&inventory.Machine{Platform: "linux", BootImage: true}, false}, {&inventory.Machine{Platform: "vmware"}, false},
 		{&inventory.Machine{Platform: "nutanix"}, false}, {&inventory.Machine{Platform: "scp"}, false}, {nil, false},
 	} {
 		src.Machine, j.Params = c.mach, nil
-		if err := m.setSettings(j, `{"copy_priority":"normal"}`); (err == nil) != c.ok {
-			t.Fatalf("%+v: %v", c.mach, err)
+		for _, v := range []string{"normal", "low"} {
+			j.Log = nil
+			if err := m.setSettings(j, `{"copy_priority":"`+v+`"}`); err != nil || copyPriority(j) != v {
+				t.Fatalf("%+v %s: %v, it is %s", c.mach, v, err, copyPriority(j))
+			}
+			if !loggedIn(j, "other traffic on the link to the new VM") || loggedIn(j, "its own programs") != c.programs || loggedIn(j, "do not give way") != (v == "normal") {
+				t.Fatalf("%+v %s: the record says %v", c.mach, v, j.Log)
+			}
 		}
-		// Low is what they have: nothing to refuse.
-		if err := m.setSettings(j, `{"copy_priority":"low"}`); err != nil {
-			t.Fatalf("%+v low: %v", c.mach, err)
-		}
+	}
+	// A VM that is read through its platform: the reader hears of it as well.
+	src.Machine, j.Params = &inventory.Machine{Platform: "vmware"}, map[string]string{"copy_priority": "normal"}
+	if s := order(); !strings.Contains(s, `"normal_priority":true`) {
+		t.Fatalf("a VMware VM: chosen, not sent: %s", s)
 	}
 	for v, ok := range map[string]bool{"low": true, "normal": true, "": false, "high": false} {
 		if err := checkJobParams(map[string]string{"copy_priority": v}); (err == nil) != ok {

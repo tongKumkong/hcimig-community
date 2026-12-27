@@ -1,0 +1,366 @@
+# What a Windows 8 noted of the devices of an office PC: a webcam, a phone, disks,
+# a mouse, a keyboard, a headset, and the licence key of a program. From a public
+# registry (github.com/EricZimmerman/Registry, MIT), without its serial numbers
+# and times: "here" was there at its last run, "gone" was pulled out before, "old"
+# was not there any more when it started.
+[PCI\VEN_1002&DEV_6738&SUBSYS_E177174B&REV_00\0] here
+class={4d36e968-e325-11ce-bfc1-08002be10318}
+service=amdkmdap
+caps=0
+shown=AMD Radeon HD 6800 Series
+mfg=Advanced Micro Devices, Inc.
+name=@System32\drivers\pc
+compat=PCI\CC_030000
+[PCI\VEN_1002&DEV_AA88&SUBSYS_AA88174B&REV_00\0] here
+class={4d36e97d-e325-11ce-bfc1-08002be10318}
+service=HDAudBus
+caps=0
+shown=High Definition Audio Controller
+mfg=Microsoft
+name=@System32\drivers\pc
+compat=PCI\CC_040300
+[PCI\VEN_1B21&DEV_0612&SUBSYS_858D1043&REV_01\0] here
+class={4d36e96a-e325-11ce-bfc1-08002be10318}
+service=storahci
+caps=0
+shown=Standard SATA AHCI Controller
+mfg=Standard SATA AHCI Controller
+name=@System32\drivers\pc
+compat=PCI\CC_010601
+[PCI\VEN_8086&DEV_0C00&SUBSYS_85341043&REV_06\0] here
+class={4d36e97d-e325-11ce-bfc1-08002be10318}
+caps=192
+shown=Intel(R) 4th Gen Core processor DRAM Controller - 0C00
+mfg=(Standard system devices)
+name=@System32\drivers\pc
+compat=PCI\CC_060000
+[PCI\VEN_8086&DEV_0C01&SUBSYS_85341043&REV_06\0] here
+class={4d36e97d-e325-11ce-bfc1-08002be10318}
+service=pci
+caps=0
+shown=Intel(R) Xeon(R) processor E3-1200 v3/4th Gen Core processor PCI Express x16 Controller - 0C01
+mfg=(Standard system devices)
+name=@System32\drivers\pc
+compat=PCI\CC_060400
+[PCI\VEN_8086&DEV_153B&SUBSYS_859F1043&REV_05\0] here
+class={4d36e972-e325-11ce-bfc1-08002be10318}
+service=e1iexpress
+caps=0
+shown=Intel(R) Ethernet Connection I217-V
+friendly=Intel(R) Ethernet Connection I217-V
+mfg=Intel Corporation
+name=@System32\drivers\pc
+compat=PCI\CC_020000
+[PCI\VEN_8086&DEV_8C02&SUBSYS_85341043&REV_05\0] here
+class={4d36e96a-e325-11ce-bfc1-08002be10318}
+service=iaStorA
+caps=0
+shown=Intel(R) 8 Series/C220 Chipset Family SATA AHCI Controller
+mfg=Intel Corporation
+name=@System32\drivers\pc
+compat=PCI\CC_010601
+[PCI\VEN_8086&DEV_8C20&SUBSYS_859D1043&REV_05\0] here
+class={4d36e97d-e325-11ce-bfc1-08002be10318}
+service=HDAudBus
+caps=0
+shown=High Definition Audio Controller
+mfg=Microsoft
+name=@System32\drivers\pc
+compat=PCI\CC_040300
+[PCI\VEN_8086&DEV_8C22&SUBSYS_85341043&REV_05\0] here
+class={4d36e97d-e325-11ce-bfc1-08002be10318}
+caps=0
+shown=Intel(R) 8 Series/C220 Series  SMBus Controller - 8C22
+mfg=Intel
+name=@System32\drivers\pc
+compat=PCI\CC_0C0500
+[PCI\VEN_8086&DEV_8C26&SUBSYS_85341043&REV_05\0] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=usbehci
+caps=0
+shown=Intel(R) 8 Series/C220 Series  USB EHCI #1 - 8C26
+mfg=Intel
+name=@System32\drivers\pc
+compat=PCI\CC_0C0320
+[PCI\VEN_8086&DEV_8C3A&SUBSYS_85341043&REV_04\0] here
+class={4d36e97d-e325-11ce-bfc1-08002be10318}
+service=MEIx64
+caps=0
+shown=Intel(R) Management Engine Interface
+mfg=Intel
+name=@System32\drivers\pc
+compat=PCI\CC_078000
+[PCI\VEN_8086&DEV_8C44&SUBSYS_85341043&REV_05\0] here
+class={4d36e97d-e325-11ce-bfc1-08002be10318}
+service=msisadrv
+caps=0
+shown=Intel(R) Z87 LPC Controller - 8C44
+mfg=(Standard system devices)
+name=@System32\drivers\pc
+compat=PCI\CC_060100
+[PCI\VEN_9005&DEV_028B&SUBSYS_03009005&REV_01\0] here
+class={4d36e97b-e325-11ce-bfc1-08002be10318}
+service=arcsas
+caps=0
+shown=Adaptec RAID 6405
+mfg=Adaptec
+name=@System32\drivers\pc
+compat=PCI\CC_010400
+[USB\ROOT_HUB20\0] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=usbhub
+caps=128
+shown=USB Root Hub
+mfg=(Standard USB Host Controller)
+[USB\ROOT_HUB20\1] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=usbhub
+caps=128
+shown=USB Root Hub
+mfg=(Standard USB Host Controller)
+[USB\ROOT_HUB30\0] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=USBHUB3
+caps=128
+shown=USB Root Hub (xHCI)
+mfg=(Standard USB HUBs)
+[USB\VID_046D&PID_0808\0] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=usbccgp
+caps=148
+shown=Logitech USB Camera (Webcam 600)
+mfg=Logitech
+compat=USB\DevClass_00&SubClass_00&Prot_00
+[USB\VID_046D&PID_0808&MI_00\0] here
+class={6bdd1fc6-810f-11d0-bec7-08002be2092f}
+service=LVUVC64
+caps=164
+shown=Logitech Webcam 600
+friendly=Logitech Webcam 600
+mfg=Logitech
+compat=USB\Class_0e&SubClass_03&Prot_00
+[USB\VID_046D&PID_0808&MI_02\0] here
+class={4d36e96c-e325-11ce-bfc1-08002be10318}
+service=usbaudio
+caps=160
+shown=Webcam 600
+mfg=Logitech
+compat=USB\Class_01&SubClass_02&Prot_00
+[USB\VID_046D&PID_C066\0] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=usbccgp
+caps=148
+shown=USB Composite Device
+mfg=(Standard USB Host Controller)
+name=G9x Laser Mouse
+compat=USB\DevClass_00&SubClass_00&Prot_00
+[USB\VID_046D&PID_C066&MI_00\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+service=HidUsb
+caps=128
+shown=USB Input Device
+mfg=(Standard system devices)
+name=G9x Laser Mouse
+compat=USB\Class_03&SubClass_01&Prot_02
+[USB\VID_046D&PID_C066&MI_01\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+service=HidUsb
+caps=128
+shown=USB Input Device
+mfg=(Standard system devices)
+name=G9x Laser Mouse
+compat=USB\Class_03&SubClass_00&Prot_00
+[USB\VID_046D&PID_C318\0] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=usbccgp
+caps=132
+shown=USB Composite Device
+mfg=(Standard USB Host Controller)
+name=Logitech Illuminated
+compat=USB\DevClass_00&SubClass_00&Prot_00
+[USB\VID_046D&PID_C318&MI_00\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+service=HidUsb
+caps=128
+shown=USB Input Device
+mfg=(Standard system devices)
+name=Logitech Illuminated
+compat=USB\Class_03&SubClass_01&Prot_01
+[USB\VID_046D&PID_C318&MI_01\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+service=HidUsb
+caps=128
+shown=USB Input Device
+mfg=(Standard system devices)
+name=Logitech Illuminated
+compat=USB\Class_03&SubClass_00&Prot_02
+[USB\VID_04E8&PID_685B\0] gone
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=USBSTOR
+caps=148
+shown=USB Mass Storage Device
+mfg=Compatible USB storage device
+name=SAMSUNG_Android
+compat=USB\Class_08&SubClass_06&Prot_50
+[USB\VID_04E8&PID_6860\0] gone
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=dg_ssudbus
+caps=148
+shown=SAMSUNG Mobile USB Composite Device
+mfg=SAMSUNG Electronics Co., Ltd.
+name=SAMSUNG_Android
+compat=USB\MS_COMP_MTP
+[USB\VID_04E8&PID_6860&MODEM\0] gone
+class={4d36e96d-e325-11ce-bfc1-08002be10318}
+service=Modem
+caps=128
+shown=SAMSUNG Mobile USB Modem
+friendly=SAMSUNG Mobile USB Modem
+mfg=SAMSUNG Electronics Co., Ltd.
+name=CDC Abstract Control
+compat=USB\Class_02&SubClass_02&Prot_01
+port=COM3
+[USB\VID_04E8&PID_6860&MS_COMP_MTP&SAMSUNG_ANDROID\0] gone
+class={eec5ad98-8080-425f-922a-dabf3de3f69a}
+service=WUDFWpdMtp
+caps=128
+shown=SM-G900V
+friendly=SAMSUNG-SM-G900V
+mfg=Samsung Electronics Co., Ltd.
+name=MTP
+compat=USB\MS_COMP_MTP
+[USB\VID_0781&PID_5588\0] gone
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=USBSTOR
+caps=148
+shown=USB Mass Storage Device
+mfg=Compatible USB storage device
+name=ExtremePro
+compat=USB\Class_08&SubClass_06&Prot_50
+[USB\VID_096E&PID_0006\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+service=HidUsb
+caps=132
+shown=USB Input Device
+mfg=(Standard system devices)
+name=HID Dongle
+compat=USB\Class_03&SubClass_00&Prot_00
+[USB\VID_1058&PID_071A\0] gone
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=USBSTOR
+caps=148
+shown=USB Mass Storage Device
+mfg=Compatible USB storage device
+name=My Passport 071A
+compat=USB\Class_08&SubClass_06&Prot_50
+[USB\VID_125F&PID_DE7A\0] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=USBSTOR
+caps=148
+shown=USB Mass Storage Device
+mfg=Compatible USB storage device
+name=ADATA USB Flash Driv
+compat=USB\Class_08&SubClass_06&Prot_50
+[USB\VID_13FD&PID_3609\0] gone
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=USBSTOR
+caps=148
+shown=USB Mass Storage Device
+mfg=Compatible USB storage device
+name=USB3.0 DEVICE
+compat=USB\Class_08&SubClass_06&Prot_50
+[USB\VID_13FE&PID_3100\0] gone
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=USBSTOR
+caps=148
+shown=USB Mass Storage Device
+mfg=Compatible USB storage device
+name=MKNUFDMH32GB
+compat=USB\Class_08&SubClass_06&Prot_50
+[USB\VID_13FE&PID_5000\0] gone
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=USBSTOR
+caps=148
+shown=USB Mass Storage Device
+mfg=Compatible USB storage device
+name=MKNUFDVP32GB
+compat=USB\Class_08&SubClass_06&Prot_50
+[USB\VID_174C&PID_5106\0] old
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=USBSTOR
+caps=148
+shown=USB Mass Storage Device
+mfg=Compatible USB storage device
+name=AS2105
+compat=USB\Class_08&SubClass_06&Prot_50
+[USB\VID_8087&PID_8000\0] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=usbhub
+caps=128
+shown=Generic USB Hub
+mfg=(Generic USB Hub)
+compat=USB\Class_09&SubClass_00&Prot_00
+[USB\VID_8087&PID_8008\0] here
+class={36fc9e60-c465-11cf-8056-444553540000}
+service=usbhub
+caps=128
+shown=Generic USB Hub
+mfg=(Generic USB Hub)
+compat=USB\Class_09&SubClass_00&Prot_00
+[HID\VID_046D&PID_C066&MI_00\0] here
+class={4d36e96f-e325-11ce-bfc1-08002be10318}
+service=mouhid
+caps=160
+shown=HID-compliant mouse
+mfg=Microsoft
+hard=HID_DEVICE_SYSTEM_MOUSE|HID_DEVICE_UP:0001_U:0002|HID_DEVICE
+[HID\VID_046D&PID_C066&MI_01&COL01\0] here
+class={4d36e96b-e325-11ce-bfc1-08002be10318}
+service=kbdhid
+caps=160
+shown=HID Keyboard Device
+mfg=(Standard keyboards)
+hard=HID_DEVICE_SYSTEM_KEYBOARD|HID_DEVICE_UP:0001_U:0006|HID_DEVICE
+[HID\VID_046D&PID_C066&MI_01&COL02\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+caps=224
+shown=HID-compliant consumer control device
+mfg=Microsoft
+hard=HID_DEVICE_SYSTEM_CONSUMER|HID_DEVICE_UP:000C_U:0001|HID_DEVICE
+[HID\VID_046D&PID_C066&MI_01&COL03\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+caps=224
+shown=HID-compliant vendor-defined device
+mfg=(Standard system devices)
+hard=HID_DEVICE_UP:FF00_U:0001|HID_DEVICE_UPR:FF00-FFFF|HID_DEVICE
+[HID\VID_046D&PID_C066&MI_01&COL04\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+caps=224
+shown=HID-compliant vendor-defined device
+mfg=(Standard system devices)
+hard=HID_DEVICE_UP:FF00_U:0002|HID_DEVICE_UPR:FF00-FFFF|HID_DEVICE
+[HID\VID_046D&PID_C318&MI_00\0] here
+class={4d36e96b-e325-11ce-bfc1-08002be10318}
+service=kbdhid
+caps=160
+shown=HID Keyboard Device
+mfg=(Standard keyboards)
+hard=HID_DEVICE_SYSTEM_KEYBOARD|HID_DEVICE_UP:0001_U:0006|HID_DEVICE
+[HID\VID_046D&PID_C318&MI_01&COL01\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+caps=224
+shown=HID-compliant consumer control device
+mfg=Microsoft
+hard=HID_DEVICE_SYSTEM_CONSUMER|HID_DEVICE_UP:000C_U:0001|HID_DEVICE
+[HID\VID_046D&PID_C318&MI_01&COL02\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+caps=224
+shown=HID-compliant vendor-defined device
+mfg=(Standard system devices)
+hard=HID_DEVICE_UP:FF00_U:0001|HID_DEVICE_UPR:FF00-FFFF|HID_DEVICE
+[HID\VID_096E&PID_0006\0] here
+class={745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+caps=224
+shown=HID-compliant vendor-defined device
+mfg=(Standard system devices)
+hard=HID_DEVICE_UP:FFA0_U:00A2|HID_DEVICE_UPR:FF00-FFFF|HID_DEVICE

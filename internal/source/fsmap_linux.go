@@ -246,13 +246,22 @@ func asNobody(ask func() error) error {
 	return <-end
 }
 
-func (fs *mountedFS) free() (*fsFree, error) {
+// size is its own count.
+func (fs *mountedFS) size() (*fsFree, error) {
 	var st syscall.Statfs_t
 	if err := syscall.Fstatfs(int(fs.f.Fd()), &st); err != nil {
 		return nil, err
 	}
 	unit := int64(st.Bsize)
-	a := &fsFree{name: fs.line.point, size: int64(st.Blocks) * unit, used: int64(st.Blocks-st.Bfree) * unit, free: map[string][]transfer.Extent{}}
+	return &fsFree{name: fs.line.point, size: int64(st.Blocks) * unit, used: int64(st.Blocks-st.Bfree) * unit}, nil
+}
+
+func (fs *mountedFS) free() (*fsFree, error) {
+	a, err := fs.size()
+	if err != nil {
+		return nil, err
+	}
+	a.free = map[string][]transfer.Extent{}
 	if fs.kind == "btrfs" {
 		return a, fs.freeBtrfs(a)
 	}
@@ -287,7 +296,7 @@ func (fs *mountedFS) free() (*fsFree, error) {
 	if err != nil {
 		return nil, err
 	}
-	if tooMuchFree(l.l, int64(st.Bfree)*unit, a.size) {
+	if tooMuchFree(l.l, a.size-a.used, a.size) {
 		return nil, errors.New("the kernel's map of it does not agree with its own count of free space")
 	}
 	a.free[filepath.Base(fs.dir)] = l.l

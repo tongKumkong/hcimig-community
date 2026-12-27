@@ -19,10 +19,15 @@ var machineHere = func() *madeOn {
 	return &madeOn{uuid, macs}
 }
 
+// boardUUID is this machine's hardware UUID ("": none that tells machines apart): what
+// one that runs from memory still has after a restart (RegisterReq.Board).
+func boardUUID() string { return machineHere().UUID }
+
 // elsewhere: it was surely made on another machine. The hardware UUID is not
 // this one's (or there is none to compare), and none of its network cards is
 // here. A repair changes one of the two; a new VM that was given the source's
-// network addresses has these in common, and is not told from it here. nil: it
+// network addresses or its hardware id has these in common, and is not told from it
+// here: its manager tells them apart. nil: it
 // does not say, an older version of hcimig made it.
 func (m *madeOn) elsewhere() bool {
 	if m == nil {

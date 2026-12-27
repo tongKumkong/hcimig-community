@@ -28,6 +28,8 @@ import (
 //	                        of jobs (id and name) and nodes that are kept
 //	state/jobs/<id>.json    one job (without its log: joblogs/<id>.jsonl)
 //	state/nodes/<id>.json   one node
+//	state/talks/<id>.json   with whom a source is connected (talks.go), kept
+//	                        apart from its record; it goes with it
 //	state.json              a sentence for an older release (see below)
 //
 // A save goes over the jobs and nodes a few hundred at a time (the lock is
@@ -367,6 +369,7 @@ func (m *Manager) writeFiles(files []pendingFile, index []byte, newMarks map[str
 	}
 	for _, r := range removed {
 		os.Remove(filepath.Join(dir, r+".json"))
+		os.Remove(filepath.Join(dir, talksDir, filepath.Base(r)+".json"))
 	}
 	jobs, nodes := make(map[string]recMark, len(sf.jobs)), make(map[string]recMark, len(sf.nodes))
 	for k, v := range newMarks {

@@ -144,4 +144,8 @@ func TestSinceWhenTheServicesAreAway(t *testing.T) {
 	j.State = "done"
 	m.srcServicesTick()
 	since(20, "cut over")
+	for shut, want := range map[int]int{25: 20, 15: 15} {
+		j.RanOn = &RanOn{Kept: true, Net: true, From: at(shut), To: at(40)}
+		since(want, "with its network shut until it was off")
+	}
 }

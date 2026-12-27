@@ -59,6 +59,9 @@ func (m *Manager) adapting(j *Job) bool {
 	if j.State != "cutover" {
 		return false
 	}
+	if j.fromCopyCut() {
+		return true
+	}
 	if j.Progress != nil && j.Progress.Phase == "finalizing" {
 		return true
 	}
@@ -172,13 +175,13 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 	p.Seconds = time.Since(p.Start).Seconds()
 	m.overNow(j)
 	p.OK, p.Error, p.Stopped = false, StoppedByOperator, true
-	paused := j.pacePaused
-	j.pacePaused = ""
+	paused, hours, limit := j.pacePaused, j.hoursTo, j.limitTo
+	j.pacePaused, j.hoursTo, j.limitTo = "", false, false
 	personPause := j.personPause && paused == ""
 	j.personPause = false
-	ended := "stopped" // how the operator ended the copy, in its lines
+	ended, by := "stopped", "the copy was stopped by a person" // how the operator ended the copy, in its lines
 	if personPause {
-		ended = "paused"
+		ended, by = "paused", "the copy was paused by a person"
 		p.PersonPaused = true
 	}
 	if paused == "" || p.Final {
@@ -200,9 +203,9 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 		j.Detail = "the cutover was stopped before anything was switched: " + m.srcUntouchedNow(j, "the source keeps running") + ". What was copied is kept"
 	} else if p.CompareAll {
 		_, next := pausedGoesOn(p, m.readerGoesOn(j))
-		j.Detail = "the copy was " + ended + " by a person. What was copied is kept: " + next
+		j.Detail = by + ". What was copied is kept: " + next
 	} else {
-		j.Detail = "the copy was " + ended + " by a person. What was copied is kept: the next copy reads what changed since the last good copy (everything, where the source keeps no record of its changes) and sends only what the new VM does not have"
+		j.Detail = by + ". What was copied is kept: the next copy reads what changed since the last good copy (everything, where the source keeps no record of its changes) and sends only what the new VM does not have"
 	}
 	if err := j.strayWrote(); err != nil {
 		j.Detail = err.Error() + ". The last copy was " + ended + " by a person"
@@ -211,7 +214,7 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 		j.askedIsOver(p.Rehash, p.Final)
 	}
 	if j.IntervalMin > 0 {
-		j.NextSync = m.now().Add(time.Duration(j.IntervalMin) * time.Minute)
+		m.nextCopy(j, m.now(), time.Duration(j.IntervalMin)*time.Minute)
 	}
 	lt := m.jt(j)
 	f := trace.F{"final": p.Final, "seconds": int64(p.Seconds), "state": j.State, "confirmed": confirmed}
@@ -244,6 +247,15 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 		if !confirmed {
 			lvl, how = trace.Info, fmt.Sprintf("the source did not confirm within %s: it still ends that copy, and its next one starts when it is free", m.stopWait)
 		}
+		if hours {
+			j.queueKey, j.QueueFor, j.QueuedBehind = "", timesWait, ""
+			if n, in := m.noCopies(j, now); in {
+				j.Detail = m.noCopyWait(j, n)
+			}
+			j.logStep(lvl, "copy.hours", trace.PhSkip, fmt.Sprintf("this copy was paused at a block boundary: %s (%s). What it wrote is kept; it goes on by itself after that, and %s", paused, how, next), f)
+			lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "copy " + PausedByManager + " (what was copied is kept)", DurMS: int64(p.Seconds * 1000), F: f})
+			return
+		}
 		if j.yieldTo != "" {
 			// Gave way to a cutover's final copy (cutoverfirst.go): it waits
 			// for that copy, not for a number at once.
@@ -254,7 +266,11 @@ func (m *Manager) passStopped(j *Job, confirmed bool, note string) {
 			lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "copy " + PausedByManager + " (what was copied is kept)", DurMS: int64(p.Seconds * 1000), F: f})
 			return
 		}
-		j.logStep(lvl, "copy.pace", trace.PhSkip, fmt.Sprintf("this copy was paused: %s. The number of copies at once from this host goes back by one; this one waits its turn and %s (%s)", paused, goesOn, how), f)
+		back := "The number of copies at once from this host goes back by one; this one"
+		if limit {
+			back = "Fewer run at once now; this one"
+		}
+		j.logStep(lvl, "copy.pace", trace.PhSkip, fmt.Sprintf("this copy was paused: %s. %s waits its turn and %s (%s)", paused, back, goesOn, how), f)
 		lt.Log(trace.Event{Level: trace.Info, Step: "pass.done", Ph: trace.PhSkip, Msg: "copy " + PausedByManager + " (what was copied is kept)", DurMS: int64(p.Seconds * 1000), F: f})
 		return
 	}
@@ -297,10 +313,11 @@ func (j *Job) noCopyStands() bool {
 	if copyStands(j) {
 		j.noCutoverAfter()
 	}
+	hours := j.QueueFor == timesWait
 	j.QueuedAt, j.QueuedBehind, j.QueueFor, j.QueuePos, j.QueueLen, j.queueKey = nil, "", "", 0, 0, ""
 	j.AheadOfLine = false
 	j.yieldTo, j.yieldKey = "", ""
-	said := waitOver(j)
+	said := waitOver(j) || hours || strings.Contains(j.Detail, placeKept)
 	for _, w := range []string{"waits its turn", "waits: wave ", "gives way to the cutover", "paused by the manager"} {
 		said = said || strings.HasPrefix(j.Detail, w)
 	}
@@ -321,6 +338,12 @@ func (m *Manager) stillStopped(j *Job) {
 	m.passStopped(j, false, "")
 }
 
+// bothReport: the source and the new VM of j report in. m.mu held.
+func (m *Manager) bothReport(j *Job) bool {
+	src, rcv := m.Nodes[j.SourceNode], m.Nodes[j.Receiver]
+	return src == nil || rcv == nil || src.online() && rcv.online()
+}
+
 // copyGoesOn starts the copy again that a person's pause ended, or kept from
 // beginning, now that the pause is over (Job.PausedCopy). It goes on once,
 // whoever had started it: the schedule counts from its end. What keeps a
@@ -328,7 +351,7 @@ func (m *Manager) stillStopped(j *Job) {
 // round; the cutover that was to follow it is asked for again by a person.
 // m.mu held.
 func (m *Manager) copyGoesOn(j *Job) {
-	if !j.PausedCopy || j.Paused || j.busy != "" || m.groupKeepsCopies(j) || cutoverHeld(j) || startUnknown(j) {
+	if !j.PausedCopy || j.Paused || j.busy != "" || m.groupKeepsCopies(j) || cutoverHeld(j) || startUnknown(j) || m.srcPutBack(j) {
 		return
 	}
 	switch j.State {
@@ -340,23 +363,14 @@ func (m *Manager) copyGoesOn(j *Job) {
 		j.PausedCopy = false // it kept its place in the line, or another was ordered since
 		return
 	}
-	if !m.waveRoom(j) {
-		if w := fmt.Sprintf("waits: wave %s runs %d of its copies at a time; this copy goes on by itself after them", j.Wave, m.Waves[j.Wave].MaxCopies); j.Detail != w {
-			j.Detail = w
-			m.save()
-		}
-		return
-	}
 	j.PausedCopy = false
-	what := "the copy that the pause had ended"
+	what := "the copy that was not over"
 	if r := j.RecordLost; r != nil && r.Copy {
 		what = r.copyWords() + " (the pause stopped it)"
 	}
 	if err := m.startPass(j, false); err != nil {
-		if src, rcv := m.Nodes[j.SourceNode], m.Nodes[j.Receiver]; src != nil && rcv != nil && !(src.online() && rcv.online()) {
-			// After a start of the manager they report in one after the other.
-			m.waitForSource(j, err.Error(), "this copy goes on by itself after that")
-			return
+		if m.waitsOn(j) {
+			return // after a start of the manager they report in one after the other
 		}
 		j.Detail = what + " could not go on: " + err.Error()
 		j.logStep(trace.Warn, "job.option", trace.PhFail, j.Detail, nil)

@@ -93,10 +93,67 @@ func TestCopyWaitsForAnotherProgramOnTheSource(t *testing.T) {
 	}
 	said := false
 	for _, e := range m.tr.Recent(5000) {
-		said = said || e.Step == "pass.retry" && strings.Contains(e.Msg, "the other program has finished with the source")
+		said = said || e.Step == "pass.retry" && strings.HasPrefix(e.Msg, "the source is free again: automatic try ")
 	}
 	if !said {
 		t.Fatal("the record does not say that the wait is over")
+	}
+}
+
+// What is at work can be Hyper-V itself, which merges the files of a removed
+// checkpoint: after a long copy, for hours. "Another program" sends people to
+// look for a backup that is not there, so the machine's line and its row name
+// the merge. All else is as for any wait of this kind, its count too: a backup
+// and the merge after it are not two waits with nine tries each.
+func TestAWaitForAMergeIsCalledThat(t *testing.T) {
+	const (
+		by      = "hyperv: " + transfer.HeldText + `: VM "web01": `
+		merging = by + "Hyper-V is merging the files of a removed checkpoint (waited for 5m0s). No checkpoint was taken and nothing was read"
+		backup  = by + "it is being backed up"
+		says    = "Hyper-V is still merging a checkpoint of this VM"
+	)
+	m, j, src, clk := retryRig(t)
+	platformSource(m, src, "hyperv")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, cut := range []bool{false, true} {
+		if err := m.startPass(j, cut); err != nil {
+			t.Fatal(err)
+		}
+		for i, one := range []struct{ err, line, why string }{
+			{merging, "waits: " + says, says},
+			{backup, heldWaits, ""},
+			{merging, "waits: " + says, says},
+		} {
+			if i > 0 {
+				tryNow(m, j, src, clk)
+			}
+			m.passDone(j, nil, one.err)
+			if j.RetryWhy != retryWhyHeld || j.RetryNo != i+1 || j.RetryAt == nil || j.RetryFinal != cut || j.FailedStep != "source.held" {
+				t.Fatalf("cutover %v, after try %d: why %q no %d at %v final %v step %q", cut, i, j.RetryWhy, j.RetryNo, j.RetryAt, j.RetryFinal, j.FailedStep)
+			}
+			if !strings.HasPrefix(j.Detail, one.line+" — trying again at ") || !strings.HasSuffix(j.Detail, one.err) || !waitLine(j.Detail) {
+				t.Fatalf("cutover %v, after try %d: %q", cut, i, j.Detail)
+			}
+			if row := m.jobRow(j, m.rowContext()); row.Turn != "auto" || row.Group != "moving" || row.Cause != "retrying:source.held" || row.Why != one.why {
+				t.Fatalf("cutover %v, after try %d: its row: turn %q group %q cause %q why %q", cut, i, row.Turn, row.Group, row.Cause, row.Why)
+			}
+		}
+		if cut {
+			break
+		}
+		// It is over: nothing of the wait stays.
+		from := m.tr.Recent(1)[0].Seq
+		tryNow(m, j, src, clk)
+		m.passDone(j, nil, "")
+		for _, e := range m.tr.Recent(5000) {
+			if e.Seq > from && e.Step == "pass.retry" && strings.Contains(e.Msg, "program") {
+				t.Fatalf("no program had been at work: %s", e.Msg)
+			}
+		}
+		if row := m.jobRow(j, m.rowContext()); j.State != "synced" || j.RetryWhy != "" || waitLine(j.Detail) || row.Why != "" {
+			t.Fatalf("after the wait: %s %q %q %q", j.State, j.RetryWhy, j.Detail, row.Why)
+		}
 	}
 }
 
@@ -443,6 +500,13 @@ func TestLineOfACopyWhoseSourceIsBeingOpened(t *testing.T) {
 	if m.passHeard(j, clk.now()); j.Heard == nil {
 		t.Error("nothing is said although nothing moves and nothing explains it")
 	}
+	// It was told to all but stand still for a time without copies: that explains it.
+	was := j.speed
+	j.speed = &copySpeed{pass: j.PassNo, takes: true, saidAt: clk.now(), said: CopySpeed{SpeedWay: SpeedWay{Kbps: speedLeast, Reads: true, Stands: true}}}
+	if m.passHeard(j, clk.now()); j.Heard != nil {
+		t.Errorf("in a time without copies: %+v", j.Heard)
+	}
+	j.speed = was
 	m.mu.Unlock()
 	say(transfer.Progress{Phase: "syncing", Disks: 1, TotalSize: 1 << 30, TotalDone: 1 << 20})
 	say(transfer.Progress{Phase: "opening", Opening: what})

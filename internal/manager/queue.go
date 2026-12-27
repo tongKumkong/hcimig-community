@@ -3,6 +3,7 @@ package manager
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +27,10 @@ import (
 //     destinations on the same datastore share it): starts at 4;
 //   - the site, when the source is read through a collector or reaches the
 //     manager from another site: the link between the sites; starts at 4;
+//   - the wave its machine is in, where the wave has a number of copies at a time:
+//     that number. Final copies do not count, and do not wait for it;
+//   - a limit that copies share (timeshare.go): so many that each has a useful part of
+//     it. Final copies do not count, and do not wait for it;
 //   - all copies of this manager together: a ceiling only.
 //
 // How many at once a host, datastore or site takes is found by the manager
@@ -56,7 +61,10 @@ const (
 	gateCluster
 	gateStore
 	gateSite
+	gateWave
+	gateSpeed
 	gateTotal
+	gateSCP // for the disks of one copy only (diskpace.go)
 )
 
 // clusterKey: the cluster a source is read from, "" for any other source. A
@@ -76,7 +84,30 @@ func perHost(key string) bool {
 	return k == gateHost || k == gateCluster
 }
 
-const totalKey = "@total"
+const (
+	totalKey = "@total"
+	wavePre  = "@wave:"
+	speedPre = "@limit:" // "@limit:50 vc-a": of 50 Mbit/s for the copies from vc-a
+	scpPre   = "@scp:"
+)
+
+// fixedGate: its number is set by a person, and nothing is tried or measured there.
+func fixedGate(key string) bool {
+	k := gateKind(key)
+	return k == gateWave || k == gateSpeed || k == gateTotal
+}
+
+func speedGate(t speedTotal) string { return fmt.Sprintf("%s%d %s", speedPre, t.mbps, t.whose()) }
+
+// speedGateOf reads it: the Mbit/s, and whose limit it is.
+func speedGateOf(key string) (mbps int, whose string) {
+	k := strings.TrimPrefix(key, speedPre)
+	if i := strings.IndexByte(k, ' '); i > 0 {
+		mbps, _ = strconv.Atoi(k[:i])
+		whose = k[i+1:]
+	}
+	return mbps, whose
+}
 
 func gateKind(key string) int {
 	switch {
@@ -88,6 +119,12 @@ func gateKind(key string) int {
 		return gateStore
 	case strings.HasPrefix(key, "@site:"):
 		return gateSite
+	case strings.HasPrefix(key, wavePre):
+		return gateWave
+	case strings.HasPrefix(key, speedPre):
+		return gateSpeed
+	case strings.HasPrefix(key, scpPre):
+		return gateSCP
 	}
 	return gateHost
 }
@@ -145,6 +182,14 @@ func (m *Manager) gateLimit(key string) int {
 	switch gateKind(key) {
 	case gateHost, gateCluster:
 		return m.hostLimit(key)
+	case gateWave:
+		if n := m.waveCopies(strings.TrimPrefix(key, wavePre)); n > 0 {
+			return n
+		}
+		return m.gateCeil(totalKey) // it has no number any more
+	case gateSpeed:
+		mbps, _ := speedGateOf(key)
+		return speedCopies(mbps)
 	case gateTotal:
 		return m.gateCeil(key)
 	}
@@ -167,8 +212,15 @@ func gateLabel(key string) string {
 		return "datastore " + strings.TrimPrefix(key, "@ds:")
 	case gateSite:
 		return "the site of " + strings.TrimPrefix(key, "@site:")
+	case gateWave:
+		return "wave " + strings.TrimPrefix(key, wavePre)
+	case gateSpeed:
+		mbps, whose := speedGateOf(key)
+		return fmt.Sprintf("the limit of %d Mbit/s for %s", mbps, whose)
 	case gateTotal:
 		return "this manager (all copies together)"
+	case gateSCP:
+		return "SCP " + strings.TrimPrefix(key, scpPre)
 	}
 	return "host " + paceHost(key)
 }
@@ -253,7 +305,22 @@ func (m *Manager) gatesOf(j *Job, src *Node) []string {
 	if k := siteKey(src); k != "" {
 		g = append(g, k)
 	}
+	if m.waveCopies(j.Wave) > 0 {
+		g = append(g, wavePre+j.Wave)
+	}
+	for _, t := range m.timesAt(j, m.now()).totals {
+		g = append(g, speedGate(t))
+	}
 	return append(g, totalKey)
+}
+
+// waveCopies: how many copies a wave makes at a time, 0 when it has no number of its
+// own. m.mu held.
+func (m *Manager) waveCopies(name string) int {
+	if w := m.Waves[name]; w != nil {
+		return w.MaxCopies
+	}
+	return 0
 }
 
 // runIdx: the copies running, by gate. Entries may be stale (a copy that
@@ -261,18 +328,17 @@ func (m *Manager) gatesOf(j *Job, src *Node) []string {
 type runIdx map[string][]*Job
 
 // A machine whose copy is over and whose new VM waits for its application
-// group (Job.GroupWait) reads nothing any more: it holds no turn.
+// group (Job.GroupWait) reads nothing any more: it holds no turn. Nor does one
+// that is started from its last copy (fromcopy.go), or whose final copy waits for a
+// source that takes long to shut down (offwait.go).
 func running(j *Job) bool {
-	return (j.State == "syncing" || j.State == "cutover") && j.GroupWait == nil
+	return (j.State == "syncing" || j.State == "cutover") && j.GroupWait == nil && !j.fromCopyCut() && !j.offTakesLong()
 }
 
+// buildRunIdx walks all jobs. m.mu held.
 func (m *Manager) buildRunIdx() runIdx {
 	idx := runIdx{}
-	m.waveRun = map[string]int{}
 	for _, j := range m.Jobs {
-		if j.Wave != "" && j.State == "syncing" {
-			m.waveRun[j.Wave]++
-		}
 		if running(j) {
 			for _, k := range m.gatesOf(j, m.Nodes[j.SourceNode]) {
 				idx[k] = append(idx[k], j)
@@ -282,16 +348,28 @@ func (m *Manager) buildRunIdx() runIdx {
 	return idx
 }
 
-// runIdxAdd notes a copy that started during a scheduler round. m.mu held.
+// runIdxNow: the copies running now, by gate: the scheduler round's, or the one of
+// an order on many machines (manyorder.go), else counted for this one look. m.mu held.
+func (m *Manager) runIdxNow() runIdx {
+	if m.idx != nil {
+		return m.idx
+	}
+	if m.many != nil {
+		return m.many.look(m)
+	}
+	return m.buildRunIdx()
+}
+
+// runIdxAdd notes a copy that started during a scheduler round, or during an order
+// on many machines. m.mu held.
 func (m *Manager) runIdxAdd(j *Job, src *Node) {
-	if m.idx == nil {
-		return
-	}
-	if m.waveRun != nil && j.Wave != "" {
-		m.waveRun[j.Wave]++
-	}
-	for _, k := range m.gatesOf(j, src) {
-		m.idx[k] = append(m.idx[k], j)
+	for _, idx := range []runIdx{m.idx, m.many.index()} {
+		if idx == nil {
+			continue
+		}
+		for _, k := range m.gatesOf(j, src) {
+			idx[k] = append(idx[k], j)
+		}
 	}
 }
 
@@ -314,11 +392,7 @@ func (m *Manager) hostBusy(j *Job, src *Node) []*Job {
 	if h == "" {
 		return nil
 	}
-	idx := m.idx
-	if idx == nil {
-		idx = m.buildRunIdx()
-	}
-	return busyAt(idx, h, j)
+	return busyAt(m.runIdxNow(), h, j)
 }
 
 // blockedBy: the first gate of j that is full, and the copies in it ("" when
@@ -334,15 +408,15 @@ func (m *Manager) blockedBy(j *Job, src *Node) (string, []*Job) {
 // fullGates: the gates of j that are full, and the copies in them that it takes
 // turns with. m.mu held.
 func (m *Manager) fullGates(j *Job, src *Node) ([]string, map[string][]*Job) {
-	idx := m.idx
-	if idx == nil {
-		idx = m.buildRunIdx()
-	}
+	idx := m.runIdxNow()
 	var full []string
 	busy := map[string][]*Job{}
 	first := m.goesFirst(j)
 	for _, k := range m.gatesOf(j, src) {
-		b := busyAt(idx, k, j)
+		b := m.takesPlace(busyAt(idx, k, j), k, j)
+		if g := gateKind(k); g == gateWave || g == gateSpeed {
+			b = noFinals(b)
+		}
 		if first {
 			b = m.ofItsGroup(j, b)
 		}
@@ -354,24 +428,138 @@ func (m *Manager) fullGates(j *Job, src *Node) ([]string, map[string][]*Job) {
 	return full, busy
 }
 
+// noFinals: the copies of js that are not final ones: a wave's number is one of
+// copies beside the work, and in its window many of its machines are cut over at once.
+func noFinals(js []*Job) (out []*Job) {
+	for _, o := range js {
+		if o.State == "syncing" {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
 // goesFirst: the copy that j makes now does not stand in the line behind other
 // machines' copies. m.mu held.
 func (m *Manager) goesFirst(j *Job) bool { return j.AheadOfLine || m.forCutover(j) || m.aheadDue(j) }
 
 // ofItsGroup: those of js that a copy of j takes turns with all the same: the
 // others that the cutover of its application group makes before the final
-// copies. Not the copy right before j's own final one: the application may be
+// copies, or, for one ahead of its planned cutover, the others of that kind (a
+// wave planned at an hour's notice was read from its host by all of its machines
+// at once). Not the copy right before j's own final one: the application may be
 // down by then. m.mu held.
 func (m *Manager) ofItsGroup(j *Job, js []*Job) (out []*Job) {
-	if j.AheadOfLine || j.ThenCutover || j.cutoverNow || !m.groupKeepsCopies(j) {
+	if j.AheadOfLine || j.ThenCutover || j.cutoverNow {
 		return nil
 	}
+	group := m.groupKeepsCopies(j)
+	if plan := m.plannedAt(j); !group && (plan == nil || !m.now().Before(*plan)) {
+		return nil // its time has come
+	}
 	for _, o := range js {
-		if o.AppGroup == j.AppGroup && m.groupKeepsCopies(o) {
+		if group && o.AppGroup == j.AppGroup && m.groupKeepsCopies(o) || !group && m.aheadDue(o) && !m.forCutover(o) {
 			out = append(out, o)
 		}
 	}
 	return out
+}
+
+// passedMost: where only one copy runs at a time, a first copy lets the copies of what
+// changed go before it for so long.
+const passedMost = time.Hour
+
+// bringsChanges: the copy that j makes brings what changed since its last one. That is
+// over in minutes; a first copy, or one that compares everything, can take many hours.
+func bringsChanges(j *Job) bool { return lastCopy(j) != nil && !j.RehashNext }
+
+// inOrder puts waiting copies in the order in which the free places go to them: what a
+// cutover needs, then what changed on machines that were copied, then first copies, and
+// the one that waited longest before the others of its kind. By the time alone a machine
+// that was copied waited for days behind a wave of new ones. The first copies keep half
+// of the places all the same (firstsOwed): in the lines in which both kinds wait, and
+// only for a first copy that has such a place in each of the lines it needs. Else one
+// from another line went before those that waited longer. m.mu held.
+func (m *Manager) inOrder(q []*Job) {
+	sort.Slice(q, func(a, b int) bool {
+		if !q[a].QueuedAt.Equal(*q[b].QueuedAt) {
+			return q[a].QueuedAt.Before(*q[b].QueuedAt)
+		}
+		return q[a].ID < q[b].ID
+	})
+	const owed, changes, firsts = 1, 2, 3
+	turn, both, left := map[*Job]int{}, map[string]bool{}, map[string]int{}
+	for _, j := range q {
+		switch {
+		case m.goesFirst(j):
+			turn[j] = 0
+		case bringsChanges(j):
+			turn[j], both[j.queueKey] = changes, true
+		default:
+			turn[j] = firsts
+		}
+	}
+	none := func(k string, j *Job) bool {
+		if _, ok := left[k]; !ok {
+			left[k] = m.firstsOwed(k, *j.QueuedAt)
+		}
+		return left[k] < 1
+	}
+	for _, j := range q {
+		if k := j.queueKey; turn[j] != firsts || k == "" || !both[k] || none(k, j) || m.notThere(j) {
+			continue
+		}
+		var takes []string
+		turn[j] = owed
+		for _, k := range m.gatesOf(j, m.Nodes[j.SourceNode]) {
+			if both[k] && none(k, j) {
+				turn[j] = firsts
+			} else if both[k] {
+				takes = append(takes, k)
+			}
+		}
+		for _, k := range takes {
+			if turn[j] == owed {
+				left[k]--
+			}
+		}
+	}
+	sort.SliceStable(q, func(a, b int) bool { return turn[q[a]] < turn[q[b]] })
+}
+
+// firstsOwed: so many of the first copies in the line at gate k, where the one that waited
+// longest came at since, go before the copies of what changed. m.mu held.
+func (m *Manager) firstsOwed(k string, since time.Time) int {
+	n := m.gateLimit(k)
+	if n < 2 {
+		at, ok := m.passed[k]
+		if at.Before(since) {
+			at = since
+		}
+		if ok && m.now().Sub(at) >= passedMost {
+			return 1
+		}
+		return 0
+	}
+	n /= 2
+	for _, o := range busyAt(m.runIdxNow(), k, nil) {
+		if o.State == "syncing" && !bringsChanges(o) {
+			n--
+		}
+	}
+	return n
+}
+
+// tookPlace: j got a free place of the line at gate k. m.mu held.
+func (m *Manager) tookPlace(j *Job, k string) {
+	if !bringsChanges(j) {
+		delete(m.passed, k)
+	} else if _, ok := m.passed[k]; !ok && k != "" {
+		if m.passed == nil {
+			m.passed = map[string]time.Time{}
+		}
+		m.passed[k] = m.now()
+	}
 }
 
 // queueIfBusy makes j wait when a gate it passes is full, and reports
@@ -397,13 +585,18 @@ func (m *Manager) queueIfBusy(j *Job, src *Node) bool {
 		limit = n // one more only after a look at those (flowTakes)
 	}
 	if j.QueuedAt == nil {
-		now := time.Now()
-		j.QueuedAt, j.WaitFrom = &now, nil
+		j.intoLine(time.Now())
 		if j.State != "failed" {
 			j.Detail = "" // of something before this copy; queueTick says the place in the line
 		}
 		auto := gateKind(key) == gateStore || gateKind(key) == gateSite || perHost(key) && m.paceAuto()
 		how := map[bool]string{true: "as far as the manager has found (it tries one more from time to time)", false: "(the number set in Settings)"}[auto]
+		switch gateKind(key) {
+		case gateWave:
+			how = "(the wave's own number)"
+		case gateSpeed:
+			how = "(so that each has a useful part of it)"
+		}
 		var msg string
 		f := trace.F{"waits_for": gateLabel(key), "behind": behind, "at_once": limit, "automatic": auto}
 		if gateKind(key) == gateHost {
@@ -420,30 +613,57 @@ func (m *Manager) queueIfBusy(j *Job, src *Node) bool {
 }
 
 // sayInLine adds to the answer of an order to copy that the copy waits its
-// turn, for what, and its place in that line.
+// turn, for what, and its place in that line; or what else it waits for.
 func (m *Manager) sayInLine(id string, out map[string]interface{}) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.Jobs[id]
-	if j == nil || j.QueuedAt == nil {
+	if j == nil || !copyStands(j) {
 		return
 	}
-	pos, n := 1, 0
-	for _, o := range m.Jobs {
-		if o.QueuedAt == nil || o.Paused || o.queueKey != j.queueKey {
-			continue
+	if j.QueuedAt == nil || strings.Contains(j.Detail, placeKept) {
+		out["copy_waits"] = copyWaitsFor(j)
+		return
+	}
+	if j.QueueFor == timesWait {
+		out["queued"], out["queue_for"] = true, j.QueueFor
+		if until := m.queueUntil(j); until != nil {
+			out["queue_until"] = *until
 		}
-		n++
-		if o.QueuedAt.Before(*j.QueuedAt) || o.QueuedAt.Equal(*j.QueuedAt) && o.ID < j.ID {
-			pos++
+		return
+	}
+	var q []*Job
+	for _, o := range m.Jobs {
+		if o.QueuedAt != nil && !o.Paused && o.queueKey == j.queueKey {
+			q = append(q, o)
 		}
 	}
-	out["queued"], out["queue_for"], out["queue_pos"], out["queue_len"] = true, j.QueueFor, pos, n
+	m.inOrder(q)
+	pos := 1
+	for pos < len(q) && q[pos-1] != j {
+		pos++
+	}
+	out["queued"], out["queue_for"], out["queue_pos"], out["queue_len"] = true, j.QueueFor, pos, len(q)
 }
 
-// queueTick starts the waiting copies whose gates have room, those of a cutover
-// first and then the one that waited longest, and gives each one still waiting
-// its place in its line. m.mu held.
+// intoLine: the copy of j stands in a line from now on. What it waited for before that is over, or
+// the line would not say what it waits for now. m.mu held.
+func (j *Job) intoLine(now time.Time) {
+	j.QueuedAt, j.WaitFrom = &now, nil
+	j.SourceWait, j.ReaderWait, j.CollectorWait = nil, nil, nil
+	if j.Detail == retryEnded { // this is the copy that a person chose instead
+		j.Detail = ""
+	}
+}
+
+// lineFree: what a copy waits for in its line may be said in the line of its machine. What the
+// copy before it failed with stays there to be read.
+func lineFree(j *Job) bool {
+	return j.State != "failed" || j.Detail == "" || strings.HasPrefix(j.Detail, "waits")
+}
+
+// queueTick starts the waiting copies whose gates have room (inOrder), and gives
+// each one still waiting its place in its line. m.mu held.
 func (m *Manager) queueTick() {
 	var q []*Job
 	for _, j := range m.Jobs {
@@ -458,20 +678,8 @@ func (m *Manager) queueTick() {
 		m.idx = m.buildRunIdx()
 		defer func() { m.idx = nil }()
 	}
-	first := map[*Job]bool{}
-	for _, j := range q {
-		first[j] = m.goesFirst(j)
-	}
-	sort.Slice(q, func(a, b int) bool {
-		if first[q[a]] != first[q[b]] {
-			return first[q[a]]
-		}
-		if !q[a].QueuedAt.Equal(*q[b].QueuedAt) {
-			return q[a].QueuedAt.Before(*q[b].QueuedAt)
-		}
-		return q[a].ID < q[b].ID
-	})
-	lines, away := map[string][]*Job{}, map[*Job]bool{}
+	m.inOrder(q)
+	lines, away := map[string][]*Job{}, map[*Job]string{} // away: the line of one that is not there (silentline.go)
 	var order []string
 	for _, j := range q {
 		if j.busy != "" {
@@ -487,13 +695,23 @@ func (m *Manager) queueTick() {
 		if j.WaitFrom != nil {
 			since = *j.WaitFrom // a paused copy: only its waiting counts
 		}
-		if away[j] = m.pcAway(j, false); away[j] {
+		hours, line := j.QueueFor == timesWait, j.queueKey
+		if hours && m.hoursTurn(j) || m.cutoverTurn(j) {
+			continue // in no line; nothing is looked at before that is over (copyhours.go)
+		}
+		if away[j] = m.inLineAway(j); away[j] != "" || m.mayGoOn(j) {
 			// It keeps its place, and the next one goes.
+		} else if j.RetryNo > 0 && m.fellAgain(j) {
+			continue
 		} else if err := m.startPass(j, false); err != nil {
-			// The source or the new VM is not there any more: the turn is
-			// given up; a schedule tries again at its next time.
+			// Not while it waits like that: the turn is given up; a schedule
+			// tries again at its next time.
 			j.QueuedAt, j.QueuedBehind, j.QueueFor, j.QueuePos, j.QueueLen = nil, "", "", 0, 0
-			j.logStep(trace.Warn, "copy.wait-turn", trace.PhFail, "the copy that waited its turn could not be started: "+err.Error(), nil)
+			why := "the copy that waited could not be started: " + err.Error()
+			if strings.HasPrefix(j.Detail, "waits") {
+				j.Detail = why // not that it starts by itself
+			}
+			j.logStep(trace.Warn, "copy.wait-turn", trace.PhFail, why, nil)
 			if j.IntervalMin > 0 {
 				j.NextSync = time.Now().Add(2 * time.Minute)
 			}
@@ -502,12 +720,20 @@ func (m *Manager) queueTick() {
 		}
 		if j.QueuedAt == nil {
 			j.WaitFrom = nil
+			if hours {
+				j.logStep(trace.Info, "copy.hours", trace.PhOK, "the time has come: the copy starts", nil)
+				continue
+			}
+			m.tookPlace(j, line)
 			j.logStep(trace.Info, "copy.wait-turn", trace.PhOK, fmt.Sprintf("its turn came after %s: the copy starts", m.now().Sub(since).Round(time.Second)), nil)
 			continue
 		}
-		if j.queueKey == "" { // a PC away since before this manager started
-			j.Detail = awayInLine
-			continue
+		if j.queueKey == "" { // in no line: since before this manager started, or it waited for its time
+			if line := away[j]; j.Detail != line && (line != "" && lineFree(j) || strings.Contains(j.Detail, placeKept)) {
+				j.Detail = line // "": it is back
+				m.save()
+			}
+			continue // else what it waits for now is said
 		}
 		if _, ok := lines[j.queueKey]; !ok {
 			order = append(order, j.queueKey)
@@ -521,15 +747,17 @@ func (m *Manager) queueTick() {
 			limit = n // as above
 		}
 		for i, j := range js {
-			if j.QueuePos != i+1 || j.QueueLen != len(js) || away[j] != (j.Detail == awayInLine) && j.State != "failed" {
-				j.QueuePos, j.QueueLen = i+1, len(js)
-				// "waits: ...": what it waited for before it came into the line.
-				if j.State != "failed" && (j.Detail == "" || strings.HasPrefix(j.Detail, "waits its turn") || strings.HasPrefix(j.Detail, "waits: ") && j.SourceWait == nil && j.CollectorWait == nil && j.ReaderWait == nil) {
-					j.Detail = fmt.Sprintf("waits its turn: %s takes %d at once; place %d of %d in its line", gateLabel(k), limit, i+1, len(js))
-				}
-				if away[j] && j.State != "failed" {
-					j.Detail = awayInLine
-				}
+			was, moved := j.Detail, j.QueuePos != i+1 || j.QueueLen != len(js)
+			j.QueuePos, j.QueueLen = i+1, len(js)
+			// "waits: ...": what it waited for before it came into the line.
+			says := lineFree(j) && (was == "" || strings.HasPrefix(was, "waits its turn") || strings.HasPrefix(was, "waits: ") && j.SourceWait == nil && j.CollectorWait == nil && j.ReaderWait == nil)
+			switch {
+			case away[j] != "" && lineFree(j):
+				j.Detail = away[j]
+			case moved && says || strings.Contains(was, placeKept): // or it is back
+				j.Detail = fmt.Sprintf("waits its turn: %s takes %d at once; place %d of %d in its line", gateLabel(k), limit, i+1, len(js))
+			}
+			if moved || j.Detail != was {
 				m.save()
 			}
 		}

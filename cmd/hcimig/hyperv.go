@@ -149,11 +149,28 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 	ctx := context.Background()
 	vm, err := c.Find(ctx, ref)
 	if err != nil {
-		fatal("%v", err)
+		fatal("%s%v", endMark(err), err)
 	}
 	logf("Hyper-V: VM %q (%s) is %s, generation %d", vm.Name, vm.ID, vm.State, vm.Generation)
 	var ps *passSource
 	job := "" // the job of the last open: its reference points are asked for
+	// Its automatic start action (hyperv.AutoStart).
+	autoOff := func(auto hyperv.AutoStart) {
+		switch {
+		case auto.Changed:
+			tl().Event(trace.Info, "power.source-off", fmt.Sprintf("VM %q was set to start with its host also when it was off (\"always start\"): this is \"nothing\" now, so that it does not come back beside the new VM. It is written in the VM's notes in Hyper-V, and set back when hcimig starts the VM again", vm.Name), trace.F{"vm": vm.Name, "automatic_start": "nothing", "was": "always start"})
+		case auto.Err != "":
+			tl().Event(trace.Warn, "power.source-off", fmt.Sprintf("VM %q starts with its host also when it was off (\"always start\"), and hcimig could not change that (%s): set its automatic start action to \"nothing\" in Hyper-V, or it comes back beside the new VM when the host restarts", vm.Name, auto.Err), trace.F{"vm": vm.Name, "starts_with_host": nodeName("")})
+		}
+	}
+	autoBack := func(auto hyperv.AutoStart) {
+		switch {
+		case auto.Err != "":
+			tl().Event(trace.Warn, "power.source-on", fmt.Sprintf("the automatic start of VM %q could not be set back to \"always start\" (%s): the VM's notes in Hyper-V say what it was", vm.Name, auto.Err), trace.F{"vm": vm.Name})
+		case auto.Changed:
+			tl().Event(trace.Info, "power.source-on", fmt.Sprintf("the automatic start of VM %q is \"always start\" again", vm.Name), trace.F{"vm": vm.Name, "automatic_start": "always start"})
+		}
+	}
 	ps = &passSource{
 		checkFirst: true,
 		name:       vm.Name,
@@ -172,17 +189,26 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 			supportEvent(lt, "hyperv")
 			job = lt.Job()
 			ps.space, ps.spaceBefore, ps.spaceWord = nil, nil, "checkpoint"
-			sp := lt.Step("source.snapshot", trace.F{"vm": vm.Name, "vm_id": vm.ID, "state": vm.State, "generation": vm.Generation})
+			sp := lt.Step("source.snapshot", trace.F{"vm": vm.Name, "vm_id": vm.ID, "generation": vm.Generation})
 			cfg := ps.spaceCfg
-			s, err := c.Open(ctx, vm.ID, hyperv.Options{Job: lt.Job(), Trace: lt, Space: &cfg, Final: ps.final})
+			s, err := c.Open(ctx, vm.ID, hyperv.Options{Job: lt.Job(), Trace: lt, Space: &cfg, Final: ps.final, Stopped: ps.stopped,
+				Waits: func(what string) { ps.opening.Store(what) }})
 			if low := asSpaceLow(err); low != nil {
 				sp.Skip("no checkpoint was taken: a volume of the VM's disks is short of free space")
 				return nil, nil, nil, lt.Step("source.space", spaceFields(low)).End(err)
 			}
+			if err != nil && ps.stopped != nil && ps.stopped() {
+				// A person stopped the copy while its opening waited, for a
+				// merge for example: that is no failure.
+				sp.Skip(strings.TrimPrefix(err.Error(), "hyperv: "))
+				return nil, nil, nil, err
+			}
 			if err != nil {
 				return nil, nil, nil, sp.End(err)
 			}
-			ps.notePower(!s.Running)
+			sp.Set("vm_runs", s.Running)
+			ps.wasOff = !s.Running
+			ps.notePower(ps.wasOff)
 			if before := s.SpaceBefore(); len(before) > 0 {
 				ps.space, ps.spaceBefore = s.Space, before
 				var free []string
@@ -211,9 +237,9 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 				sp.Set("consistency", s.Consistency)
 			}
 			if !s.Running && s.CheckpointID == "" {
-				sp.Skip("VM is off: disks read directly without a checkpoint")
+				sp.Skip("the VM does not run: disks read directly without a checkpoint")
 			} else if !s.Running {
-				sp.EndMsg(nil, fmt.Sprintf("VM is off; checkpoint %q taken so that the next copy can read only what was written", s.CheckpointName))
+				sp.EndMsg(nil, fmt.Sprintf("the VM does not run; checkpoint %q taken so that the next copy can read only what was written", s.CheckpointName))
 			} else {
 				sp.EndMsg(nil, fmt.Sprintf("checkpoint %q taken; reading the disks as they were at that moment", s.CheckpointName))
 			}
@@ -221,6 +247,7 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 			if perr != nil {
 				return nil, nil, nil, perr
 			}
+			looked := ps.looked
 			cleanup := func() error {
 				if !ps.copied.Load() {
 					// Refused, or the VM could not be read: the last good
@@ -238,21 +265,25 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 					return s.Close() // checks that the VM stayed off
 				}
 				rs := lt.Step("source.snapshot-remove", trace.F{"checkpoint": s.CheckpointName, "checkpoint_id": s.CheckpointID})
+				looked.tell(s.Sound(), []inventory.Left{{Kind: "checkpoint", Name: s.CheckpointName, ID: s.CheckpointID}})
 				return rs.End(s.Close())
 			}
 			return m, sd, cleanup, nil
 		},
-		shutdown: func() error {
+		// Hyper-V asks the guest and never cuts its power by itself.
+		shutdown: func(still stillFunc) (string, error) {
 			logf("shutting down source VM %q through Hyper-V", vm.Name)
 			auto, err := c.Shutdown(ctx, vm.ID)
-			switch {
-			case auto.Changed:
-				tl().Event(trace.Info, "power.source-off", fmt.Sprintf("VM %q was set to start with its host also when it was off (\"always start\"): this is \"nothing\" now, so that it does not come back beside the new VM. It is written in the VM's notes in Hyper-V, and set back when hcimig starts the VM again", vm.Name), trace.F{"vm": vm.Name, "automatic_start": "nothing", "was": "always start"})
-			case auto.Err != "":
-				tl().Event(trace.Warn, "power.source-off", fmt.Sprintf("VM %q starts with its host also when it was off (\"always start\"), and hcimig could not change that (%s): set its automatic start action to \"nothing\" in Hyper-V, or it comes back beside the new VM when the host restarts", vm.Name, auto.Err), trace.F{"vm": vm.Name})
+			if off, why := askedLate(err, still); off {
+				auto, err = c.StaysOff(ctx, vm.ID)
+			} else {
+				err = why
 			}
-			return err
+			autoOff(auto)
+			return "", err
 		},
+		load: func() (platform.Load, error) { return c.Load(ctx, vm.ID) },
+		cut:  func() (bool, error) { return c.CutPower(ctx, vm.ID) },
 		tidy: func(sp *trace.Span, left []inventory.Left) ([]inventory.Left, error) {
 			return c.RemoveLeft(ctx, tl(), vm.ID, left)
 		},
@@ -267,13 +298,22 @@ func hypervSourceWith(c *hyperv.Client, ref string) *passSource {
 		start: func() error {
 			logf("starting source VM %q again through Hyper-V", vm.Name)
 			auto, err := c.Start(ctx, vm.ID)
-			switch {
-			case auto.Err != "":
-				tl().Event(trace.Warn, "power.source-on", fmt.Sprintf("the automatic start of VM %q could not be set back to \"always start\" (%s): the VM's notes in Hyper-V say what it was", vm.Name, auto.Err), trace.F{"vm": vm.Name})
-			case auto.Changed:
-				tl().Event(trace.Info, "power.source-on", fmt.Sprintf("the automatic start of VM %q is \"always start\" again", vm.Name), trace.F{"vm": vm.Name, "automatic_start": "always start"})
-			}
+			autoBack(auto)
 			return err
+		},
+		staysOff: func() {
+			auto, err := c.StaysOff(ctx, vm.ID)
+			if err != nil {
+				tl().Event(trace.Info, "power.source-off", fmt.Sprintf("Hyper-V does not say whether VM %q starts with its host also when it was off (%v): look at its automatic start action, or it can come back beside the new VM when the host restarts", vm.Name, err), trace.F{"vm": vm.Name})
+			}
+			autoOff(auto)
+		},
+		worksAgain: func() {
+			auto, err := c.WorksAgain(ctx, vm.ID)
+			if err != nil {
+				tl().Event(trace.Info, "power.source-on", fmt.Sprintf("Hyper-V does not say whether the automatic start of VM %q was changed for the cutover (%v): if it was, the VM's notes in Hyper-V say so", vm.Name, err), trace.F{"vm": vm.Name})
+			}
+			autoBack(auto)
 		},
 		// Hyper-V has no "connected" setting: an adapter is taken off its
 		// virtual switch. Which switch that was is written into the VM's
@@ -517,6 +557,7 @@ func hypervHostMain(args []string) {
 	c := newMgrClient(*mgr, cred)
 	if ns != nil {
 		c.id, c.secret, c.nodeFile = ns.ID, ns.Secret, *nodeFile
+		c.placesFrom(ns)
 	}
 	switch mode {
 	case "not-admin":
@@ -550,6 +591,10 @@ func hypervHostMain(args []string) {
 	dropRefPoints(hc) // requests left by an earlier run of this agent
 	sup := &collector.Supervisor{Exe: self, Manager: *mgr, Enroll: cred, Self: host, Trace: tl()}
 	readerCodes(c, sup, cred)
+	c.moved = sup.ManagerAt
+	if at := c.pinnedAt(); at != *mgr {
+		sup.ManagerAt(at) // the node file knew of another one
+	}
 	// Stopping the host agent stops its readers first: each removes its
 	// checkpoint before it ends.
 	onSignal(func() {
@@ -882,7 +927,8 @@ func (l *hostLister) refresh() {
 	l.last.VMs = []collector.HostVM{}
 	for _, v := range vms {
 		l.last.VMs = append(l.last.VMs, collector.HostVM{ID: v.ID, Name: v.Name, State: v.State, Generation: v.Generation, System: v.System, CPUs: v.CPUs,
-			MemoryMB: v.MemoryMB, Dynamic: v.Dynamic, Disks: v.Disks, DiskBytes: v.DiskBytes, Checkpoints: v.Checkpoints, ReplicaMode: v.ReplicaMode, Notes: v.Notes})
+			MemoryMB: v.MemoryMB, Dynamic: v.Dynamic, Disks: v.Disks, DiskBytes: v.DiskBytes, Checkpoints: v.Checkpoints, ReplicaMode: v.ReplicaMode, Notes: v.Notes,
+			Networks: v.Networks, Carries: v.Carries})
 	}
 }
 

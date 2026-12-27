@@ -27,7 +27,7 @@ type tcpConn struct {
 // known: its connections could be listed.
 func netNeeds(disks []inventory.Disk, cluster bool, conns []tcpConn, known bool) NetNeeds {
 	if cluster {
-		return NetNeeds{Not: "it is a node of a failover cluster, whose other nodes would take it for dead"}
+		return NetNeeds{Not: "it is a node of a failover cluster, whose other nodes would think that it has failed"}
 	}
 	file := ""
 	for _, d := range disks {

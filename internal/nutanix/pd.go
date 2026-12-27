@@ -68,6 +68,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/inventory"
 	"hcimig/internal/transfer"
 )
@@ -268,6 +269,48 @@ type pdDTO struct {
 	// the domain has neither.
 	Metro json.RawMessage `json:"metro_avail"`
 	Sync  json.RawMessage `json:"sync_replications"`
+	// Cron: its schedules, read by remote() alone.
+	Cron json.RawMessage `json:"cron_schedules"`
+}
+
+// remote: the other sites that have a copy of its VMs: by Metro Availability, by
+// synchronous replication, or because a schedule keeps snapshots there.
+func (p *pdDTO) remote() []string {
+	type site struct {
+		Name string `json:"remote_site"`
+	}
+	var metro site
+	var sync []site
+	var cron []struct {
+		Keep struct {
+			// By the site's name: how many it keeps, or how long.
+			Max    map[string]json.RawMessage `json:"remote_max_snapshots"`
+			Period map[string]json.RawMessage `json:"remote_retention_period"`
+		} `json:"retention_policy"`
+	}
+	// What has another form than that says nothing.
+	json.Unmarshal(p.Metro, &metro)
+	json.Unmarshal(p.Sync, &sync)
+	json.Unmarshal(p.Cron, &cron)
+	names := map[string]bool{metro.Name: true}
+	for _, s := range sync {
+		names[s.Name] = true
+	}
+	for _, s := range cron {
+		for _, keep := range []map[string]json.RawMessage{s.Keep.Max, s.Keep.Period} {
+			for n, v := range keep {
+				names[n] = names[n] || rawSet(v)
+			}
+		}
+	}
+	var out []string
+	for n, is := range names {
+		if n != "" && is {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // How long a deleted protection domain may stay listed, and how often it
@@ -495,7 +538,9 @@ func (c *Client) dropPD(ctx context.Context, p pdDTO, vm string, logf func(strin
 	// background: it is asked again for a while, and a domain Prism marks
 	// as being removed counts as gone.
 	for end := time.Now().Add(pdGoneWait); ; {
+		asked := time.Now()
 		q, err := c.getPD(ctx, p.Name)
+		took := time.Since(asked)
 		if err != nil {
 			if !pdGone(err) {
 				return fmt.Errorf("checking that protection domain %q is gone: %w", p.Name, err)
@@ -515,7 +560,7 @@ func (c *Client) dropPD(ctx context.Context, p pdDTO, vm string, logf func(strin
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(pdGoneEvery):
+		case <-time.After(askonce.Pause(pdGoneEvery, took)):
 		}
 	}
 	if derr != nil {
@@ -666,6 +711,9 @@ func (s *Session) openPD(ctx context.Context, o Options, v *vmInfo, infos []inve
 func (s *Session) openPDSnap(ctx context.Context, o Options, v *vmInfo, infos []inventory.Disk, keepN int, logf func(string, ...interface{})) (disks []*Disk, kept []*object, err error) {
 	c := s.c
 	name := s.pd
+	// Its alerts before this pass's snapshot, side by side with its snapshots.
+	watched := make(chan *pdWatch, 1)
+	go func() { watched <- s.watchPD(ctx, name) }()
 	// The domain's snapshots: those a later pass may compare with stay,
 	// the rest go. Only hcimig's own count, in its own domain too; in one it
 	// did not make a marked one may be another VM's reader's.
@@ -723,7 +771,7 @@ func (s *Session) openPDSnap(ctx context.Context, o Options, v *vmInfo, infos []
 	s.objMu.Lock()
 	s.snap = object{kind: pdKind, name: s.snap.name, pd: name, sent: true}
 	s.objMu.Unlock()
-	watch := s.watchPD(ctx, name)
+	watch := <-watched
 	// Not repeated on a lost answer: a second request would be a second
 	// snapshot.
 	if _, err := c.callOnce(ctx, "POST", v2Base, "/protection_domains/"+url0(name)+"/oob_schedules", nil, mustJSON(body), &sched); err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Job logs live outside state.json (round 6). They were 70 % of it (42 of
@@ -75,12 +76,8 @@ func (m *Manager) writeLogs(add map[string][]string, gone []string) {
 		st, _ := f.Stat()
 		f.Close()
 		if st != nil && st.Size() > logTrimAt {
-			ls := readLogFile(p)
-			if len(ls) > logKeep {
-				ls = ls[len(ls)-logKeep:]
-			}
 			buf.Reset()
-			for _, l := range ls {
+			for _, l := range lastLines(readLogFile(p)) {
 				b, _ := json.Marshal(l)
 				buf.Write(b)
 				buf.WriteByte('\n')
@@ -120,11 +117,25 @@ func (m *Manager) fullLog(j *Job) []string {
 	if ls == nil && len(j.logNew) == 0 {
 		return append([]string(nil), j.Log...)
 	}
-	ls = append(ls, j.logNew...)
-	if len(ls) > logKeep {
-		ls = ls[len(ls)-logKeep:]
+	return lastLines(append(ls, j.logNew...))
+}
+
+// lastLines: the last logKeep lines of a log, after what the check before starting said: the
+// machine's page shows that until the cutover, and the copies of a few days write as many lines.
+func lastLines(ls []string) []string {
+	n := len(ls) - logKeep
+	if n <= 0 {
+		return ls
 	}
-	return ls
+	var out []string
+	had := map[string]bool{}
+	for _, l := range ls[:n] {
+		if _, said, ok := strings.Cut(l, " preflight: "); ok && !had[said] {
+			had[said] = true
+			out = append(out, l)
+		}
+	}
+	return append(out, ls[n:]...)
 }
 
 // forgetLog: the job is gone (deleted or archived): its file goes at the

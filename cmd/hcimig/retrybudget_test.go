@@ -123,7 +123,7 @@ func TestProgressAfterAReconnectGoesOn(t *testing.T) {
 	earlier[1] = transfer.DiskStats{} // the caller goes on changing its map
 	f(transfer.Progress{Disk: 0, SentBytes: 5, WireBytes: 2})
 	f(transfer.Progress{Disk: 1, SentBytes: 5, WireBytes: 2})
-	if len(got) != 2 || got[0].SentBytes != 45 || got[0].WireBytes != 22 || got[1].SentBytes != 745 || got[1].WireBytes != 322 {
+	if len(got) != 2 || got[0].SentBytes != 745 || got[0].WireBytes != 322 || got[1].SentBytes != 745 || got[1].WireBytes != 322 {
 		t.Fatalf("figures: %+v", got)
 	}
 	if progressWithEarlier(nil, earlier) != nil {
@@ -154,5 +154,87 @@ func TestDropsThatBringNothingStillEndTheCopy(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(conns); n != retries+1 {
 		t.Fatalf("%d connections; want %d", n, retries+1)
+	}
+}
+
+// A line that is down for good in the middle of a copy: where the job may use another way, the
+// copy goes on over it with what it has, and says so. It is no other way when the new VM does
+// not answer there itself (a relay takes the connection also while that is away): the copy keeps
+// to its own then, and goes on when that is back.
+func TestACopyChangesOverWhenItsLineStaysDown(t *testing.T) {
+	defer func(d time.Duration) { retryStep = d }(retryStep)
+	retryStep = 5 * time.Millisecond
+	for _, relayed := range []bool{true, false} {
+		relayed := relayed // its lines may still read it when the next one runs
+		tl := trace.New(trace.Options{Node: "t", Role: "source", Stderr: io.Discard})
+		trace.SetDefault(tl)
+		dir := t.TempDir()
+		img, out := randImage(t, dir, 8<<20), filepath.Join(dir, "out.img")
+		const tok = "tok-ways-0123456789ab"
+		recv := e2eReceiver(t, out, 8<<20, "job1", tok)
+		var down int32
+		line := func(to string, open func() bool, cut int64) string {
+			ln := e2eListen(t)
+			t.Cleanup(func() { ln.Close() })
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					if !open() {
+						c.Close()
+						continue
+					}
+					go func() {
+						defer c.Close()
+						d, err := net.Dial("tcp", to)
+						if err != nil {
+							return
+						}
+						defer d.Close()
+						go io.Copy(c, d)
+						if cut == 0 {
+							io.Copy(d, c)
+						} else if io.CopyN(d, c, cut); true {
+							atomic.StoreInt32(&down, 1)
+						}
+					}()
+				}
+			}()
+			return ln.Addr().String()
+		}
+		tries := int32(0)
+		direct := line(recv, func() bool {
+			if atomic.LoadInt32(&down) == 1 && atomic.AddInt32(&tries, 1) > 6 && !relayed {
+				atomic.StoreInt32(&down, 2) // it is back
+			}
+			return atomic.LoadInt32(&down) != 1
+		}, 2<<20)
+		relay := line(recv, func() bool { return relayed }, 0)
+		ctl := newPassCtl("job1", 1)
+		ctl.ways, ctl.relay = []string{direct, relay}, relay
+		var mode atomic.Value
+		mode.Store("")
+		a := agentFlags{blockKB: 256, workers: 2}
+		o := a.sendOptions(func(p transfer.Progress) {
+			if p.Mode != "" {
+				mode.Store(p.Mode)
+			}
+		})
+		if _, err := runPassCtl(tl.With("job1", 1), imageSource(img), direct, "job1", tok, false, nil, o, 12, nil, ctl); err != nil {
+			t.Fatalf("relay %v: %v", relayed, err)
+		}
+		want, _ := os.ReadFile(img)
+		if got, _ := os.ReadFile(out); !bytes.Equal(want, got) {
+			t.Fatalf("relay %v: the new disk differs from the source", relayed)
+		}
+		n, over := atomic.LoadInt32(&tries), "direct"
+		if relayed {
+			over = "relay"
+		}
+		if m := mode.Load(); m != over || relayed && n > wayTries || !relayed && n <= 6 {
+			t.Errorf("relay %v: it ended over %q, after %d tries on the line that was down", relayed, m, n)
+		}
 	}
 }

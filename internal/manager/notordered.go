@@ -153,7 +153,7 @@ func (m *Manager) strayTold(j *Job, bytes int64) {
 		then, j.RecordLost.Copy = "It starts now", true
 		if err := m.startPass(j, false); err != nil {
 			then = "It could not be started now: " + err.Error()
-			m.scheduleRetry(j, false, "the source or the new VM is not reporting in (connection lost): "+err.Error())
+			m.scheduleRetry(j, false, cannotStart+err.Error())
 		} else if j.State == "failed" {
 			then = "It waits its turn and then starts by itself"
 		}

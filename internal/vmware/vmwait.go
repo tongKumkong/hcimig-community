@@ -9,21 +9,28 @@ package vmware
 // what was usual before the copy is known when it begins, and the VM is
 // compared with itself: no limit comes from somebody else's storage.
 //
-// When the VM waits clearly longer than before, the copy asks for a quarter as
-// much. That is a trial. When the wait gets shorter, the copy stays with less
-// and tries more again later, step by step. When it does not, the wait comes
-// from the snapshot itself (on VMFS a write into it costs several) or from the
-// VM's own work, and a slow copy would only keep the snapshot longer: it goes
-// on at full speed and says so.
+// When the VM waits clearly longer than before, the copy asks for half as much,
+// or for a quarter when that would not do. That is a trial. When the wait gets
+// shorter, the copy stays with less and tries more again later, step by step.
+// When it does not, the wait comes from the snapshot itself (on VMFS a write
+// into it costs several) or from the VM's own work, and a slow copy would only
+// keep the snapshot longer: it goes on at full speed and says so.
+//
+// For a few ms it does not give way. A copy that reads a quarter as much makes
+// each write wait a quarter as much longer, but for four times as long: the VM
+// is spared nothing, and has its snapshot for four times as long.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"hcimig/internal/platform"
 )
 
 const (
@@ -31,9 +38,12 @@ const (
 	waitWindow = 3  // samples for one look
 	waitLeast  = 1  // operations a second, or nobody waits
 
+	easeRoom     = 5   // ms that the VM may wait longer, at the least
+	easeRoomMost = 10  // and at the most, when it always waits long
+	easeFar      = 20  // ms longer at full speed: half of it would still be felt
 	easeHold     = 10  // looks between two trials
 	easeHoldMost = 60  // the same after several that changed nothing
-	easeHelped   = 0.7 // the wait beyond the usual one, against before: reading less helped
+	easeHelped   = 0.7 // how much longer than usual, against before: reading less helped
 	easeFelt     = 1.3 // the same: reading more is felt
 	easeRestMost = 5 * time.Second
 )
@@ -53,38 +63,82 @@ type vmWait [2]float64
 // took and how many there were a second.
 var waitCounters = [2][2]string{{"totalWriteLatency", "numberWriteAveraged"}, {"totalReadLatency", "numberReadAveraged"}}
 
-// waitIDs finds the server's numbers of the counters. They stay the same for
-// as long as the server lives, and the list is long: asked once.
-func (c *Client) waitIDs(ctx context.Context) (ids [2][2]string, err error) {
-	if v, ok := c.waitIDsOf.Load().([2][2]string); ok {
+// counters finds the server's numbers of its averages, by group and name. They
+// stay the same for as long as the server lives, and the list is long: asked
+// once.
+func (c *Client) counters(ctx context.Context) (map[string]string, error) {
+	if v, ok := c.countersOf.Load().(map[string]string); ok {
 		return v, nil
 	}
 	if c.sc.PerfManager.Value == "" {
-		return ids, errors.New("this server offers no performance counters")
+		return nil, errors.New("this server offers no performance counters")
 	}
 	p, err := c.props(ctx, c.sc.PerfManager, "perfCounter")
 	if err != nil {
+		return nil, err
+	}
+	ids := map[string]string{}
+	for _, n := range p["perfCounter"].children("PerfCounterInfo") {
+		if n.str("rollupType") == "average" {
+			ids[n.str("groupInfo", "key")+" "+n.str("nameInfo", "key")] = n.str("key")
+		}
+	}
+	c.countersOf.Store(ids)
+	return ids, nil
+}
+
+func (c *Client) waitIDs(ctx context.Context) (ids [2][2]string, err error) {
+	all, err := c.counters(ctx)
+	if err != nil {
 		return ids, err
 	}
-	for _, n := range p["perfCounter"].children("PerfCounterInfo") {
-		if n.str("groupInfo", "key") != "virtualDisk" || n.str("rollupType") != "average" {
-			continue
-		}
-		for k := range waitCounters {
-			for i, name := range waitCounters[k] {
-				if n.str("nameInfo", "key") == name {
-					ids[k][i] = n.str("key")
-				}
+	for k := range waitCounters {
+		for i, name := range waitCounters[k] {
+			if ids[k][i] = all["virtualDisk "+name]; ids[k][i] == "" {
+				return ids, errors.New("this server does not count how long a VM's disks take")
 			}
 		}
 	}
-	for k := range ids {
-		if ids[k][0] == "" || ids[k][1] == "" {
-			return ids, errors.New("this server does not count how long a VM's disks take")
+	return ids, nil
+}
+
+// Load is what vSphere shows of a VM's work in the last minute.
+func (c *Client) Load(vm string) (platform.Load, error) {
+	l := platform.NoLoad
+	ctx, cancel := ctxTimeout(30 * time.Second)
+	defer cancel()
+	ids, err := c.counters(ctx)
+	if err != nil {
+		return l, err
+	}
+	p, err := c.props(ctx, vmRef(vm), "config.hardware.numCPU")
+	if err != nil {
+		return l, err
+	}
+	l.Of = int(p["config.hardware.numCPU"].int64())
+	busy, wrote := ids["cpu usage"], ids["virtualDisk numberWriteAveraged"]
+	r, err := c.call(ctx, "QueryPerf", c.sc.PerfManager.xml("_this")+"<querySpec>"+vmRef(vm).xml("entity")+tag("maxSample", "3")+
+		"<metricId>"+tag("counterId", busy)+tag("instance", "")+"</metricId><metricId>"+tag("counterId", wrote)+tag("instance", "*")+"</metricId>"+
+		tag("intervalId", "20")+tag("format", "normal")+"</querySpec>")
+	if err != nil {
+		return l, err
+	}
+	for _, s := range r.child("returnval").children("value") {
+		sum, n := 0.0, 0.0
+		for _, v := range s.children("value") {
+			if x := v.int64(); x >= 0 { // -1: no value
+				sum, n = sum+float64(x), n+1
+			}
+		}
+		switch id := s.str("id", "counterId"); {
+		case n == 0:
+		case id == busy: // hundredths of a percent of all its processors
+			l.CPUs = sum / n / 10000 * float64(l.Of)
+		case id == wrote: // a series for each disk
+			l.Writes = math.Max(l.Writes, 0) + sum/n
 		}
 	}
-	c.waitIDsOf.Store(ids)
-	return ids, nil
+	return l, nil
 }
 
 // waits reads the newest samples of a VM, the oldest first, over all its disks.
@@ -158,44 +212,62 @@ type easing struct {
 	usual vmWait  // before the copy
 	step  int     // into easeRests
 	try   int     // -1: less is asked for on trial; 1: more
-	was   float64 // how much too long the VM waited before that
+	from  int     // the step before that
+	was   float64 // how much longer than usual the VM waited there
 	skip  int     // looks to pass over: they hold time from before the change
-	hold  int     // looks until the next trial
+	hold  int     // looks until more is tried again
+	vain  int     // looks until less is tried again after it did not help
 	fails int     // trials in a row that were taken back
-	slow  bool    // the last look was clearly worse
+	slow  float64 // the last look called for less, with a wait so much longer; 0: it did not
 	sure  bool    // the trial's last look said that the copy stays slow
 }
 
-// over: how many ms the VM waits beyond what counts as usual, for the kind
-// that is worse; 0: it does not.
-func (e *easing) over(w vmWait) (ms float64, kind int) {
+// room: how many ms longer than usual the VM may wait: as long again.
+func room(usual float64) float64 {
+	return math.Min(math.Max(usual, easeRoom), easeRoomMost)
+}
+
+// longer: how many ms longer than usual the VM waits, for the kind that is worse.
+func (e *easing) longer(w vmWait) (ms float64, kind int) {
+	most := math.Inf(-1)
 	for k := range w {
 		if e.usual[k] < 0 || w[k] < 0 {
 			continue
 		}
-		room := e.usual[k] // twice the usual, but 2 ms at the least and 10 at the most
-		if room < 2 {
-			room = 2
-		} else if room > 10 {
-			room = 10
-		}
-		if o := w[k] - e.usual[k] - room; o > ms {
-			ms, kind = o, k
+		if more := w[k] - e.usual[k]; more-room(e.usual[k]) > most {
+			ms, kind, most = more, k, more-room(e.usual[k])
 		}
 	}
-	return ms, kind
+	return math.Max(ms, 0), kind
+}
+
+// wants: the step that this wait calls for, if it goes with what the copy reads.
+func (e *easing) wants(w vmWait) (step int) {
+	for k := range w {
+		if e.usual[k] < 0 || w[k] < 0 {
+			continue
+		}
+		switch full := (w[k] - e.usual[k]) * (1 + easeRests[e.step]); {
+		case full > easeFar:
+			return len(easeRests) - 1
+		case full > room(e.usual[k]):
+			step = 1
+		}
+	}
+	return step
 }
 
 func (e *easing) to(step int) { e.step, e.skip = step, 1 }
 
-// back: a trial was taken back; the next one waits, longer each time.
-func (e *easing) back() {
-	e.hold = easeHold << uint(e.fails)
-	if e.hold >= easeHoldMost {
-		e.hold = easeHoldMost
-	} else {
-		e.fails++
+// back takes a trial back, and says for how many looks the next one waits:
+// longer each time.
+func (e *easing) back() (looks int) {
+	e.to(e.from)
+	if looks = easeHold << uint(e.fails); looks >= easeHoldMost {
+		return easeHoldMost
 	}
+	e.fails++
+	return looks
 }
 
 // look takes the wait since the last look. what happened: "less": the copy
@@ -206,27 +278,29 @@ func (e *easing) look(w vmWait) (what string) {
 		e.skip--
 		return ""
 	}
-	over, _ := e.over(w)
-	try := e.try
+	ms, _ := e.longer(w)
+	want, try := e.wants(w), e.try
+	helped := try < 0 && ms <= easeHelped*e.was
+	felt := try > 0 && ms > easeFelt*e.was && want > e.step
 	// What keeps the copy slow takes two looks, as what slows it down does: the
 	// VM's own work goes up and down, and one look may be chance. What lets it
 	// go on takes one.
-	if !e.sure && (try < 0 && over <= easeHelped*e.was || try > 0 && over > easeFelt*e.was) {
+	if (helped || felt) && !e.sure {
 		e.sure = true
 		return ""
 	}
 	e.try, e.sure = 0, false
 	switch {
-	case try < 0 && over > easeHelped*e.was:
-		e.to(0)
-		e.back()
-		return "vain"
-	case try < 0:
+	case helped:
 		e.fails, e.hold = 0, easeHold
 		return "helped"
-	case try > 0 && over > easeFelt*e.was:
-		e.to(e.step + 1)
-		e.back()
+	case try < 0:
+		if e.vain = e.back(); e.step == 0 {
+			return "vain"
+		}
+		return ""
+	case felt:
+		e.hold = e.back()
 		return ""
 	case try > 0:
 		e.fails, e.hold = 0, easeHold
@@ -235,23 +309,29 @@ func (e *easing) look(w vmWait) (what string) {
 		}
 		return ""
 	}
-	if e.hold > 0 {
-		e.hold--
-		return ""
-	}
-	if e.step > 0 {
-		e.try, e.was = 1, over
+	slow := e.slow
+	e.slow = 0
+	switch {
+	case want > e.step && e.vain == 0:
+		if slow == 0 { // once may be chance
+			e.slow = ms
+			break
+		}
+		e.try, e.from, e.was = -1, e.step, math.Min(slow, ms)
+		e.to(want)
+		return "less"
+	case e.step > 0 && e.hold == 0:
+		e.try, e.from, e.was = 1, e.step, ms
 		e.to(e.step - 1)
 		return ""
 	}
-	slow := e.slow
-	e.slow = over > 0 && !slow
-	if over == 0 || !slow {
-		return "" // once may be chance
+	if e.vain > 0 {
+		e.vain--
 	}
-	e.try, e.was = -1, over
-	e.to(len(easeRests) - 1)
-	return "less"
+	if e.hold > 0 {
+		e.hold--
+	}
+	return ""
 }
 
 // watchWait looks at the VM once a minute (every) until the session ends.
@@ -288,17 +368,22 @@ func (s *Session) watchWait(done <-chan struct{}, every time.Duration, felt func
 		s.waitMu.Lock()
 		s.waited = append(s.waited, w)
 		s.waitMu.Unlock()
+		if s.full != nil && s.full() {
+			*e = easing{usual: s.usualWait}
+			s.eased.Store(0)
+			continue
+		}
 		what := e.look(w)
 		s.eased.Store(int32(e.step))
 		if what == "" || said[what] {
 			continue
 		}
 		said[what] = true
-		_, k := e.over(w)
+		_, k := e.longer(w)
 		now := waitText(k, w[k], e.usual[k])
 		switch what {
 		case "less":
-			felt(false, now+": the copy reads a quarter as much for some minutes, to see whether that is the reason", waitFields(w, e.usual))
+			felt(false, now+": the copy reads "+[]string{1: "half", 2: "a quarter"}[e.step]+" as much for some minutes, to see whether that is the reason", waitFields(w, e.usual))
 		case "helped":
 			felt(false, "Reading less helped the VM: the copy goes on slower and tries more again from time to time", waitFields(w, e.usual))
 		case "full":
@@ -349,10 +434,19 @@ func (s *Session) Waited() string {
 	return "during this copy, on the VM itself, " + strings.Join(l, " and ")
 }
 
+// easesBy: into easeRests, how far the copy gives way to the VM just now.
+func (s *Session) easesBy() int {
+	step := int(s.eased.Load())
+	if step > 0 && s.full != nil && s.full() {
+		return 0
+	}
+	return step
+}
+
 // rest is called before every read of the VM's disks: a copy that the VM feels
 // leaves them alone for a part of the time.
 func (s *Session) rest() {
-	r := easeRests[s.eased.Load()]
+	r := easeRests[s.easesBy()]
 	if r == 0 {
 		return
 	}

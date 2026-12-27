@@ -14,8 +14,8 @@ package manager
 //     the source), the interval stays as the machine's own, so that it goes
 //     on copying.
 //   - The speed is a ceiling, not a setting: the lower of the machine's own
-//     and its wave's, worked out when a copy starts (limitFor). It ends when
-//     the machine leaves the wave and follows the wave at the next copy.
+//     and its wave's holds (timesfor.go). It ends when the machine leaves the
+//     wave, and follows the wave at once.
 
 import (
 	"errors"
@@ -48,16 +48,6 @@ func (j *Job) setGave(k string, on bool) {
 		sort.Strings(out)
 	}
 	j.WaveGave = out
-}
-
-// limitFor: the Mbit/s one copy of j may send (0: no limit): its own, or
-// its wave's when that is lower. m.mu held.
-func (m *Manager) limitFor(j *Job) int {
-	own := j.LimitMbps
-	if w := m.Waves[j.Wave]; w != nil && w.LimitMbps > 0 && (own == 0 || own > w.LimitMbps) {
-		return w.LimitMbps
-	}
-	return own
 }
 
 var afterWords = map[string]string{"keep": "left running, on the network", "disconnect": "its network cards are disabled, it keeps running", "shutdown": "shut down"}
@@ -138,7 +128,7 @@ func (m *Manager) waveReapply(old, now *Wave) waveApplied {
 		if old.IntervalMin != now.IntervalMin {
 			switch {
 			case j.gave("interval"):
-				j.IntervalMin = now.IntervalMin
+				j.IntervalMin, j.Daily = now.IntervalMin, nil
 				if now.IntervalMin > 0 {
 					if !j.NextSync.IsZero() || j.State == "synced" {
 						j.NextSync = time.Now().Add(time.Duration(now.IntervalMin) * time.Minute)
@@ -188,19 +178,32 @@ func (m *Manager) waveOwn(w *Wave, sees func(*Job) bool) waveApplied {
 	return out
 }
 
-// waveSources: what will be done to the sources of w's machines that are
-// not cut over, by choice ("keep" also where nothing is chosen), so that a
+// waveSources: what will be done to the sources of w's machines whose
+// cutover has not begun, by choice ("keep" also where nothing is chosen), so that a
 // person planning the wave's cutover sees how many sources stay on the
 // network beside their new VMs. Only the machines sees keeps (nil: all).
 // m.mu held.
 func (m *Manager) waveSources(w *Wave, sees func(*Job) bool) map[string]int {
 	out := map[string]int{"keep": 0, "disconnect": 0, "shutdown": 0}
 	for _, j := range m.Jobs {
-		if j.Wave == w.Name && j.State != "done" && (sees == nil || sees(j)) {
-			out[orText(j.SourceAfter, "keep")]++
+		if j.Wave != w.Name || sees != nil && !sees(j) {
+			continue
+		}
+		if stage := waveStage(j, m.manualDest(j)); stage != "done" && stage != "cutover" { // those that a plan is for
+			m.countSource(out, j)
 		}
 	}
 	return out
+}
+
+// countSource counts what will be done to the source of j. "off": of those left as they
+// are, the ones that are switched off, or gone, and so on no network. m.mu held.
+func (m *Manager) countSource(out map[string]int, j *Job) {
+	after := j.after()
+	out[after]++
+	if after == "keep" && (m.srcOffNow(j) || j.sourceGone()) {
+		out["off"]++
+	}
 }
 
 func intervalWords(min int) string {

@@ -53,9 +53,19 @@ type roundNext struct {
 	left  time.Duration // about how long a final copy started now reads what was written since; -1: not known
 	tried bool          // a cutover was tried since the last copy: the next one also compares what that one wrote
 	first bool          // no copy has ended well yet: the first one comes before the cutover
+	disks bool          // disks that no copy has yet are to be copied: they come first (emptydisks.go)
+	still bool          // the last copy was read while Windows ran: this one is from shadow copies (readlive.go)
 	// stop: why the rounds end although more than roundLeft is left:
 	// "no-gain", "count", "time" ("": they do not).
 	stop string
+}
+
+// from: ", from shadow copies" where the copy before was not read from them.
+func (n roundNext) from() string {
+	if n.still {
+		return ", from shadow copies this time"
+	}
+	return ""
 }
 
 // nextRound decides it for a cutover of j asked for at asked, whose final copy
@@ -80,6 +90,10 @@ func (m *Manager) nextRound(j *Job, asked, until, now time.Time) roundNext {
 		n.what, n.first = "catch-up", true
 		return n
 	}
+	if comesFirst(j) && m.srcServes(j) {
+		n.what, n.disks, n.since, n.takes = "catch-up", true, now.Sub(last.Start), toComeTime(j)
+		return n
+	}
 	if f := forecast(j); j.Params["catch_up"] == "off" || f == nil || f.Reads != "written" || last == nil {
 		// Switched off for this machine; or a source that was not written
 		// to, which is short already, or one that cannot say what changed
@@ -88,10 +102,14 @@ func (m *Manager) nextRound(j *Job, asked, until, now time.Time) roundNext {
 	}
 	n.since = now.Sub(last.Start)
 	if attemptSince(j) {
-		n.what, n.tried, n.takes = "catch-up", true, compareTime(j)
+		n.what, n.tried, n.takes = "catch-up", true, m.compareNow(j)
 		return n
 	}
-	n.takes, n.left = catchUpTime(j, n.since), writtenTime(j, n.since)
+	n.takes, n.left = m.catchUpNow(j, n.since), writtenTime(j, n.since)
+	if last.Shadow == passLive && (until.IsZero() || !now.Add(n.takes).After(until)) {
+		n.what, n.still = "catch-up", true
+		return n
+	}
 	if made == 0 && n.since > catchUpAfter {
 		n.what = "catch-up" // what the copies before it wrote says little of today
 		return n
@@ -164,17 +182,9 @@ func lastCopy(j *Job) *Pass { return copyBefore(j, nil) }
 // that a copy of it brought over in a second. Without the time it takes to
 // open the source, which no round makes shorter. -1: no copy says it.
 func writtenTime(j *Job, span time.Duration) time.Duration {
-	last, speed := lastCopy(j), 0.0
-	if last == nil {
-		return -1
-	}
-	before := copySpan(j, last)
-	if before <= 0 {
-		return -1
-	}
-	n := broughtOver(last)
-	if n == 0 {
-		return 0
+	n, speed := writtenIn(j, span), 0.0
+	if n <= 0 {
+		return time.Duration(n)
 	}
 	for i := range j.Passes {
 		if p := &j.Passes[i]; p.OK && !p.Final && p.Seconds > 0 {
@@ -186,7 +196,21 @@ func writtenTime(j *Job, span time.Duration) time.Duration {
 	if speed == 0 {
 		return -1
 	}
-	return time.Duration(float64(span) / before.Seconds() * float64(n) / speed)
+	return time.Duration(n / speed * float64(time.Second))
+}
+
+// writtenIn: about how many bytes a copy of j brings over of what its source writes in span, by
+// how much it wrote before its last copy. -1: no copy says it.
+func writtenIn(j *Job, span time.Duration) float64 {
+	last := lastCopy(j)
+	if last == nil {
+		return -1
+	}
+	before := copySpan(j, last)
+	if before <= 0 {
+		return -1
+	}
+	return span.Seconds() / before.Seconds() * float64(broughtOver(last))
 }
 
 // broughtOver: how much p read because it had been written, or sent.
@@ -219,12 +243,24 @@ func (m *Manager) cutoverGoesOn(j *Job, p *Pass) {
 		err := m.startPass(j, false)
 		j.cutoverNow = false
 		if err == nil {
-			j.logStep(trace.Info, "cutover.catch-up", trace.PhStart, fmt.Sprintf("round %d before the final copy: the last one took %s and brought over %s. What the source wrote meanwhile%s is copied now as well, %s; the final copy then has less to bring over",
-				n.no, time.Duration(p.Seconds*float64(time.Second)).Round(time.Second), transfer.Human(broughtOver(p)), leftWords(n.left), m.srcMeanwhile(j)),
+			j.logStep(trace.Info, "cutover.catch-up", trace.PhStart, fmt.Sprintf("round %d before the final copy: the last one took %s and brought over %s. What the source wrote meanwhile%s is copied now as well%s, %s; the final copy then has less to bring over",
+				n.no, time.Duration(p.Seconds*float64(time.Second)).Round(time.Second), transfer.Human(broughtOver(p)), leftWords(n.left), n.from(), m.srcMeanwhile(j)),
 				trace.F{"round": n.no, "brought_over": broughtOver(p), "left_s": int64(n.left.Seconds())})
 			return
 		}
 		j.AuditNext = false // the final copy says what is in the way, if it is still there
+	}
+	if why, step := m.waitsBefore(j); why != "" && m.cutoverWaitsBefore(j, now, why, step) == nil {
+		return // another cutover has found it out since this one began
+	}
+	if why, left := m.disksWait(j); why != "" && m.srcServes(j) {
+		// The final copy would wait for that, with the source paused or off.
+		if u := cutoverUntil(now, left); j.CutoverFor == nil && j.CutoverUntil != nil && u.After(*j.CutoverUntil) {
+			j.CutoverUntil = &u // as for one that is ordered now (cutoverAfterDisks)
+		}
+		if m.cutoverWaitsBefore(j, now, why, "cutover.plan") == nil {
+			return
+		}
 	}
 	j.ThenCutover, j.CutoverUntil = false, nil
 	if err := m.startPass(j, true); err != nil {

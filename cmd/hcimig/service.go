@@ -130,6 +130,16 @@ type nodeState struct {
 	Secret  string  `json:"secret"`
 	Name    string  `json:"name,omitempty"`
 	On      *madeOn `json:"on,omitempty"` // the machine it was given on
+	// Manager is the address in use. Given: the one this program was started
+	// with, GivenIs which of the manager's that was; Own, OwnIP, Public: what
+	// the manager last said they are (mgraddr.go). At: the address that the
+	// name in Manager had at the last connection (lastaddr.go).
+	Given   string `json:"given,omitempty"`
+	GivenIs string `json:"given_is,omitempty"`
+	Own     string `json:"own,omitempty"`
+	OwnIP   string `json:"own_ip,omitempty"`
+	Public  string `json:"public,omitempty"`
+	At      string `json:"at,omitempty"`
 }
 
 // readNodeState reads the node file. In hcimig's state folder (Windows)

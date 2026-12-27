@@ -3,9 +3,9 @@ package manager
 import (
 	"fmt"
 	"net"
-	"strings"
 	"time"
 
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -29,8 +29,14 @@ import (
 // srcgone.go), says "release-source" as soon as the job is not in its cutover
 // any more, and records from when to when nobody was served.
 
-// KnowsNetShut: the agent on this Windows can do it.
-const KnowsNetShut = "net-shut"
+const (
+	// KnowsNetShut: the agent on this Windows can do it.
+	KnowsNetShut = "net-shut"
+	// KnowsDirectoryLast: with the network shut, it has the directory service of
+	// a domain controller run on until the final copy has ended, and stops it
+	// then (cmd/hcimig/directory.go).
+	KnowsDirectoryLast = "directory-last"
+)
 
 // netShutAuto is what a job's setting net_shut comes to when nobody chose:
 // "auto", or not set. The console, its demo, the notes and the record follow
@@ -57,10 +63,16 @@ func netShutWanted(j *Job) bool {
 	return netShutAuto
 }
 
-// netShutReady: the final copy of j has its source's network shut if the
-// source is to go off at the cutover.
-func netShutReady(j *Job, src *Node) bool {
+// netShutAsked: the agent of j's source is asked to shut its network for the final
+// copy if the source is to go off at the cutover. The agent decides, at that moment.
+func netShutAsked(j *Job, src *Node) bool {
 	return netShutWanted(j) && agentInside(src) && src.Machine.Platform == "windows" && contains(src.Knows, KnowsNetShut)
+}
+
+// netShutReady: and by what the agent saw last it will do it. What is promised before
+// a cutover goes by this: a machine whose disks come over the network serves on.
+func netShutReady(j *Job, src *Node) bool {
+	return netShutAsked(j, src) && src.Machine.NetStays == ""
 }
 
 // netShutFits: the final copy of j has its source's network shut, with after
@@ -104,6 +116,11 @@ func (m *Manager) netShutSaid(j *Job, r *Report) {
 		if j.State == "cutover" && j.Detail == finalRunning {
 			j.Detail += "; " + netShutText(at)
 		}
+		for _, r := range rolesOf(j) {
+			if r.Kind == inventory.RoleVMHost {
+				j.logStep(trace.Warn, "source.net-shut", trace.PhOK, "the virtual machines that this source runs itself ("+inventory.RoleLabel(r)+"; when it last reported: "+r.Evidence+") are not held by that: those that still run serve on, and what they write from now on is not on the new VM", nil)
+			}
+		}
 		m.save()
 	case r.NetShutMS == 0 && r.Done && j.SrcNetShut != nil:
 		m.netOpened(j, time.Now())
@@ -114,9 +131,7 @@ func (m *Manager) netShutSaid(j *Job, r *Report) {
 // netOpened: the source is back on its network since at. m.mu held.
 func (m *Manager) netOpened(j *Job, at time.Time) {
 	j.SrcNetShut, j.SrcNetKeep, j.SrcNetStays = nil, false, false
-	if strings.HasPrefix(j.Detail, finalRunning+"; ") {
-		j.Detail = finalRunning
-	}
+	j.finalAlone()
 	if at = at.UTC(); j.FinalMoment != nil && j.FinalLetGo == nil {
 		j.FinalLetGo = &at
 	}

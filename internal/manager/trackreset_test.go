@@ -84,6 +84,29 @@ func TestCutoverOfATrackingThatDoesNotAnswer(t *testing.T) {
 	}
 }
 
+// The agent on a machine begins its record anew with the copy that found writes
+// missing in it, and compares a mirror set in two copies for one loss: that is no
+// record that does not answer. A platform's is one after two copies.
+func TestALossIsNoRecordThatDoesNotAnswer(t *testing.T) {
+	lost := &transfer.SendResult{Disks: []transfer.DiskStats{{}, {RecordUnanswered: "the kernel did not show every write during it"}}}
+	for platform, most := range map[string]int{"linux": 3, "hyperv": 2} {
+		func() {
+			w, j := trackJob(t, platform, 114<<30)
+			m := w.m
+			defer m.mu.Unlock()
+			for n := 1; n <= most; n++ {
+				m.noteTracking(j, lost)
+				if dead := n == most; j.trackingDead() != dead || (m.forecastFor(j).Reads == "all") != dead || strings.Contains(logOf(j), "does not answer") != dead {
+					t.Fatalf("%s, %d copies: %+v\n%s", platform, n, j.TrackingFail, logOf(j))
+				}
+			}
+			if m.noteTracking(j, &transfer.SendResult{Disks: []transfer.DiskStats{{}, {}}}); j.TrackingFail != nil {
+				t.Fatalf("%s, answered again: %+v", platform, j.TrackingFail)
+			}
+		}()
+	}
+}
+
 // A record that answers and is known to leave writes out (the VM was set back
 // to a snapshot): the same before a cutover, in other words, and said when the
 // record is good again.

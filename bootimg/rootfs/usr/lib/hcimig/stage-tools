@@ -39,6 +39,7 @@ if [ -n "${HCIMIG_TOOLS_SRC:-}" ]; then
 fi
 mkdir -p "$mnt"
 while :; do
+  [ -d "$stage/viostor" ] && exit 0   # given back by the manager (cmd/hcimig/keptools.go)
   for d in /dev/sr[0-9]*; do
     [ -b "$d" ] || continue
     [ "$(blkid -o value -s LABEL "$d" 2>/dev/null)" = HCIMIG ] && continue   # this image's own medium

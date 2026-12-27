@@ -44,6 +44,16 @@ func TestSCPSourceList(t *testing.T) {
 		if r.Name == "off01" && (r.Power != "poweredOff" || r.Blocked != "") {
 			t.Fatalf("a powered-off VM is read from a snapshot as well: %+v", r)
 		}
+		if r.Name == "off01" && r.Origin.Host != "" { // "<自动选择>" is no host: all that are off would wait for each other
+			t.Errorf("a VM that is off runs on no node, not on %q", r.Origin.Host)
+		}
+	}
+
+	// An order for one VM is refused with the same words, as an order for many is.
+	for ref, why := range map[string]string{onVMware: by[onVMware].Error, enc: by[enc].Error, web: "", "not-listed": ""} {
+		if err := m.cannotRead(c, ref); (err == nil) != (why == "") || err != nil && err.Error() != why {
+			t.Errorf("the order for %s: %v, want %q", ref, err, why)
+		}
 	}
 
 	args, stdin, err := scpKind{}.agentArgs(m, c, web, "web01-src")
@@ -86,6 +96,22 @@ func TestSCPLiveReadCheckAsksAnHCIVM(t *testing.T) {
 	if !strings.Contains(ck.Detail, "Agentless backup data transfer service") {
 		t.Errorf("the switch without which no disk is handed out is not named: %s", ck.Detail)
 	}
+	if !strings.Contains(ck.Detail, "offers them only without encryption") {
+		t.Errorf("that the disks come in the clear is not said: %s", ck.Detail)
+	}
+	// Encrypted only: said before a machine is picked, and nothing once SCP offers it.
+	c.EncryptedOnly = true
+	if ck = m.scpLiveReadCheck(c); ck.Status != compat.Warn || !strings.Contains(ck.Detail, "read encrypted only") {
+		t.Errorf("encrypted only, and SCP offers no such way: %+v", ck)
+	}
+	if _, _, err := (scpKind{}).listVMs(m, c); err == nil || !strings.Contains(err.Error(), "read encrypted only") {
+		t.Errorf("its machines are offered all the same: %v", err)
+	}
+	f.SetCA(nil, "nbd", "nbd_ssl")
+	if ck = m.scpLiveReadCheck(c); ck.Status != compat.OK || strings.Contains(ck.Detail, "encrypt") {
+		t.Errorf("encrypted only, and SCP offers it: %+v", ck)
+	}
+	c.EncryptedOnly = false
 	f.NoBackupAPI()
 	if ck = m.scpLiveReadCheck(c); ck.Status != compat.Warn || !strings.Contains(ck.Detail, "older than "+scp.MinSourceVersion) {
 		t.Fatalf("an SCP without the interface: %+v", ck)

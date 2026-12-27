@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -129,6 +130,62 @@ func copiesFirst(t *testing.T, wrote int64) {
 	}
 }
 
+// A VM that was switched off at its last copy and was started since: that copy noted that
+// nothing is written on it, and its final copy went over the whole disks with the source
+// off again. They are compared before that, while it runs, and the dialog says so; while it
+// is still off, nothing is read; and where no record can be kept, the time is said as it is.
+func TestAMachineThatWasOffAtItsLastCopyAndRunsNow(t *testing.T) {
+	for _, c := range []struct {
+		power  string
+		record bool
+		steps  string
+		reads  string
+	}{
+		{"on", true, "compare,final", "all"},
+		{"off", true, "final", "unchanged"},
+		{"", true, "final", "unchanged"}, // nothing is known of it
+		{"on", false, "final", "all"},
+	} {
+		m, j, src := noRecRig(t)
+		m.mu.Lock()
+		if !c.record {
+			src.Machine.Tracking = &inventory.Tracking{How: "none"}
+		}
+		j.Memo = &transfer.PassMemo{Seal: "x", BlockSize: 1 << 20, Tokens: []string{"off:1"}, Sizes: []int64{4 << 40}, Changes: []string{""}}
+		last := &j.Passes[len(j.Passes)-1]
+		last.Unchanged, last.NotRead, last.SourceOff, last.Seconds = true, 0, true, 5
+		src.Power, src.PowerAt = c.power, time.Now()
+		k, f, s := m.cutoverCheckOf(j), m.forecastFor(j), m.shortCutover(src, j)
+		m.mu.Unlock()
+		what := fmt.Sprintf("power %q, record %v", c.power, c.record)
+		if got := strings.Join(k.Steps, ","); got != c.steps || s.Reads != c.reads || s.Short != (c.reads == "unchanged" || c.record) {
+			t.Errorf("%s: the steps %s, the page says it reads %q, short %v: %s", what, got, s.Reads, s.Short, s.Why)
+		}
+		first := c.steps != "final"
+		if f.CompareFirst != first || first && (f.CompareSeconds != 13*3600 || f.Seconds > 600 || !strings.Contains(f.Why, "switched off at the last copy and runs now")) || !c.record && (f.Reads != "all" || f.Seconds < 13*3600) {
+			t.Errorf("%s: the dialog says %+v", what, f)
+		}
+		if !first {
+			continue
+		}
+		if err := m.Action("j1", "cutover", ""); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		if got := lastSync(src); got != "copy" || !j.ThenCutover {
+			t.Fatalf("the cutover began with the %s copy, 13 hours with the source shut down", got)
+		}
+		copyEnds(t, m, j, src, 13*time.Hour, leaves(true))
+		for i := 0; i < 5 && lastSync(src) == "copy"; i++ { // rounds, for what was written in those hours
+			copyEnds(t, m, j, src, time.Minute, short(leaves(true)))
+		}
+		if got := lastSync(src); got != "final" || j.State != "cutover" {
+			t.Errorf("with a record again the final copy did not follow: %s, %s", got, j.State)
+		}
+		m.mu.Unlock()
+	}
+}
+
 // That copy left none either: 13 hours with the source shut down begin only
 // on a person's word, who then sees them.
 func TestALongFinalCopyWaitsForAPerson(t *testing.T) {
@@ -209,6 +266,16 @@ func TestAPlannedCutoverThatBecameLongWaits(t *testing.T) {
 	m.cutoverPlanTick()
 	if got := lastSync(src); got != "none" || j.PlanMissed == nil || j.PlanMissed.Asked || j.CutoverPlan != nil {
 		t.Errorf("at the planned time: the %s copy, %+v", got, j.PlanMissed)
+	}
+	const held = " does not go on to its final copy by itself"
+	if !logHas(j, "the cutover planned for "+past.Format("2006-01-02 15:04 MST")+held) {
+		t.Errorf("the record: %s", j.Log[len(j.Log)-1])
+	}
+	// One that was ordered for now, and waited until then, was never planned.
+	j.CutoverPlan, j.CutoverOrdered, j.PlanMissed, j.CutoverSaid = &past, &past, nil, saidShort
+	m.cutoverPlanTick()
+	if j.PlanMissed == nil || !logHas(j, "the cutover ordered at "+clockAt(past)+held) {
+		t.Errorf("ordered: %+v, %s", j.PlanMissed, j.Log[len(j.Log)-1])
 	}
 }
 
@@ -590,7 +657,7 @@ func TestAGroupIsNotHeldUpByALongFinalCopy(t *testing.T) {
 		t.Fatalf("the group is %s, %d final copies", got, f.finals("db")+f.finals("web"))
 	}
 	f.with(func(m *Manager) {
-		if why := m.AppGroups["shop"].Cut.Why; !strings.Contains(why, "on db its final copy would compare the whole disks with the source shut down, about 2 h") {
+		if why := m.AppGroups["shop"].Cut.Why; !strings.Contains(why, "on db: its final copy would compare the whole disks with the source shut down, about 2 h") {
 			t.Errorf("the group's page says %q", why)
 		}
 	})

@@ -39,7 +39,7 @@ func TestAppGroupTierWaitsForMoment(t *testing.T) {
 		if mem.Moment == nil || mem.MomentHow != "writes paused" || app.WritesPaused == nil {
 			t.Fatalf("app's moment: %+v", mem)
 		}
-		if !logHas(app, "the moment of this machine's final copy is") {
+		if !logHas(app, "this machine's final copy holds its data as of") {
 			t.Fatalf("app's record: %q", app.Log)
 		}
 		if notes := m.groupCutNotes(m.AppGroups["shop"].Cut); len(notes) == 0 || !strings.Contains(notes[0], "app: writes on the source paused since") {
@@ -59,7 +59,7 @@ func TestAppGroupTierWaitsForMoment(t *testing.T) {
 	}
 	time.Sleep(40 * time.Millisecond)
 	f2.tick()
-	if f2.finals("db") != 1 || !logHas(app2, "did not say within") {
+	if f2.finals("db") != 1 || !logHas(app2, "did not report the point in time of its final copy within") {
 		t.Fatalf("after the bound: db %d; %q", f2.finals("db"), app2.Log)
 	}
 }

@@ -472,7 +472,7 @@ func TestNFCReadSpreadOverSessions(t *testing.T) {
 	// Fewer pay: the others are given back.
 	n.level(1)
 	readNFC(t, n, data)
-	soon(t, "one session", func() bool { return nf.open() == 1 })
+	soon(t, "one session", func() bool { readNFC(t, n, data); return nf.open() == 1 }) // one that was being opened meanwhile goes with the next read
 }
 
 // The host's NFC memory is short, because a backup uses it: it ends the

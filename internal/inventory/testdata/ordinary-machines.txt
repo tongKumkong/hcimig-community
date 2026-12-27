@@ -1,0 +1,299 @@
+# Recorded listings of ordinary machines: none of these devices is worth a word.
+# Taken from the public collections LsUSB and LsPCI of linux-hardware.org
+# (github.com/linuxhw, CC BY 4.0), shortened: a line is the bus, the numbers of
+# maker and product, the class codes, the driver ("-": not recorded) and the name.
+== Dell PowerEdge R730, USB
+usb 413c:a102 0202ff,0a0000,020600 -
+usb 046d:c077 030102 -
+usb 413c:a001 090000 -
+usb 8087:800a 090000 -
+usb 210c:a4a7 020201,0a0000 -
+usb 8087:8002 090000 -
+usb 1a2c:2d23 030101,030000 -
+== Dell PowerEdge R740, USB
+usb 1604:10c0 090000 -
+usb 1604:10c0 090000 -
+usb 1604:10c0 090000 -
+usb 0d3d:0040 030101,030102 - / USB CAT5
+== HP ProLiant DL380p Gen8, USB
+usb 03f0:7029 030101,030102 -
+usb 046d:c534 030101,030102 -
+usb 0424:2660 090000 -
+usb 8087:0024 090000 -
+usb 8087:0024 090000 -
+== Supermicro X12DAi-N6, USB
+usb 046d:c31c 030101,030000 - Logitech / USB Keyboard
+usb 0b1f:03ee e00103,0a0000,020600 - Linux 5.4.62 with aspeed_vhub / RNDIS/Ethernet Gadget
+usb 0557:9241 030001,030102 - Linux 5.4.62 with aspeed_vhub / SMCI HID KM
+usb 046d:c077 030102 - Logitech / USB Optical Mouse
+== Supermicro SYS-6018R-WTR, USB
+usb 8087:8002 090000 -
+usb 8087:800a 090000 -
+usb 0557:2419 030101,030102 -
+usb 0557:7000 090000 -
+== Lenovo ThinkSystem SR650 V2, USB
+usb 04b3:4010 0202ff,0a0000,020600 - IBM / XClarity Controller
+usb 17ef:b003 080650 - Avocent / Mass Storage Function
+usb 17ef:b000 030101,030102 - Avocent / Keyboard/Mouse Function
+usb 2a4b:0400 090000 - Emulex Communications / Emulex Pilot4 HighSpeed HUB
+== Lenovo System x3650 M5, USB
+usb 8087:8002 090000 -
+usb 8087:800a 090000 -
+usb 04b4:6570 090000 - / USB2.0 Hub
+usb 152d:2329 080650 - StoreJet Transcend / StoreJet Transcend
+usb 04b4:6570 090000 - / USB2.0 Hub
+usb 04b3:4010 0202ff,0a0000,020600 - IBM / RNDIS/Ethernet Gadget
+usb 0624:0248 090000 - no manufacturer / Gadget USB HUB
+== Huawei RH1288 V3, USB
+usb 12d1:0003 030101,030102 -
+usb 0951:1666 080650 -
+usb 05dc:c75c 080650 -
+usb 1bcf:0005 030102 -
+usb 413c:2003 030101 -
+usb 8087:8002 090000 -
+usb 8087:800a 090000 -
+== Cisco Systems UCSC-C220-M4S, USB
+usb 0624:0402 030101,030102 - Avocent / Cisco USB Composite Device-0
+usb 0424:2512 090001,090002 -
+usb 046d:c31c 030101,030000 - Logitech / USB Keyboard
+usb 046d:c077 030102 - Logitech / USB Optical Mouse
+usb 8087:8002 090000 -
+usb 8087:800a 090000 -
+== Dell OptiPlex 7050, USB
+usb 2537:1081 080650 - Norelsys / NS1081
+usb 05e3:0620 090000 - GenesysLogic / USB3.0 Hub
+usb 0b05:190e e00101 - Realtek / ASUS USB-BT500
+usb 0461:4e22 030102 - PixArt / USB Optical Mouse
+usb 17ef:608c 030101,030000 - LiteOn / Lenovo Calliope USB Keyboard
+usb 05e3:0610 090001,090002 - GenesysLogic / USB2.0 Hub
+== HP EliteDesk 800 G2 DM 35W, USB
+usb 0951:1666 080650 - Kingston / DataTraveler 3.0
+usb 8087:0029 e00101 -
+usb 0bda:818b ffffff - Realtek / 802.11n NIC
+usb 045e:075d 0e0100,0e0200,010100,010200 - Microsoft / Microsoft® LifeCam Cinema(TM)
+usb 046d:0a56 010100,010200,030000 - Logitech Inc / Logitech H570e Stereo
+usb 046d:c52b 030101,030102,030000 - Logitech / USB Receiver
+== Lenovo ThinkCentre M90p 3269A12, USB
+usb 0461:4e04 030101,030000 -
+usb 046d:c52b 030101,030102,030000 -
+usb 8087:0020 090000 -
+usb 8087:0020 090000 -
+== Fujitsu ESPRIMO C910, USB
+usb 046d:c52b 030101,030102,030000 - Logitech / USB Receiver
+usb 8087:0024 090000 -
+usb 0408:3008 030000 - Quanta / OpticalTouchScreen
+usb 8087:0024 090000 -
+== Gigabyte Technology Z590 AORUS ULTRA, USB
+usb 0bda:0411 090000 -
+usb 0bda:5411 090001,090002 -
+usb 0414:a00d 010120,010220,030000 -
+usb 8087:0029 e00101 -
+usb 048d:5702 - -
+usb 05e3:0608 090000 -
+usb 046d:c545 030102,030101,030000 -
+usb 046d:c539 030101,030102,030000 -
+usb 05e3:0608 090000 -
+== ASUSTek Computer ROG STRIX B550-E GAMING, USB
+usb 1e7d:2cee 030102,030001 -
+usb 187c:0516 030000 -
+usb 0b05:18f3 ffffff,030000 -
+usb 187c:0517 030101,030000 -
+usb 8087:0029 e00101 -
+usb 05e3:0610 090001,090002 -
+usb 05e3:0610 090001,090002 -
+== Lenovo ThinkPad T480 20L5000UUS, USB (laptop)
+usb 0bda:0316 080650 - Generic / USB3.0-CRW
+usb 06cb:009a ff0000 -
+usb 5986:2113 0e0100,0e0200 - SunplusIT Inc / Integrated Camera
+usb 8087:0a2b e00101 -
+== Dell Latitude E5450, USB (laptop)
+usb 0a5c:5804 fe0000,0b0000,ff0000 - Broadcom Corp / 5880
+usb 1bcf:28ae 0e0100,0e0200 - CN0FHKK77248749MCE5YA00 / Integrated_Webcam_HD
+usb 8087:0a2a e00101 -
+usb 8087:8001 090000 -
+usb 046d:c52b 030101,030102,030000 - Logitech / USB Receiver
+== HP EliteBook 850 G7, USB (laptop)
+usb 0bda:8153 ffff00,020600,0a0000 -
+usb 03f0:076b 090000 -
+usb 03f0:066b 090000 -
+usb 06cb:00df ff0000 -
+usb 03f0:046b 110000,ff0300,030000 -
+usb 248a:00da 030102,030101 -
+usb 03f0:086b 090001,090002 -
+usb 03f0:056b 010100,010200,030000 -
+usb 03f0:036b 090001,090002 -
+usb 0408:5374 0e0100,0e0200 -
+usb 8087:0026 e00101 -
+== HP ProBook 6460b, USB (laptop)
+usb 0461:4dc7 0e0100,0e0200 -
+usb 8087:0024 090000 -
+usb 046d:c52f 030102,030000 -
+usb 8087:0024 090000 -
+== Dell PowerEdge R730, PCI
+pci 14e4:165f 0200 tg3 Broadcom Limited NetXtreme BCM5720 Gigabit Ether
+pci 1000:005f 0104 megaraid_sas LSI Logic / Symbios Logic MegaRAID SAS-3 3008 [F
+pci 14e4:168e 0200 bnx2x Broadcom Limited NetXtreme II BCM57810 10 Gigabi
+pci 8086:8d62 0106 ahci Intel Corporation C610/X99 series chipset sSATA
+pci 8086:8d02 0106 ahci Intel Corporation C610/X99 series chipset 6-Port
+pci 8086:6fa0 0880 sbridge_edac Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fb0 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fb1 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fb4 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fb5 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fd0 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+== Dell PowerEdge R740, PCI
+pci 102b:0536 0300 mgag200 Matrox Electronics Systems Ltd. Integrated Matro
+pci 14e4:165f 0200 tg3 Broadcom Inc. and subsidiaries NetXtreme BCM5720
+pci 10de:17fd 0300 nvidia NVIDIA Corporation GM200GL [Tesla M40]
+pci 1000:005d 0104 megaraid_sas Broadcom / LSI MegaRAID SAS-3 3108 [Invader]
+pci 8086:a1d2 0106 ahci Intel Corporation C620 Series Chipset Family SSA
+pci 8086:a1b1 1180 intel_pch_thermal Intel Corporation C620 Series Chipset Family The
+pci 8086:a182 0106 ahci Intel Corporation C620 Series Chipset Family SAT
+pci 8086:2066 0880 skx_uncore Intel Corporation Sky Lake-E Integrated Memory C
+pci 8086:2042 0880 skx_uncore Intel Corporation Sky Lake-E Integrated Memory C
+pci 8086:2046 0880 skx_uncore Intel Corporation Sky Lake-E LMS Channel 1
+pci 8086:204a 0880 skx_uncore Intel Corporation Sky Lake-E LMS Channel 2
+pci 8086:204e 0880 skx_uncore Intel Corporation Sky Lake-E M3KTI Registers
+== HPE ProLiant DL380 Gen10, PCI
+pci 102b:0538 0300 mgag200 Matrox Electronics Systems Ltd. MGA G200eH3
+pci 103c:3307 0880 hpilo Hewlett-Packard Company Integrated Lights-Out St
+pci 9005:028f 0107 smartpqi Adaptec Smart Storage PQI SAS
+pci 8086:2021 0880 ioatdma Intel Corporation Sky Lake-E CBDMA Registers
+pci 8086:a1b1 1180 intel_pch_thermal Intel Corporation C620 Series Chipset Family The
+pci 8086:2066 0880 skx_uncore Intel Corporation Sky Lake-E Integrated Memory C
+pci 8086:2042 0880 skx_uncore Intel Corporation Sky Lake-E Integrated Memory C
+pci 8086:2046 0880 skx_uncore Intel Corporation Sky Lake-E LMS Channel 1
+pci 8086:204a 0880 skx_uncore Intel Corporation Sky Lake-E LMS Channel 2
+pci 8086:204e 0880 skx_uncore Intel Corporation Sky Lake-E M3KTI Registers
+== HP ProLiant DL360p Gen8, PCI
+pci 102b:0533 0300 mgag200 Matrox Electronics Systems Ltd. MGA G200EH
+pci 103c:3307 0880 hpilo Hewlett-Packard Company Integrated Lights-Out St
+pci 103c:323b 0104 hpsa Hewlett-Packard Company Smart Array Gen8 Control
+pci 14e4:1657 0200 tg3 Broadcom Inc. and subsidiaries NetXtreme BCM5719
+pci 144d:a804 0108 nvme Samsung Electronics Co Ltd NVMe SSD Controller S
+pci 8086:0e20 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e21 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e22 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e23 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e24 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e25 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e26 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e27 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+== Supermicro SYS-6018R-WTR, PCI
+pci 1000:005d 0104 megaraid_sas Broadcom / LSI MegaRAID SAS-3 3108 [Invader]
+pci 1a03:2000 0300 ast ASPEED Technology, Inc. ASPEED Graphics Family
+pci 8086:2f20 0880 ioatdma Intel Corporation Xeon E7 v3/Xeon E5 v3/Core i7
+pci 8086:2f21 0880 ioatdma Intel Corporation Xeon E7 v3/Xeon E5 v3/Core i7
+pci 8086:2f22 0880 ioatdma Intel Corporation Xeon E7 v3/Xeon E5 v3/Core i7
+pci 8086:2f23 0880 ioatdma Intel Corporation Xeon E7 v3/Xeon E5 v3/Core i7
+pci 8086:2f24 0880 ioatdma Intel Corporation Xeon E7 v3/Xeon E5 v3/Core i7
+pci 8086:2f25 0880 ioatdma Intel Corporation Xeon E7 v3/Xeon E5 v3/Core i7
+pci 8086:2f26 0880 ioatdma Intel Corporation Xeon E7 v3/Xeon E5 v3/Core i7
+pci 8086:2f27 0880 ioatdma Intel Corporation Xeon E7 v3/Xeon E5 v3/Core i7
+== Lenovo ThinkSystem SR650 V2, PCI
+pci 102b:0522 0300 mgag200 Matrox Electronics Systems Ltd. MGA G200e [Pilot
+pci 14e4:1614 0200 bnxt_en Broadcom Inc. and subsidiaries BCM57454 NetXtrem
+pci 1000:0016 0104 megaraid_sas Broadcom / LSI MegaRAID Tri-Mode SAS3508
+pci 8086:0b00 0880 ioatdma Intel Corporation Device
+pci 8086:a1d2 0106 ahci Intel Corporation C620 Series Chipset Family SSA
+pci 8086:a182 0106 ahci Intel Corporation C620 Series Chipset Family SAT
+pci 8086:3441 0880 icx_uncore Intel Corporation Device
+pci 8086:3446 0880 icx_uncore Intel Corporation Device
+== Fujitsu PRIMERGY RX2540 M4, PCI
+pci 102b:0522 0300 mgag200 Matrox Electronics Systems Ltd. MGA G200e [Pilot
+pci 1000:005d 0104 megaraid_sas Broadcom / LSI MegaRAID SAS-3 3108 [Invader]
+pci 8086:2021 0880 ioatdma Intel Corporation Sky Lake-E CBDMA Registers
+pci 8086:a1d2 0106 ahci Intel Corporation C620 Series Chipset Family SSA
+pci 8086:a1b1 1180 intel_pch_thermal Intel Corporation C620 Series Chipset Family The
+pci 8086:a182 0106 ahci Intel Corporation C620 Series Chipset Family SAT
+pci 8086:1521 0200 igb Intel Corporation I350 Gigabit Network Connectio
+pci 8086:2066 0880 skx_uncore Intel Corporation Sky Lake-E Integrated Memory C
+pci 8086:2042 0880 skx_uncore Intel Corporation Sky Lake-E Integrated Memory C
+pci 8086:2046 0880 skx_uncore Intel Corporation Sky Lake-E LMS Channel 1
+== HUAWEI RH1288 V3, PCI
+pci 1000:0072 0107 mpt3sas Broadcom / LSI SAS2008 PCI-Express Fusion-MPT SA
+pci 8086:8d62 0106 ahci Intel Corporation C610/X99 series chipset sSATA
+pci 8086:8d02 0106 ahci Intel Corporation C610/X99 series chipset 6-Port
+pci 8086:1528 0200 ixgbe Intel Corporation Ethernet Controller 10-Gigabit
+pci 8086:6fb0 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fb1 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fd0 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fd1 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+== Cisco Systems UCSC-C220-M4S, PCI
+pci 1137:0043 0200 enic Cisco Systems Inc VIC Ethernet NIC
+pci 1137:0045 0c04 fnic Cisco Systems Inc VIC FCoE HBA
+pci 1000:005d 0104 megaraid_sas Broadcom / LSI MegaRAID SAS-3 3108 [Invader]
+pci 102b:0522 0300 mgag200 Matrox Electronics Systems Ltd. MGA G200e [Pilot
+pci 8086:8d62 0106 ahci Intel Corporation C610/X99 series chipset sSATA
+pci 8086:8d02 0106 ahci Intel Corporation C610/X99 series chipset 6-Port
+pci 8086:1521 0200 igb Intel Corporation I350 Gigabit Network Connectio
+pci 8086:6fb0 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fb1 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fb4 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fb5 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+pci 8086:6fd0 0880 bdx_uncore Intel Corporation Xeon E7 v4/Xeon E5 v4/Xeon E3
+== Intel S2600WFT, PCI
+pci 1a03:2000 0300 ast ASPEED Technology, Inc. ASPEED Graphics Family
+pci 8086:2021 0880 ioatdma Intel Corporation Sky Lake-E CBDMA Registers
+pci 8086:2827 0104 ahci Intel Corporation C610/X99 series chipset sSATA
+pci 8086:a1b1 1180 intel_pch_thermal Intel Corporation C620 Series Chipset Family The
+pci 8086:2826 0104 ahci Intel Corporation C600/X79 series chipset SATA R
+pci 8086:2066 0880 skx_uncore Intel Corporation Sky Lake-E Integrated Memory C
+pci 8086:2042 0880 skx_uncore Intel Corporation Sky Lake-E Integrated Memory C
+pci 8086:2046 0880 skx_uncore Intel Corporation Sky Lake-E LMS Channel 1
+pci 8086:204a 0880 skx_uncore Intel Corporation Sky Lake-E LMS Channel 2
+== IBM System x3650 M4, PCI
+pci 102b:0534 0300 mgag200 Matrox Electronics Systems Ltd. G200eR2
+pci 1000:005b 0104 megaraid_sas Broadcom / LSI MegaRAID SAS 2208 [Thunderbolt]
+pci 8086:0e20 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e21 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e22 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e23 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e24 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e25 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e26 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+pci 8086:0e27 0880 ioatdma Intel Corporation Xeon E7 v2/Xeon E5 v2/Core i7
+== Dell OptiPlex 7050, PCI
+pci 144d:a804 0108 nvme Samsung Electronics Co Ltd NVMe SSD Controller S
+pci 8086:1912 0300 i915 Intel Corporation HD Graphics 530
+pci 8086:a2e0 1180 intel-lpss Intel Corporation 200 Series PCH Serial IO I2C C
+pci 8086:a2ba 0780 mei_me Intel Corporation 200 Series PCH CSME HECI #1
+pci 8086:a282 0106 ahci Intel Corporation 200 Series PCH SATA controller
+pci 8086:a2f0 0403 snd_hda_intel Intel Corporation 200 Series PCH HD Audio
+pci 8086:15e3 0200 e1000e Intel Corporation Ethernet Connection (5) I219-L
+== Lenovo ThinkCentre M720s 10ST0014MB, PCI
+pci 1179:0116 0108 nvme Toshiba Corporation Device
+pci 8086:3e92 0300 i915 Intel Corporation CometLake-S GT2 [UHD Graphics
+pci 8086:a360 0780 mei_me Intel Corporation Cannon Lake PCH HECI Controlle
+pci 8086:a352 0106 ahci Intel Corporation Cannon Lake PCH SATA AHCI Cont
+pci 8086:a348 0403 sof-audio-pci-intel-cnl Intel Corporation Cannon Lake PCH cAVS
+pci 8086:15bc 0200 e1000e Intel Corporation Ethernet Connection (7) I219-V
+== Lenovo ThinkPad T480 20L6SE6900, PCI (laptop)
+pci 8086:5917 0300 i915 Intel Corporation UHD Graphics 620
+pci 8086:1903 1180 proc_thermal Intel Corporation Xeon E3-1200 v5/E3-1500 v5/6th
+pci 8086:9d31 1180 intel_pch_thermal Intel Corporation Sunrise Point-LP Thermal subsy
+pci 8086:9d3a 0780 mei_me Intel Corporation Sunrise Point-LP CSME HECI #1
+pci 8086:9d71 0403 snd_hda_intel Intel Corporation Sunrise Point-LP HD Audio
+pci 8086:15d7 0200 e1000e Intel Corporation Ethernet Connection (4) I219-L
+pci 8086:24fd 0280 iwlwifi Intel Corporation Wireless 8265 / 8275
+pci 8086:f1a6 0108 nvme Intel Corporation SSD Pro 7600p/760p/E 6100p Ser
+== Dell Latitude 7490, PCI (laptop)
+pci 10ec:525a ff00 rtsx_pci Realtek Semiconductor Co., Ltd. RTS525A PCI Expr
+pci 1c5c:1627 0108 nvme SK hynix Device
+pci 8086:5917 0300 i915 Intel Corporation UHD Graphics 620
+pci 8086:1903 1180 proc_thermal Intel Corporation Xeon E3-1200 v5/E3-1500 v5/6th
+pci 8086:9d31 1180 intel_pch_thermal Intel Corporation Sunrise Point-LP Thermal subsy
+pci 8086:9d60 1180 intel-lpss Intel Corporation Sunrise Point-LP Serial IO I2C
+pci 8086:9d61 1180 intel-lpss Intel Corporation Sunrise Point-LP Serial IO I2C
+pci 8086:9d62 1180 intel-lpss Intel Corporation Sunrise Point-LP Serial IO I2C
+pci 8086:9d63 1180 intel-lpss Intel Corporation Sunrise Point-LP Serial IO I2C
+pci 8086:9d3a 0780 mei_me Intel Corporation Sunrise Point-LP CSME HECI #1
+== Lenovo IdeaPad 330-15IKB 81FE, PCI (laptop)
+pci 10ec:8168 0200 r8169 Realtek Semiconductor Co., Ltd. RTL8111/8168/841
+pci 8086:5917 0300 i915 Intel Corporation UHD Graphics 620
+pci 8086:9d31 1180 intel_pch_thermal Intel Corporation Sunrise Point-LP Thermal subsy
+pci 8086:9d60 1180 intel-lpss Intel Corporation Sunrise Point-LP Serial IO I2C
+pci 8086:9d3a 0780 mei_me Intel Corporation Sunrise Point-LP CSME HECI #1
+pci 8086:9d03 0106 ahci Intel Corporation Sunrise Point-LP SATA Controll
+pci 8086:9d71 0403 snd_hda_intel Intel Corporation Sunrise Point-LP HD Audio
+pci 8086:3166 0280 iwlwifi Intel Corporation Dual Band Wireless-AC 3165 Plu

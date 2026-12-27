@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/trace"
 )
 
@@ -247,11 +248,14 @@ func (s *Session) findOwn(ctx context.Context) (string, error) {
 	c := s.c
 	deadline := time.Now().Add(c.cfg.MergeTimeout)
 	told := false
-	for fails := 0; ; time.Sleep(c.cfg.PollEvery) {
+	pause := c.cfg.PollEvery
+	for fails := 0; ; time.Sleep(pause) {
+		asked := time.Now()
 		// The job first, then the list: what a finished job made is on it.
 		var j psCheckpointJob
 		known := s.own.HvJob != "" && c.run(ctx, s.tl, "checkpoint-job", scriptCheckpointJob(s.own.HvJob), &j) == nil && bool(j.Known)
 		st, err := c.status(ctx, s.tl, s.vm)
+		pause = askonce.Pause(c.cfg.PollEvery, 4*time.Since(asked)) // as in waitMergedState
 		if err != nil {
 			if fails++; fails < 3 {
 				continue

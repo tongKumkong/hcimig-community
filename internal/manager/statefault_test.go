@@ -1,6 +1,8 @@
 package manager
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -286,5 +288,61 @@ func TestHowMuchTheLogsMayTake(t *testing.T) {
 		if got := s.limit(c.total); got != c.want {
 			t.Errorf("%s: %d MiB, want %d", c.what, got/mb, c.want/mb)
 		}
+	}
+}
+
+func TestDiagnosticsNameTheRoomOnTheDataDisk(t *testing.T) {
+	m, _ := testManager(t)
+	was := freeRoom
+	defer func() { freeRoom = was }()
+	for _, c := range []struct {
+		err  error
+		want string
+	}{{nil, `{"free_bytes":157286400,"in_memory":false,"size_bytes":996147200}`}, {errors.New("input/output error"), `{"error":"input/output error","in_memory":false}`}} {
+		freeRoom = func(string) (int64, int64, error) { return 150 << 20, 950 << 20, c.err }
+		tmp := t.TempDir()
+		if _, err := m.prepareManagerBundle(tmp); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(filepath.Join(tmp, "state.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st struct {
+			Disk json.RawMessage `json:"data_disk"`
+		}
+		json.Unmarshal(b, &st)
+		var got bytes.Buffer
+		json.Compact(&got, st.Disk)
+		if got.String() != c.want {
+			t.Errorf("the diagnostics say of the data disk %s, want %s", got.String(), c.want)
+		}
+	}
+}
+
+// A data disk that was made larger on the platform while the manager runs is
+// written down when it is taken into use.
+func TestALargerDataDiskIsWrittenDown(t *testing.T) {
+	m, _ := testManager(t)
+	was := freeRoom
+	defer func() { freeRoom = was }()
+	looks := 0
+	freeRoom = func(string) (int64, int64, error) {
+		if looks++; looks == 1 {
+			return 700 << 20, 5 << 30, nil
+		}
+		return 3700 << 20, 8 << 30, nil
+	}
+	m.mu.Lock()
+	m.roomTick(time.Now())
+	m.mu.Unlock()
+	for i := 0; m.roomAsking.Load() && i < 1000; i++ {
+		time.Sleep(time.Millisecond)
+	}
+	if got := eventMsg(m, "state.room"); !strings.Contains(got, "was made larger") || !strings.Contains(got, "3.6 GiB of 8.0 GiB are free") {
+		t.Errorf("written down: %q", got)
+	}
+	if ids := noticeIDs(m); ids != "" {
+		t.Errorf("notices: %q", ids)
 	}
 }

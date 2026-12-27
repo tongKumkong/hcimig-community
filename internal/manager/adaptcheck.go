@@ -30,6 +30,7 @@ package manager
 // with five disks went through with a warning, its source off).
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -55,6 +56,17 @@ func startsOf(log string) (verdict, why string) {
 		return "unknown", "no Linux or Windows system was found on the copied disks"
 	}
 	return verdict, why
+}
+
+// neededOf: the disks that the new VM got new and empty although its system needs them
+// ("RESULT needed=" and a JSON list; hcimig new-disks --needed).
+func neededOf(log string) (l []inventory.DiskNeed) {
+	for _, s := range strings.Split(log, "\n") {
+		if i := strings.Index(s, "RESULT needed="); i >= 0 {
+			json.Unmarshal([]byte(s[i+len("RESULT needed="):]), &l)
+		}
+	}
+	return l
 }
 
 // heldBeforeSwitch: the cutover of j waits for a person before its new VM
@@ -97,17 +109,22 @@ func (m *Manager) unseenOnIDE(j *Job, p *Pass) int {
 // whether the cutover stops here to wait for a person. m.mu held.
 func (m *Manager) adaptCheck(j *Job, p *Pass) (held bool) {
 	v, why := startsOf(p.Finalize)
+	if l := neededOf(p.Finalize); len(l) > 0 && v != "no" {
+		m.emptyFound(j, l)
+		v, why = "empty", notEmptyText(l)
+	}
 	if n := m.unseenOnIDE(j, p); n > 0 && v != "no" && v != "unknown" {
 		all := len(j.Spec.DiskMB)
 		v, why = "disks", fmt.Sprintf("no VirtIO disk driver was found in what the system starts from, so the new VM's disks would be IDE disks, and its system would see only %d of its %d disks", all-n, all)
 	}
-	if v != "no" && v != "unknown" && v != "disks" || j.NotAdapted != "" && j.NotAdapted != "unknown" || notLookedFor(j) {
+	src, rcv := m.Nodes[j.SourceNode], m.Nodes[j.Receiver]
+	switch {
+	case v == "empty": // the system's own settings say it, whatever it runs on
+	case v != "no" && v != "unknown" && v != "disks" || j.NotAdapted != "" && j.NotAdapted != "unknown" || notLookedFor(j):
 		return false
-	}
-	if rcv := m.Nodes[j.Receiver]; rcv != nil && rcv.Hardware != nil && rcv.Hardware.Physical {
+	case rcv != nil && rcv.Hardware != nil && rcv.Hardware.Physical:
 		return false // the verdict is about a VM's disks
-	}
-	if src := m.Nodes[j.SourceNode]; v != "no" && src != nil && notAdaptableOS(src.Machine) != "" {
+	case v != "no" && src != nil && notAdaptableOS(src.Machine) != "":
 		return false
 	}
 	what := "the new VM would not start from this copy: "
@@ -116,6 +133,8 @@ func (m *Manager) adaptCheck(j *Job, p *Pass) (held bool) {
 		what = "it is not known whether the new VM starts from this copy: "
 	case "disks":
 		what = "the new VM would not see all its disks with this copy: "
+	case "empty":
+		what = "the new VM would lack what its system needs: "
 	}
 	what += orText(why, "the adaptation gave no reason (see its log)")
 	f := trace.F{"starts": v, "why": why}
@@ -125,11 +144,12 @@ func (m *Manager) adaptCheck(j *Job, p *Pass) (held bool) {
 		return false
 	}
 	h := &SourceHold{At: m.now().UTC(), Why: "adapt", After: j.after(), Starts: v, Reason: why, Final: finalFrom(j)}
-	j.SourceHold = h
+	chosen := cardSettings(j.NewAddrs)
+	h.Chosen, j.SourceHold = &chosen, h
 	j.State = "failed"
-	src := srcHeldText(j, "Nothing was done to the source")
-	j.Detail = what + ". The final copy is good, but the new VM was not started. " + src + ". Cure the reason and cut over again, or start the new VM anyway"
-	j.logStep(trace.Warn, "finalize.starts", trace.PhFail, what+". The cutover waits here for a person: the new VM is not started. "+src+". Cure the reason and cut over again; or start the new VM anyway; or give this cutover up", f)
+	srcNow := srcHeldText(j, "Nothing was done to the source")
+	j.Detail = what + ". The new VM was not started. " + srcNow + ". Fix the reason and cut over again, or start the new VM anyway"
+	j.logStep(trace.Warn, "finalize.starts", trace.PhFail, what+". The cutover waits here for a person: the new VM is not started. "+srcNow+". Fix the reason and cut over again; or start the new VM anyway; or give this cutover up", f)
 	j.addLog(j.Detail)
 	j.failStep("finalize.starts")
 	m.save()
@@ -160,7 +180,7 @@ func (m *Manager) adaptHoldAction(j *Job, arg string) error {
 	j.StartedAnyway = startedUnfit + startsPlain(h)
 	p.Held += waited.Seconds()
 	j.SourceHold = nil
-	j.State, j.Detail, j.FailedStep = "cutover", "switching the new VM to its own disk", ""
+	j.State, j.Detail, j.FailedStep = "cutover", toOwnDisk, ""
 	src := m.Nodes[j.SourceNode]
 	if m.addrCheck(j, p, src) {
 		return nil // it waits again, for its address now, and says so
@@ -185,6 +205,8 @@ func startsPlain(h *SourceHold) string {
 		s = "it is not known whether the copied system starts on the new VM"
 	case "disks":
 		s = "the copied system does not see all its disks on the new VM"
+	case "empty":
+		s = "the copied system needs what was on a disk that is new and empty now"
 	}
 	if h.Reason != "" {
 		s += " (" + h.Reason + ")"

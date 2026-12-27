@@ -334,7 +334,7 @@ func scaleOne(t *testing.T, n int) {
 	m.mu.Lock()
 	t0c := time.Now()
 	m.connView()
-	logf("STATE connView alone (also inside every stateSum): %s", ms(time.Since(t0c)))
+	logf("STATE connView alone (also inside every look of the watcher): %s", ms(time.Since(t0c)))
 	m.mu.Unlock()
 	// Through the real handler, as a browser asks.
 	srvH := m.Handler()
@@ -351,15 +351,15 @@ func scaleOne(t *testing.T, n int) {
 		hs = append(hs, time.Since(t0))
 	}
 	logf("STATE handler end to end (no network): %s", ms(median(hs)))
-	var sums []time.Duration
+	var looks []time.Duration
+	w := newStateLook()
 	for i := 0; i < 5; i++ {
 		t0 := time.Now()
-		m.stateSum()
-		sums = append(sums, time.Since(t0))
+		m.changedSince(w)
+		looks = append(looks, time.Since(t0))
 	}
-	logf("EVENTS stateSum (once a second while a console is open; lock held for the copy): %s", ms(median(sums)))
+	logf("EVENTS a look for changes (once a second while a console is open): %s", ms(median(looks)))
 	// Does the fingerprint change by itself? A node's poll moves LastSeen.
-	s1 := m.stateSum()
 	var anyRcv *Node
 	for _, nd := range m.Nodes {
 		if nd.Kind == "receiver" && nd.online() {
@@ -368,7 +368,7 @@ func scaleOne(t *testing.T, n int) {
 		}
 	}
 	m.poll(anyRcv.ID, anyRcv.Secret, nil, 0)
-	logf("EVENTS one idle poll by one node changes the console fingerprint (every open console re-fetches /api/state): %v", s1 != m.stateSum())
+	logf("EVENTS one idle poll by one node is a change (every open console re-fetches /api/state): %v", m.changedSince(w))
 
 	// --- 2. save and start-up
 	var saves, whole []time.Duration
@@ -444,6 +444,7 @@ func scaleOne(t *testing.T, n int) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				w := newStateLook()
 				for {
 					select {
 					case <-stop:
@@ -452,7 +453,7 @@ func scaleOne(t *testing.T, n int) {
 					}
 					rec := httptest.NewRecorder()
 					srvH.ServeHTTP(rec, req())
-					m.stateSum()
+					m.changedSince(w)
 					time.Sleep(every)
 				}
 			}()

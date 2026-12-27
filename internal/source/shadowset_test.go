@@ -39,6 +39,9 @@ type fakeSession struct {
 	// recovers: the writers that write into the shadow copy, as they say.
 	recovers   []recovering
 	recoverErr error
+	// kept: all shadow copies that Windows holds.
+	kept    []keptShadow
+	keptErr error
 }
 
 type fakeSess struct {
@@ -127,6 +130,10 @@ func (s *fakeSess) Device(id string) (shadowProps, error) {
 		return shadowProps{}, nil
 	}
 	return shadowProps{dev: `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy-` + v, provider: strings.ToLower(s.by[id]), readOnly: s.p.readOnly != nil && s.p.readOnly(v), at: s.at}, nil
+}
+func (s *fakeSess) Kept() ([]keptShadow, error) {
+	s.f.say(s.n, "kept")
+	return s.p.kept, s.p.keptErr
 }
 func (s *fakeSess) WritersNow() ([]string, error) {
 	s.f.say(s.n, "fresh")
@@ -565,6 +572,28 @@ func TestShadowSetEndSaysTheWriters(t *testing.T) {
 	}
 }
 
+// Windows removes a set itself when the writers are told that the copy is over (lab,
+// 2026-12-26, Windows Server 2008 R2 and 2025: at every copy). That it is gone then says
+// nothing about the copy, and nobody is told. A set without writers has to be there still.
+func TestShadowSetGoneWithItsEnd(t *testing.T) {
+	const gone = "Windows had removed it"
+	f := &fakeVSS{t: t, plans: []fakeSession{{before: prepWriters, after: okWriters, deleteErr: errShadowsGone}}}
+	if said := makeShadowSet(f.opener, threeVols, "", quick()).release(); said != "shadow copy set released" {
+		t.Errorf("with writers: %q", said)
+	}
+	f = &fakeVSS{t: t, plans: []fakeSession{{before: prepWriters, after: okWriters, endErr: errors.New("no answer"), deleteErr: errShadowsGone}}}
+	if said := makeShadowSet(f.opener, threeVols, "", quick()).release(); !strings.Contains(said, gone) || !strings.Contains(said, "no answer") {
+		t.Errorf("the writers could not be told: %q", said)
+	}
+	no := errors.New("no writers here")
+	f = &fakeVSS{t: t, plans: []fakeSession{{gatherErr: no}, {gatherErr: no}, {deleteErr: errShadowsGone}}}
+	if set := makeShadowSet(f.opener, threeVols, "", quick()); set.writers {
+		t.Fatal("this set was to be one without writers")
+	} else if said := set.release(); !strings.Contains(said, gone) {
+		t.Errorf("without writers: %q", said)
+	}
+}
+
 // Switched off (the machine's setting, or tries that never ended): nothing
 // is asked of Windows at all.
 func TestShadowSetOff(t *testing.T) {
@@ -773,6 +802,31 @@ func TestShadowCopiesSayWhenTheyWereMade(t *testing.T) {
 		n := &ShadowNote{At: c.before}
 		if n.madeAt(c.given, c.began, c.ended); !n.At.Equal(c.want) {
 			t.Errorf("%s: %s after the beginning", c.what, n.At.Sub(t0))
+		}
+	}
+}
+
+// What must not write while volumes are read from different moments is stopped
+// when one with a path is not in the set, and once. A shadow copy from before
+// that is of no use then. A start-up volume without a letter has no room for one
+// on many a machine, and holds nothing of the kind.
+func TestVolumesReadApartFromTheSet(t *testing.T) {
+	c, d, boot := shadowVol{name: `\\?\Volume{c}\`, label: "C:", path: true}, shadowVol{name: `\\?\Volume{d}\`, label: "D:", path: true}, shadowVol{name: `\\?\Volume{b}\`, label: `\\?\Volume{b}\`}
+	set := &shadowSet{by: map[string]madeShadow{`\\?\volume{c}\`: {id: "1"}}}
+	if !set.holds([]shadowVol{c, boot}) || !set.holds(nil) {
+		t.Error("all that has a letter is in the set")
+	}
+	if set.holds([]shadowVol{c, d}) || (&shadowSet{}).holds([]shadowVol{c}) || (*shadowSet)(nil).holds([]shadowVol{c}) {
+		t.Error("D: is not in the set, or there is none")
+	}
+	for _, x := range []struct {
+		set        *shadowSet
+		says, want error
+	}{{&shadowSet{}, nil, nil}, {set, nil, errOpenAgain}, {set, errOpenStopped, errOpenStopped}} {
+		n := 0
+		o := &Options{Apart: func() error { n++; return x.says }}
+		if err := o.notOneMoment(x.set); err != x.want || o.notOneMoment(x.set) != nil || n != 1 {
+			t.Errorf("%v, want %v; called %d times", err, x.want, n)
 		}
 	}
 }

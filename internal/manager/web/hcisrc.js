@@ -1,8 +1,7 @@
 /* hcimig console: VMs of a Sangfor HCI read as sources. The manager starts
    a powered-off VM from its boot image itself (hcisource.go) and puts the
    VM back as it was afterwards; this draws what it did to each VM, what is
-   still changed, and the buttons to put a VM back. The manager's own
-   sentences (detail, errors, notes) are shown as sent. */
+   still changed, and the buttons to put a VM back. */
 (function (root) {
   'use strict';
   var HC = root.HC = root.HC || {};
@@ -33,12 +32,13 @@
   function changeList(r, rich) {
     var U = HC.ui, el = U.el;
     if (!(r.changes || []).length) return el('p', { class: 'small muted' }, t('hs.noChanges'));
+    var said = {}; // one failure, in several rows, is said in the first
     return el('ul', { class: 'plain-list' + (rich ? ' hs-changes' : ''), 'data-hs-changes': r.id }, r.changes.map(function (c) {
       return el('li', { class: 'plain-row' + (rich ? ' hs-change' : ''), 'data-change': c.what, 'data-state': c.state },
         rich ? el('span', { class: 'hs-change-icon', 'aria-hidden': 'true' }, U.icon(CH_ICON[c.what] || 'gear')) : null,
         el('span', { class: 'grow small' }, t('hs.ch.' + c.what, { from: val(c.from), to: val(c.to) })),
         U.badge(CH_TONE[c.state] || 'neutral', t('hs.chs.' + c.state)),
-        c.error ? el('div', { class: 'small server-text' }, c.error) : null);
+        c.error && !said[c.error] && (said[c.error] = true) ? el('div', { class: 'small server-text' }, c.error) : null);
     }));
   }
 
@@ -49,7 +49,7 @@
   function asked(post, name) {
     return post(false).then(null, function (e) {
       if (!e || e.code !== 'disk_may_move') throw e;
-      return HC.ui.dialog({ title: t('hs.ask.title', { name: e.vm || name }), intro: t('hs.ask.intro'), lines: [t('hs.ask.l1'), t('hs.ask.l2'), t('hs.ask.l3'), t('hs.ask.l4')], confirm: t('hs.ask.go'), danger: true, icon: 'alert' })
+      return HC.ui.dialog({ title: t('hs.ask.title', { name: e.vm || name }), intro: t(e.body && e.body.both ? 'hs.ask.both' : 'hs.ask.intro'), lines: [t('hs.ask.l1'), t('hs.ask.l2'), t('hs.ask.l3'), t('hs.ask.l4')], confirm: t('hs.ask.go'), danger: true, icon: 'alert' })
         .then(function (yes) { return yes ? post(true) : null; });
     });
   }
@@ -80,23 +80,35 @@
     d.addEventListener('toggle', function () { F[key] = !!d.open; });
     return d;
   }
+  // ownWords: the manager's sentence where the usual one would not be true: the VM was left as it is (deleted, or it
+  // runs its own system again), or a migration that it had goes on with it. '' for any other.
+  function ownWords(r) {
+    var d = r.detail || '';
+    if (!(r.state === 'restored' ? /^(the VM was deleted in HCI|a person started this VM again in HCI)/ : r.state === 'reported' ? /^reports in as the source of the migration / : /^$/).test(d) || !d) return '';
+    d = HC.core.managerText(d);
+    return d.charAt(0).toUpperCase() + d.slice(1) + (HC.lang() === 'th' || /[.]$/.test(d) ? '' : '.');
+  }
   function record(c, r, ctx) {
-    var U = HC.ui, el = U.el, vars = { name: r.name };
+    var U = HC.ui, el = U.el, vars = { name: r.name, conn: r.connection }, d = r.detail || '';
+    // It is to be put back, and waits for the sign-in to its HCI.
+    var waits = /^waiting for the sign-in to /.test(d), late = r.late && r.state === 'starting' && !waits, up = r.state === 'preparing' && /^uploading .*: (\d+%)$/.exec(d);
     var box = el('div', { class: 'subcard hs-rec', 'data-hci-source': r.id, 'data-state': r.state },
       el('div', { class: 'subcard-head' },
         el('div', { class: 'hs-rec-id' }, el('span', { class: 'hs-rec-icon', 'aria-hidden': 'true' }, U.icon('vm')),
           el('div', null, el('h4', { class: 'card-title' }, r.name), el('p', { class: 'muted small' }, t('hs.vmid', { id: r.vmid })))),
-        U.badge(TONE[r.state] || 'neutral', t('hs.state.' + r.state))));
+        waits ? U.badge('warn', t('clean.hcisrc.state.changed')) : U.badge(TONE[r.state] || 'neutral', t('hs.state.' + r.state))));
     // "As it was" is said only where nothing is known to be different.
-    var what = r.state === 'restored' && ((r.notes || []).length || r.disks === 'moved' || r.disks === 'maybe') ? 'clean.hcisrc.restored' : 'hs.what.' + r.state;
-    if (BUSY[r.state] || r.busy) box.appendChild(el('div', { class: 'collector-line is-busy', role: 'status' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, t(what, vars))));
-    else box.appendChild(el('p', { class: 'hs-status' }, U.icon(STATE_ICON[r.state] || 'info'), el('span', null, t(what, vars))));
-    // "Set up its migration" is over once it has one.
-    if (r.detail && !(r.job && /^reports in as a source;/.test(r.detail))) box.appendChild(el('p', { class: 'small muted server-text' }, r.detail));
+    var what = r.state === 'restored' && ((r.notes || []).length || r.disks === 'moved' || r.disks === 'maybe') ? 'clean.hcisrc.restored' : waits ? 'clean.hcisrc.changed' : up ? 'hs.what.uploading' : 'hs.what.' + r.state;
+    if (up) vars.pct = up[1];
+    var says = ownWords(r) || t(what, vars);
+    if (late) box.appendChild(U.callout('warn', t('hs.late.title', { name: r.name, when: HC.core.when(r.updated, Date.now()) }), el('p', null, t('hs.late.text', vars))));
+    else if ((BUSY[r.state] || r.busy) && !waits) box.appendChild(el('div', { class: 'collector-line is-busy', role: 'status' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', { class: 'grow' }, says)));
+    else box.appendChild(el('p', { class: 'hs-status' }, U.icon(waits ? 'lock' : STATE_ICON[r.state] || 'info'), el('span', null, says)));
+    // Why it could not be put back, unless a change below says it.
+    if (r.state === 'failed' && d && !(r.changes || []).some(function (c) { return c.error && d.indexOf(c.error) >= 0; })) box.appendChild(el('p', { class: 'small muted server-text' }, HC.core.managerText(d)));
     if (r.disk_word) box.appendChild(el('p', { class: 'small muted' }, t('hs.word', { who: r.disk_word.by, when: HC.core.when(r.disk_word.at, Date.now()) })));
     var disks = disksNote(r);
     if (disks) box.appendChild(disks);
-    if (r.late && r.state === 'starting') box.appendChild(U.callout('warn', t('hs.late.title'), el('p', null, t('hs.late.text', vars))));
     if (r.error) box.appendChild(el('p', { class: 'small' }, t('hs.startErr'), ' ', el('span', { class: 'server-text' }, r.error)));
     // What was changed on the VM: open while something could not be put
     // back, one line to open otherwise.
@@ -105,7 +117,7 @@
     else box.appendChild(fold(ctx, r.id, t('hs.changes'), changeList(r, true)));
     if ((r.notes || []).length) box.appendChild(U.callout('warn', t('hs.notes.title'), [el('p', null, t('hs.notes.text'))].concat(r.notes.map(function (n) { return el('p', { class: 'small server-text' }, n); }))));
     var acts = [];
-    if (r.state === 'reported' && r.node_id && !r.job && ctx.sourceById(r.node_id)) acts.push(U.linkButton(t('act.setup'), '#/setup/' + encodeURIComponent(r.node_id), { variant: 'primary', size: 'sm' }));
+    if (r.state === 'reported' && !waits && r.node_id && !r.job && ctx.sourceById(r.node_id)) acts.push(U.linkButton(t('act.setup'), '#/setup/' + encodeURIComponent(r.node_id), { variant: 'primary', size: 'sm' }));
     if (!r.busy && c.unlocked && (r.state === 'starting' || r.state === 'reported' || r.state === 'failed')) {
       acts.push(U.button(t(r.state === 'failed' ? 'hs.putBackAgain' : 'hs.putBack'), { variant: r.state === 'failed' ? 'primary' : 'secondary', size: 'sm', key: 'hs-back-' + r.id, onClick: function () { return putBack(c, r, ctx); } }));
     }
@@ -138,27 +150,29 @@
         U.button(t('vs.add'), { variant: 'primary', key: 'hs-id-go', onClick: go })));
   }
 
-  // A note above the list when some VMs cannot be added because they run.
+  // Above the list when some VMs cannot be added because they run (their rows say so): the other ways.
   function listNote(list) {
     var el = HC.ui.el;
     return (list || []).some(function (v) { return v.blocked === 'hs.blk.running'; })
-      ? HC.ui.callout('info', t('hs.running.title'), el('p', null, t('hs.running.text')), { icon: 'info' }) : null;
+      ? el('p', { class: 'small muted', 'data-hs-running': '' }, t('hs.running.text')) : null;
   }
 
-  // The machine page's Clean up row for a source that was an HCI VM.
+  // The machine page's Clean up row for a source that was an HCI VM. waits: it is not back as it was and needs a
+  // person: putting it back failed, or waits for the sign-in to its HCI.
+  function cleanState(r) { return r.state === 'restored' ? 'restored' : r.state === 'failed' ? 'failed' : r.state === 'restoring' ? 'restoring' : 'changed'; }
+  function waits(S, it) { var r = forNode(S, it.src && it.src.id); return !!r && /^(failed|changed)$/.test(cleanState(r)); }
   function cleanRow(S, it) {
     var r = forNode(S, it.src && it.src.id);
     if (!r) return null;
-    var U = HC.ui, el = U.el;
-    var st = r.state === 'restored' ? 'restored' : r.state === 'failed' ? 'failed' : r.state === 'restoring' ? 'restoring' : 'changed';
+    var U = HC.ui, el = U.el, st = cleanState(r);
     return el('li', { class: 'cleanup-row', 'data-cleanup': 'hcisrc', 'data-state': st },
       el('div', { class: 'cleanup-head' }, el('span', { class: 'cleanup-what' }, t('clean.hcisrc')),
         U.badge({ restored: 'ok', failed: 'bad', restoring: 'info', changed: 'warn' }[st], t('clean.hcisrc.state.' + st))),
-      el('p', { class: 'small muted' }, t('clean.hcisrc.' + st, { name: r.name, conn: r.connection })),
+      el('p', { class: 'small muted' }, st === 'restored' && ownWords(r) || t('clean.hcisrc.' + st, { name: r.name, conn: r.connection })),
       changeList(r),
       disksNote(r),
       st === 'failed' || st === 'changed' ? el('div', { class: 'row' }, U.linkButton(t('clean.hcisrc.link'), '#/add/hci', { variant: 'secondary', size: 'sm' })) : null);
   }
 
-  HC.hcisrc = { asked: asked, block: block, byId: byId, listNote: listNote, cleanRow: cleanRow, recordsFor: recordsFor };
+  HC.hcisrc = { asked: asked, block: block, byId: byId, listNote: listNote, cleanRow: cleanRow, waits: waits, recordsFor: recordsFor, forNode: forNode };
 })(typeof window !== 'undefined' ? window : globalThis);

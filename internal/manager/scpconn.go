@@ -24,12 +24,18 @@ import (
 
 	"hcimig/internal/compat"
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/scp"
 	"hcimig/internal/trace"
 )
 
-// scpMaxAge: how long SCP's figures are used before they are read again.
-const scpMaxAge = 10 * time.Minute
+const (
+	// scpMaxAge: how long SCP's figures are used before they are read again.
+	scpMaxAge = 10 * time.Minute
+	// scpPlaceLists: how many lists the figures of one tenant in one pool are: its groups,
+	// its quota, and four for its networks.
+	scpPlaceLists = 6
+)
 
 // scpInv is what one SCP connection holds overall, read in one go.
 type scpInv struct {
@@ -49,6 +55,7 @@ type scpPlace struct {
 	Networks []scp.Network
 	Quota    *scp.Quotas
 	Err      string
+	again    bool // too old, and ordered anew (scpCache.old)
 }
 
 type scpConnCache struct {
@@ -56,6 +63,7 @@ type scpConnCache struct {
 	client *scp.Client
 	inv    *scpInv
 	places map[string]*scpPlace
+	next   map[string]time.Time // by pool: its VMs are not listed for scpFindAhead before
 }
 
 // scpCache: per SCP connection, its client and figures. Its own lock;
@@ -74,7 +82,7 @@ func (s *scpCache) entry(conn string) *scpConnCache {
 	}
 	e := s.conns[conn]
 	if e == nil {
-		e = &scpConnCache{places: map[string]*scpPlace{}}
+		e = &scpConnCache{places: map[string]*scpPlace{}, next: map[string]time.Time{}}
 		s.conns[conn] = e
 	}
 	return e
@@ -92,6 +100,47 @@ func (s *scpCache) place(conn, tenant, pool string) *scpPlace {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.entry(conn).places[placeKey(tenant, pool)]
+}
+
+// adminID is SCP's own project in the figures; "": not there, ask SCP (AdminTenant).
+func (s *scpCache) adminID(conn string) (id string) {
+	inv := s.inventory(conn)
+	if inv == nil {
+		return ""
+	}
+	for _, t := range inv.Tenants {
+		if t.Role == "admin" {
+			if id != "" {
+				return ""
+			}
+			id = t.ID
+		}
+	}
+	return id
+}
+
+// change puts other figures of a tenant in a pool in place of those that are there.
+func (s *scpCache) change(conn, tenant, pool string, f func(*scpPlace)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	places := s.entry(conn).places
+	if pl := places[placeKey(tenant, pool)]; pl != nil {
+		now := *pl // others may be reading the old one
+		f(&now)
+		places[placeKey(tenant, pool)] = &now
+	}
+}
+
+// old: a place's figures are older than scpMaxAge, and this is the first to say so.
+func (s *scpCache) old(conn, tenant, pool string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pl := s.entry(conn).places[placeKey(tenant, pool)]
+	if pl == nil || pl.again || time.Since(pl.At) < scpMaxAge {
+		return false
+	}
+	pl.again = true
+	return true
 }
 
 // cachedQuota is a tenant's quota as last read, and when.
@@ -334,12 +383,16 @@ func (m *Manager) scpPlaceOnce(conn string, cfg scp.Config, tenant, pool string,
 		if err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
-			gt := tenant
+			gt := orText(tenant, m.scpc.adminID(conn))
 			if gt == "" {
 				var adm scp.Tenant
 				if adm, err = cl.AdminTenant(ctx); err == nil {
 					gt = adm.ID
 				}
+			}
+			var tenants []scp.Tenant // as they were read just before: SCP is not asked for them again
+			if inv := m.scpc.inventory(conn); inv != nil {
+				tenants = inv.Tenants
 			}
 			if err == nil {
 				// Groups, networks and the quota at once: a tenant's first
@@ -348,10 +401,10 @@ func (m *Manager) scpPlaceOnce(conn string, cfg scp.Config, tenant, pool string,
 				var wg sync.WaitGroup
 				wg.Add(2)
 				go func() { defer wg.Done(); pl.Groups, gErr = cl.Groups(ctx, gt, pool) }()
-				go func() { defer wg.Done(); pl.Networks, nErr = cl.Networks(ctx, tenant, pool) }()
+				go func() { defer wg.Done(); pl.Networks, nErr = cl.Networks(ctx, gt, pool) }()
 				if tenant != "" {
 					wg.Add(1)
-					go func() { defer wg.Done(); pl.Quota, qErr = cl.Quotas(ctx, tenant) }()
+					go func() { defer wg.Done(); pl.Quota, qErr = cl.Quotas(ctx, tenant, tenants...) }()
 				}
 				wg.Wait()
 				err = firstErr(gErr, nErr, qErr)
@@ -362,8 +415,12 @@ func (m *Manager) scpPlaceOnce(conn string, cfg scp.Config, tenant, pool string,
 		}
 		pl.At = time.Now().UTC()
 		m.scpc.mu.Lock()
+		was := m.scpc.entry(conn).places[placeKey(tenant, pool)]
 		m.scpc.entry(conn).places[placeKey(tenant, pool)] = pl
 		m.scpc.mu.Unlock()
+		if pl.Err == "" {
+			m.scpNetsRead(conn, tenant, pool, was, pl)
+		}
 	})
 	if pl := m.scpc.place(conn, tenant, pool); pl != nil {
 		got = pl
@@ -391,37 +448,157 @@ func (m *Manager) scpFetch(n *needSCP) error {
 }
 
 // scpWarmTick keeps the figures of jobs not yet handed over fresh, so the
-// check before a cutover has them (scpCheckBeforeCutover). Called by the
-// scheduler; m.mu held; the reads run in the background.
+// check before a cutover has them (scpCheckBeforeCutover). They are six lists
+// for each tenant and pool: with many of those, one after the other
+// (restTurn), but for a cutover that is planned for the next minutes at
+// once. Called by the scheduler; m.mu held; the reads run in the background.
 func (m *Manager) scpWarmTick() {
-	if time.Since(m.scpWarmAt) < time.Minute {
-		return
+	type place struct {
+		needSCP
+		soon bool
 	}
-	m.scpWarmAt = time.Now()
-	seen := map[string]bool{}
-	var need []*needSCP
+	now, was, places := m.now(), m.scpWarmAt, map[string]*place{}
+	m.scpFindAhead(time.Now())
 	for _, j := range m.Jobs {
 		if j.Target == nil || j.Target.Pool == "" || j.SCP == nil || j.SCP.State == "done" || j.State == "done" {
 			continue
 		}
 		k := j.Target.SCP + "|" + placeKey(j.Target.Tenant, j.Target.Pool)
-		if seen[k] {
-			continue
+		if places[k] == nil {
+			places[k] = &place{needSCP: needSCP{conn: j.Target.SCP, tenant: j.Target.Tenant, pool: j.Target.Pool}}
 		}
-		seen[k] = true
-		if pl := m.scpc.place(j.Target.SCP, j.Target.Tenant, j.Target.Pool); pl != nil && time.Since(pl.At) < scpMaxAge/2 {
-			continue
+		if at := m.plannedAt(j); at != nil && at.Sub(now) < scpMaxAge {
+			places[k].soon = true
 		}
-		need = append(need, &needSCP{conn: j.Target.SCP, tenant: j.Target.Tenant, pool: j.Target.Pool})
+	}
+	m.scpWarmAt = map[string]time.Time{}
+	var need []*place
+	for k, p := range places {
+		m.scpWarmAt[k] = was[k]
+		if pl := m.scpc.place(p.conn, p.tenant, p.pool); pl != nil && time.Since(pl.At) < scpMaxAge || now.Sub(was[k]) < scpMaxAge/2 {
+			continue // (an SCP that does not answer is not asked in every round)
+		}
+		if p.soon || m.restTurn(p.conn, "place "+k, scpMaxAge/2, scpPlaceLists) {
+			m.scpWarmAt[k] = now
+			need = append(need, p)
+		}
 	}
 	if len(need) == 0 {
 		return
 	}
 	go func() {
-		for _, n := range need {
-			m.scpFetch(n)
+		for _, p := range need {
+			m.scpFetch(&p.needSCP)
+			if !p.soon {
+				m.mu.Lock()
+				m.restOver(p.conn)
+				m.mu.Unlock()
+			}
 		}
 	}()
+}
+
+// scpFindAhead looks up in SCP the new VMs that were made on an HCI, while their sources
+// serve: the hand-over then reads one record and not, with the source off, the list of the
+// whole pool, which SCP takes minutes to have a new VM in. One list for all machines of a
+// pool, and the next one after oldListShare times what this one took.
+//
+// It goes by the addresses that the new VM has until its switch, and not by those of the
+// source: before SCP lists the new VM, those are on another one of that name (the VM of a
+// trial, or the source itself). m.mu held.
+func (m *Manager) scpFindAhead(now time.Time) {
+	type lost struct {
+		j    *Job
+		vm   *dest.VM
+		macs []string
+	}
+	need := map[[2]string][]lost{}
+	for _, j := range m.Jobs {
+		if j.Target == nil || j.Target.Pool == "" || j.VM == nil || j.SCP == nil || j.SCP.State != "waiting" || j.SCP.ServerID != "" || j.State == "done" || len(j.VM.MACs) == 0 {
+			continue
+		}
+		if d := m.Dests[j.Destination]; d == nil || d.Driver == "scp" {
+			continue // made through SCP: its id is SCP's
+		}
+		k := [2]string{j.Target.SCP, j.Target.Pool}
+		need[k] = append(need[k], lost{j, j.VM, append([]string(nil), j.VM.MACs...)})
+	}
+	for k, vms := range need {
+		conn, pool := k[0], k[1]
+		if !m.scpc.mayList(conn, pool, now) {
+			continue
+		}
+		vms := vms
+		go func() {
+			t0 := time.Now()
+			defer func() {
+				next := oldListShare * time.Since(t0)
+				if next < scpMaxAge/2 { // an SCP that refuses does so at once
+					next = scpMaxAge / 2
+				}
+				m.scpc.listed(conn, pool, time.Now().Add(next))
+			}()
+			cfg, err := m.scpConnSnapshot(conn)
+			if err != nil {
+				return
+			}
+			cl, err := m.scpClient(conn, cfg)
+			if err != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			adm := m.scpc.adminID(conn)
+			if adm == "" {
+				t, err := cl.AdminTenant(ctx)
+				if err != nil {
+					return
+				}
+				adm = t.ID
+			}
+			names := make([]string, len(vms))
+			for i, v := range vms {
+				names[i] = v.vm.Name
+			}
+			all, err := cl.Named(ctx, pool, names...)
+			if err != nil {
+				return
+			}
+			ids := make([]string, len(vms)) // "": not listed yet, or not clear; the hand-over says it
+			for i, v := range vms {
+				if s, err := cl.FindIn(ctx, all, pool, v.vm.Name, v.macs, adm); err == nil {
+					ids[i] = s.ID
+				}
+			}
+			m.locked(func() {
+				for i, v := range vms {
+					if h := v.j.SCP; ids[i] != "" && v.j.VM == v.vm && h != nil && h.State == "waiting" {
+						h.ServerID = ids[i]
+					}
+				}
+				m.save()
+			})
+		}()
+	}
+}
+
+// mayList: the VMs of a pool may be listed for scpFindAhead now; the next one waits for
+// this one (listed).
+func (s *scpCache) mayList(conn, pool string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entry(conn)
+	if now.Before(e.next[pool]) {
+		return false
+	}
+	e.next[pool] = now.Add(time.Hour)
+	return true
+}
+
+func (s *scpCache) listed(conn, pool string, next time.Time) {
+	s.mu.Lock()
+	s.entry(conn).next[pool] = next
+	s.mu.Unlock()
 }
 
 // ---------------------------------------------------------------------------
@@ -627,7 +804,7 @@ func (scpKind) signIn(m *Manager, c *Connection) (string, error) {
 // is asked first, read-only, for one VM.
 func (scpKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface{}, error) {
 	m.mu.Lock()
-	cfg := m.scpConfig(c)
+	cfg, only := m.scpConfig(c), c.EncryptedOnly
 	m.mu.Unlock()
 	cl, err := m.scpClient(c.Name, cfg)
 	if err != nil {
@@ -658,7 +835,7 @@ func (scpKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface
 		for _, d := range v.Disks {
 			bytes += d.SizeMB << 20
 		}
-		o := &Origin{Cluster: v.PoolName, Host: v.HostName, Folder: v.GroupName, Notes: clipRunes(v.Description, notesMax)}
+		o := &Origin{Cluster: v.PoolName, Host: v.Node(), Folder: v.GroupName, Notes: clipRunes(v.Description, notesMax)}
 		if v.StorageName != "" {
 			o.Datastores = []string{v.StorageName}
 		}
@@ -679,7 +856,7 @@ func (scpKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interface
 	}
 	extra := map[string]interface{}{}
 	if len(probes) > 0 {
-		if why := scpLiveRead(ctx, cl, probes); why != "" {
+		if why, _ := scpLiveRead(ctx, cl, probes, only); why != "" {
 			return nil, nil, errors.New(why)
 		}
 	}
@@ -725,7 +902,9 @@ func scpPoolRule(ctx context.Context, cl *scp.Client) func(scp.Server) (string, 
 // scpLiveRead asks SCP, read-only, whether a VM can be read from outside
 // while it runs, about the first of these VMs it knows. "" = yes; otherwise
 // the reason in words.
-func scpLiveRead(ctx context.Context, cl *scp.Client, serverIDs []string) string {
+// clear: it offers their disks only without encryption, which is a reason where the
+// connection is read encrypted only.
+func scpLiveRead(ctx context.Context, cl *scp.Client, serverIDs []string, encryptedOnly bool) (why string, clear bool) {
 	var sup scp.BackupSupport
 	var err error
 	for _, id := range serverIDs {
@@ -735,17 +914,19 @@ func scpLiveRead(ctx context.Context, cl *scp.Client, serverIDs []string) string
 	}
 	switch {
 	case scp.IsNotFound(err):
-		return "this SCP is older than " + scp.MinSourceVersion + ": it cannot hand a running VM's disks to a reader. Its VMs can still be migrated with the agent inside the guest (Add a machine > Linux or Windows), or powered off from the hcimig boot image"
+		return "this SCP is older than " + scp.MinSourceVersion + ": it cannot hand a running VM's disks to a reader. Its VMs can still be migrated with the agent inside the guest (Add a machine > Linux or Windows), or powered off from the hcimig boot image", false
 	case err != nil:
-		return "SCP did not say whether its VMs can be read from outside: " + err.Error()
+		return "SCP did not say whether its VMs can be read from outside: " + err.Error(), false
 	case !sup.Plain() && !sup.Encrypted():
-		return "this SCP offers no way to read a VM's disks from outside. Its VMs can still be migrated with the agent inside the guest"
+		return "this SCP offers no way to read a VM's disks from outside. Its VMs can still be migrated with the agent inside the guest", false
+	case !sup.Encrypted() && encryptedOnly:
+		return scp.ErrClearOnly.Error(), true
 	}
-	return ""
+	return "", !sup.Encrypted()
 }
 
 func (scpKind) agentArgs(m *Manager, c *Connection, ref, name string) ([]string, string, error) {
-	args := []string{"agent", "--scp", c.URL, "--vm", ref, "--scp-cred-stdin", "--manager", m.ManagerURL()}
+	args := []string{"agent", "--scp", c.URL, "--vm", ref, "--scp-cred-stdin", "--manager", m.localURL()}
 	if c.Thumbprint != "" {
 		args = append(args, "--scp-fingerprint", c.Thumbprint)
 	}
@@ -793,7 +974,7 @@ func (m *Manager) scpLiveReadCheck(c *Connection) compat.Check {
 	t0 := time.Now()
 	ck := compat.Check{ID: "live-read", Title: "Read a running VM's disks from outside (to migrate VMs away from this SCP without an agent)"}
 	m.mu.Lock()
-	cfg := m.scpConfig(c)
+	cfg, only := m.scpConfig(c), c.EncryptedOnly
 	m.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -827,10 +1008,13 @@ func (m *Manager) scpLiveReadCheck(c *Connection) compat.Check {
 	case len(probes) == 0:
 		ck.Status, ck.Detail = compat.Skip, "this SCP lists no VM of a Sangfor cluster to ask about"
 	default:
-		if why := scpLiveRead(ctx, cl, probes); why != "" {
+		if why, clear := scpLiveRead(ctx, cl, probes, only); why != "" {
 			ck.Status, ck.Detail, ck.Blocks = compat.Warn, why, "this SCP's VMs cannot be picked as sources without an agent"
 		} else {
 			ck.Status, ck.Detail = compat.OK, "SCP answered that it can (it has the backup interface of "+scp.MinSourceVersion+" and newer). It does not say whether the cluster hands the disks out: "+scp.PortService+", before the first copy"
+			if clear {
+				ck.Detail += ". It offers them only without encryption, up to the program that reads them"
+			}
 		}
 	}
 	ck.DurMS = time.Since(t0).Milliseconds()
@@ -1069,13 +1253,15 @@ func (m *Manager) hSCPPlace(w http.ResponseWriter, r *http.Request, c *Connectio
 		Switch  string `json:"switch,omitempty"`
 		Port    string `json:"port_group,omitempty"`
 		VLAN    string `json:"vlan,omitempty"`
+		// Carries: what it hands to a card; absent: SCP does not say.
+		Carries *inventory.Carries `json:"carries,omitempty"`
 	}
 	groups, nets := []gv{}, []nv{}
 	for _, g := range pl.Groups {
 		groups = append(groups, gv{g.ID, g.Name})
 	}
 	for _, n := range pl.Networks {
-		v := nv{Ref: netRef(n), Kind: n.Kind, Label: n.Label()}
+		v := nv{Ref: netRef(n), Kind: n.Kind, Label: n.Label(), Carries: n.Carries}
 		if n.Kind == "vpc" {
 			v.VPC, v.Subnet, v.CIDR, v.Gateway, v.DHCP = n.VPCName, n.SubnetName, n.CIDR, n.Gateway, n.DHCP
 		} else {
@@ -1401,7 +1587,11 @@ func (m *Manager) hSCPRoute(w http.ResponseWriter, r *http.Request, c *Connectio
 		fail(w, 409, fmt.Errorf("there is a destination called %s already: give this one another name", name)) // as a rename to a name in use
 		return
 	}
-	m.Dests[name] = &Destination{Name: name, Driver: "scp", Params: params}
+	d := &Destination{Name: name, Driver: "scp", Params: params}
+	if old := m.Dests[name]; old != nil {
+		d.Times = old.Times
+	}
+	m.Dests[name] = d
 	m.save()
 	m.mu.Unlock()
 	m.Flush()

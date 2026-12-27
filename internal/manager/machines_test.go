@@ -2,6 +2,7 @@ package manager
 
 import (
 	"encoding/json"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -131,5 +132,26 @@ func TestMachinesAndSummary(t *testing.T) {
 	if r.StatusCode != 200 || s.Groups["problem"] != 4 || len(s.Problems) != 4 || s.Problems[0].Cause != "failed:copy.disk" ||
 		s.Problems[0].Count != 2 || s.Signin.Count != 1 || s.Signin.Names[0] != "vc2" {
 		t.Fatalf("summary %s", body)
+	}
+}
+
+// Every filter of yes and no takes "1" and "true" as well: with those that came later such a
+// list was empty, without a word.
+func TestMachineFiltersOfYesAndNo(t *testing.T) {
+	n := 0
+	for _, d := range machineDims {
+		no := (&machineRow{}).dim(d)
+		if no != "no" {
+			continue
+		}
+		n++
+		for said, want := range map[string]string{"1": "yes", "true": "yes", "yes": "yes", "0": "no", "no": "no"} {
+			if mq := machineQueryOf(httptest.NewRequest("GET", "/api/machines?"+d+"="+said, nil)); !mq.filter[d][want] || len(mq.filter[d]) != 1 {
+				t.Errorf("%s=%s: %v", d, said, mq.filter[d])
+			}
+		}
+	}
+	if n < 11 {
+		t.Errorf("%d filters of yes and no", n)
 	}
 }

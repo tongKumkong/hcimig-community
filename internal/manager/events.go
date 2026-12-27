@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
+	"strings"
 	"sync"
 	"time"
+
+	"hcimig/internal/transfer"
 )
 
 // Live updates for the web console: GET /api/events is a Server-Sent Events
@@ -17,7 +19,7 @@ import (
 // The page then fetches /api/state as usual; the stream carries no data.
 //
 // One watcher goroutine runs while at least one console is connected. It
-// compares a fingerprint of the state once a second (and right after any
+// compares the state with what it was once a second (and right after any
 // change made through the admin API), so no code that changes state has to
 // remember to announce it.
 
@@ -75,7 +77,8 @@ func (m *Manager) watchState() {
 	m.events.mu.Lock()
 	poke := m.events.poke
 	m.events.mu.Unlock()
-	last := m.stateSum()
+	w := newStateLook()
+	m.changedSince(w)
 	for {
 		select {
 		case <-t.C:
@@ -88,84 +91,181 @@ func (m *Manager) watchState() {
 			return
 		}
 		m.events.mu.Unlock()
-		sum := m.stateSum()
-		if sum == last {
-			continue
-		}
-		last = sum
-		m.events.mu.Lock()
-		for ch := range m.events.subs {
-			select {
-			case ch <- struct{}{}:
-			default: // that console has an event pending already
+		began := time.Now()
+		changed := m.changedSince(w)
+		took := time.Since(began)
+		if changed {
+			m.events.mu.Lock()
+			for ch := range m.events.subs {
+				select {
+				case ch <- struct{}{}:
+				default: // that console has an event pending already
+				}
 			}
+			m.events.mu.Unlock()
 		}
-		m.events.mu.Unlock()
+		time.Sleep(4 * took) // at a large site, changed by many orders, it does not look all the time
 	}
 }
 
-// stateSum is a fingerprint of what the console shows. It is cheaper than
-// encoding the whole view (job logs can be long) and covers every field that
-// changes after a job is created.
-func (m *Manager) stateSum() [32]byte {
-	type jobSum struct {
-		ID, State, Detail, LastLog, Receiver, Dest string
-		Logs, Passes, Interval                     int
-		LastPass                                   *Pass
-		Progress                                   interface{}
-		Next                                       time.Time
-		VM                                         interface{}
+// stateLook is what the console shows, as the watcher last saw it: what changes of a job or
+// a node after it was made, and the connections and destinations encoded. It is compared
+// piece by piece: the whole of it encoded once a second held the lock for 0.8 s at 20,000
+// machines, and every agent and every order waited for that, for as long as a page was open.
+type stateLook struct {
+	jobs  map[string]jobLook
+	nodes map[string]nodeLook
+	rest  map[string][32]byte
+}
+
+type jobLook struct {
+	state, detail, lastLog, receiver, dest string
+	logs, passes, interval                 int
+	pass                                   Pass // the last one
+	progress                               transfer.Progress
+	link                                   transfer.LinkUse // what progress points to
+	next                                   int64
+	vm                                     string
+	shutting                               int64 // the minute, while its source shuts down: the page counts them
+}
+
+type nodeLook struct {
+	name, job, ips string
+	online         bool
+	seen           int64
+}
+
+func newStateLook() *stateLook {
+	return &stateLook{map[string]jobLook{}, map[string]nodeLook{}, map[string][32]byte{}}
+}
+
+// otherNow puts v in the place of what was known of id, and says whether it is different.
+func otherNow[T comparable](all map[string]T, id string, v T) bool {
+	was, had := all[id]
+	all[id] = v
+	return !had || was != v
+}
+
+// dropGone drops what is not among ids any more, and says whether there was any.
+func dropGone[T any](all map[string]T, ids []string) bool {
+	if len(all) <= len(ids) {
+		return false
 	}
-	type nodeSum struct {
-		ID, Name, Job string
-		Online        bool
-		Seen          time.Time
-		IPs           []string
+	there := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		there[id] = true
 	}
-	var js []jobSum
-	var ns []nodeSum
-	var ds []*Destination
+	for id := range all {
+		if !there[id] {
+			delete(all, id)
+		}
+	}
+	return true
+}
+
+// changedSince brings w up to date and says whether anything of it is different. The lock is
+// held for some machines, or for one connection, at a time.
+func (m *Manager) changedSince(w *stateLook) (changed bool) {
 	m.mu.Lock()
-	for _, j := range m.Jobs {
-		s := jobSum{ID: j.ID, State: j.State, Detail: j.Detail, Receiver: j.Receiver, Dest: j.Destination,
-			Logs: j.logN, Passes: len(j.Passes), Interval: j.IntervalMin, Next: j.NextSync, VM: j.VM}
-		if len(j.Log) > 0 {
-			s.LastLog = j.Log[len(j.Log)-1]
-		}
-		if len(j.Passes) > 0 {
-			p := j.Passes[len(j.Passes)-1]
-			s.LastPass = &p
-		}
-		if j.Progress != nil {
-			p := *j.Progress
-			s.Progress = p
-		}
-		js = append(js, s)
+	jobs := make([]string, 0, len(m.Jobs))
+	for id := range m.Jobs {
+		jobs = append(jobs, id)
 	}
-	for _, n := range m.Nodes {
+	nodes := make([]string, 0, len(m.Nodes))
+	for id := range m.Nodes {
+		nodes = append(nodes, id)
+	}
+	var rest []string
+	for name := range m.Conns {
+		rest = append(rest, "c "+name)
+	}
+	for name := range m.Dests {
+		rest = append(rest, "d "+name)
+	}
+	m.mu.Unlock()
+	each := func(ids []string, atOnce int, look func(id string) bool) {
+		for len(ids) > 0 {
+			if atOnce > len(ids) {
+				atOnce = len(ids)
+			}
+			m.mu.Lock()
+			for _, id := range ids[:atOnce] {
+				changed = look(id) || changed
+			}
+			m.mu.Unlock()
+			ids = ids[atOnce:]
+		}
+	}
+	each(jobs, machineChunk, func(id string) bool {
+		j := m.Jobs[id]
+		return j != nil && otherNow(w.jobs, id, m.lookOfJob(j))
+	})
+	each(nodes, machineChunk, func(id string) bool {
+		n := m.Nodes[id]
+		if n == nil {
+			return false
+		}
 		// When it was last heard only for one that is offline (where the
 		// console says it, and where it stands still). An online node polls
-		// every 20 s: with its moment in the sum, or its minute, an idle
-		// fleet changed the sum every second or two, and every open console
+		// every 20 s: with its moment in the look, or its minute, an idle
+		// fleet changed it every second or two, and every open console
 		// read and drew everything again.
-		s := nodeSum{ID: n.ID, Name: n.Name, Job: n.JobID, Online: n.online(), IPs: n.IPs}
-		if !s.Online {
-			s.Seen = n.LastSeen
+		l := nodeLook{name: n.Name, job: n.JobID, ips: strings.Join(n.IPs, " "), online: n.online()}
+		if !l.online {
+			l.seen = n.LastSeen.UnixNano()
 		}
-		ns = append(ns, s)
+		return otherNow(w.nodes, id, l)
+	})
+	each(rest, 1, func(id string) bool {
+		var v interface{}
+		if c := m.Conns[id[2:]]; id[0] == 'c' && c != nil {
+			cv := m.connViewOf(c)
+			for _, reader := range []string{"collector", "host"} { // a node as well
+				if r, _ := cv[reader].(map[string]interface{}); r["online"] == true {
+					delete(r, "last_seen")
+				}
+			}
+			v = cv
+		} else if d := m.Dests[id[2:]]; id[0] == 'd' && d != nil {
+			v = d
+		} else {
+			return false
+		}
+		b, _ := json.Marshal(v) // under the lock: both are live
+		return otherNow(w.rest, id, sha256.Sum256(b))
+	})
+	for _, gone := range []bool{dropGone(w.jobs, jobs), dropGone(w.nodes, nodes), dropGone(w.rest, rest)} {
+		changed = changed || gone
 	}
-	for _, d := range m.Dests {
-		ds = append(ds, d)
+	return changed
+}
+
+// lookOfJob: m.mu held.
+func (m *Manager) lookOfJob(j *Job) jobLook {
+	l := jobLook{state: j.State, detail: j.Detail, receiver: j.Receiver, dest: j.Destination, logs: j.logN, passes: len(j.Passes), interval: j.IntervalMin}
+	if t := m.nextSyncOf(j); t != nil {
+		l.next = t.UnixNano()
 	}
-	conns := m.connView()
-	// Map order is random; sort so that equal state gives an equal sum.
-	// Encoded under the lock: the destinations and connections are live.
-	sort.Slice(js, func(a, b int) bool { return js[a].ID < js[b].ID })
-	sort.Slice(ns, func(a, b int) bool { return ns[a].ID < ns[b].ID })
-	sort.Slice(ds, func(a, b int) bool { return ds[a].Name < ds[b].Name })
-	b, _ := json.Marshal([]interface{}{js, ns, ds, conns})
-	m.mu.Unlock()
-	return sha256.Sum256(b)
+	if len(j.Log) > 0 {
+		l.lastLog = j.Log[len(j.Log)-1]
+	}
+	if len(j.Passes) > 0 {
+		l.pass = j.Passes[len(j.Passes)-1]
+	}
+	if j.Progress != nil {
+		l.progress = *j.Progress
+		if l.progress.Link != nil {
+			l.link, l.progress.Link = *l.progress.Link, nil
+		}
+	}
+	if j.VM != nil {
+		b, _ := json.Marshal(j.VM)
+		l.vm = string(b)
+	}
+	if j.SrcShutting != nil {
+		l.shutting = time.Now().Unix() / 60
+	}
+	return l
 }
 
 // hEvents: GET /api/events (admin). Event "changed" on connect and on every

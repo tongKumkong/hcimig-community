@@ -65,8 +65,10 @@ type saver struct {
 	fails  uint64
 	err    error
 	since  time.Time
-	closed bool          // Close: nothing more is written
-	every  time.Duration // saveEvery when the manager started (tests change the global)
+	closed bool // Close: nothing more is written
+	// writing: a write is under way that began before Close; Close waits for its end.
+	writing bool
+	every   time.Duration // saveEvery when the manager started (tests change the global)
 }
 
 // liveManagers: the managers of this process by data directory. A manager
@@ -80,6 +82,9 @@ func (m *Manager) Close() {
 	m.sv.mu.Lock()
 	m.sv.closed = true
 	m.sv.cond.Broadcast()
+	for m.sv.writing {
+		m.sv.cond.Wait()
+	}
 	m.sv.mu.Unlock()
 	liveManagers.CompareAndDelete(m.cfg.DataDir, m)
 }
@@ -149,12 +154,14 @@ func (m *Manager) writeState() {
 	m.mu.Unlock()
 	m.sv.mu.Lock()
 	closed := m.sv.closed
+	m.sv.writing = !closed
 	m.sv.mu.Unlock()
 	err := errStateClosed
 	if !closed {
 		err = m.saveFiles(false)
 	}
 	m.sv.mu.Lock()
+	m.sv.writing = false
 	first, since := m.sv.err == nil, m.sv.since
 	if err == nil {
 		if gen > m.sv.saved {

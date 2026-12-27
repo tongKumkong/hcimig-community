@@ -71,7 +71,23 @@ type Handover struct {
 	Verify   string     `json:"verify,omitempty"`
 }
 
-// scpConnFor is the SCP connection a target names, or the only one. m.mu held.
+// scpConnOf is the SCP connection of a target: the one it names, else that of the SCP
+// destination it names. m.mu held.
+func (m *Manager) scpConnOf(t *Target) (*Connection, error) {
+	return m.scpConnFor(m.scpNamed(t))
+}
+
+// scpNamed: the name of that connection, "" where the target says neither. m.mu held.
+func (m *Manager) scpNamed(t *Target) string {
+	if t.SCP == "" && t.Destination != "" {
+		if d := m.Dests[t.Destination]; d != nil && d.Driver == "scp" {
+			return d.Params["connection"]
+		}
+	}
+	return t.SCP
+}
+
+// scpConnFor is the SCP connection of this name, or the only one. m.mu held.
 func (m *Manager) scpConnFor(name string) (*Connection, error) {
 	if name != "" {
 		c := m.Conns[name]
@@ -250,7 +266,7 @@ func (m *Manager) scpTargetInScope(a *Account, t *Target) error {
 		return nil
 	}
 	refuse := scopeErr{fmt.Errorf("your account %s may not migrate into that SCP resource pool and tenant: it is not in your account's scope", a.Name)}
-	c, err := m.scpConnFor(t.SCP)
+	c, err := m.scpConnOf(t)
 	if err != nil {
 		return refuse
 	}
@@ -280,7 +296,7 @@ func (m *Manager) scpTargetInScope(a *Account, t *Target) error {
 // group's ids, one network per card. m.mu held; a *needSCP error when the
 // figures have not been read.
 func (m *Manager) scpComplete(t *Target, nics []dest.NICSpec) error {
-	c, err := m.scpConnFor(t.SCP)
+	c, err := m.scpConnOf(t)
 	if err != nil {
 		return err
 	}
@@ -465,6 +481,12 @@ func (m *Manager) scpQuotaFor(conn, tenant, pool, tag string, items []scpNeedIte
 	if ok {
 		return true, ""
 	}
+	switch others {
+	case 0:
+		return false, fmt.Sprintf("%s (%s)", text, what)
+	case 1:
+		return false, fmt.Sprintf("%s (%s and 1 other waiting for this tenant and pool)", text, what)
+	}
 	return false, fmt.Sprintf("%s (%s and %d others waiting for this tenant and pool)", text, what, others)
 }
 
@@ -481,9 +503,11 @@ func (m *Manager) scpJobCheck(j *Job) error {
 	return nil
 }
 
-// scpCheckBeforeCutover repeats the checks with figures at most 10 minutes
-// old (they are refreshed in the background, scpWarmTick). m.mu held.
-func (m *Manager) scpCheckBeforeCutover(j *Job) error {
+// scpCheckBeforeCutover repeats the checks with the figures that were read last
+// (scpWarmTick). Those older than scpMaxAge are read again meanwhile, for the
+// next check: that of the cutover itself after that of its page, as a rule. Not
+// so for a report (read false), which may be open all day. m.mu held.
+func (m *Manager) scpCheckBeforeCutover(j *Job, read bool) error {
 	if j.Target == nil || j.Target.Pool == "" || j.SCP == nil || j.SCP.State == "done" {
 		return nil
 	}
@@ -494,9 +518,14 @@ func (m *Manager) scpCheckBeforeCutover(j *Job) error {
 		nics = j.Spec.NICs
 	}
 	err := m.scpComplete(t, nics)
+	if read && m.scpc.old(t.SCP, t.Tenant, t.Pool) { // also where they say no: somebody may have changed that in SCP
+		go m.scpFetch(&needSCP{conn: t.SCP, tenant: t.Tenant, pool: t.Pool})
+	}
 	var ns *needSCP
 	if errors.As(err, &ns) {
-		go m.scpFetch(ns)
+		if read {
+			go m.scpFetch(ns)
+		}
 		return nil // SCP checks again itself at the hand-over
 	}
 	if err != nil {
@@ -569,6 +598,54 @@ func (m *Manager) locked(f func()) {
 	f()
 }
 
+// placeAtSwitch: the group and the networks that a new VM which stays in SCP's own project
+// gets with the switch to its own disk. The hand-over finds it placed then: an order less,
+// with the source off. What is not known here, or what SCP refuses there, the hand-over
+// orders. m.mu held.
+func (m *Manager) placeAtSwitch(j *Job) (group string, nets []scp.Network) {
+	t := j.Target
+	if t == nil || t.Pool == "" || t.Tenant != "" {
+		return "", nil
+	}
+	group = t.Group
+	if pl := m.scpc.place(t.SCP, "", t.Pool); pl != nil {
+		if group == "" && t.CreateGroup {
+			group = groupNamed(pl.Groups, t.GroupName)
+		}
+		for _, c := range t.Cards {
+			n := scp.Network{}
+			if c.Network != "" {
+				n, _ = findNetwork(pl.Networks, c.Network)
+			}
+			nets = append(nets, n)
+		}
+	}
+	return group, nets
+}
+
+// groupNamed: the id of the group with that name; "": none of them has it.
+func groupNamed(groups []scp.Group, name string) string {
+	for _, g := range groups {
+		if name != "" && strings.EqualFold(g.Name, name) {
+			return g.ID
+		}
+	}
+	return ""
+}
+
+// newVMMACs: the addresses the new VM may have, its own and those of its source.
+func (j *Job) newVMMACs() []string {
+	macs := append([]string(nil), j.VM.MACs...)
+	if j.KeepMAC && j.Spec != nil {
+		for _, n := range j.Spec.NICs {
+			if n.MAC != "" {
+				macs = append(macs, n.MAC)
+			}
+		}
+	}
+	return macs
+}
+
 // handOver finds the new VM in SCP, hands it to the tenant and places it.
 // Safe to repeat: what is done already is skipped. m.mu held; released
 // during the calls to SCP.
@@ -593,16 +670,7 @@ func (m *Manager) handOver(j *Job) error {
 	if j.VM == nil {
 		return m.handOverEnd(j, errors.New("this machine has no new VM"))
 	}
-	name, pool, tenant := j.VM.Name, t.Pool, t.Tenant
-	var macs []string
-	macs = append(macs, j.VM.MACs...)
-	if j.KeepMAC && j.Spec != nil {
-		for _, n := range j.Spec.NICs {
-			if n.MAC != "" {
-				macs = append(macs, n.MAC)
-			}
-		}
-	}
+	name, pool, tenant, macs := j.VM.Name, t.Pool, t.Tenant, j.newVMMACs()
 	tenantLabel := orText(t.TenantName, "the admin project")
 	findWait := m.scpFindWait()
 	// A VM made through SCP (the SCP route) has SCP's id already.
@@ -613,7 +681,8 @@ func (m *Manager) handOver(j *Job) error {
 	lt := m.jt(j)
 	t0 := time.Now()
 	var srv scp.Server
-	err := m.platform(j, "handing the new VM to SCP", func() error {
+	old := false // SCP refused a group or networks that were read before the cutover
+	hand := func() error {
 		cl, err := m.scpClient(c.Name, cfg)
 		if err != nil {
 			return err
@@ -630,17 +699,28 @@ func (m *Manager) handOver(j *Job) error {
 		// project, where a VM made on HCI appears, or already in the target
 		// tenant. A VM of that name and MAC in any other project is not it,
 		// and is never allocated.
+		adminID := m.scpc.adminID(c.Name)
+		admin := func() (string, error) {
+			if adminID == "" {
+				adm, err := cl.AdminTenant(ctx)
+				if err != nil {
+					return "", err
+				}
+				adminID = adm.ID
+			}
+			return adminID, nil
+		}
 		owners := []string{tenant}
 		if madeID == "" {
-			adm, err := cl.AdminTenant(ctx)
+			adm, err := admin()
 			if err != nil {
 				m.locked(func() { sp.End(err) })
 				return err
 			}
-			owners = append(owners, adm.ID)
+			owners = append(owners, adm)
 		}
-		// A hand-over done before found the VM already: that one, by its
-		// SCP id, while SCP still has it.
+		// Found while the source still served (scpFindAhead), or by a hand-over done
+		// before: that one, by its SCP id, while SCP still has it.
 		recorded := ""
 		m.locked(func() { recorded = h.ServerID })
 		if madeID == "" && recorded != "" {
@@ -658,11 +738,20 @@ func (m *Manager) handOver(j *Job) error {
 			}
 		}
 		wait := scpPollFirst
-		for {
-			if madeID != "" {
+		for asked := false; ; asked = true {
+			known := false
+			if madeID != "" && !asked {
+				// The switch to its own disk has just read it back.
+				srv, known = cl.Known(madeID, time.Minute)
+			}
+			if known {
+				err = nil
+			} else if madeID != "" {
 				srv, err = cl.Server(ctx, madeID)
-			} else {
-				srv, err = cl.FindServer(ctx, pool, name, macs, owners...)
+			} else if srv, err = cl.FindServer(ctx, pool, name, macs, owners...); err == nil && tenant == "" {
+				// The list can be minutes old, and its cards the ones from before the switch on
+				// HCI: they go back to SCP below. In a tenant the VM is read after it came there.
+				srv, err = cl.Server(ctx, srv.ID)
 			}
 			if err == nil {
 				break
@@ -730,36 +819,62 @@ func (m *Manager) handOver(j *Job) error {
 				return err
 			}
 		}
+		// The groups and networks as they were read for the check before the cutover, which
+		// every machine of a wave shares: up to five lists less with the source off.
+		kept := m.scpc.place(c.Name, tenant, pool)
+		if kept != nil && (old || kept.Err != "" || time.Since(kept.At) > scpMaxAge) {
+			kept = nil
+		}
 		// scp.group: a group the target names that does not exist yet.
-		groupID := t.Group
-		if groupID == "" && t.CreateGroup && t.GroupName != "" {
+		if old && t.Group != "" && !t.CreateGroup {
+			// One of SCP's groups that a person chose. hcimig does not make it again.
 			gt := tenant
 			if gt == "" {
-				adm, err := cl.AdminTenant(ctx)
-				if err != nil {
+				if gt, err = admin(); err != nil {
 					return err
 				}
-				gt = adm.ID
 			}
 			groups, err := cl.Groups(ctx, gt, pool)
 			if err != nil {
 				return err
 			}
-			for _, g := range groups {
-				if strings.EqualFold(g.Name, t.GroupName) {
-					groupID = g.ID
+			if !hasGroup(groups, t.Group) {
+				m.locked(func() {
+					j.logStep(trace.Warn, "scp.group", trace.PhSkip, fmt.Sprintf("SCP has no group %s any more: the new VM is put into none (move it into another one in SCP)", orText(t.GroupName, t.Group)), nil)
+					t.Group, t.GroupName = "", ""
+					m.save()
+				})
+			}
+		}
+		groupID, keptGroup := t.Group, false
+		if groupID == "" && t.CreateGroup && kept != nil {
+			groupID = groupNamed(kept.Groups, t.GroupName)
+			keptGroup = groupID != ""
+		}
+		if groupID == "" && t.CreateGroup && t.GroupName != "" {
+			gt := tenant
+			if gt == "" {
+				if gt, err = admin(); err != nil {
+					return err
 				}
 			}
-			if groupID == "" {
+			groups, err := cl.Groups(ctx, gt, pool)
+			if err != nil {
+				return err
+			}
+			if groupID = groupNamed(groups, t.GroupName); groupID == "" {
 				g, err := cl.CreateGroup(ctx, gt, pool, t.GroupName)
 				if err != nil {
 					return err
 				}
-				groupID = g.ID
+				groupID, groups = g.ID, append(groups, g)
 				m.locked(func() {
 					j.logStep(trace.Info, "scp.group", trace.PhOK, fmt.Sprintf("group %s made in tenant %s, pool %s", t.GroupName, tenantLabel, orText(t.PoolName, pool)), trace.F{"group": g.ID})
 				})
 			}
+			m.scpc.change(c.Name, tenant, pool, func(pl *scpPlace) { pl.Groups = groups }) // for the next machine of the wave
+		}
+		if groupID != t.Group {
 			m.locked(func() { t.Group = groupID; m.save() })
 		}
 		// scp.place: group and cards in one edit, MACs kept.
@@ -769,13 +884,23 @@ func (m *Manager) handOver(j *Job) error {
 		for _, cd := range t.Cards {
 			needNets = needNets || cd.Network != ""
 		}
-		if needNets {
+		if needNets && kept != nil {
+			nets = kept.Networks
+			for _, cd := range t.Cards {
+				if _, ok := findNetwork(nets, cd.Network); !ok && cd.Network != "" {
+					nets = nil // made since
+				}
+			}
+		}
+		if needNets && nets == nil {
+			kept = nil
 			if nets, err = cl.Networks(ctx, tenant, pool); err != nil {
 				return err
 			}
 		}
 		same := groupID == "" || srv.GroupID == groupID
 		var differs []string
+		var own []int // of cards: those that keep the source's address, which nobody chose
 		if !same {
 			differs = append(differs, fmt.Sprintf("group %s, not %s", orText(srv.GroupName, orText(srv.GroupID, "none")), orText(t.GroupName, groupID)))
 		}
@@ -792,6 +917,12 @@ func (m *Manager) handOver(j *Job) error {
 			}
 			nc := n.Apply(card)
 			nc.Connected, nc.IP = true, t.Cards[i].IP
+			if nc.IP == "" && n.Kind == "vpc" {
+				m.locked(func() { nc.IP = m.staysInSubnet(j, i, n.CIDR, n.Gateway) })
+				if nc.IP != "" {
+					own = append(own, len(cards))
+				}
+			}
 			if d := cardDiff(card, nc); d != "" {
 				same = false
 				differs = append(differs, fmt.Sprintf("card %d: %s", i+1, d))
@@ -809,8 +940,27 @@ func (m *Manager) handOver(j *Job) error {
 				sp = lt.Step("scp.place", trace.F{"server": srv.ID, "group": groupID, "cards": cards, "differs": differs})
 			})
 			text, err := cl.Place(ctx, srv.ID, groupID, cards)
+			if len(own) > 0 && scp.Refused(err) {
+				// Taken there, or kept for something else. The new VM can have any other.
+				var ips []string
+				for _, k := range own {
+					ips = append(ips, cards[k].IP)
+					cards[k].IP = ""
+				}
+				m.locked(func() {
+					j.logStep(trace.Warn, "scp.address", trace.PhFail, fmt.Sprintf("SCP does not give the new VM the source's address %s (%s), so it chooses another one. Its guest tools set that in the system; without them, set it on the new VM's console", strings.Join(ips, ", "), scpText(err)), trace.F{"addrs": ips})
+				})
+				text, err = cl.Place(ctx, srv.ID, groupID, cards)
+			}
+			if scp.Refused(err) && (kept != nil || keptGroup || !old && groupID != "") {
+				old = true // the group or a network may be gone since
+				m.scpc.change(c.Name, tenant, pool, func(pl *scpPlace) { pl.At = time.Time{} })
+			}
 			m.locked(func() {
 				sp.End(err)
+				if err != nil && old && t.CreateGroup {
+					t.Group = "" // looked for by its name again, and made
+				}
 				if err == nil {
 					h.Placed, h.TaskText = true, text
 					j.logf("SCP placed the new VM: %s", orText(text, "done"))
@@ -820,12 +970,24 @@ func (m *Manager) handOver(j *Job) error {
 			if err != nil {
 				return err
 			}
+			for i := range srv.Cards {
+				for _, k := range own {
+					if ip := cards[k].IP; ip != "" && cards[k].VIFID == srv.Cards[i].VIFID {
+						srv.Cards[i].IP = ip // for the record (afterHandOver)
+					}
+				}
+			}
 		}
 		if len(srv.Disks) > 0 {
 			m.locked(func() { t.StorageClass = orText(srv.Disks[0].StorageTagID, t.StorageClass) })
 		}
 		return nil
-	})
+	}
+	err := m.platform(j, "handing the new VM to SCP", hand)
+	if old {
+		j.logf("the groups and networks were read before the cutover: once more with those that SCP has now")
+		err = m.platform(j, "handing the new VM to SCP", hand)
+	}
 	h.Seconds += time.Since(t0).Seconds()
 	if err == nil {
 		// The addresses SCP has for the cards, and the source's tags when
@@ -833,6 +995,15 @@ func (m *Manager) handOver(j *Job) error {
 		m.afterHandOver(j, c.Name, cfg, srv)
 	}
 	return m.handOverEnd(j, err)
+}
+
+func hasGroup(groups []scp.Group, id string) bool {
+	for _, g := range groups {
+		if g.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // inProjects: the VM is in one of these projects ("" is none).
@@ -935,7 +1106,7 @@ func handOverSrc(j *Job) string {
 	const giveUp = "hand over again, start the new VM under the admin project (Start outside the tenant), or give this cutover up, which brings the source back"
 	switch {
 	case j.SrcOffFirst:
-		return "the source is off: it was shut down before the final copy, so nobody can use this machine now. " + sentenceStart(giveUp)
+		return "the source is off: it was " + j.switchedOff() + " before the final copy, so nobody can use this machine now. " + sentenceStart(giveUp)
 	case j.SrcNetOffFirst:
 		return "the source is off the network since before the final copy, so nobody can use this machine now. " + sentenceStart(giveUp)
 	}
@@ -987,6 +1158,11 @@ func (m *Manager) verifyRunning(j *Job) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), scpVerifyWait+time.Minute)
 		defer cancel()
+		// The start through SCP ended with this very answer.
+		if s, known := cl.Known(id, time.Minute); known && (s.Status == "running" || s.PowerState == "on") {
+			st = s
+			return nil
+		}
 		for deadline := time.Now().Add(scpVerifyWait); ; {
 			st, err = cl.Server(ctx, id)
 			if err == nil && (st.Status == "running" || st.PowerState == "on") {
@@ -1002,10 +1178,7 @@ func (m *Manager) verifyRunning(j *Job) {
 	h.Verified = &vt
 	if err == nil && (st.Status == "running" || st.PowerState == "on") {
 		h.Started, h.Verify = true, "running"
-		host := st.HostName
-		if strings.HasPrefix(host, "<") {
-			host = "" // "<自动选择>": automatic, not a node
-		}
+		host := st.Node()
 		j.logStep(trace.Info, "scp.verify", trace.PhOK, fmt.Sprintf("SCP says the new VM runs (on %s)", orText(host, "a node of the pool")), nil)
 		m.checkStarted(j, "SCP took the order to start the new VM at")
 		m.checkRow(j, rowStarted, rowChecked, "SCP says the new VM runs (asked "+vt.Format(checkTime)+")")
@@ -1131,10 +1304,14 @@ func (m *Manager) lastSteps(j *Job) (dest.Starter, error) {
 		return nil, errors.New("the destination cannot start the new VM: start it on the platform")
 	case st == nil:
 		if _, err := m.driverFor(j); err != nil {
-			return nil, fmt.Errorf("the last steps of the cutover need the destination, and hcimig cannot use it now: %w. Nothing was done to the source", err)
+			return nil, needsDest(err)
 		}
 	}
 	return st, nil
+}
+
+func needsDest(err error) error {
+	return fmt.Errorf("the last steps of the cutover need the destination, and hcimig cannot use it now: %w. Nothing was done to the source", err)
 }
 
 // startAnyway is the action "start-anyway": a hand-over that failed is

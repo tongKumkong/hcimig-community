@@ -125,7 +125,9 @@ func (m *Manager) followVM(src *Node) {
 	}
 	j := m.jobOfSource(src.ID)
 	if j == nil {
-		return // nothing is copied from it: it can be added where it is now
+		if j = m.Jobs[src.JobID]; j == nil || j.Old.ordered() == nil {
+			return // nothing is copied from it: it can be added where it is now
+		}
 	}
 	if copyRuns(j) {
 		return // read to its end where it started: on a cluster's shared volume the files are where they were
@@ -153,12 +155,28 @@ func (m *Manager) followVM(src *Node) {
 	// new one comes from another address (mayReclaim).
 	src.Secret, src.NextSecret, src.Remote = proto.NewToken(), "", ""
 	src.offAt, src.wasOn = time.Now(), false
-	j.logStep(trace.Info, "source.moved", trace.PhOK, fmt.Sprintf("the VM is on the Hyper-V host %q now (it was on %q): this migration goes on there, with the same new VM. The next copy compares whole disks and sends what differs", to.Name, from.Name),
+	goesOn := "this migration goes on there, with the same new VM. The next copy compares whole disks and sends what differs"
+	if j.State == "done" {
+		goesOn = "it is shut down there" // (oldoff.go)
+	}
+	j.logStep(trace.Info, "source.moved", trace.PhOK, fmt.Sprintf("the VM is on the Hyper-V host %q now (it was on %q): %s", to.Name, from.Name, goesOn),
 		trace.F{"vm": src.VMRef, "from": from.Name, "to": to.Name, "node_id": src.ID})
 	if !j.NoMemo && m.recordTrust(j).Mode != RecordOff && memoReads(j.Memo) == "written" {
 		m.recordGone(j, src, true)
 	}
 	m.save()
+}
+
+// movedHere: c, when the VM of src, which is read through another connection, is on
+// this Hyper-V host now; else nil. m.mu held.
+func (m *Manager) movedHere(src *Node, c *Connection) *Connection {
+	if c == nil || c.Kind != "hyperv" {
+		return nil
+	}
+	if _, to := m.movedTo(src); to != c {
+		return nil
+	}
+	return c
 }
 
 func copyRuns(j *Job) bool { return j.State == "syncing" || j.State == "cutover" }

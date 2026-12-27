@@ -131,7 +131,7 @@ func (d *Disk) get(ctx context.Context, rng string) (*http.Response, error) {
 	}
 	req.SetBasicAuth(d.c.cfg.User, d.c.cfg.Password)
 	req.Header.Set("Accept", "application/octet-stream")
-	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("Accept-Encoding", "identity") // ranges are of the image itself; lists travel packed
 	if rng != "" {
 		req.Header.Set("Range", rng)
 	}

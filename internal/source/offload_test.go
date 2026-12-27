@@ -1,8 +1,9 @@
 package source
 
 import (
+	"bytes"
 	"encoding/binary"
-	"errors"
+	"fmt"
 	"math/rand"
 	"reflect"
 	"strings"
@@ -86,7 +87,7 @@ func newNTFSModel(r *rand.Rand) *ntfsModel {
 
 func (m *ntfsModel) Record(num int64) ([]byte, error) {
 	if num < 0 || num >= m.entries || string(m.mft[num*m.size:][:4]) != "FILE" || m.mft[num*m.size+22]&1 == 0 {
-		return nil, errors.New("not in use")
+		return nil, fmt.Errorf("file record %d is %w", num, errRecordFree)
 	}
 	rec := append([]byte(nil), m.mft[num*m.size:][:m.size]...)
 	return rec, fixupRecord(rec, 512)
@@ -393,6 +394,75 @@ func TestOffloadedAreas(t *testing.T) {
 	for code, want := range map[uint32]bool{0: true, 1: false, 50: false, 87: false, 316: false, 1117: true} {
 		if canOffload(code) != want {
 			t.Errorf("error %d: can copy by itself = %v", code, !want)
+		}
+	}
+}
+
+// busyTable is the file table of a running volume: entry num reads torn for the
+// first looks at it, and the files in gone were deleted after it was read.
+type busyTable struct {
+	*ntfsModel
+	num   int64
+	looks int
+	gone  map[int64]bool
+}
+
+func (b *busyTable) Clusters(lcn, n int64) ([]byte, error) {
+	is, err := b.ntfsModel.Clusters(lcn, n)
+	if b.looks > 0 {
+		torn := *b.ntfsModel
+		torn.mft = append([]byte(nil), b.mft...)
+		torn.mft[(b.num+1)*b.size-2] ^= 0xFF
+		if was, _ := torn.Clusters(lcn, n); !bytes.Equal(was, is) {
+			b.looks--
+			return was, err
+		}
+	}
+	return is, err
+}
+
+func (b *busyTable) Record(num int64) ([]byte, error) {
+	if b.gone[num] {
+		return nil, fmt.Errorf("file record %d is %w", num, errRecordFree)
+	}
+	return b.ntfsModel.Record(num)
+}
+
+// A copy that is read while Windows runs meets entries of the file table that
+// are being written, and files that are deleted a moment later. On a file server
+// that is every copy: neither is a reason to read a whole volume.
+func TestOffloadedAreasOfARunningVolume(t *testing.T) {
+	m := newNTFSModel(rand.New(rand.NewSource(5)))
+	for _, f := range [][2]int{{40, 5}, {60, 200}} {
+		num := int64(f[0])
+		m.files[num] = &ntfsModelFile{time: 1}
+		m.take(num, f[1])
+		m.save(num, true)
+	}
+	if len(m.files[40].parts) != 0 || len(m.files[60].parts) == 0 {
+		t.Fatal("file 40 no longer has one entry and file 60 many")
+	}
+	read := func(b *busyTable) (sum int64, lines []string) {
+		b.ntfsModel = m
+		v := ntfsVol{what: "D:", start: m.start, length: int64(len(m.holds)) * m.cs, src: b, cs: m.cs, clusters: int64(len(m.holds))}
+		ext, lines := offloadedAreas("PhysicalDrive3", []ntfsVol{v}, m.written)
+		for _, e := range ext {
+			sum += e.Length
+		}
+		return sum / m.cs, lines
+	}
+	for name, c := range map[string]struct {
+		b    busyTable
+		want int64
+	}{
+		"nothing in the way":            {busyTable{}, 205},
+		"torn twice, then whole":        {busyTable{num: 40, looks: 2}, 205},
+		"deleted since, in one entry":   {busyTable{gone: map[int64]bool{40: true}}, 205},
+		"deleted since, in many":        {busyTable{gone: map[int64]bool{60: true}}, 5},
+		"torn however often it is read": {busyTable{num: 40, looks: 1 << 20}, 3000},
+	} {
+		if got, lines := read(&c.b); got != c.want || len(lines) != 1 {
+			t.Errorf("%s: %d clusters named, want %d: %q", name, got, c.want, lines)
 		}
 	}
 }

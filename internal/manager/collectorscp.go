@@ -25,7 +25,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"path"
 	"sort"
 	"strings"
@@ -163,35 +162,6 @@ func (s *scpSite) isoShown(col *Collector, iso string) string {
 	return "image " + iso + " (resource pool " + col.Place + ")"
 }
 
-// seekProgress is the ISO as SCP's upload reads it: once for its hash, then
-// again to send it. Progress counts the sending only.
-type seekProgress struct {
-	*bytes.Reader
-	size   int64
-	passes int
-	last   int
-	every  func(int)
-}
-
-func (p *seekProgress) Seek(off int64, whence int) (int64, error) {
-	if off == 0 && whence == io.SeekStart {
-		p.passes++
-	}
-	return p.Reader.Seek(off, whence)
-}
-
-func (p *seekProgress) Read(b []byte) (int, error) {
-	n, err := p.Reader.Read(b)
-	if p.passes >= 2 && p.size > 0 && p.every != nil {
-		done := p.size - int64(p.Reader.Len())
-		if pct := int(done * 100 / p.size); pct != p.last {
-			p.last = pct
-			p.every(pct)
-		}
-	}
-	return n, err
-}
-
 func (s *scpSite) upload(col *Collector, iso string, data []byte, every func(int)) error {
 	p, err := s.pool(col.Place)
 	if err != nil {
@@ -200,8 +170,7 @@ func (s *scpSite) upload(col *Collector, iso string, data []byte, every func(int
 	ctx, cancel := nxCtx(3 * time.Hour)
 	defer cancel()
 	spec := scp.ImageSpec{Name: iso, PoolIDs: []string{p.pool.ID}, Description: scpCollectorNote}
-	r := &seekProgress{Reader: bytes.NewReader(data), size: int64(len(data)), every: every}
-	_, err = s.cl.EnsureImage(ctx, spec, r, int64(len(data)))
+	_, err = s.cl.EnsureImage(ctx, spec, scp.Sent(bytes.NewReader(data), int64(len(data)), every), int64(len(data)))
 	return err
 }
 

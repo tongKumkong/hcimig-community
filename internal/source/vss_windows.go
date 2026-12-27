@@ -69,6 +69,7 @@ const (
 	vssDoSnapshotSet          = 38
 	vssDeleteSnapshots        = 39
 	vssGetSnapshotProperties  = 42
+	vssQuery                  = 43
 	vssDisableWriterClasses   = 45
 
 	// IVssExamineWriterMetadata
@@ -85,6 +86,8 @@ const (
 	wmGetPath      = 3
 	wmGetFilespec  = 4
 	wmGetRecursive = 5
+
+	enumNext = 3 // IVssEnumObject
 
 	asyncCancel      = 3
 	asyncWait        = 4
@@ -103,8 +106,11 @@ const (
 	// on) beside a context asks for shadow copies that are read-only from the
 	// moment they are made, and is among the attributes of one that is.
 	vssNoAutoRecovery    = 0x2
-	vssBackupTypeCopy    = 5 // VSS_BT_COPY
-	vssObjectSnapshotSet = 2 // VSS_OBJECT_SNAPSHOT_SET
+	vssBackupTypeCopy    = 5          // VSS_BT_COPY
+	vssObjectSnapshotSet = 2          // VSS_OBJECT_SNAPSHOT_SET
+	vssObjectNone        = 1          // VSS_OBJECT_NONE
+	vssObjectSnapshot    = 3          // VSS_OBJECT_SNAPSHOT
+	vssCtxAll            = 0xffffffff // to list the shadow copies of every kind, not to make one
 
 	hrFalse            = 0x00000001
 	hrRPCTooLate       = 0x80010119
@@ -217,6 +223,13 @@ type vssSnapshotProp struct {
 	CreationTimestamp         int64
 	Status                    int32
 	_                         [12]byte
+}
+
+// vssObjectProp is VSS_OBJECT_PROP with a shadow copy in it, the larger of the two
+// things that its union can hold. The C compiler lays the union at a multiple of 8.
+type vssObjectProp struct {
+	Type, _ int32
+	Snap    vssSnapshotProp
 }
 
 // vssTime reads a VSS_TIMESTAMP: like a FILETIME, 100 ns steps since 1601 in UTC.
@@ -767,6 +780,51 @@ func (v *vssCOM) WritersNow() ([]string, error) {
 			ids = append(ids, guidString(inst))
 		}
 		return ids, nil
+	})
+}
+
+// Kept lists the shadow copies in a backup session of its own (a second
+// IVssBackupComponents on this thread) that makes none and asks no writer.
+func (v *vssCOM) Kept() ([]keptShadow, error) {
+	return onThread(&v.shadowThread, shadowCallMost, func() (kept []keptShadow, err error) {
+		var bc unsafe.Pointer
+		hr, _, _ := procCreateVssBackupComponents.Call(uintptr(unsafe.Pointer(&bc)))
+		if hrFailed(uint32(hr)) || bc == nil {
+			return nil, hrError("a second session to list the shadow copies", uint32(hr))
+		}
+		defer comCall(bc, vtRelease)
+		if hr := comCall(bc, vssInitializeForBackup, 0); hrFailed(hr) {
+			return nil, hrError("a second session to list the shadow copies", hr)
+		}
+		if hr := comCall(bc, vssSetContext, vssCtxAll); hrFailed(hr) {
+			return nil, hrError("listing the shadow copies of every kind", hr)
+		}
+		none, list := onHeap[syscall.GUID](), onHeap[unsafe.Pointer]() // (list: IVssEnumObject)
+		asked := comCall(bc, vssQuery, append(guidArg(none), vssObjectNone, vssObjectSnapshot, uintptr(unsafe.Pointer(list)))...)
+		runtime.KeepAlive(none)
+		if hrFailed(asked) {
+			return nil, hrError("listing the shadow copies", asked)
+		}
+		if *list == nil {
+			return nil, nil // there is none
+		}
+		defer comCall(*list, vtRelease)
+		for len(kept) < 4096 {
+			prop, got := onHeap[vssObjectProp](), onHeap[uint32]()
+			hr := comCall(*list, enumNext, 1, uintptr(unsafe.Pointer(prop)), uintptr(unsafe.Pointer(got)))
+			if hrFailed(hr) {
+				return nil, hrError("listing the shadow copies", hr)
+			}
+			if *got == 0 {
+				break
+			}
+			if prop.Type == vssObjectSnapshot {
+				kept = append(kept, keptShadow{volume: wideString(prop.Snap.OriginalVolumeName), attr: prop.Snap.SnapshotAttributes, at: vssTime(prop.Snap.CreationTimestamp)})
+				procVssFreeSnapshotProperties.Call(uintptr(unsafe.Pointer(&prop.Snap)))
+			}
+			runtime.KeepAlive(prop)
+		}
+		return kept, nil
 	})
 }
 

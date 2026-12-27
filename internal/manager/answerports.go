@@ -15,7 +15,6 @@ package manager
 import (
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -46,14 +45,21 @@ const notLookedAt = "not looked at: "
 // AnswerPort is one port of a look, and what listens there when it is known.
 type AnswerPort struct {
 	Port int    `json:"port"`
+	UDP  bool   `json:"udp,omitempty"`
 	By   string `json:"by,omitempty"`
+	// Alone: none of the servers that stand in for the source had it open when its cutover
+	// started. At: the one that has it open since then (workmoved.go).
+	Alone bool   `json:"alone,omitempty"`
+	At    string `json:"at,omitempty"`
 }
 
+// String: "1433 (sqlservr)", "514/udp (syslog-ng)".
 func (p AnswerPort) String() string {
+	n := inventory.Listen{Port: p.Port, UDP: p.UDP}.Number()
 	if p.By == "" {
-		return strconv.Itoa(p.Port)
+		return n
 	}
-	return fmt.Sprintf("%d (%s)", p.Port, p.By)
+	return fmt.Sprintf("%s (%s)", n, p.By)
 }
 
 // portWords: "port 1433 (sqlservr)", "ports 445 and 3389".
@@ -80,9 +86,9 @@ var rolePorts = map[string][]int{
 }
 
 // portsBefore: what the look before the cutover asks for: the usual ports
-// of such a system, those of its roles, and those its agent says it serves.
-// m.mu held.
-func (m *Manager) portsBefore(j *Job) []AnswerPort {
+// of such a system and those of its roles (the first usual of them), and
+// those its agent says it serves. m.mu held.
+func (m *Manager) portsBefore(j *Job) (out []AnswerPort, usual int) {
 	var mc *inventory.Machine
 	if src := m.Nodes[j.SourceNode]; src != nil {
 		mc = src.Machine
@@ -114,6 +120,7 @@ func (m *Manager) portsBefore(j *Job) []AnswerPort {
 			add(p, inventory.RoleLabel(r))
 		}
 	}
+	usual = len(ports)
 	if mc != nil {
 		for _, l := range mc.Listens {
 			add(l.Port, l.By)
@@ -122,24 +129,29 @@ func (m *Manager) portsBefore(j *Job) []AnswerPort {
 	if len(ports) > answerPortsMost {
 		ports = ports[:answerPortsMost]
 	}
-	out := make([]AnswerPort, len(ports))
+	if usual > len(ports) {
+		usual = len(ports)
+	}
+	out = make([]AnswerPort, len(ports))
 	for i, p := range ports {
 		out[i] = AnswerPort{Port: p, By: by[p]}
 	}
-	return out
+	return out, usual
 }
 
 // portsAfter: what a look at the new VM asks for: the ports that accepted
-// before, and the usual ones, which say whether the system answers at all.
+// before, and the usual ones, which say whether the system answers at all;
+// none on which somebody else answered while the new VM was off.
 // all: every one is asked; with nothing to compare the first that accepts
 // is enough. m.mu held.
 func (m *Manager) portsAfter(j *Job) (ports []AnswerPort, all bool) {
-	if b := j.AnswerBefore; b != nil {
+	if b := j.lookBefore(); b != nil {
 		ports = append(ports, b.Open...)
 	}
 	all = len(ports) > 0
+	others := j.AnswerBetween
 	for _, p := range m.answerPorts(j) {
-		have := false
+		have := others != nil && others.has(p) // somebody else's (stranger.go)
 		for _, o := range ports {
 			have = have || o.Port == p
 		}
@@ -151,7 +163,8 @@ func (m *Manager) portsAfter(j *Job) (ports []AnswerPort, all bool) {
 }
 
 // answerLook connects to the ports and closes the connections again. With
-// all it asks every one, a few at a time, and lists those that accept;
+// all it asks every one, a few at a time (one that stays silent holds up no
+// other), and lists those that accept;
 // without it asks one after the other and ends at the first that accepts.
 func answerLook(addr string, ports []AnswerPort, all bool) AnswerLook {
 	res := AnswerLook{Addr: addr, How: "none", At: time.Now().UTC()}
@@ -164,8 +177,12 @@ func answerLook(addr string, ports []AnswerPort, all bool) AnswerLook {
 			slots <- struct{}{}
 			go func(i int) {
 				defer wg.Done()
+				var once sync.Once
+				free := func() { once.Do(func() { <-slots }) }
+				silent := time.AfterFunc(answerSilent, free)
 				errs[i] = answerDial(addr, ports[i].Port, answerTimeout)
-				<-slots
+				silent.Stop()
+				free()
 			}(i)
 		}
 		wg.Wait()
@@ -191,7 +208,8 @@ func answerLook(addr string, ports []AnswerPort, all bool) AnswerLook {
 }
 
 // missing: the ports that accepted before the cutover and do not in res,
-// which found the machine on the network with something else accepting.
+// which found the machine on the network with something else accepting. Not those that
+// another server has open since then.
 func (a *AnswerLook) missing(res AnswerLook) (out []AnswerPort) {
 	if a == nil || res.How != "accepted" {
 		return nil
@@ -201,7 +219,7 @@ func (a *AnswerLook) missing(res AnswerLook) (out []AnswerPort) {
 		for _, o := range res.Open {
 			have = have || o.Port == b.Port
 		}
-		if !have {
+		if !have && b.At == "" {
 			out = append(out, b)
 		}
 	}
@@ -213,7 +231,7 @@ func (a *AnswerLook) missing(res AnswerLook) (out []AnswerPort) {
 // only a port is missing. m.mu held.
 func (m *Manager) nextLook(j *Job, n int, now time.Time) {
 	c := j.Check
-	j.checkNext = c.Since.Add(answerAt[n])
+	j.checkNext = j.looksSince().Add(answerAt[n])
 	if r := c.row(rowUp); c.Waits != "" && r != nil && r.State == rowChecked && now.Add(answerSoon).Before(j.checkNext) {
 		j.checkNext = now.Add(answerSoon)
 	}
@@ -236,10 +254,30 @@ func (m *Manager) answersKnown(j *Job) {
 	}
 	now := time.Now()
 	m.answerRowBegin(j, now)
-	j.checkNext, c.Closed = now, false
-	if m.checkOpen == nil {
-		m.checkOpenFill()
+	j.checkNext = now
+	m.checkReopen(j)
+	m.checkJudge(j, now)
+}
+
+// looksSince: from when the times of the looks (answerAt) count.
+func (j *Job) looksSince() time.Time {
+	if !j.looksFrom.IsZero() {
+		return j.looksFrom
 	}
-	m.checkOpen[j.ID] = true
+	return j.Check.Since
+}
+
+// looksAnew: the cards of a new VM that runs were connected now: from here on it can
+// answer, and the looks begin. m.mu held.
+func (m *Manager) looksAnew(j *Job) {
+	if j.Check == nil || j.State != "done" || j.checkLooking {
+		return
+	}
+	now := time.Now()
+	j.looksFrom = now
+	m.answerRowBegin(j, now)
+	if j.Check.answerOpen() {
+		m.checkReopen(j)
+	}
 	m.checkJudge(j, now)
 }

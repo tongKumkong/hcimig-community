@@ -3,13 +3,16 @@ package manager
 import (
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/scp/scptest"
 )
 
@@ -96,7 +99,8 @@ func TestHandoffRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := csvRows(t, c)
-	if len(rows) != 3 || !reflect.DeepEqual(rows[0][:len(csvColsBefore)], csvColsBefore) || !reflect.DeepEqual(rows[0][len(csvColsBefore):], append(append([]string(nil), handoffCols...), "result", "old_tools")) {
+	if len(rows) != 3 || !reflect.DeepEqual(rows[0][:len(csvColsBefore)], csvColsBefore) || !reflect.DeepEqual(rows[0][len(csvColsBefore):], append(append([]string(nil), handoffCols...), "result", "old_tools", "checked_by", "checked_at", "checked_note", "from_copy_of", "windows_licence",
+		"source_maker", "source_model", "source_serial_number", "source_asset_number", "planned_at", "expected_seconds", "disk_data_encrypted", "left_copies", "source_limits", "owner")) {
 		t.Fatalf("header: %q", rows[0])
 	}
 	cell := func(row []string, col string) string {
@@ -290,6 +294,55 @@ func TestToolsReportCarriesAddresses(t *testing.T) {
 	}
 }
 
+// A machine that keeps its MAC addresses: the record names those from the start, not the
+// ones the platform gave the new VM for the copies, and pairs what its system reports with
+// its cards. A script that is called (a hook) gets the same.
+func TestCardsThatKeepTheirMAC(t *testing.T) {
+	const own, srcs = "fe:fc:fe:00:00:01", "00:50:56:00:00:01"
+	for _, c := range []struct {
+		name, state, reported string
+		keep                  bool
+		mac, addr             string
+	}{
+		{"cut over, its system reported", "done", srcs, true, srcs, "192.0.2.77/24"},
+		{"cut over, nothing reported", "done", "", true, srcs, ""},
+		{"cut over, and the platform did not take them", "done", own, true, own, "192.0.2.77/24"},
+		{"before the cutover", "synced", "", true, srcs, ""},
+		{"addresses of its own", "done", own, false, own, "192.0.2.77/24"},
+		{"addresses of its own, before the cutover", "synced", "", false, own, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := handoffManager(t)
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			j := m.Jobs["j1"]
+			j.State, j.KeepMAC, j.VMAddrs = c.state, c.keep, nil
+			j.Spec = dest.SpecFor(m.Nodes["s"].Machine, "web01", c.keep)
+			if c.reported != "" {
+				j.VMAddrs = parseGuestAddrs(c.reported+"=192.0.2.77/24", time.Now())
+			}
+			n := m.handoffOf(j).New
+			if len(n.Cards) != 1 || n.Cards[0].MAC != c.mac || n.Cards[0].MACKept != (c.mac == srcs) || strings.Join(n.Cards[0].Addrs, " ") != c.addr || n.OtherAddrs != nil {
+				t.Errorf("the record: %+v, others %v", n.Cards, n.OtherAddrs)
+			}
+			if j.VM.MACs[0] != own {
+				t.Errorf("the VM's own address is gone from the job: %v", j.VM.MACs)
+			}
+			var b HookBody
+			if err := json.Unmarshal(m.hookBody(j, hookAfter, nil, false), &b); err != nil || len(b.NewVM.MACs) != 1 || b.NewVM.MACs[0] != c.mac {
+				t.Errorf("the hook: %v %v", b.NewVM.MACs, err)
+			}
+			if c.addr == "" {
+				return
+			}
+			// The address it has now, for the firewall's list.
+			if got := m.readdressed(j)[netip.MustParseAddr("192.0.2.10")]; len(got) != 1 || got[0].String() != "192.0.2.77" {
+				t.Errorf("the new address for the firewall: %v", got)
+			}
+		})
+	}
+}
+
 // Who ordered the cutover is in the record: the person who clicked, or
 // the person who set the time of a planned one.
 func TestCutoverByIsRecorded(t *testing.T) {
@@ -328,6 +381,32 @@ func TestCutoverByIsRecorded(t *testing.T) {
 	m.mu.Lock()
 	if j.CutoverBy != "niran" {
 		t.Fatalf("cutover by %q", j.CutoverBy)
+	}
+}
+
+// Ann had planned it, Bob pressed Cut over before that time, and it had to wait: when it
+// starts by itself it is still Bob's. One that starts at Ann's time is hers.
+func TestACutoverThatWaitedIsWhosOrderedIt(t *testing.T) {
+	for what, c := range map[string]struct {
+		does func(m *Manager, j *Job)
+		by   string
+	}{
+		"ordered":                       {func(m *Manager, j *Job) { j.waitsToCutOver(time.Now(), "something") }, "bob"},
+		"ordered, with a limit":         {func(m *Manager, j *Job) { m.cutoverAfterDisks(j, time.Now(), "something", 0) }, "bob"},
+		"planned, after an earlier one": {func(m *Manager, j *Job) { at := time.Now().Add(-time.Second); j.CutoverPlan = &at }, "ann (planned)"},
+	} {
+		s := newStuck(t)
+		j := s.web[0]
+		s.with(func(m *Manager) {
+			m.OrdersStuck = nil
+			j.CutoverPlan, j.CutoverPlanBy = nil, "ann"
+			c.does(m, j)
+		})
+		s.m.noteCutoverBy(j.ID, "cutover", "", "bob")
+		s.round(0)
+		if j.State != "cutover" || j.CutoverBy != c.by {
+			t.Errorf("%s: %s, cutover by %q, want %q", what, j.State, j.CutoverBy, c.by)
+		}
 	}
 }
 
@@ -435,7 +514,12 @@ func TestCarryTagsToSCP(t *testing.T) {
 	// The fixed address SCP gives the card is in the record, as the platform's word.
 	m.mu.Lock()
 	h := m.handoffOf(j)
+	// The check after the cutover asks that one, not what the copied system or its source had.
+	asks, why, _ := m.answerAddr(j)
 	m.mu.Unlock()
+	if asks != "192.168.77.50" {
+		t.Errorf("the check asks %q (%s)", asks, why)
+	}
 	if len(h.New.Cards) != 1 || !reflect.DeepEqual(h.New.Cards[0].Addrs, []string{"192.168.77.50"}) || h.New.Cards[0].AddrsFrom != "platform" || h.New.Tenant != "tenant-one" {
 		t.Fatalf("platform addresses: %+v", h.New)
 	}
@@ -521,4 +605,53 @@ func colIndex(cols []string, name string) int {
 		}
 	}
 	return -1
+}
+
+// The manager knows none of the cards of a new VM that a person made. What its system reports of
+// them stands with the source's card in whose place each is, and a card that it lacks is named.
+func TestCardsOfANewVMThatAPersonMade(t *testing.T) {
+	at := func(mac string, addrs ...string) VMAddr { return VMAddr{MAC: mac, Addrs: addrs, From: "guest"} }
+	src := []HandoffCard{{Addrs: []string{"192.0.2.10/24"}}, {Addrs: []string{"198.51.100.10/24", "203.0.113.10/24"}}, {}}
+	for name, x := range map[string]struct {
+		cards int
+		heard []VMAddr
+		want  string
+	}{
+		"one card, with another address from DHCP": {1, []VMAddr{at("m1", "192.0.2.77/24")}, "m1"},
+		"one card, and a bond that has none":       {1, []VMAddr{at("m1", "192.0.2.10/24"), at("bond", "198.51.100.10/24")}, "m1"},
+		"two, reported the other way round":        {2, []VMAddr{at("m2", "203.0.113.10/24"), at("m1", "192.0.2.10/24")}, "m1,m2"},
+		"two, one of them with a new address":      {2, []VMAddr{at("m1", "192.0.2.77/24"), at("m2", "198.51.100.10/24")}, "m1,m2"},
+		"two new addresses: which is which?":       {2, []VMAddr{at("m1", "192.0.2.77/24"), at("m2", "198.51.100.77/24")}, ","},
+		"how many it has is not known":             {0, []VMAddr{at("m1", "192.0.2.10/24")}, ""},
+		"its platform said it, not its system":     {1, []VMAddr{{MAC: "m1", Addrs: []string{"192.0.2.10"}, From: "platform"}}, ""},
+	} {
+		j := &Job{VMAddrs: x.heard, Passes: []Pass{{Final: true, OK: true}}}
+		if x.cards > 0 {
+			j.Passes[0].Finalize = fmt.Sprintf("[finalize] NICs: this VM has %d network card(s), the source had 3; paired in order\n", x.cards)
+		}
+		if got := strings.Join(cardsHeard(j, src), ","); got != x.want {
+			t.Errorf("%s: %q, want %q", name, got, x.want)
+		}
+	}
+
+	m := pageFixture(t)
+	m.mu.Lock()
+	j := m.Jobs["app"]
+	m.Dests["by-hand"] = &Destination{Name: "by-hand", Driver: "manual"}
+	j.Destination, j.VM.MACs = "by-hand", nil
+	mc := m.Nodes[j.SourceNode].Machine
+	mc.NICs = append(mc.NICs, inventory.NIC{Name: "eth7", MAC: "00:50:56:00:00:77", Addrs: []string{"198.51.100.77/24"}})
+	j.SrcAddrsCut = nil
+	first := mc.NICs[0].Addrs[0]
+	j.VMAddrs = []VMAddr{at("02:00:00:00:00:77", first)}
+	for i := range j.Passes {
+		if j.Passes[i].Final {
+			j.Passes[i].Finalize += "\n[finalize] NICs: this VM has 1 network card(s), the source had 2; paired in order\n"
+		}
+	}
+	m.mu.Unlock()
+	l := pageLines(t, m, "tz=0&job=app", "Same IP address", "no such card", "Not reported", "02:00:00:00:00:77")
+	if !strings.Contains(l, "02:00:00:00:00:77") || !strings.Contains(l, "Same IP address") || strings.Count(l, "The new VM has no such card") != 1 || strings.Contains(l, "Not reported") {
+		t.Errorf("the report:\n%s", l)
+	}
 }

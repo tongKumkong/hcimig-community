@@ -16,6 +16,8 @@ package manager
 //     request in the data directory, written by `hcimig manager
 //     --reset-password` or the boot console). The password is cleared and a
 //     new setup code is shown there.
+//   - A second factor, for who sets one up (secondfactor.go). The same reset
+//     clears that of the console's password.
 //   - Sessions are random ids kept in memory (HttpOnly, Secure,
 //     SameSite=Strict cookie); sign-out and password changes end them.
 
@@ -216,7 +218,7 @@ func (m *Manager) initAuth() {
 	if _, err := os.Stat(m.resetFile()); err == nil {
 		os.Remove(m.resetFile())
 		if m.Password != nil {
-			m.Password = nil
+			m.Password, m.PasswordFactor = nil, nil
 			m.tr.Event(trace.Warn, "api", "console password cleared at start-up: a reset was asked for on this machine", trace.F{"reason": "reset-request"})
 		}
 	}
@@ -229,12 +231,12 @@ func (m *Manager) initAuth() {
 	m.authMu.Unlock()
 }
 
-// ResetPassword clears the console password, ends every session and makes
-// a new setup code. Only the manager's own machine can ask for it.
+// ResetPassword clears the console password with its second factor, ends every
+// session and makes a new setup code. Only the manager's own machine can ask for it.
 func (m *Manager) ResetPassword(why string) {
 	m.mu.Lock()
 	had := m.Password != nil
-	m.Password = nil
+	m.Password, m.PasswordFactor = nil, nil
 	m.save()
 	m.mu.Unlock()
 	m.authMu.Lock()
@@ -260,17 +262,19 @@ func (m *Manager) watchReset(stop <-chan struct{}) {
 			os.Remove(m.resetFile())
 			m.ResetPassword("reset-request")
 		}
+		m.nextFromFile()
 	}
 }
 
 // ---------------------------------------------------------------------------
 // Sessions
 
-func (m *Manager) newSession() string { return m.openSession(false) }
+func (m *Manager) newSession() string { return m.openSession(false, false) }
 
 // openSession: a new browser session; withToken: opened with the admin
-// token, so it ends when the token is renewed (rotateAdminToken).
-func (m *Manager) openSession(withToken bool) string {
+// token, so it ends when the token is renewed (rotateAdminToken); setup:
+// it lacks the second factor that is asked for (secondfactor.go).
+func (m *Manager) openSession(withToken, setup bool) string {
 	id := proto.NewToken() + proto.NewToken()[:24]
 	m.authMu.Lock()
 	now := m.now()
@@ -284,12 +288,23 @@ func (m *Manager) openSession(withToken bool) string {
 			delete(m.tokenSess, k)
 		}
 	}
+	for k := range m.setupSess {
+		if _, ok := m.sessions[k]; !ok {
+			delete(m.setupSess, k)
+		}
+	}
 	m.sessions[id] = now.Add(sessionTTL)
 	if withToken {
 		if m.tokenSess == nil {
 			m.tokenSess = map[string]bool{}
 		}
 		m.tokenSess[id] = true
+	}
+	if setup {
+		if m.setupSess == nil {
+			m.setupSess = map[string]bool{}
+		}
+		m.setupSess[id] = true
 	}
 	m.authMu.Unlock()
 	return id
@@ -373,6 +388,7 @@ type authReq struct {
 	Token    string `json:"token"`
 	Current  string `json:"current"`
 	New      string `json:"new"`
+	OTP      string `json:"otp"` // of the second factor: the app's code, or a recovery code
 }
 
 func readAuth(r *http.Request) authReq {
@@ -466,7 +482,7 @@ func (m *Manager) hLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	in := readAuth(r)
 	if strings.TrimSpace(in.Name) != "" {
-		m.accountLogin(w, r, strings.TrimSpace(in.Name), in.Password)
+		m.accountLogin(w, r, strings.TrimSpace(in.Name), in.Password, in.OTP)
 		return
 	}
 	var ok bool
@@ -499,11 +515,26 @@ func (m *Manager) hLogin(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, errors.New("wrong "+how))
 		return
 	}
+	setup := false
+	if how == "password" { // the admin token is for programs, and the way in when nothing else is
+		if !m.passSecond(w, nil, in.OTP, http.StatusUnauthorized, func(why string) {
+			m.auditResult(r, "console.login", "admin", why, trace.F{"remote": r.RemoteAddr, "with": how})
+		}) {
+			return
+		}
+		m.mu.Lock()
+		setup = m.factorMissing(nil)
+		m.mu.Unlock()
+	}
 	m.guard.ok(failLogin, ip)
-	setSessionCookie(w, m.openSession(how == "admin token"))
+	setSessionCookie(w, m.openSession(how == "admin token", setup))
 	m.tr.Event(trace.Info, "api", "signed in with the "+how+" from "+r.RemoteAddr, trace.F{"remote": r.RemoteAddr, "with": how})
 	m.auditResult(r, "console.login", "admin", "", trace.F{"remote": r.RemoteAddr, "with": how})
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	out := map[string]bool{"ok": true}
+	if setup {
+		out["second_factor_setup"] = true
+	}
+	writeJSON(w, 200, out)
 }
 
 // hLogout (POST /api/logout) ends this browser's session on the manager.

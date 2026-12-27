@@ -213,7 +213,7 @@ func (m *busyMachine) Step(first bool) (time.Time, []StepAreas, error) {
 	defer m.mu.Unlock()
 	m.steps++
 	if m.noRecord != "" {
-		return time.Time{}, nil, &NoRecordError{m.noRecord}
+		return time.Time{}, nil, &NoRecordError{Why: m.noRecord}
 	}
 	if m.stepErr != nil {
 		if err := m.stepErr(m.steps); err != nil {
@@ -831,6 +831,74 @@ func TestRecordLostUnderWay(t *testing.T) {
 		}
 		if len(m.resumed) != m.pauses || m.pauses > 0 && m.resumed[0] {
 			t.Fatalf("step %d: paused %d, resumed %v", at, m.pauses, m.resumed)
+		}
+	}
+}
+
+// Without its record a Windows machine is compared whole again, for hours on a
+// file server. A final copy that loses it is not made again by itself: it is
+// one of different moments, which a person decides on. What is known to have
+// been written goes over for one that a person has accepted.
+func TestRecordLostForAPersonToDecide(t *testing.T) {
+	defer func(d time.Duration) { settleFlushed = d }(settleFlushed)
+	settleFlushed = 0 // each round is flushed for, with a step of its own
+	const why = "D: 7 events of the trace were lost"
+	for _, at := range []int{1, 2, 3} {
+		for _, refuse := range []bool{true, false} {
+			m := newBusyMachine(4 << 20)
+			m.stepErr = func(n int) error {
+				if n == at {
+					return fmt.Errorf("PhysicalDrive1: %w", &NoRecordError{Why: why, Lost: true})
+				}
+				if n == 1 {
+					m.disks[0].data[20*busySlot] = 7 // written before this step, and named by it
+					m.always = []Extent{{20 * busySlot, busySlot}}
+				}
+				return nil
+			}
+			tg, r := m.targets()
+			disks := m.opened()
+			m.write(0, 9, 0)
+			res, err := memPass(t, r, disks, SendOptions{BlockSize: 256 << 10, Workers: 2, Final: true, Settle: m, SettleOf: "D:, F:", RefuseMixed: refuse})
+			if refuse {
+				if !IsMixed(err) || !IsFinal(err) || IsRecordLost(err) || !strings.HasSuffix(MixedWhy(err.Error()), "what they wrote is not known: "+why) {
+					t.Fatalf("step %d: %v", at, err)
+				}
+				continue
+			}
+			if err != nil || !res.FinalizeOK {
+				t.Fatalf("step %d, accepted: %v", at, err)
+			}
+			if mm := res.Moment; !mm.Mixed() || mm.Of != "D:, F:" || !strings.Contains(mm.Why, why) || mm.SpanMS < 1 || time.Since(mm.At) < time.Duration(mm.SpanMS-1)*time.Millisecond {
+				t.Fatalf("step %d, accepted: %+v", at, mm)
+			}
+			if at > 1 && tg[0].data[20*busySlot] != 7 {
+				t.Fatalf("step %d, accepted: what the step before named did not go over", at)
+			}
+		}
+	}
+}
+
+// A Windows machine's other volumes are of the moment of their shadow copies:
+// the outcome names those it is about.
+func TestMomentOfSomeVolumes(t *testing.T) {
+	at := time.Date(2026, 12, 25, 21, 7, 5, 0, time.UTC)
+	for _, c := range []struct {
+		m    Moment
+		want string
+	}{
+		{Moment{At: at, Exact: true}, "the final copy shows every disk as it was at one moment, 21:07:05.000 UTC: nothing was written"},
+		{Moment{At: at, Exact: true, Of: "D:, F:"}, "the final copy shows D:, F: as of one moment, 21:07:05.000 UTC: nothing was written"},
+		{Moment{At: at, SpanMS: 40, Why: "x"}, "the final copy shows the disks as they were at 21:07:05.000 UTC, some places up to 40ms later: x; "},
+		{Moment{At: at, SpanMS: 40, Why: "x", Of: "D:"}, "the final copy shows D: as of 21:07:05.000 UTC, some places up to 40ms later: x; "},
+	} {
+		if got := c.m.words(0); !strings.HasPrefix(got, c.want) {
+			t.Errorf("%q\nwant %q", got, c.want)
+		}
+	}
+	for of, want := range map[string]string{"": "x", "D:, F:": "D:, F: (read without a shadow copy): x"} {
+		if got := MixedWhy((&MixedError{Moment{Of: of, Why: "x"}}).Error()); got != want {
+			t.Errorf("of %q: %q, want %q", of, got, want)
 		}
 	}
 }

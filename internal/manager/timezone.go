@@ -106,19 +106,24 @@ func (m *Manager) setShownZone() {
 // ZoneLabel names a zone for people: "UTC", "UTC+07:00", "Asia/Bangkok
 // (UTC+07:00)".
 func ZoneLabel(l *time.Location, at time.Time) string {
-	_, off := at.In(l).Zone()
-	s := "UTC"
-	if off != 0 {
-		sign := '+'
-		if off < 0 {
-			sign, off = '-', -off
-		}
-		s = fmt.Sprintf("UTC%c%02d:%02d", sign, off/3600, off%3600/60)
-	}
+	s := zoneOffset(l, at)
 	if n := l.String(); n != "UTC" && n != "Local" && !strings.HasPrefix(n, "UTC") && n != "" {
 		s = n + " (" + s + ")"
 	}
 	return s
+}
+
+// zoneOffset: "UTC", "UTC+07:00".
+func zoneOffset(l *time.Location, at time.Time) string {
+	_, off := at.In(l).Zone()
+	if off == 0 {
+		return "UTC"
+	}
+	sign := '+'
+	if off < 0 {
+		sign, off = '-', -off
+	}
+	return fmt.Sprintf("UTC%c%02d:%02d", sign, off/3600, off%3600/60)
 }
 
 // clockAt: "15:04 UTC+07:00", for details that name a time today.

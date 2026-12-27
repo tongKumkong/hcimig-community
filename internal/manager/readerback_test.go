@@ -1,10 +1,12 @@
 package manager
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
+	"hcimig/internal/collector"
 	"hcimig/internal/inventory"
 )
 
@@ -180,5 +182,30 @@ func TestOwnReaderSaysWhatIsMissing(t *testing.T) {
 	src.VMRef, src.Conn = "", ""
 	if s := m.silentText(j); !strings.Contains(s, "check that it is on and that hcimig still runs on it") || !networkFailure(s) {
 		t.Errorf("a source with the agent: %s", s)
+	}
+}
+
+// A collector's report is taken apart once, however many copies wait for it, and anew when the next
+// one comes in.
+func TestAReportOfReadersIsReadOnce(t *testing.T) {
+	report := func(why string) []byte {
+		b, err := json.Marshal(collector.Status{Collector: true, VMs: []collector.VMStatus{{VM: "vm-1", Error: why}, {VM: "vm-2"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	n := &Node{ID: "col", Kind: "collector", Status: report(collector.NoRoomWords + "it")}
+	was := n.readersSaid()
+	was["seen"] = "before"
+	if again := n.readersSaid(); again["seen"] == "" || again["vm-1"] != collector.NoRoomWords+"it" || len(again) != 3 {
+		t.Errorf("asked twice: %v", again)
+	}
+	n.Status = report("")
+	if now := n.readersSaid(); now["seen"] != "" || now["vm-1"] != "" || len(now) != 2 {
+		t.Errorf("after the next report: %v", now)
+	}
+	if n.Status = nil; n.readersSaid() != nil {
+		t.Error("a collector that never reported said something")
 	}
 }

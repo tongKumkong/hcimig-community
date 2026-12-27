@@ -8,6 +8,7 @@ package transfer
 import (
 	"bytes"
 	"io"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -24,6 +25,10 @@ const DefaultBlockSize = 1 << 20
 var (
 	PingEvery = 15 * time.Second
 	PingIdle  = 60 * time.Second
+	// AdaptIdle is PingIdle while the new VM adapts the system and the source waits for its
+	// answer. It pings every 5 seconds then (one from before 2026-12-27 every PingEvery). A new
+	// connection waits for the same answer: a mistake costs nothing.
+	AdaptIdle = 20 * time.Second
 )
 
 // Msg is every control message of a session. Op selects the meaning.
@@ -83,6 +88,11 @@ type Msg struct {
 	// Open (hello_ok): so many disks may be open at once in this session. 0, a
 	// receiver from before: one.
 	Open int `json:"open_disks,omitempty"`
+	// Ahead (hello_ok): disks that are compared whole may be among those, too: this
+	// receiver is asked for their hashes a piece at a time, as the copy gets on
+	// (sender.askAhead). (disk_begin, "hashes"): Want is such a piece. There are many:
+	// they get no line in the record.
+	Ahead bool `json:"ahead,omitempty"`
 	// Rest (disk_end): this disk was the last one, and the moment that the
 	// copy shows is still to come (settle.go). What is left to read of new
 	// disks (blank.go) is read before the answer: read after that moment, it
@@ -255,8 +265,16 @@ type Progress struct {
 	// Opening: in the phase "opening", which is only told once it takes long:
 	// what the opening of the source waits for.
 	Opening string `json:"opening,omitempty"`
-	// Where the sending side's time went on this disk so far, in
-	// milliseconds added up over its workers: reading the source, waiting
+	// AtOnce: so many disks are read at this moment, and Disk is the first of them;
+	// 0: a sender that copies one after another by their numbers. Through: so many
+	// have been copied. Longest: the bytes still to be read of the disk with the
+	// most: a copy of several disks takes at least as long as that one.
+	AtOnce  int   `json:"at_once,omitempty"`
+	Through int   `json:"disks_done,omitempty"`
+	Longest int64 `json:"longest_left,omitempty"`
+	// Where the sending side's time went since this disk is the one named, in
+	// milliseconds added up over the workers (of all disks that are copied at the
+	// same time): reading the source, waiting
 	// for the destination to say what it already has, hashing and
 	// compressing, and writing to the connection (which also waits when
 	// the network or the destination's disk is the slow side). The largest
@@ -265,8 +283,8 @@ type Progress struct {
 	// TurnMS: waiting for the turn to read (ReadPace): the source's disk
 	// holds the copy back, or the programs that use it beside the copy.
 	TurnMS int64 `json:"turn_ms,omitempty"`
-	// ReadBytes: what was actually read from the source on this disk so
-	// far (areas that are skipped are compared without a read). With
+	// ReadBytes: what was actually read from the source in the same time
+	// (areas that are skipped are compared without a read). With
 	// ReadMS it says how fast the source answers; the manager uses the two
 	// to find how many copies a platform host takes at once.
 	ReadBytes int64 `json:"read_bytes,omitempty"`
@@ -279,6 +297,9 @@ type Progress struct {
 	WaitMS   int64 `json:"wait_ms,omitempty"`
 	PackMS   int64 `json:"pack_ms,omitempty"`
 	SendMS   int64 `json:"send_ms,omitempty"`
+	// Link: how the copy shares the link to the new VM with others; nil: nothing to
+	// say of it, or an older sender.
+	Link *LinkUse `json:"link,omitempty"`
 	// Mode: "direct" (straight to the new VM) or "relay" (through the
 	// manager). Secure: how the connection is protected ("TLS 1.3").
 	Mode   string `json:"mode,omitempty"`
@@ -745,6 +766,60 @@ type PassMemo struct {
 	// free now, or nobody can say what, the next pass compares everything:
 	// what is in use by now need not have been written since.
 	LeftOut string `json:"left_out,omitempty"`
+	// Test: that pass went by the source's record of what was written, and
+	// tested it. nil: it did not.
+	Test *RecordTest `json:"test,omitempty"`
+}
+
+// ForDisks is the memo for a copy that reads more or fewer disks of the same machine
+// than the remembered one: one that the new VM gets new and empty from now on, or no
+// longer. Each disk keeps what is remembered of it; one that is not is compared whole.
+// Of the same number exchanged says which is another one.
+func (m *PassMemo) ForDisks(now []DiskRef) *PassMemo {
+	n := len(m.Disks)
+	if n == 0 || n == len(now) || len(m.Tokens) != n || len(m.Sizes) != n {
+		return m
+	}
+	c := *m
+	c.Tokens, c.Sizes, c.Disks, c.Changes, c.Pending, c.Unread, c.Test = nil, nil, nil, nil, nil, nil, nil
+	for _, d := range now {
+		i, known := 0, false
+		for k, was := range m.Disks {
+			if a, b := toldBy(was, d); a != "" && strings.EqualFold(a, b) {
+				if known {
+					return m // two that cannot be told apart: nothing is relied on
+				}
+				i, known = k, true
+			}
+		}
+		if !known {
+			c.Tokens, c.Sizes, c.Disks = append(c.Tokens, ""), append(c.Sizes, d.Size), append(c.Disks, d)
+		} else {
+			c.Tokens, c.Sizes, c.Disks = append(c.Tokens, m.Tokens[i]), append(c.Sizes, m.Sizes[i]), append(c.Disks, m.Disks[i])
+		}
+		if len(m.Changes) == n {
+			v := ""
+			if known {
+				v = m.Changes[i]
+			}
+			c.Changes = append(c.Changes, v)
+		}
+		if len(m.Pending) == n {
+			var v []int64
+			if known {
+				v = m.Pending[i]
+			}
+			c.Pending = append(c.Pending, v)
+		}
+		if len(m.Unread) == n {
+			var v []Extent
+			if known {
+				v = m.Unread[i]
+			}
+			c.Unread = append(c.Unread, v)
+		}
+	}
+	return &c
 }
 
 // seal is what the new VM has to present for this memo to count; "" for a
@@ -788,7 +863,11 @@ func AlignedBuf(n int) []byte {
 	return b[off : off+n : off+n]
 }
 
-var zeroBlock = make([]byte, 8<<20)
+// zeroBlock costs nothing until it is used: every start of the program would clear it otherwise.
+var (
+	zeroes    [8 << 20]byte
+	zeroBlock = zeroes[:]
+)
 
 // IsZero reports whether p contains only zero bytes.
 // HoldsData looks at the start and the end of a disk, where partition

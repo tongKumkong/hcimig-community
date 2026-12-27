@@ -90,6 +90,11 @@ func IsFinalText(s string) bool {
 // done to the source.
 const HeldText = "another program is at work on this machine"
 
+// MergeText is in such an error when what is at work is Hyper-V itself, which
+// merges the files of a removed checkpoint: the manager calls that wait by its
+// name (manager/held.go).
+const MergeText = "Hyper-V is merging the files of a removed checkpoint"
+
 // IsHeld reports whether s is (or carries) such an error.
 func IsHeld(s string) bool { return strings.Contains(s, HeldText) }
 

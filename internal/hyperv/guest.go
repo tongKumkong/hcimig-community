@@ -25,7 +25,7 @@ const guestPS = `function Get-Guests($where){
     $q = New-Object System.Management.ManagementObjectSearcher('root\virtualization\v2', ('SELECT SystemName, GuestIntrinsicExchangeItems FROM Msvm_KvpExchangeComponent' + $where))
     $q.Options.Timeout = [TimeSpan]::FromSeconds(20) # for each answer
     foreach($k in $q.Get()){
-      $i = @($k.GuestIntrinsicExchangeItems | Where-Object { $_ -match '>(OSName|OSVersion|OSMajorVersion|OSBuildNumber|CSDVersion|ProductType)</VALUE>' })
+      $i = @($k.GuestIntrinsicExchangeItems | Where-Object { $_ -match '>(OSName|OSVersion|OSMajorVersion|OSBuildNumber|CSDVersion|ProductType|OSPlatformId)</VALUE>' })
       if($i.Count -gt 0){ $r += @{ vm=[string]$k.SystemName; items=$i } }
       if($t.Elapsed.TotalSeconds -gt 20){ break }
     }
@@ -46,11 +46,8 @@ type guestOS struct{ Name, Kernel string }
 // aVersion: a version number as os-release has it ("9.4", "12", "V10").
 var aVersion = regexp.MustCompile(`^[vV]?[0-9][0-9.]*$`)
 
-// system reads the items of one VM. They are named the same for every system
-// and do not hold the same: Windows says its registry's ProductName and its
-// build, a Linux the NAME and VERSION_ID of os-release (as OSMajorVersion, in
-// one piece) and its kernel (as OSBuildNumber).
-func (g psGuest) system() guestOS {
+// items: what Hyper-V has of one VM's guest, by name.
+func (g psGuest) items() map[string]string {
 	it := map[string]string{}
 	for _, s := range g.Items {
 		var x struct {
@@ -73,6 +70,24 @@ func (g psGuest) system() guestOS {
 		}
 		it[key] = value
 	}
+	return it
+}
+
+// silentLinux: the guest is a Linux, which Hyper-V knows without its help
+// (OSPlatformId 129), and tells nothing of itself: Hyper-V's daemons (the package
+// hyperv-daemons) do not run in it. Seen on Windows Server 2022: the state of the
+// backup service is no such sign, it is "OK" as soon as the kernel's driver is loaded.
+func (g psGuest) silentLinux() bool {
+	it := g.items()
+	return it["OSPlatformId"] == "129" && it["OSName"] == ""
+}
+
+// system reads the items of one VM. They are named the same for every system
+// and do not hold the same: Windows says its registry's ProductName and its
+// build, a Linux the NAME and VERSION_ID of os-release (as OSMajorVersion, in
+// one piece) and its kernel (as OSBuildNumber).
+func (g psGuest) system() guestOS {
+	it := g.items()
 	name := it["OSName"]
 	if name == "" {
 		return guestOS{}

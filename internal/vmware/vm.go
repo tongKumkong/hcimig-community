@@ -3,12 +3,15 @@ package vmware
 import (
 	"context"
 	"fmt"
+	"net"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/platform"
 )
 
 // VMSummary is one line of ListVMs.
@@ -38,6 +41,10 @@ type VMSummary struct {
 	Folder                    string   // folder path below the datacenter, "a/b"
 	Networks                  []string // the network of each card, in card order
 	Datastores                []string
+	// Carries: what those networks hand to the cards, in the same order (ReadCarries;
+	// nil: not read, or the server does not say). on: how it finds them.
+	Carries []*inventory.Carries
+	on      []cardOn
 	// What the platform calls it and what people wrote about it
 	// (metadata.go): the BIOS UUID (config.uuid, what the guest sees as its
 	// hardware id), the instance UUID (config.instanceUuid, unique in a
@@ -149,10 +156,15 @@ func (c *Client) ListVMs() ([]VMSummary, error) {
 // it by ("" when it does not): when the VM with that id has it, there is no
 // doubt which one is meant, and the inventory is not listed (5,000 VMs are 49
 // calls and 53 MiB, for every reader at once when a collector starts again).
+// Nor is it for an id that the server does not have any more.
 func (c *Client) FindVM(ref, name string) (v VMSummary, err error) {
 	if name != "" {
-		if v, ok := c.vmByID(ref); ok && !v.Template && strings.EqualFold(v.Name, name) {
+		v, err := c.vmByID(ref)
+		switch {
+		case err == nil && !v.Template && strings.EqualFold(v.Name, name):
 			return v, nil
+		case vmID.MatchString(ref) && IsFault(err, "ManagedObjectNotFound"):
+			return v, platform.NoVM(fmt.Sprintf("VM %q: this server has no VM with this id", ref))
 		}
 	}
 	vms, err := c.ListVMs()
@@ -167,7 +179,11 @@ func (c *Client) FindVM(ref, name string) (v VMSummary, err error) {
 		}
 	}
 	if n != 1 {
-		return v, fmt.Errorf("VM %q: %d matches on this server (use --list-vms to see names and ids)", ref, n)
+		err = fmt.Errorf("VM %q: %d matches on this server (use --list-vms to see names and ids)", ref, n)
+		if n == 0 {
+			err = platform.NoVM(err.Error())
+		}
+		return v, err
 	}
 	if v.Template {
 		return v, fmt.Errorf("%q is a template, not a VM", ref)
@@ -175,17 +191,20 @@ func (c *Client) FindVM(ref, name string) (v VMSummary, err error) {
 	return v, nil
 }
 
+// vmID: a VM's id as a vCenter ("vm-41") and an ESXi host ("41") give it.
+var vmID = regexp.MustCompile(`^(vm-)?\d+$`)
+
 // vmByID reads what a reader has to know of the VM with this id before its
 // first copy.
-func (c *Client) vmByID(ref string) (v VMSummary, ok bool) {
+func (c *Client) vmByID(ref string) (v VMSummary, err error) {
 	ctx, cancel := ctxTimeout(2 * time.Minute)
 	defer cancel()
 	p, err := c.props(ctx, vmRef(ref), "name", "runtime.powerState", "config.template", "config.changeTrackingEnabled")
 	if err != nil {
-		return v, false
+		return v, err
 	}
 	return VMSummary{Ref: ref, Name: p["name"].str(), PowerState: p["runtime.powerState"].str(), Template: p["config.template"].bool(),
-		ChangeTracking: p["config.changeTrackingEnabled"].bool()}, true
+		ChangeTracking: p["config.changeTrackingEnabled"].bool()}, nil
 }
 
 // readTags adds the tags of the listed VMs (tags.go). Only vCenter has
@@ -244,6 +263,7 @@ type vdisk struct {
 	// go through, as a product for replication or continuous backup puts them
 	// there; without ESXi's own for the limits of a storage policy.
 	Filters []string
+	Limit   inventory.Limit // of its reads and writes in a second
 }
 
 // filters names the I/O filters of all disks, each once.
@@ -267,6 +287,8 @@ type devices struct {
 	// tpm: the VM has a virtual TPM (a VirtualTPM device; vSphere's is
 	// always version 2.0).
 	tpm bool
+	// attached: what the VM has of its host and does not take along.
+	attached []inventory.Attached
 }
 
 type nicDev struct {
@@ -278,6 +300,44 @@ type nicDev struct {
 	PGKey     string // distributed port group key
 	OpaqueID  string
 	NetworkMo moRef
+	Slot      int64    // its PCI slot in the VM; 0 or less: not said
+	Seen      []string // the addresses VMware Tools saw on it
+	DHCP      string   // and the first of them that a DHCP server gave it
+	Model     string   // its device type ("VirtualVmxnet3")
+	Limit     inventory.Limit
+}
+
+// slotName is what Linux calls the network card in that slot, where it names
+// cards by their slot. The number holds a function, a bridge and a device
+// (FFF.BBBBB.DDDDD); each function of a bridge is a slot of its own, the next
+// one: 192 is "ens192", 1184 (function 1 of the bridge with 160) "ens161".
+func slotName(slot int64) string {
+	if n := slotNumber(slot); n > 0 {
+		return fmt.Sprintf("ens%d", n)
+	}
+	return ""
+}
+
+func slotNumber(slot int64) int64 {
+	if slot <= 0 || slot >= 1<<13 {
+		return 0
+	}
+	return slot&0x3ff + slot>>10
+}
+
+// cardIDs: what each kind of card is on the PCI bus.
+var cardIDs = map[string]string{"VirtualVmxnet3": "15ad:07b0", "VirtualVmxnet3Vrdma": "15ad:07b0", "VirtualVmxnet2": "15ad:0720",
+	"VirtualE1000": "8086:100f", "VirtualE1000e": "8086:10d3", "VirtualPCNet32": "1022:2000"}
+
+// seat is where a system inside the VM finds the card (inventory.NIC.Seat):
+// Windows keeps the number of the slot of each of its cards, and it is the one
+// VMware gives out (a Server 2019 on ESXi 6.5, slot 192, 2026-12-25).
+func (n nicDev) seat() string {
+	s := slotNumber(n.Slot)
+	if s == 0 {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprintf("slot:%d %s", s, cardIDs[n.Model]))
 }
 
 func ctrlKind(t string) string {
@@ -324,12 +384,14 @@ func parseDevices(list []*node) devices {
 					vd.Filters = append(vd.Filters, id)
 				}
 			}
+			vd.Limit = limitOf(d.child("storageIOAllocation"), inventory.Limit{Of: "disk", Name: label, Unit: "IOPS"})
 			ds.disks = append(ds.disks, vd)
 		case d.child("macAddress") != nil || strings.Contains(t, "Ethernet") || strings.Contains(t, "Vmxnet") || strings.Contains(t, "E1000"):
 			b := d.child("backing")
 			n := nicDev{Key: key, Label: label, MAC: strings.ToLower(d.str("macAddress")), Backing: b.typ(),
 				Network: b.str("deviceName"), PGKey: b.str("port", "portgroupKey"), OpaqueID: b.str("opaqueNetworkId"),
-				NetworkMo: b.child("network").ref()}
+				NetworkMo: b.child("network").ref(), Slot: d.int64("slotInfo", "pciSlotNumber"), Model: t}
+			n.Limit = limitOf(d.child("resourceAllocation"), inventory.Limit{Of: "card", Name: label, Unit: "Mbit/s"})
 			ds.nics = append(ds.nics, n)
 		case t == "VirtualTPM":
 			ds.tpm = true
@@ -337,6 +399,7 @@ func parseDevices(list []*node) devices {
 			if k := ctrlKind(t); k != "" && d.child("busNumber") != nil {
 				ds.ctrls[key] = controller{Key: key, Bus: int(d.int64("busNumber")), Type: t, Kind: k, Shared: d.str("sharedBus")}
 			}
+			ds.attached = append(ds.attached, attached(d, label)...)
 		}
 	}
 	for i := range ds.disks {
@@ -362,6 +425,27 @@ type snapInfo struct {
 	Created time.Time // zero: not said
 }
 
+// limitOf fills x with what a resource allocation of the VM holds: at most, kept for it, and
+// its shares where they are not the usual ones.
+func limitOf(n *node, x inventory.Limit) inventory.Limit {
+	if n == nil {
+		return x
+	}
+	x.Max, x.Min = n.int64("limit"), n.int64("reservation")
+	sh := n.child("shares")
+	if sh == nil {
+		sh = n.child("share") // a network card's
+	}
+	switch l := sh.str("level"); l {
+	case "", "normal":
+	case "custom":
+		x.Shares = sh.str("shares")
+	default:
+		x.Shares = l
+	}
+	return x
+}
+
 func walkSnapshots(list []*node, out *[]snapInfo) {
 	for _, s := range list {
 		at, _ := time.Parse(time.RFC3339, s.str("createTime"))
@@ -383,12 +467,17 @@ type vmInfo struct {
 	Power                  string
 	Guest                  string
 	CPUs                   int
+	Limits                 []inventory.Limit
 	MemoryMB               int64
 	Firmware               string
 	Template               bool
 	CBT                    bool
 	// HW: the virtual hardware version ("vmx-04" = 4), 0 when not said.
-	HW          int
+	HW int
+	// ID: its hardware id (config.uuid).
+	ID *inventory.HardwareID
+	// Replicated: vSphere Replication is set up for it, by its advanced settings.
+	Replicated  bool
 	Tools       string // guest.toolsRunningStatus
 	BootDiskKey int32  // from bootOptions.bootOrder, 0 if none
 	Devices     devices
@@ -399,13 +488,15 @@ type vmInfo struct {
 	Datastores map[string]datastore // by moref value
 	Networks   map[string]string    // DV port group key or network moref -> name
 	// AllStores: every datastore the VM has a file on; SnapDir: its
-	// snapshot directory, "[datastore] dir" (space.go).
-	AllStores []moRef
-	SnapDir   string
+	// snapshot directory, "[datastore] dir" (space.go); LogDir: that of its
+	// own log (stood.go).
+	AllStores       []moRef
+	SnapDir, LogDir string
 	// Tasks: what vSphere did or does with the VM lately; NoSnapshot: the
 	// call that takes a snapshot is switched off for it now (busy.go).
 	Tasks      []moRef
 	NoSnapshot bool
+	raw        map[string]*node // the answer itself, without the tasks (look.go)
 }
 
 type datastore struct {
@@ -415,9 +506,9 @@ type datastore struct {
 	DCPath string // inventory path of the datacenter, for /folder URLs
 }
 
-var vmPaths = []string{"name", "runtime.host", "runtime.powerState", "config.guestFullName", "config.guestId", "config.hardware", "config.firmware",
-	"config.template", "config.changeTrackingEnabled", "config.bootOptions", "snapshot", "guest.toolsRunningStatus", "network",
-	"datastore", "config.files.snapshotDirectory", "config.version", "recentTask", "disabledMethod"}
+var vmPaths = []string{"name", "runtime.host", "runtime.powerState", "config.guestFullName", "config.guestId", "config.hardware", "config.cpuAllocation", "config.memoryAllocation", "config.firmware",
+	"config.template", "config.changeTrackingEnabled", "config.bootOptions", "snapshot", "guest.toolsRunningStatus", "guest.net", "network",
+	"datastore", "config.files.snapshotDirectory", "config.files.logDirectory", "config.version", "config.uuid", "recentTask", "disabledMethod"}
 
 func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 	ref := vmRef(id)
@@ -437,9 +528,19 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 		CPUs: int(hw.int64("numCPU")), MemoryMB: hw.int64("memoryMB"), Template: p["config.template"].bool(),
 		CBT: p["config.changeTrackingEnabled"].bool(), Tools: p["guest.toolsRunningStatus"].str(),
 		Datastores: map[string]datastore{}, Networks: map[string]string{},
-		SnapDir: p["config.files.snapshotDirectory"].str(),
-		HW:      hwVersion(p["config.version"].str()),
+		SnapDir: p["config.files.snapshotDirectory"].str(), LogDir: p["config.files.logDirectory"].str(),
+		HW: hwVersion(p["config.version"].str()),
 	}
+	more := c.extraConfig(ctx, ref)
+	if v.ID = inventory.VMwareHardwareID(p["config.uuid"].str(), v.HW); v.ID != nil && !v.ID.Old && !strings.Contains(v.Guest, "Windows") {
+		// A VM whose hardware version was raised in vCenter keeps the SMBIOS 2.4 of its
+		// old one, and with it the way in which a Linux shows its hardware id
+		// (https://access.redhat.com/solutions/4497111).
+		v.ID.Old = strings.EqualFold(more["acpi.smbiosversion2.7"], "false")
+	}
+	// The group that vSphere Replication keeps the VM in (Broadcom KB 439520: a VM with
+	// its filter does not start without one).
+	v.Replicated = more["hbr_filter.gid"] != ""
 	if ds := p["datastore"]; ds != nil {
 		for _, k := range ds.Kids {
 			if r := k.ref(); r.Value != "" {
@@ -450,6 +551,8 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 	for _, k := range p["recentTask"].children("ManagedObjectReference") {
 		v.Tasks = append(v.Tasks, k.ref())
 	}
+	delete(p, "recentTask") // a task of another program is no change of the VM (LookAgain)
+	v.raw = p
 	for _, k := range p["disabledMethod"].children("string") {
 		v.NoSnapshot = v.NoSnapshot || k.str() == "CreateSnapshot_Task"
 	}
@@ -464,11 +567,34 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 			v.HostVersion, v.HostBuild = hp["summary.config.product"].str("version"), hp["summary.config.product"].str("build")
 		}
 	}
+	v.Limits = inventory.AddLimit(nil, limitOf(p["config.cpuAllocation"], inventory.Limit{Of: "cpu", Unit: "MHz"}))
+	v.Limits = inventory.AddLimit(v.Limits, limitOf(p["config.memoryAllocation"], inventory.Limit{Of: "memory", Unit: "MB"}))
 	v.Firmware = "bios"
 	if p["config.firmware"].str() == "efi" {
 		v.Firmware = "uefi"
 	}
 	v.Devices = parseDevices(hw.children("device"))
+	for _, d := range v.Devices.disks {
+		v.Limits = inventory.AddLimit(v.Limits, d.Limit)
+	}
+	for _, n := range v.Devices.nics {
+		v.Limits = inventory.AddLimit(v.Limits, n.Limit)
+	}
+	for _, g := range p["guest.net"].children("GuestNicInfo") {
+		for i := range v.Devices.nics {
+			if n := &v.Devices.nics[i]; g.int64("deviceConfigId") == int64(n.Key) {
+				for _, a := range g.children("ipAddress") {
+					n.Seen = append(n.Seen, inventory.SeenAddrs(a.str())...)
+				}
+				// Where they are from, which not the Tools of every system say.
+				for _, a := range g.child("ipConfig").children("ipAddress") {
+					if ip := net.ParseIP(a.str("ipAddress")); n.DHCP == "" && ip.To4() != nil && a.str("origin") == "dhcp" {
+						n.DHCP = ip.String()
+					}
+				}
+			}
+		}
+	}
 	if bo := p["config.bootOptions"]; bo != nil {
 		for _, e := range bo.children("bootOrder") {
 			if strings.Contains(e.typ(), "BootableDiskDevice") {
@@ -615,15 +741,23 @@ func (v *vmInfo) diskProblem(d vdisk, needSnapshot bool) string {
 func (v *vmInfo) machine() (*inventory.Machine, []vdisk) {
 	m := &inventory.Machine{
 		Platform: "vmware", Host: v.Host, Hostname: v.Name, OS: v.Guest, Firmware: v.Firmware, CPUs: v.CPUs, MemoryMB: v.MemoryMB,
-		AgentInfo: "agentless vSphere",
+		AgentInfo: "agentless vSphere", HardwareID: v.ID,
 		Tracking: &inventory.Tracking{Short: true, How: "VMware changed-block tracking",
 			Why: "VMware records what is written between copies (turned on by the first copy when it is off): the final copy reads only that; a VM that is off is checked in 256 places per disk"},
+	}
+	if v.Power == "poweredOn" && v.Tools == "guestToolsNotRunning" {
+		m.ShutdownNeeds = "VMware Tools"
 	}
 	// The device list is the VM's whole hardware: no VirtualTPM in it is
 	// no TPM.
 	m.TPM = "none"
 	if v.Devices.tpm {
 		m.TPM = "2.0"
+	}
+	m.Attached = inventory.CleanAttached(v.Devices.attached)
+	m.Limits = v.Limits
+	if v.Replicated {
+		m.SecondCopy = "vSphere Replication"
 	}
 	disks := v.Devices.disks
 	boot := 0
@@ -654,7 +788,7 @@ func (v *vmInfo) machine() (*inventory.Machine, []vdisk) {
 		if net == "" {
 			net = n.OpaqueID
 		}
-		m.NICs = append(m.NICs, inventory.NIC{Name: n.Label, MAC: n.MAC, Network: net})
+		m.NICs = append(m.NICs, inventory.NIC{Name: n.Label, MAC: n.MAC, Network: net, Slot: slotName(n.Slot), Seat: n.seat(), Seen: n.Seen, DHCP: n.DHCP})
 	}
 	if v.Template {
 		m.Notes = append(m.Notes, "this VM is a template")
@@ -688,9 +822,14 @@ func (c *Client) Inventory(vm string) (*inventory.Machine, error) {
 		m.Notes = append(m.Notes, fmt.Sprintf("the disks of this VM run through an I/O filter in ESXi (%s), from a product for replication or continuous backup. Every copy of the running VM takes a snapshot and removes it, and a filter that does not fit its host can make the VM hang or stop then. "+
 			"Before the first copy, take the VM out of that product, or copy it while it is off. If it has to stay protected, ask the maker whether this filter is supported on this ESXi build", strings.Join(ids, ", ")))
 	}
+	if h := c.startsWithHost(ctx, v); h != "" {
+		m.StartsWithHost = true
+		m.Notes = append(m.Notes, fmt.Sprintf("this VM starts with its host also when it was off (it is on the start list of %s). A cutover that shuts it down takes it off that list and writes it into the VM's notes; if you shut it down yourself, take it off too, or it comes back beside the new VM when the host restarts", h))
+	}
 	// A datastore of a running VM that is already under the floor hcimig
 	// keeps free: said when the machine is added, not at its first copy.
 	m.Notes = append(m.Notes, c.spaceNotes(ctx, v)...)
+	c.looked.Store(&looked{vm: vm, raw: v.raw, m: m.Copy(), at: time.Now()})
 	return m, nil
 }
 
@@ -711,6 +850,18 @@ func GuestWords(full, id string) string {
 		}
 	}
 	return full
+}
+
+// extraConfig: the VM's advanced settings, by their names in lower case. Empty when they
+// cannot be read.
+func (c *Client) extraConfig(ctx context.Context, vm moRef) map[string]string {
+	out := map[string]string{}
+	if p, err := c.props(ctx, vm, "config.extraConfig"); err == nil {
+		for _, o := range p["config.extraConfig"].children("OptionValue") {
+			out[strings.ToLower(o.str("key"))] = o.str("value")
+		}
+	}
+	return out
 }
 
 // hwVersion reads a virtual hardware version: "vmx-04" is 4, anything else 0.

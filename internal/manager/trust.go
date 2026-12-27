@@ -12,6 +12,8 @@ package manager
 // has a mode, in Settings and per job:
 //
 //   - off:     every copy compares everything, as if there were no record.
+//     On a Linux with a kernel before 3.10 (platform.LinuxOld) the agent then
+//     keeps none: that is the default there until it is proven.
 //   - checked: (default for a record not proven) copies use the record, and
 //     each also compares a random sample of blocks outside what it reported
 //     (fresh places every pass, scaled with the disk, bounded in time).
@@ -48,7 +50,7 @@ const (
 )
 
 // recordKinds are the kinds of source a mode can be set for.
-var recordKinds = []string{"vmware", "hyperv", "nutanix", "scp", "linux", "windows", "image"}
+var recordKinds = []string{"vmware", "hyperv", "nutanix", "scp", "linux", platform.LinuxOld, "windows", "image"}
 
 func validRecordMode(s string) bool {
 	return s == RecordOff || s == RecordChecked || s == RecordTrusted
@@ -103,8 +105,11 @@ func recordKind(n *Node) string {
 	if n == nil || n.Machine == nil {
 		return ""
 	}
-	if n.Machine.BootImage {
+	switch {
+	case n.Machine.BootImage:
 		return "image"
+	case n.Machine.Platform == "linux" && platform.OldLinux(n.Machine.Kernel):
+		return platform.LinuxOld
 	}
 	return n.Machine.Platform
 }
@@ -165,12 +170,23 @@ func (m *Manager) recordTrustOf(kind, mech string, params map[string]string) rec
 		t.Mode, t.From = params["change_record"], "job"
 	case validRecordMode(m.Options.ChangeRecord[kind]):
 		t.Mode, t.From = m.Options.ChangeRecord[kind], "settings"
-	case t.Proven:
-		t.Mode, t.From = RecordTrusted, "default"
 	default:
-		t.Mode, t.From = RecordChecked, "default"
+		t.Mode, t.From = recordDefault(kind, t.Proven), "default"
 	}
 	return t
+}
+
+// recordDefault: the mode of a kind of source for which none was chosen. A Linux with
+// a kernel before 3.10 has the record only where a person wants it, until it has run
+// on real systems (platform.Features).
+func recordDefault(kind string, proven bool) string {
+	switch {
+	case proven:
+		return RecordTrusted
+	case kind == platform.LinuxOld:
+		return RecordOff
+	}
+	return RecordChecked
 }
 
 // checkedNow: copies of this job are checked and a compare comes before
@@ -203,6 +219,9 @@ func (m *Manager) setJobRecordMode(j *Job, mode string) error {
 	default:
 		return errors.New("change-record: say off, checked, trusted or default")
 	}
+	if src := m.Nodes[j.SourceNode]; src != nil {
+		m.recordModeSet(src)
+	}
 	t := m.recordTrust(j)
 	j.logStep(trace.Info, "job.option", trace.PhOK, "the source's record of what changed: "+recordModeWords(t), trace.F{"change_record": t.Mode, "from": t.From})
 	return nil
@@ -233,8 +252,8 @@ const (
 func recordSample(j *Job, src *Node) int {
 	var biggest int64
 	if src != nil && src.Machine != nil {
-		for _, d := range src.Machine.Disks {
-			if d.Size > biggest {
+		for _, d := range src.Machine.WithUSB(j.Disks).Disks {
+			if d.Size > biggest && !containsFold(j.EmptyDisks, d.Name) {
 				biggest = d.Size
 			}
 		}
@@ -301,13 +320,19 @@ func (m *Manager) compareFirst(j *Job) (bool, time.Duration) {
 		// final copy compares everything with the source off (the lab,
 		// 2026-12-11: 60 GiB, the compare the manager had queued waited
 		// behind another copy and the cutover went ahead of it).
-		return true, compareTime(j)
+		return true, m.compareNow(j)
 	}
 	if m.attemptLeftNoRecord(j) || m.lastLeftNoRecord(j) {
 		// The same for a cutover that did not happen after its final copy,
 		// and after a copy that left no record (norecord.go): the compare
 		// runs first, while the source keeps running.
-		return true, compareTime(j)
+		return true, m.compareNow(j)
+	}
+	if m.runsAgain(j) && m.keepsRecord(j) {
+		// And for a machine that was off at its last copy and was started since:
+		// its final copy went over the whole disks with the source off again, for
+		// hours on a large one.
+		return true, m.compareNow(j)
 	}
 	t := m.recordTrust(j)
 	if !t.checkedNow() {
@@ -317,10 +342,10 @@ func (m *Manager) compareFirst(j *Job) (bool, time.Duration) {
 	if f == nil || f.Reads == "all" {
 		return false, 0
 	}
-	if at, ok := lastCompare(j); ok && time.Since(at) < compareFresh {
+	if at, ok := lastCompare(j); ok && m.now().Sub(at) < compareFresh {
 		return false, 0
 	}
-	return true, compareTime(j)
+	return true, m.compareNow(j)
 }
 
 // notTrustedWhy: why a compare of everything comes before j's cutover, for
@@ -336,6 +361,9 @@ func (m *Manager) notTrustedWhy(j *Job) string {
 	if m.lastLeftNoRecord(j) {
 		return lastNoRecordWords
 	}
+	if m.runsAgain(j) {
+		return runsAgainWords
+	}
 	if t := m.recordTrust(j); t.Proven {
 		if t.From == "job" {
 			return "this source's record of what changed is checked, as chosen for this machine"
@@ -348,10 +376,15 @@ func (m *Manager) notTrustedWhy(j *Job) string {
 // compareTime: what a compare-everything copy of j takes, from its latest
 // one that read everything; 0 when there is none.
 func compareTime(j *Job) time.Duration {
-	if p := fullCopy(j); p != nil {
-		return time.Duration(p.Seconds * float64(time.Second))
+	p := fullCopy(j)
+	if p == nil {
+		return 0
 	}
-	return 0
+	took := time.Duration(p.Seconds * float64(time.Second))
+	if len(j.DisksToCome) > 0 {
+		took += toComeTime(j) // it was without them
+	}
+	return took
 }
 
 // compareStarts works out when the copies ahead of planned cutovers start (a
@@ -359,44 +392,88 @@ func compareTime(j *Job) time.Duration {
 // catchUpAhead): each to end compareMargin before its planned time, with half
 // again its expected time to spare, and the copies of one platform host one
 // after the other (the host gives each one its turn; the manager may find it
-// can run more at once, so this is the late end). m.mu held.
+// can run more at once, so this is the late end). First copies that are not
+// through yet are among them, in a line of their own at the host, and as many
+// at once as it takes now: nobody starts one at that time, but from then on no
+// time without copies holds it (aheadAt). m.mu held.
 func (m *Manager) compareStarts() map[string]time.Time {
-	if m.cmpStarts != nil && time.Since(m.cmpStartsAt) < 5*time.Second {
+	if m.cmpStarts != nil && m.now().Sub(m.cmpStartsAt) < 5*time.Second {
 		return m.cmpStarts
 	}
-	m.cmpStarts, m.cmpStartsAt = m.compareStartsNow(), time.Now()
+	m.cmpStarts, m.cmpStartsAt, m.cmpFor = m.compareStartsNow(), m.now(), map[string]time.Time{}
+	for id := range m.cmpStarts {
+		m.cmpFor[id] = *m.plannedAt(m.Jobs[id])
+	}
 	return m.cmpStarts
 }
 
 func (m *Manager) compareStartsNow() map[string]time.Time {
 	type item struct {
-		j   *Job
-		at  time.Time
-		dur time.Duration
+		j    *Job
+		at   time.Time
+		dur  time.Duration
+		last *Pass // the copy that this one brings up to date
 	}
-	groups := map[string][]item{}
+	type line struct {
+		host  string
+		first bool
+	}
+	groups := map[line][]item{}
+	var sites *farSites
+	far := func(n *Node) *FarSource {
+		if sites == nil {
+			s := m.farSites()
+			sites = &s
+		}
+		return sites.of(n)
+	}
 	for _, j := range m.Jobs {
 		plan := m.plannedAt(j)
-		if plan == nil || j.State == "done" || j.State == "cutover" || j.notAhead(*plan) {
+		if plan == nil || j.State == "done" || j.State == "cutover" {
 			continue
 		}
-		need, dur := m.compareFirst(j)
-		if need && dur <= 0 {
-			dur = time.Hour
-		} else if !need {
+		last, first := fullCopy(j), lastCopy(j) == nil
+		var need bool
+		var dur time.Duration
+		if first {
+			dur = m.firstTime(j, far)
+		} else if j.notAhead(*plan) {
+			continue
+		} else if need, dur = m.compareFirst(j); !need {
 			if need, dur = m.catchUpAhead(j); !need {
 				continue
 			}
+			last = lastCopy(j)
+			if m.onceInHours(j, *plan, dur) {
+				continue
+			}
+		}
+		if dur <= 0 {
+			dur = time.Hour
 		}
 		key := turnKey(m.Nodes[j.SourceNode])
 		if key == "" {
 			key = "job/" + j.ID
 		}
-		groups[key] = append(groups[key], item{j, *plan, dur * 3 / 2})
+		k := line{key, first}
+		groups[k] = append(groups[k], item{j, *plan, dur * 3 / 2, last})
 	}
 	out := map[string]time.Time{}
-	for _, g := range groups {
-		sort.Slice(g, func(a, b int) bool { return g[a].at.After(g[b].at) || g[a].at.Equal(g[b].at) && g[a].j.ID > g[b].j.ID })
+	for k, g := range groups {
+		places := 1
+		if k.first && len(g) > 1 {
+			places = m.gateLimit(k.host)
+		}
+		// From the last one back: of those with one time, the one that was copied last.
+		sort.Slice(g, func(a, b int) bool {
+			if !g[a].at.Equal(g[b].at) {
+				return g[a].at.After(g[b].at)
+			}
+			if la, lb := startOf(g[a].last), startOf(g[b].last); !la.Equal(lb) {
+				return la.After(lb)
+			}
+			return g[a].j.ID > g[b].j.ID
+		})
 		var cursor time.Time
 		for i, it := range g {
 			end := it.at.Add(-compareMargin)
@@ -404,34 +481,85 @@ func (m *Manager) compareStartsNow() map[string]time.Time {
 				end = cursor
 			}
 			start := end.Add(-it.dur)
-			out[it.j.ID] = start
-			cursor = start
+			cursor = end.Add(-it.dur / time.Duration(places))
+			if t := notAgain(it.last, it.at, it.dur); start.Before(t) {
+				start = t
+			}
+			out[it.j.ID] = start.Truncate(startsEvery)
 		}
 	}
 	return out
 }
 
+func startOf(p *Pass) (t time.Time) {
+	if p != nil {
+		t = p.Start
+	}
+	return t
+}
+
+// onceInHours: the last copy of j ended in the time without copies that lasts now, and what was
+// written since it began, which takes dur, is not copied in it as well: that comes after it, or
+// with the cutover planned for plan. Unless the cutover would wait for it for longer than
+// compareMargin. m.mu held.
+func (m *Manager) onceInHours(j *Job, plan time.Time, dur time.Duration) bool {
+	now := m.now()
+	end, _ := lastCopyEnd(j)
+	if c := m.timesAt(j, now); len(c.none) == 0 || end.Before(c.noneFrom) {
+		return false
+	}
+	wait := dur
+	if again, _ := m.copiesAgain(j, now); !again.IsZero() && again.Before(plan) {
+		wait -= plan.Sub(again)
+	}
+	return wait <= compareMargin
+}
+
+// startsEvery: so round are these starts. They are said (noCopyWait), and what a copy is expected
+// to take is a little different at every look.
+const startsEvery = 5 * time.Minute
+
+// notAgain: for the turns of other machines of its host, no copy ahead of the cutover planned for
+// plan begins before half of the time since the last one has gone by, unless it needs that time
+// itself. A machine that had made its copy first was due again at once, and again, back to back
+// until the cutover: a wave of 40 from one host made thousands of snapshots in seven hours.
+func notAgain(last *Pass, plan time.Time, dur time.Duration) time.Time {
+	if last == nil {
+		return time.Time{}
+	}
+	own, half := plan.Add(-compareMargin-dur), last.Start.Add(plan.Sub(last.Start)/2)
+	if half.Before(own) {
+		return half
+	}
+	return own
+}
+
 // compareTick starts the copies ahead of planned cutovers (compareStarts)
 // when their time has come. Called with the plan tick. m.mu held.
 func (m *Manager) compareTick() {
-	now := time.Now()
+	now := m.now()
 	var starts map[string]time.Time
 	for _, j := range m.Jobs {
 		plan := m.plannedAt(j)
-		if plan == nil || j.State != "synced" || j.busy != "" || j.Paused || j.ThenCutover || j.AuditNext {
+		late := j.State == "failed" && j.notThrough() && j.RetryAt != nil // its next try can be an hour away
+		if plan == nil || j.State != "synced" && !late || j.busy != "" || j.Paused || j.ThenCutover || j.AuditNext {
 			continue
 		}
 		if starts == nil {
+			m.cmpStarts = nil // those of a moment ago may be from before the end of such a copy
 			starts = m.compareStarts()
 		}
 		at, ok := starts[j.ID]
+		if ok && late && now.Before(at) && j.RetryAt.After(at) {
+			j.nextTryAt(at) // said now: its line named a try that comes after the cutover
+		}
 		if !ok || now.Before(at) || !now.Before(*plan) {
 			continue
 		}
 		if src := m.Nodes[j.SourceNode]; src == nil || !src.online() {
 			continue
 		}
-		if need, _ := m.compareFirst(j); !need {
+		if need, _ := m.compareFirst(j); late || !need {
 			m.copyAhead(j, *plan)
 			continue
 		}
@@ -440,9 +568,9 @@ func (m *Manager) compareTick() {
 			j.AuditNext = false
 			continue
 		}
-		dur := compareTime(j)
-		j.logStep(trace.Info, "cutover.compare-first", trace.PhStart, fmt.Sprintf("the cutover planned for %s needs a compare-everything copy first: "+m.notTrustedWhy(j)+". It runs now (about %s), %s; the cutover then relies on the record only for the minutes since",
-			plan.Format("2006-01-02 15:04 MST"), roundMin(dur), m.srcMeanwhile(j)), trace.F{"planned": *plan, "expected_s": int64(dur.Seconds())})
+		dur := m.compareNow(j)
+		j.logStep(trace.Info, "cutover.compare-first", trace.PhStart, fmt.Sprintf("the cutover planned for %s needs a compare-everything copy first: "+m.notTrustedWhy(j)+". It runs %s (about %s), %s; the cutover then relies on the record only for the minutes since",
+			plan.Format("2006-01-02 15:04 MST"), nowOrInTurn(j), roundMin(dur), m.srcMeanwhile(j)), trace.F{"planned": *plan, "expected_s": int64(dur.Seconds())})
 		m.save()
 	}
 }
@@ -462,6 +590,9 @@ func (m *Manager) setRecordModes(in map[string]string) error {
 			m.Options.ChangeRecord = map[string]string{}
 		}
 		m.Options.ChangeRecord[k] = v
+	}
+	for _, n := range m.Nodes {
+		m.recordModeSet(n)
 	}
 	return nil
 }
@@ -500,14 +631,13 @@ type recordMechView struct {
 func (m *Manager) recordModesView() map[string]recordKindView {
 	out := map[string]recordKindView{}
 	for _, k := range recordKinds {
-		v := recordKindView{Default: RecordChecked, Mechs: []recordMechView{}}
-		if platform.RecordProven(k, platform.RecordWrites) {
-			v.Default = RecordTrusted
-		} else if _, has := platform.GetFeature(k, platform.RecordWrites); !has && platform.RecordProven(k, platform.RecordUnchanged) {
+		mech := platform.RecordWrites
+		if _, has := platform.GetFeature(k, mech); !has {
 			// A kind whose only record is "nothing was written" (a
 			// machine started from the image): that one decides.
-			v.Default = RecordTrusted
+			mech = platform.RecordUnchanged
 		}
+		v := recordKindView{Default: recordDefault(k, platform.RecordProven(k, mech)), Mechs: []recordMechView{}}
 		for _, f := range platform.RecordFeatures() {
 			if f.Route == k {
 				v.Mechs = append(v.Mechs, recordMechView{ID: f.ID, Name: f.Name, Proven: f.Support == platform.Tested, Note: f.Note})
@@ -578,7 +708,7 @@ func (m *Manager) planComparesLocked(ids []string) planCompareView {
 	m.cmpStarts = nil
 	starts := m.compareStarts()
 	v := planCompareView{Late: []string{}, Unknown: []string{}}
-	now := time.Now()
+	now := m.now()
 	for _, id := range ids {
 		at, ok := starts[id]
 		if !ok {

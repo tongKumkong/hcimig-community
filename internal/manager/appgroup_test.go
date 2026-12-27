@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ type groupDriver struct {
 	mu       sync.Mutex
 	calls    []string
 	startErr map[string]error
+	stopErr  map[string]error
 	power    map[string]string
 }
 
@@ -56,6 +58,17 @@ func (d *groupDriver) Start(vm *dest.VM) error {
 		return err
 	}
 	d.note("start " + vm.Name)
+	return nil
+}
+func (d *groupDriver) Stop(vm *dest.VM) error {
+	d.mu.Lock()
+	err := d.stopErr[vm.Name]
+	d.mu.Unlock()
+	if err != nil {
+		d.note("stop-refused " + vm.Name)
+		return err
+	}
+	d.note("stop " + vm.Name)
 	return nil
 }
 func (d *groupDriver) Power(vm *dest.VM) (string, error) {
@@ -96,7 +109,12 @@ type groupFix struct {
 	srv *httptest.Server
 	drv *groupDriver
 	dir string
+	// kind: the name its driver is registered under, one for each: what the manager
+	// of an earlier test still does in the background must not reach this one's VMs.
+	kind string
 }
+
+var groupKinds int32
 
 // newGroupFix: a manager with one destination it operates, and the times
 // of a group cutover cut down to what a test can wait for.
@@ -111,8 +129,9 @@ func newGroupFix(t *testing.T) *groupFix {
 	groupStagger, groupTierWait, groupTierLimit, groupBackWait, groupPowerEvery = 0, 10*time.Millisecond, 10*time.Second, 40*time.Millisecond, time.Millisecond
 	SourceOffWait, sourceOffPoll, AgentWordWait = 300*time.Millisecond, 2*time.Millisecond, 300*time.Millisecond
 	AgentHeadStart = map[string]time.Duration{"linux": 5 * time.Millisecond, "windows": 5 * time.Millisecond}
-	f := &groupFix{t: t, drv: &groupDriver{startErr: map[string]error{}, power: map[string]string{}}, dir: t.TempDir()}
+	f := &groupFix{t: t, drv: &groupDriver{startErr: map[string]error{}, power: map[string]string{}}, dir: t.TempDir(), kind: fmt.Sprintf("group-test-%d", atomic.AddInt32(&groupKinds, 1))}
 	t.Cleanup(func() {
+		quiet("waitReaderOff")
 		if f.m != nil { // the starts of a group read these under the manager's lock
 			f.m.mu.Lock()
 			defer f.m.mu.Unlock()
@@ -122,10 +141,10 @@ func newGroupFix(t *testing.T) *groupFix {
 		groupMomentWait = o11
 	})
 	drv := f.drv
-	dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+	dest.Register(f.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 	f.m, f.srv = collectorManager(t, f.dir)
 	f.m.mu.Lock()
-	f.m.Dests["g"] = &Destination{Name: "g", Driver: "group-test"}
+	f.m.Dests["g"] = &Destination{Name: "g", Driver: f.kind}
 	f.m.mu.Unlock()
 	return f
 }
@@ -184,10 +203,23 @@ func (f *groupFix) finals(name string) (n int) {
 	return n
 }
 
+// runs waits until a machine's final copy runs: its turn may come a moment after what a test
+// did before, and a word about a copy that was not asked for yet is about the one before it.
+func (f *groupFix) runs(name string) {
+	for end := time.Now().Add(8 * time.Second); time.Now().Before(end); time.Sleep(3 * time.Millisecond) {
+		runs := false
+		if f.with(func(m *Manager) { runs = m.Jobs[name].State == "cutover" }); runs {
+			return
+		}
+		f.tick()
+	}
+}
+
 // finish ends a machine's running final copy: well, or with an error.
 func (f *groupFix) finish(name, errText string) {
 	f.t.Helper()
 	m := f.m
+	f.runs(name)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	j := m.Jobs[name]
@@ -207,6 +239,7 @@ func (f *groupFix) finish(name, errText string) {
 // final copy it was told to make, or disconnected these cards of it.
 func (f *groupFix) offSaid(name string, cards ...NetCard) {
 	f.t.Helper()
+	f.runs(name)
 	r := &Report{Job: name, SourceOff: true}
 	if len(cards) > 0 {
 		r.SourceOff, r.SourceNetOff = false, &NetOff{Cards: cards}
@@ -427,7 +460,7 @@ func apiGet(t *testing.T, m *Manager, url string) (int, []byte) {
 // the one before is up.
 func TestAppGroupCutoverOrder(t *testing.T) {
 	f := newGroupFix(t)
-	groupStagger = 80 * time.Millisecond
+	groupStagger = 300 * time.Millisecond
 	db := f.add("db", "shop", 1, "shutdown", "vmware", "esx-b") // shut down before its final copy
 	app := f.add("app", "shop", 2, "shutdown", "linux", "")     // an agent: told after the final copy
 	web1 := f.add("web1", "shop", 3, "shutdown", "vmware", "esx-a")
@@ -439,6 +472,8 @@ func TestAppGroupCutoverOrder(t *testing.T) {
 		t.Fatalf("cutover: %d %v", code, out["_raw"])
 	}
 	// Tier 3 first, and of two final copies from one host only one at once.
+	for end := time.Now().Add(8 * time.Second); f.finals("web1")+f.finals("web2") == 0 && time.Now().Before(end); time.Sleep(time.Millisecond) {
+	}
 	if n := f.finals("web1") + f.finals("web2"); n != 1 {
 		t.Fatalf("final copies of tier 3 from one host at the first moment: %d, want 1 (the second follows %s later)", n, groupStagger)
 	}
@@ -629,6 +664,51 @@ func TestAppGroupHeldThenStartGood(t *testing.T) {
 	f.until("app alone", func(m *Manager) bool { return app.State == "done" })
 }
 
+// A held group names whom "start the ones that are good" leaves out: the machine that
+// failed, not one that is still on its way; when they take too long, those behind, and that
+// their own cutovers go on.
+func TestAHeldGroupNamesWhomItWouldLeaveOut(t *testing.T) {
+	f := newGroupFix(t)
+	f.add("db", "shop", 1, "keep", "linux", "")
+	f.add("app", "shop", 2, "keep", "linux", "")
+	f.add("web", "shop", 3, "keep", "linux", "")
+	leaves := func() string {
+		t.Helper()
+		_, out := api(t, f.m, f.srv, "GET", "/api/app-groups/shop", nil)
+		b, _ := json.Marshal(out["cutover"].(map[string]interface{})["leave_out"])
+		return string(b)
+	}
+	if code, out := f.post("/api/app-groups/shop/cutover", ""); code != 200 {
+		t.Fatalf("cutover: %d %v", code, out["_raw"])
+	}
+	if got := leaves(); got != "null" {
+		t.Fatalf("not held: %s", got)
+	}
+	f.finish("db", "")
+	f.with(func(m *Manager) {
+		m.groupHold(m.AppGroups["shop"], "too-long", nil, "not ready 30 min after the first machine was: app, web", []string{"retry", "start-good", "give-up"})
+	})
+	if got := leaves(); got != `{"names":["app","web"],"runs":["app","web"]}` {
+		t.Fatalf("both are behind: %s", got)
+	}
+	f.with(func(m *Manager) { m.AppGroups["shop"].Cut.unhold() })
+	f.finish("app", "the destination disk is full")
+	if got := f.phase("shop"); !strings.HasSuffix(got, " held:member-failed") {
+		t.Fatalf("after one failure: %s", got)
+	}
+	if got := leaves(); got != `{"names":["app"],"runs":[]}` {
+		t.Fatalf("one failed, the other still copies: %s", got)
+	}
+	if code, out := f.post("/api/app-groups/shop/start-good", ""); code != 200 {
+		t.Fatalf("start-good: %d %v", code, out["_raw"])
+	}
+	f.with(func(m *Manager) {
+		if c := m.AppGroups["shop"].Cut; c.Members["app"].Out == "" || c.Members["web"].Out != "" {
+			t.Fatalf("left out: app %q, web %q", c.Members["app"].Out, c.Members["web"].Out)
+		}
+	})
+}
+
 // "Try again" starts the failed machine's cutover again; when it is good
 // the group goes on by itself.
 func TestAppGroupHeldThenRetry(t *testing.T) {
@@ -808,6 +888,9 @@ func TestAppGroupGiveUp(t *testing.T) {
 		if c.active() || c.Phase != "given-up" || !strings.Contains(c.Why, "given up by an admin") {
 			t.Fatalf("the cutover after giving up: %s %q", c.Phase, c.Why)
 		}
+		if r := m.groupNotReady(m.AppGroups["shop"], []*Job{web}); len(r) != 1 || r[0].Reason != "the group's last cutover was given up: run a copy first" {
+			t.Fatalf("why it is not cut over again now: %+v", r)
+		}
 		if app.State != "failed" || len(f.cmds("app", "shutdown-source")) != 0 {
 			t.Fatalf("app: %s", app.State)
 		}
@@ -818,18 +901,6 @@ func TestAppGroupGiveUp(t *testing.T) {
 	// A copy that was given up is never started as if it were current.
 	if err := m.Action("db", "boot", ""); err == nil || !strings.Contains(err.Error(), "given up") {
 		t.Fatalf("Start the new VM after giving up: %v", err)
-	}
-	// And once the new VMs are started there is nothing to give up.
-	f2 := newGroupFix(t)
-	f2.add("one", "solo", 1, "keep", "linux", "")
-	f2.add("two", "solo", 2, "keep", "linux", "")
-	f2.drv.power["one"] = "stopped"
-	f2.post("/api/app-groups/solo/cutover", "")
-	f2.finish("one", "")
-	f2.finish("two", "")
-	f2.until("tier 1 is started", func(m *Manager) bool { return len(f2.drv.did("start")) == 1 })
-	if code, out := f2.post("/api/app-groups/solo/give-up", ""); code != 400 || !strings.Contains(out["_raw"].(string), "can no longer be given up") {
-		t.Fatalf("give-up after the first start: %d %v", code, out["_raw"])
 	}
 }
 
@@ -851,7 +922,7 @@ func TestAppGroupTierStartWaitsAndHolds(t *testing.T) {
 	f.until("held for the database", func(m *Manager) bool { h := m.AppGroups["shop"].Cut.Hold; return h != nil && h.Why == "not-up" })
 	f.with(func(m *Manager) {
 		h := m.AppGroups["shop"].Cut.Hold
-		if h.Name != "db" || !strings.Contains(h.Text, "the platform says its new VM is stopped") || strings.Join(h.Choices, ",") != "retry,start-good" {
+		if h.Name != "db" || !strings.Contains(h.Text, "the platform says its new VM is stopped") || strings.Join(h.Choices, ",") != "retry,start-good,give-up" {
 			t.Fatalf("the hold: %+v", h)
 		}
 		if db.State != "done" || app.State != "cutover" || app.GroupWait == nil {
@@ -890,13 +961,59 @@ func TestAppGroupTierStartWaitsAndHolds(t *testing.T) {
 			t.Fatalf("tools answer: %q", mem.UpHow)
 		}
 		j.Tools, mem.Started = "not-known", &now
-		if up, why := m.memberUp(g, j, mem, now.Add(59*time.Second)); up || !strings.Contains(why, "1m0s") {
+		if up, why := m.memberUp(g, j, mem, now.Add(59*time.Second)); up || !strings.Contains(why, "given 1 min to start") {
 			t.Fatalf("inside the group's own wait of 60 s: %v %q", up, why)
 		}
 		mem.power = "running"
 		if up, _ := m.memberUp(g, j, mem, now.Add(61*time.Second)); !up || !strings.Contains(mem.UpHow, "the platform says the VM runs") {
 			t.Fatalf("after the wait: %q", mem.UpHow)
 		}
+		// The program that reports from the first start was put into the new system, which
+		// comes up in the network from which the boot image reached this manager: as long as
+		// it has said nothing the machine is not up, however long its VM runs.
+		m.Nodes["src-u"] = &Node{ID: "src-u", Kind: "agent", Machine: &inventory.Machine{Platform: "linux", NICs: []inventory.NIC{{Addrs: []string{"192.0.2.50/24"}}}}}
+		m.Nodes["rcv-u"] = &Node{ID: "rcv-u", Kind: "receiver", JobID: "u", Remote: "192.0.2.90", Nets: []CardNet{{Addr: "192.0.2.90/24"}}}
+		j.SourceNode, j.Receiver = "src-u", "rcv-u"
+		j.NewLook, j.ToolsKey = &NewLook{Placed: true}, &ToolsKey{Expires: now.Add(time.Hour)}
+		j.Check = &AfterCheck{State: checkPending, Since: now, Rows: []CheckRow{{Key: rowUp, State: rowUnknown}}}
+		late := now.Add(10 * time.Minute)
+		if up, why := m.memberUp(g, j, mem, late); up || !strings.Contains(why, "it reports from its first start itself") {
+			t.Fatalf("its system stands still: %v %q %q", up, why, mem.UpHow)
+		}
+		// So it is said also where the check has a finding that has nothing to do with it
+		// (lab, 2026-12-27: a group was held for "Read the adaptation's warnings").
+		warn := CheckRow{Key: rowReport, State: rowLook, Text: "Read the adaptation's warnings"}
+		for want, rows := range map[string][]CheckRow{
+			"it reports from its first start itself":                 {{Key: rowUp, State: rowUnknown}, warn},
+			"needs a look: Read the adaptation's warnings":           {{Key: rowUp, State: rowChecked, Text: "it said so"}, warn},
+			"needs a look: the platform says that the new VM is off": {{Key: rowStarted, State: rowLook, Text: "the platform says that the new VM is off"}, {Key: rowUp, State: rowUnknown}, warn},
+		} {
+			c := &AfterCheck{Since: now, Rows: rows}
+			c.State, c.Why = c.worst()
+			j.Check = c
+			if up, why := m.memberUp(g, j, mem, late); up || !strings.Contains(why, want) {
+				t.Errorf("want %q: %v %q", want, up, why)
+			}
+		}
+		j.Check = &AfterCheck{State: checkPending, Since: now, Rows: []CheckRow{{Key: rowUp, State: rowUnknown}}}
+		for what, c := range map[string]func(){
+			"it has reported": func() {
+				j.Check = &AfterCheck{State: checkOK, Rows: []CheckRow{{Key: rowUp, State: rowChecked, Text: "it said so"}}}
+			},
+			"nothing in it reports":               func() { j.NewLook = &NewLook{} },
+			"it comes up in a network of its own": func() { m.Nodes["src-u"].Machine.NICs[0].Addrs = []string{"198.51.100.50/24"} },
+			"its cards are disconnected":          func() { j.VMCardsOff = &VMCardsOff{} },
+		} {
+			wasJ, wasSrc := *j, *m.Nodes["src-u"].Machine
+			wasSrc.NICs = append([]inventory.NIC(nil), wasSrc.NICs...)
+			if c(); true {
+				if up, why := m.memberUp(g, j, mem, late); !up {
+					t.Errorf("%s: waited for: %q", what, why)
+				}
+			}
+			*j, *m.Nodes["src-u"].Machine = wasJ, wasSrc
+		}
+		j.NewLook, j.ToolsKey, j.Check = nil, nil, nil
 		j.StartDest = false
 		if up, _ := m.memberUp(g, j, &GroupMember{}, now); !up {
 			t.Fatal("a new VM that is left off by choice is waited for")
@@ -1083,6 +1200,10 @@ func TestAppGroupCutoverSurvivesRestart(t *testing.T) {
 		if a := m.Jobs["app"]; a.State != "cutover" || a.GroupWait == nil {
 			t.Fatalf("tier 2 after the restart: %s", a.State)
 		}
+		// Its start was asked for, but it does not run (review, 27 December: "started so far: 1").
+		if l := strings.Join(m.Jobs["db"].Log, "\n"); !strings.Contains(l, "No new VM of the group was started") || strings.Contains(l, "started so far") {
+			t.Errorf("what is said to who decides: %s", l)
+		}
 	})
 	if got := f3.drv.did("start"); len(got) != 0 {
 		t.Fatalf("started after the restart: %v", got)
@@ -1182,6 +1303,9 @@ func TestAppGroupScope(t *testing.T) {
 		if by := m.AppGroups["mine"].Cut.By; by != "account op" {
 			t.Fatalf("who asked: %q", by)
 		}
+		if by := m.handoffOf(m.Jobs["a"]).CutoverBy; by != "op" {
+			t.Errorf("the record of its machine: cutover by %q", by)
+		}
 	})
 }
 
@@ -1224,6 +1348,9 @@ func TestAppGroupPlannedCutover(t *testing.T) {
 		m.appGroupTick()
 		if !g.Cut.active() || g.Plan != nil || g.Cut.By != "its planned time" {
 			t.Fatalf("did not start when ready: %+v", g.Cut)
+		}
+		if app.CutoverBy != "admin (planned)" {
+			t.Errorf("the record of its machine: cutover by %q", app.CutoverBy)
 		}
 	})
 	// Too late: dropped, nothing started.
@@ -1276,6 +1403,11 @@ func TestAppGroupPlannedCutover(t *testing.T) {
 		}
 		if z.CutoverPlan == nil {
 			t.Fatal("a machine without a group lost its plan")
+		}
+		past := time.Now().Add(-time.Minute)
+		g.Plan = &past
+		if m.appGroupTick(); x.CutoverBy != "admin (planned)" {
+			t.Errorf("the record of a machine whose group the wave planned: cutover by %q", x.CutoverBy)
 		}
 	})
 }
@@ -1332,7 +1464,7 @@ func TestAppGroupScale(t *testing.T) {
 	t0 := time.Now()
 	f.with(func(m *Manager) {
 		for _, g := range m.AppGroups {
-			if miss, err := m.startGroupCutover(g, "test"); err != nil {
+			if miss, err := m.startGroupCutover(g, "test", false); err != nil {
 				t.Fatalf("%s: %v %v", g.Name, err, miss)
 			}
 		}
@@ -1353,7 +1485,7 @@ func TestAppGroupScale(t *testing.T) {
 	busy := median(5, func() { f.tick() })
 	whole := median(3, func() { m.schedulerTick() })
 	list := median(3, func() {
-		if code, b := apiGet(t, m, f.srv.URL+"/api/app-groups"); code != 200 || len(b) > 400<<10 {
+		if code, b := apiGet(t, m, f.srv.URL+"/api/app-groups"); code != 200 || len(b) > 420<<10 {
 			t.Fatalf("list: %d, %d bytes", code, len(b))
 		}
 	})

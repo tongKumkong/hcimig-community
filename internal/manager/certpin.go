@@ -330,6 +330,9 @@ func certView(c *Connection, cv map[string]interface{}) {
 	if c.Refused != nil && !c.Refused.soon {
 		cv["sign_in_refused"] = c.Refused // signin.go
 	}
+	if l := c.Licences; l != nil && len(l.Ends) > 0 {
+		cv["licence_ends"] = l.Ends
+	}
 }
 
 // hCertificate: POST /api/connections/{name}/certificate {"accept": sha256}

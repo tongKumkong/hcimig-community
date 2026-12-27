@@ -108,6 +108,66 @@ func TestCutoverWaitsForTheNewVMsDisks(t *testing.T) {
 	}
 }
 
+// The same where the cutover began with a copy: the first one of this machine, or one that
+// hcimig made before. The final copy came right after it, and stood at "100 %, 0 B/s" with the
+// source paused or shut down until the new VM had read its disks through.
+func TestTheFinalCopyAfterAnotherWaitsForTheNewVMsDisks(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		planned bool
+		off     bool // its source serves nobody
+	}{{name: "ordered now"}, {name: "at its planned time", planned: true}, {name: "of a source that is off", off: true}} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWaitWorld(t, "2026.12.24.0900")
+			reads := func(b *transfer.Blank) {
+				w.m.mu.Lock()
+				defer w.m.mu.Unlock()
+				w.m.Nodes["r"].Status, w.m.Nodes["r"].LastSeen, w.src.LastSeen = blankStatus(b), time.Now(), time.Now()
+			}
+			w.m.mu.Lock()
+			w.j.Passes, w.j.PassNo, w.j.State = nil, 0, "ready"
+			w.m.mu.Unlock()
+			reads(&transfer.Blank{Left: 900 << 30, Total: 1 << 40, Speed: 150 << 20})
+			if err := w.act("cutover", ""); err != nil {
+				t.Fatal(err)
+			}
+			if q := w.polls(); len(q) != 1 || !w.j.ThenCutover || w.j.final {
+				t.Fatalf("not the case that is meant: %v, the final copy follows: %v", q, w.j.ThenCutover)
+			}
+			w.m.mu.Lock()
+			w.src.Machine.BootImage = c.off
+			if c.planned {
+				at := time.Now().Add(-10 * time.Minute)
+				w.j.CutoverFor, w.j.CutoverUntil = &at, nil
+			}
+			w.m.mu.Unlock()
+			w.says(Report{Pass: 1, Done: true, Result: &transfer.SendResult{Memo: &transfer.PassMemo{Seal: "x", BlockSize: 1 << 20, Tokens: []string{"cid"}, Sizes: []int64{1 << 40}, Changes: []string{"52 aa/7"}},
+				Disks: []transfer.DiskStats{{Size: 1 << 40}}}})
+			if c.off { // nobody is served meanwhile, and the new VM reads faster in the final copy
+				if q := w.polls(); len(q) != 1 || w.j.State != "cutover" || !w.j.final {
+					t.Fatalf("the source got %v; %s, waits for %q", q, w.j.State, w.j.PlanWait)
+				}
+				return
+			}
+			if q := w.polls(); len(q) != 0 || w.j.State != "synced" || w.j.CutoverPlan == nil || !strings.Contains(w.j.PlanWait, "still reads its new disks through") {
+				t.Fatalf("the source got %v; %s, waits for %q", q, w.j.State, w.j.PlanWait)
+			}
+			// Ordered for now it has the time that this takes, half as much again and an hour; a
+			// planned one its own hour.
+			if left := time.Until(w.j.planUntil(*w.j.CutoverPlan)); !c.planned && left < 210*time.Minute || c.planned && left > cutoverPlanGrace {
+				t.Errorf("it may start for %s", left)
+			}
+			reads(nil)
+			w.m.mu.Lock()
+			w.m.cutoverPlanTick()
+			w.m.mu.Unlock()
+			if q := w.polls(); len(q) != 1 || q[0] != "sync" || w.j.CutoverPlan != nil {
+				t.Fatalf("the disks are read through, and the source got %v", q)
+			}
+		})
+	}
+}
+
 // How long such a cutover may wait belongs to it alone. A person who plans
 // another time, or takes the cutover back and plans it on another day, gets
 // that time and its hour: a cutover meant for the night did not start the next

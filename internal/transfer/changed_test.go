@@ -323,7 +323,7 @@ func TestFailedNetworkReadStopsThePass(t *testing.T) {
 	if err == nil {
 		t.Fatalf("the pass ended well although a block could not be read: %+v", res.Disks)
 	}
-	if !strings.Contains(err.Error(), "reading the source at offset") || !strings.Contains(err.Error(), "nothing was replaced by zeros") {
+	if !strings.Contains(err.Error(), "the source could not be read at 1.") || !strings.Contains(err.Error(), "nothing was replaced by zeros") {
 		t.Fatalf("error does not say what happened: %v", err)
 	}
 	// The error says where, for the caller that counts failures at one

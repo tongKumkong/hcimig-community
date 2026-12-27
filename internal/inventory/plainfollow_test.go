@@ -103,6 +103,32 @@ func TestFollowIDsOneSetOfTheMigration(t *testing.T) {
 	}
 }
 
+// A set on USB is not among the disks of a machine, and can have changed its number
+// with one that is: each is known by its own id, and has its place in the order.
+func TestFollowIDsOverSetsOnUSB(t *testing.T) {
+	p := followPlan()
+	usb := p.Disks[3] // called md127 now, the set bbbb
+	usb.Index = 3
+	p.Disks, p.USBDisks = p.Disks[:3:3], []Disk{usb}
+	if _, err := p.FollowIDs(map[string]string{"md127": "aaaa"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := names(p)+" | "+names(&PlainPlan{Disks: p.USBDisks}), "vda vdb md127=aaaa@/dev/md126 | md126=bbbb@/dev/md127"; got != want || p.USBDisks[0].Index != 2 {
+		t.Fatalf("disks %q (at %d), want %q", got, p.USBDisks[0].Index, want)
+	}
+	// It was chosen, too.
+	m, err := (&Machine{Plain: p}).AsPlain([]string{"vda", "md127", "md126"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := names(&PlainPlan{Disks: m.Disks}), "vda md126=bbbb@/dev/md127 md127=aaaa@/dev/md126"; got != want {
+		t.Fatalf("a copy reads %q, want %q", got, want)
+	}
+	if _, err := (&Machine{Plain: p}).AsPlain([]string{"vda", "md5"}); err == nil || !strings.Contains(err.Error(), "(vda, vdb, md127, md126): missing md5") {
+		t.Fatalf("a disk that is not there: %v", err)
+	}
+}
+
 // The migration's own set is gone and another one has its name: nothing
 // may be read under that name.
 func TestFollowIDsRefusesAnotherSetUnderTheName(t *testing.T) {

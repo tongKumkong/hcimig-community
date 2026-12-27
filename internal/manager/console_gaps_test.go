@@ -180,6 +180,7 @@ func TestStateLean(t *testing.T) {
 	t0 := time.Now()
 	b.Passes = []Pass{{Start: t0, OK: false}, {Start: t0.Add(time.Minute), OK: true}, {Start: t0.Add(2 * time.Minute), OK: true, Finalize: "long text"}, {Start: t0.Add(3 * time.Minute), OK: false, Paused: true}}
 	b.addLog("one line")
+	b.NoStart, b.NoStartKey = &NoStart{State: nsOver, Log: "the last lines"}, &ToolsKey{Hash: "h"}
 	m.mu.Unlock()
 	for _, u := range []string{"/api/state?slim=1&ids=" + b.ID, "/api/jobs/" + b.ID} {
 		_, s = get(t, srv.URL+u, hdr)
@@ -201,6 +202,9 @@ func TestStateLean(t *testing.T) {
 		}
 		if u[5] == 's' && (one.Jobs[0].LastPass == nil || !one.Jobs[0].LastPass.Paused) {
 			t.Fatalf("slim last_pass: %.600s", s)
+		}
+		if strings.Contains(s, "the last lines") != (u[5] == 'j') || strings.Contains(s, "no_start_key") {
+			t.Fatalf("%s: what hcimig found on a new VM's disks is on the machine's own answer, its code nowhere: %.900s", u, s)
 		}
 	}
 	m.mu.Lock()

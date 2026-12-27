@@ -33,13 +33,16 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"hcimig/internal/inventory"
 	"hcimig/internal/proto"
+	"hcimig/internal/sockets"
 	"hcimig/internal/trace"
 )
 
 var (
 	toolsReportTTL   = 7 * 24 * time.Hour
 	toolsReportMax   = 40
+	toolsLooksMax    = 6000 // of what the new system has open, and who is connected (newlook.go): five parts every five minutes, for four days
 	toolsReportBytes = int64(16 << 10)
 )
 
@@ -58,6 +61,8 @@ type ToolsKey struct {
 	Issued  time.Time `json:"issued"`
 	Expires time.Time `json:"expires"`
 	Used    int       `json:"used,omitempty"`
+	// Looks: how often the new system said which ports it has open.
+	Looks int `json:"looks,omitempty"`
 }
 
 // ToolsReport is the last report from the new VM's guest tools install,
@@ -101,6 +106,27 @@ type toolsReportIn struct {
 	Installer string            `json:"installer"`
 	Env       map[string]string `json:"env"`
 	Text      string            `json:"text"`
+	// Open, Talks: with the event "look", what the new system has open to other
+	// machines, and who has connected since its last word.
+	Open  *inventory.OpenPorts `json:"open"`
+	Talks *sockets.Talks       `json:"talks"`
+	// Services: with the same event, which services of the source do not run
+	// (ownservices.go).
+	Services *inventory.OwnServices `json:"services"`
+	// Desk: with the same event, which of the programs that it was asked for run
+	// (deskprograms.go).
+	Desk *deskSaidIn `json:"desk"`
+	// Firewall: with the same event, which of the ports that it was asked for its
+	// firewall keeps closed (publicnet.go).
+	Firewall *fireSaidIn `json:"firewall"`
+	// Drives: with the same event, which disks and volumes it has (newdrives.go).
+	Drives *inventory.Drives `json:"drives"`
+	// Activation: with the same event, what a Windows says of its licence (activation.go).
+	Activation *inventory.Activation `json:"activation"`
+	// Name: with the same event, the computer name that the new system has (samename.go).
+	Name string `json:"name"`
+	// clock: what the system's clock showed as it sent this (newclock.go).
+	clock time.Time
 }
 
 // The env keys kept (others are dropped).
@@ -123,12 +149,13 @@ func hashToolsCode(code string) string {
 
 // endToolsKey ends the report code of j once nothing more is to come with
 // it: the platform sees its tools, their install has said its last word,
-// and no uninstall of the old platform's tools is still to report. Those
+// no uninstall of the old platform's tools is still to report, and the new
+// system need not say any more which ports it has open. Those uninstalls
 // run after the install, so ending the code at the install refused their
 // reports (seen on the lab: Windows 7, VMware Tools removed, the record
 // left at "scheduled"). m.mu held.
 func (j *Job) endToolsKey() {
-	if j.ToolsKey == nil || j.Tools != "running" || j.ToolsReport == nil || j.oldToolsOpen() {
+	if j.ToolsKey == nil || j.Tools != "running" || j.ToolsReport == nil || j.oldToolsOpen() || j.lookOpen() {
 		return
 	}
 	if ev := j.ToolsReport.Event; ev == "ok" || ev == "gave-up" {
@@ -148,6 +175,9 @@ func (m *Manager) toolsReportOptions(j *Job, o map[string]string) {
 	now := time.Now()
 	j.ToolsKey = &ToolsKey{Hash: hashToolsCode(code), Issued: now, Expires: now.Add(toolsReportTTL)}
 	urls := []string{fmt.Sprintf("https://%s:%d", m.advertise(), m.cfg.HTTPPort)}
+	if u, _, _ := strings.Cut(m.ipURL(), "#"); u != "" {
+		urls = append(urls, u) // where the new system finds no DNS server
+	}
 	if m.publicReady() {
 		urls = append(urls, m.publicBase())
 	}
@@ -174,6 +204,10 @@ func (m *Manager) toolsReportOptions(j *Job, o map[string]string) {
 	o["tools_report_url"] = strings.Join(urls, " ")
 	o["tools_report_pin"] = strings.Join(pins, ";")
 	o["tools_report_fp"] = strings.Join(fps, " ")
+	o["tools_report_ramdisks"] = "1" // its event is known here (otherkernels.go)
+	if j.NewLook != nil {
+		o["tools_report_look"] = "1"
+	}
 }
 
 // hToolsReport: POST /api/tools-report, on the admin and the public
@@ -224,9 +258,11 @@ func (m *Manager) hToolsReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	if now.After(k.Expires) || k.Used >= toolsReportMax {
+	in.clock = guestTime(r.Header)
+	look := in.Event == "look"
+	if spent := k.Used >= toolsReportMax && !look || k.Looks >= toolsLooksMax && look; spent || now.After(k.Expires) {
 		why := "expired"
-		if k.Used >= toolsReportMax {
+		if spent {
 			why = "used-up"
 		}
 		m.mu.Unlock()
@@ -234,11 +270,31 @@ func (m *Manager) hToolsReport(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusGone, errors.New("this report code is no longer good ("+why+")"))
 		return
 	}
-	k.Used++
 	m.guard.ok(failToolsReport, ip)
-	m.toolsReportIn(j, &in, now)
-	m.mu.Unlock()
-	writeJSON(w, 200, map[string]interface{}{"ok": true})
+	ans := map[string]interface{}{"ok": true}
+	if look {
+		k.Looks++
+		id := j.ID
+		m.mu.Unlock()
+		if again, talks := m.lookSaid(id, &in, now); again > 0 {
+			look := map[string]interface{}{"again_s": int(again.Seconds()), "talks": talks}
+			m.mu.Lock()
+			if l := m.deskWanted(m.Jobs[id]); l != nil {
+				look["desk"] = l
+			}
+			if l := m.fireAsk(m.Jobs[id]); l != nil {
+				look["firewall"] = l
+			}
+			m.mu.Unlock()
+			ans["look"] = look
+		}
+	} else {
+		k.Used++
+		m.toolsReportIn(j, &in, now)
+		m.clockSaid(j, in.clock, now)
+		m.mu.Unlock()
+	}
+	writeJSON(w, 200, ans)
 }
 
 // toolsRefused: one debug event per address and reason a minute; never the
@@ -296,6 +352,9 @@ func (m *Manager) toolsReportIn(j *Job, in *toolsReportIn, now time.Time) {
 		// The first-start script of a system without a tools install: one
 		// word that it is up, with its cards and addresses.
 		m.firstStartUp(j, in, now)
+		return
+	case "ramdisks":
+		m.ramdisksIn(j, in, now)
 		return
 	default:
 		ev = "other"
@@ -424,6 +483,7 @@ func (m *Manager) toolsReportIn(j *Job, in *toolsReportIn, now time.Time) {
 	// Whatever it says of the tools: a system that reports is up.
 	m.checkUp(j, fmt.Sprintf("the new system itself reported to the manager at %s (its first-start script)", now.UTC().Format(checkTime)))
 	m.checkAddrsSaid(j)
+	m.heard(j)
 	m.answersKnown(j)
 	// The job's line: the platform's word wins for "installed".
 	if late {
@@ -549,9 +609,9 @@ func (m *Manager) firstStartUp(j *Job, in *toolsReportIn, now time.Time) {
 	m.checkUp(j, fmt.Sprintf("the new system itself reported to the manager at %s (its first-start script)", now.UTC().Format(checkTime)))
 	if nw := env["network"]; nw != "" {
 		m.networkFirstStart(j, nw)
-	} else {
-		m.checkAddrsSaid(j)
 	}
+	m.checkAddrsSaid(j) // where no address was to be set
+	m.heard(j)
 	m.answersKnown(j)
 	m.save()
 }

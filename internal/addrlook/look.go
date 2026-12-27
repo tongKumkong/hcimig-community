@@ -20,6 +20,8 @@ type Item struct {
 	// -1 when that is not known (the address was read from the copied
 	// system's own settings).
 	Card int
+	// VLAN: whose number the frames of this address carry on that card; 0: none.
+	VLAN int
 }
 
 // Found is what the look found for one address.
@@ -52,6 +54,9 @@ type Card struct {
 	MAC  net.HardwareAddr
 	// Down: why nothing can be asked through it ("" when it can).
 	Down string
+	// Tags: the VLANs in which addresses are asked for, by address; the others are
+	// asked for, and answered, without a number.
+	Tags map[string]int
 }
 
 // Prober asks on real cards. Cards lists this machine's wired cards in the
@@ -61,6 +66,31 @@ type Card struct {
 type Prober interface {
 	Cards() ([]Card, error)
 	Ask(c Card, ips []net.IP, tries int, wait time.Duration) (map[string]net.HardwareAddr, error)
+}
+
+// Without is p without this machine's card mac, "" for all of them: a new VM may have one
+// for the copy alone, which is on another network than its system's own.
+func Without(p Prober, mac string) Prober {
+	if p == nil || mac == "" {
+		return p
+	}
+	return without{p, mac}
+}
+
+type without struct {
+	Prober
+	mac string
+}
+
+func (w without) Cards() ([]Card, error) {
+	all, err := w.Prober.Cards()
+	var out []Card
+	for _, c := range all {
+		if !strings.EqualFold(c.MAC.String(), w.mac) {
+			out = append(out, c)
+		}
+	}
+	return out, err
 }
 
 // How often an address is asked for on a card and how long answers are
@@ -115,6 +145,93 @@ func LeaseOf(log, ip string) (word string) {
 	return word
 }
 
+// ResultNew is the prefix of the line in which the adaptation says which
+// addresses a person chose for the new VM and what they took the place of
+// (finalize.sh, la_set and wn_refit): "RESULT new-addrs=192.0.2.10=198.51.100.20
+// -=203.0.113.5" ("-": nobody knows what the card had), or, when they were not
+// set, "RESULT new-addrs=not-set REASON".
+const ResultNew = "RESULT new-addrs="
+
+// NewAddr is an address that took the place of another. Old is "" when that is
+// not known.
+type NewAddr struct{ Old, New string }
+
+// NewAddrs reads the last such line of an adaptation's log. notSet: why the
+// chosen addresses are not in the copied system.
+func NewAddrs(log string) (set []NewAddr, notSet string) {
+	for _, l := range strings.Split(log, "\n") {
+		i := strings.Index(l, ResultNew)
+		if i < 0 {
+			continue
+		}
+		set, notSet = nil, ""
+		l = strings.TrimSpace(l[i+len(ResultNew):])
+		if w := strings.TrimPrefix(l, "not-set"); w != l {
+			notSet = strings.TrimSpace(w)
+			if notSet == "" {
+				notSet = "no reason given"
+			}
+			continue
+		}
+		for _, f := range strings.Fields(l) {
+			if k := strings.IndexByte(f, '='); k > 0 && net.ParseIP(f[k+1:]) != nil {
+				set = append(set, NewAddr{strings.TrimPrefix(f[:k], "-"), f[k+1:]})
+			}
+		}
+	}
+	return set, notSet
+}
+
+// Renew applies that line to the addresses to look for: a card that has a new
+// address holds that one, and of those it had on the source only what the copied
+// system still has (a further address, in the same network). An answer at one of
+// the others is no conflict.
+func Renew(items []Item, log string) []Item {
+	set, _ := NewAddrs(log)
+	if len(set) == 0 {
+		return items
+	}
+	card := map[int]bool{} // source cards whose address was replaced
+	for _, n := range set {
+		for _, it := range items {
+			if it.IP == n.Old && it.Card >= 0 {
+				card[it.Card] = true
+			}
+		}
+	}
+	stays := map[string]bool{}
+	for _, a := range InSystem(log) {
+		stays[a] = true
+	}
+	var out []Item
+	have := map[string]bool{}
+	add := func(it Item) {
+		if !have[it.IP] {
+			have[it.IP] = true
+			out = append(out, it)
+		}
+	}
+	for _, n := range set {
+		it := Item{IP: n.New, Card: -1}
+		for _, o := range items {
+			if o.IP == n.Old {
+				it.Card, it.VLAN = o.Card, o.VLAN
+			}
+		}
+		add(it)
+	}
+	for _, it := range items {
+		gone := it.Card >= 0 && card[it.Card] && !stays[it.IP]
+		for _, n := range set {
+			gone = gone || it.IP == n.Old
+		}
+		if !gone {
+			add(it)
+		}
+	}
+	return out
+}
+
 // ItemsOf lists the addresses to look for: every IPv4 address the source
 // reported on its cards (a machine with hcimig on it: what it holds now,
 // fixed or leased). Only when it reported none (a VM read through its
@@ -129,7 +246,7 @@ func LeaseOf(log, ip string) (word string) {
 func ItemsOf(m *inventory.Machine, log string) []Item {
 	var out []Item
 	seen := map[string]int{}
-	add := func(s string, card int) {
+	add := func(s string, card, vlan int) {
 		if i := strings.IndexByte(s, '/'); i >= 0 {
 			s = s[:i]
 		}
@@ -145,13 +262,17 @@ func ItemsOf(m *inventory.Machine, log string) []Item {
 			return
 		}
 		seen[k] = len(out)
-		out = append(out, Item{IP: k, Card: card})
+		out = append(out, Item{IP: k, Card: card, VLAN: vlan})
 	}
 	reported := func() {
 		if m != nil {
 			for i, n := range m.NICs {
 				for _, a := range n.Addrs {
-					add(a, i)
+					vlan, tagged := n.VLANOf(a)
+					if tagged && vlan == 0 {
+						continue // two numbers: nothing is asked there
+					}
+					add(a, i, vlan)
 				}
 			}
 		}
@@ -162,26 +283,36 @@ func ItemsOf(m *inventory.Machine, log string) []Item {
 	if len(out) > 0 {
 		return out
 	}
-	for _, l := range strings.Split(log, "\n") {
-		if i := strings.Index(l, ResultAddrs); i >= 0 {
-			for _, a := range strings.Fields(l[i+len(ResultAddrs):]) {
-				add(a, -1)
-			}
-		}
+	for _, a := range InSystem(log) {
+		add(a, -1, 0)
 	}
 	reported()
 	return out
 }
 
-// FormatItems writes items as "192.0.2.10#0 192.0.2.11" (#N: the source's
-// card), ParseItems reads it: the form in which a manager names the
-// addresses of a repeated look.
+// InSystem: the addresses in the copied system's own settings, as its adaptation
+// found them last (ResultAddrs).
+func InSystem(log string) (out []string) {
+	for _, l := range strings.Split(log, "\n") {
+		if i := strings.Index(l, ResultAddrs); i >= 0 {
+			out = strings.Fields(l[i+len(ResultAddrs):])
+		}
+	}
+	return out
+}
+
+// FormatItems writes items as "192.0.2.10#0 192.0.2.11 198.51.100.1#0.20"
+// (#N: the source's card, .N: the VLAN on it), ParseItems reads it: the form
+// in which a manager names the addresses of a repeated look.
 func FormatItems(items []Item) string {
 	var b []string
 	for _, it := range items {
 		s := it.IP
 		if it.Card >= 0 {
 			s += "#" + strconv.Itoa(it.Card)
+			if it.VLAN > 0 {
+				s += "." + strconv.Itoa(it.VLAN)
+			}
 		}
 		b = append(b, s)
 	}
@@ -195,8 +326,12 @@ func ParseItems(s string) []Item {
 	for _, f := range strings.Fields(s) {
 		it := Item{Card: -1}
 		if i := strings.IndexByte(f, '#'); i >= 0 {
-			if n, err := strconv.Atoi(f[i+1:]); err == nil && n >= 0 && n < 4096 {
+			card, vlan, _ := strings.Cut(f[i+1:], ".")
+			if n, err := strconv.Atoi(card); err == nil && n >= 0 && n < 4096 {
 				it.Card = n
+				if id, err := strconv.Atoi(vlan); err == nil && id > 0 && id < 4095 {
+					it.VLAN = id
+				}
 			}
 			f = f[:i]
 		}
@@ -268,13 +403,18 @@ func Look(p Prober, items []Item, srcCards int, own []net.IP) Result {
 			continue
 		}
 		var ips []net.IP
+		card := cards[c]
+		card.Tags = map[string]int{}
 		for _, i := range ask[c] {
 			ips = append(ips, net.ParseIP(items[i].IP))
+			if items[i].VLAN > 0 {
+				card.Tags[items[i].IP] = items[i].VLAN
+			}
 		}
 		wg.Add(1)
 		go func(c int, ips []net.IP) {
 			defer wg.Done()
-			a, err := p.Ask(cards[c], ips, Tries, Wait)
+			a, err := p.Ask(card, ips, Tries, Wait)
 			gots[c].ans = a
 			if err != nil {
 				gots[c].err = err.Error()

@@ -82,9 +82,13 @@ func TestTrailLineLocalTimes(t *testing.T) {
 // The phrases the Thai group report knows are the ones the group's record is
 // written with today; what earlier releases wrote follows them.
 func TestGroupPhrasesAreTheGroupsWords(t *testing.T) {
-	b, err := os.ReadFile("appgroupcut.go")
-	if err != nil {
-		t.Fatal(err)
+	var b []byte
+	for _, f := range []string{"appgroupcut.go", "groupback.go"} {
+		x, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b = append(b, x...)
 	}
 	n := 0
 	for _, p := range groupPhrases {
@@ -118,7 +122,8 @@ func TestThaiGroupHoldWords(t *testing.T) {
 		"its cutover did not go on: see the machine's record",
 		// As this release writes them.
 		"not ready 30 min after the first machine was: a, b",
-		"its new VM was started 10 min ago and is not up yet: its first start. The machines after it were not started",
+		"its new VM was started 10 min ago and is not ready yet: its first start. The machines after it were not started",
+		"its new VM was started 10 min ago and is not up yet: its first start. The machines after it were not started", // until 2026-12-27
 		"its new VM was not started: its source is not confirmed off (see the machine's page). It starts by itself when the source is off. The machines after it wait",
 		"its new VM runs without its network: its source is not confirmed off (see the machine's page). It is connected by itself when the source is off. The machines after it wait",
 		"its new VM was not started: its source has not confirmed that the services stopped on it stay stopped (see the machine's page). It starts by itself when the source has. The machines after it wait",
@@ -128,10 +133,13 @@ func TestThaiGroupHoldWords(t *testing.T) {
 		"its new VM was not started: the services stopped for its final copy run again on its source (MSSQLSERVER), and what they write is not on the new VM. Go on without it, and cut it over again when the group is through; or start it from that copy anyway, on the machine's page",
 		"its new VM was not started: the services stopped for its final copy run again on its source (NTDS), and what they write is not on the new VM. Go on without it, and cut it over again when the group is through. It is a domain controller: its new VM cannot be started from that copy",
 		"its cutover did not go on: the machine's log says why",
+		"its new VM could not be powered off: the platform is busy. No source is brought back before it is off. hcimig tries again every minute; or shut it down on its platform, then choose Try again",
+		"left out by an admin: its new VM could not be powered off",
+		"it stays on its new VM: gone",
 	} {
 		got := groupWords(s, w)
 		for _, en := range []string{"left out by", "an admin", "its copy before", "cannot reach", "could not reach", "retrying since", "attempt 3 of 20", "no progress for", "hold time", "failing for", "tries again", "machine(s) are not ready", "not counted as up", "tiers after it", "NOT started", "could not be started", "did not go on", "removed from hcimig", "was not ready",
-			"not ready", "its new VM", "its source", "machine's page", "machines after it", "by itself", "went back", "when the", "that copy"} {
+			"not ready", "its new VM", "its source", "No source", "platform, then", "machine's page", "machines after it", "by itself", "went back", "when the", "that copy"} {
 			if strings.Contains(got, en) {
 				t.Errorf("%q still says %q:\n%s", s, en, got)
 			}

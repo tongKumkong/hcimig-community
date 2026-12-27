@@ -96,6 +96,7 @@ type walk struct {
 	did     string   // "off", "was-off", "net-off" for didJob's pass
 	didPass int
 	cards   bool // it took the cards off itself
+	removes bool // it still removes the snapshot of its last final copy, which is over
 	out     []*walkOut
 }
 
@@ -276,7 +277,7 @@ func (w *walk) line(step, ph string, pass int, f trace.F) {
 func (w *walk) forget() {
 	w.reader++
 	w.isNew = true
-	w.last, w.copies, w.ends, w.did, w.didPass, w.cards, w.out = "", nil, false, "", 0, false, nil
+	w.last, w.copies, w.ends, w.did, w.didPass, w.cards, w.removes, w.out = "", nil, false, "", 0, false, false, nil
 	if w.svcDown == "final" {
 		w.servicesBack(0) // the next one starts what a copy that never ends had stopped
 	}
@@ -311,7 +312,7 @@ func (w *walk) poll() {
 		m.mu.Lock()
 		n := m.Nodes["s-db"]
 		n.queue, n.given, n.runs, n.runsSaid = n.ordersOverEnrol(), nil, nil, 0
-		m.readerEnrolled(n, "192.0.2.77")
+		m.readerEnrolled(n, "192.0.2.77", false)
 		m.mu.Unlock()
 	}
 	if held != "" && held != "final" {
@@ -345,7 +346,7 @@ func (w *walk) carryOut(c Command) {
 	w.note("reader: %s (copy %d, final %v, again %v)", c.Cmd, c.Pass, c.Final, c.Resume)
 	switch c.Cmd {
 	case "sync":
-		if w.copies != nil && !w.ends {
+		if w.copies != nil && !w.ends || w.removes {
 			w.say("busy", false, Report{Done: true, Pass: c.Pass, Order: c.Order, Error: SourceBusy})
 			return
 		}
@@ -565,7 +566,10 @@ func (w *walk) copyEnds() {
 	} else if w.svcDown == "final" {
 		w.servicesBack(c.Pass)
 	}
-	w.note("reader: copy %d ends: %q, source %s", c.Pass, r.Error, r.SourceDone)
+	if !w.agent && c.FreeLater && r.Error == "" && (!c.ShutdownFirst && !c.DisconnectFirst || w.didPass == c.Pass) {
+		w.removes, r.SourceLeft = true, &LeftWord{Again: []inventory.Left{{Kind: "snapshot", Name: "hcimig-1"}}, Going: true}
+	}
+	w.note("reader: copy %d ends: %q, source %s, its snapshot still being removed %v", c.Pass, r.Error, r.SourceDone, w.removes)
 	w.say("end", true, r)
 }
 
@@ -750,7 +754,7 @@ func (w *walk) begin(data string) {
 	m.mu.Unlock()
 	n := &m.ntf
 	n.mu.Lock()
-	n.running, n.seen, n.waveFin = true, map[string]*seenRow{}, map[string]bool{} // somebody is to be told
+	n.running, n.seen, n.waveFin = true, map[string]*seenRow{}, map[string]int{} // somebody is to be told
 	n.mu.Unlock()
 	w.mu.Lock()
 	w.m, w.dying = m, false
@@ -923,6 +927,11 @@ func (w *walk) step() {
 	if w.calm {
 		w.copyEnds()
 	}
+	if w.removes && w.copies == nil && (w.calm || w.rnd.Intn(4) == 0) {
+		w.note("reader: the snapshot is removed")
+		w.removes = false
+		w.say("removed", false, Report{SourceLeft: &LeftWord{Over: true}})
+	}
 	m := w.m
 	w.mu.Unlock()
 	w.poll()
@@ -939,7 +948,7 @@ func (w *walk) step() {
 // that waits. w.mu not held.
 func (w *walk) quiet() bool {
 	w.mu.Lock()
-	idle, here := w.copies == nil, w.here()
+	idle, here := w.copies == nil && !w.removes, w.here()
 	for _, o := range w.out {
 		idle = idle && o.what == "look"
 	}
@@ -1068,7 +1077,7 @@ func walkClock(t *testing.T) {
 	quick := map[*time.Duration]time.Duration{
 		&SourceOffWait: 30 * time.Millisecond, &sourceOffPoll: time.Millisecond, &AgentWordWait: 30 * time.Millisecond, &AddrLookWait: time.Millisecond,
 		&srcLookWait: 20 * time.Millisecond, &srcWatchEvery: 2 * time.Millisecond, &srcLookFresh: time.Millisecond, &srcLookAfter: time.Millisecond,
-		&offLookEvery: 2 * time.Millisecond, &offLookQuick: time.Millisecond, &offLookHeld: 2 * time.Millisecond, &offOrderTime: 5 * time.Millisecond,
+		&offLookEvery: 2 * time.Millisecond, &offLookQuick: time.Millisecond, &offLookHeld: 2 * time.Millisecond, &offOrderTime: 5 * time.Millisecond, &srcHeardWait: 5 * time.Millisecond,
 		&heldStartAgain: time.Millisecond, &srcBackAgain: 10 * time.Millisecond, &srcBackGrace: 0, &startLookEvery: time.Millisecond, &startTakes: 0,
 		&svcAskAgain: 2 * time.Millisecond, &svcAskMost: 4 * time.Millisecond, &svcLookWait: 20 * time.Millisecond, &sourceAskAgain: time.Millisecond, &restartResumeAfter: time.Millisecond, &saveEvery: time.Hour, &startWait: 20 * time.Millisecond, &saveRetry: time.Millisecond,
 	}

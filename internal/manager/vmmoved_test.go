@@ -250,6 +250,32 @@ func TestAddingAMovedVMGoesOnWithItsMigration(t *testing.T) {
 	}
 }
 
+// The VM moved to a host that the migration's account may not use. The account keeps the
+// machine in its list, which says where the VM is now and what an administrator can do.
+func TestAMovedVMStaysInSightOfItsAccount(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	vm := collector.HostVM{ID: movedVM, Name: "erp-hv", State: "Running"}
+	hv1 := hostWith(t, m, "HV01", "192.0.2.5", vm)
+	hv2 := hostWith(t, m, "HV02", "192.0.2.6")
+	j, src := movedJob(t, m)
+	saysVMs(t, m, hv1, "")
+	saysVMs(t, m, hv2, "", vm)
+	a := &Account{Name: "somchai", Role: RoleOperator, Scope: Scope{Connections: []string{"HV01"}, Destinations: []string{j.Destination}}}
+	for _, name := range []string{"HV02", "HV01", "HV02"} {
+		m.mu.Lock()
+		c := m.Conns[name]
+		m.mu.Unlock()
+		if _, err := m.listConn(c, 0); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		if o := src.Origin; !m.seesJob(a, j) || o == nil || o.Gone || o.Host != "HV02" {
+			t.Errorf("after the list of %s: in sight %v, its place %+v", name, m.seesJob(a, j), o)
+		}
+		m.mu.Unlock()
+	}
+}
+
 // The VM of a finished migration moved to another node while nobody read it.
 // A person goes back: its reader is started where the VM is now, not where it
 // cannot be found and started.

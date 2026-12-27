@@ -23,6 +23,6 @@ func TestFlushTheRealRegistry(t *testing.T) {
 		err := flushHive(n)
 		t.Logf("%s: %v in %s", n, err, time.Since(t0).Round(time.Microsecond))
 	}
-	line, warn := flushHives(names, flushHive, hiveFlushMost)
+	line, warn := flushHives(names, flushHive, hiveFlushMost, hivesBeforeSet)
 	t.Logf("warn=%v: %s", warn, line)
 }

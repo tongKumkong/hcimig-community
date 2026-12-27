@@ -57,22 +57,31 @@ func iscsiTargets(root string, disks []inventory.Disk) []inventory.ISCSI {
 	return out
 }
 
-// iscsiOfWindows: the same for a Windows, which says of a disk that it comes over
-// iSCSI but not from which target. startType: how its iSCSI service starts
-// (2: with Windows, which is so only where somebody set up such storage; the
-// targets it keeps as favourites are signed in to again then, and a target is
-// a favourite unless the person who connected it said no).
-func iscsiOfWindows(disks []inventory.Disk, startType uint32) []inventory.ISCSI {
-	t := inventory.ISCSI{Auto: startType == 2}
+// iscsiOfWindows: the same for a Windows. from: of a disk the target that it comes from,
+// as its iSCSI initiator says it; favourites: the targets that are signed in to again when
+// the initiator's service starts, starts: that is so with Windows. Of a disk whose target
+// is not known it goes by the service alone: a target is a favourite unless the person who
+// connected it said no.
+func iscsiOfWindows(disks []inventory.Disk, from map[string]string, favourites []string, starts bool) (out []inventory.ISCSI) {
+	at := map[string]int{}
 	for _, d := range disks {
-		if d.Bus == "iscsi" {
-			t.LUNs = append(t.LUNs, []string{d.Name})
+		if d.Bus != "iscsi" {
+			continue
 		}
+		t := strings.ToLower(from[d.Name])
+		i, ok := at[t]
+		if !ok {
+			i = len(out)
+			at[t] = i
+			auto := t == ""
+			for _, f := range favourites {
+				auto = auto || f == t
+			}
+			out = append(out, inventory.ISCSI{Target: t, Auto: auto && starts})
+		}
+		out[i].LUNs = append(out[i].LUNs, []string{d.Name})
 	}
-	if len(t.LUNs) == 0 {
-		return nil
-	}
-	return []inventory.ISCSI{t}
+	return out
 }
 
 // diskDevs: the kernel's devices of a disk: itself, or its paths where the

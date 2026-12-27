@@ -149,6 +149,36 @@ func TestPDExistingDomain(t *testing.T) {
 	checkClean(t, f)
 }
 
+// A domain can keep its VMs at another site, too: the new VM has no such copy until
+// somebody sets one up.
+func TestADomainThatKeepsTheVMAtAnotherSite(t *testing.T) {
+	const to = `the Nutanix protection domain "pd-finance" (to site-b)`
+	type obj = map[string]interface{}
+	for _, tc := range []struct {
+		name, want string
+		set        func(d *fPD)
+	}{
+		{"snapshots on this cluster", "", func(d *fPD) {
+			d.keeps = obj{"local_max_snapshots": 3, "remote_max_snapshots": obj{}, "remote_retention_period": obj{}}
+		}},
+		{"none kept there", "", func(d *fPD) { d.keeps = obj{"local_max_snapshots": 3, "remote_max_snapshots": obj{"site-b": 0}} }},
+		{"so many snapshots there", to, func(d *fPD) { d.keeps = obj{"remote_max_snapshots": obj{"site-b": 5}} }},
+		{"snapshots of so long there", to, func(d *fPD) { d.keeps = obj{"remote_max_snapshots": nil, "remote_retention_period": obj{"site-b": 7}} }},
+		{"a form nobody knows", "", func(d *fPD) { d.keeps = obj{"remote_max_snapshots": []string{"site-b"}} }},
+		{"metro", to, func(d *fPD) { d.metro = true }},
+		{"synchronous", to, func(d *fPD) { d.sync = true }},
+		{"another VM's domain", "", func(d *fPD) { d.metro, d.vms = true, nil }},
+	} {
+		f, c, _, d := existingFake(t)
+		f.mu.Lock()
+		tc.set(d)
+		f.mu.Unlock()
+		if m, err := c.Inventory(legacyUUID); err != nil || m.SecondCopy != tc.want {
+			t.Errorf("%s: %+v %v", tc.name, m, err)
+		}
+	}
+}
+
 // The VM in a domain hcimig did not make: auto reads a plain snapshot and
 // names "existing"; a Metro Availability, synchronous or inactive domain
 // is not used with "existing" either. No snapshot is asked of it.

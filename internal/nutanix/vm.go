@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"hcimig/internal/inventory"
@@ -31,6 +32,7 @@ type VMSummary struct {
 	Cluster    string
 	Host       string
 	Networks   []string
+	Carries    []*inventory.Carries // what those hand to the cards
 	Datastores []string
 }
 
@@ -169,6 +171,22 @@ type vmNIC struct {
 	Model       string `json:"model"`
 	AdapterType string `json:"adapter_type"`
 	IsConnected *bool  `json:"is_connected"`
+	IP          string `json:"ip_address"` // the address the cluster saw on the card, or gave it
+	VLANMode    string `json:"vlan_mode"`  // Access | Trunked
+}
+
+// carries: what the card's network hands to it; vlans: the VLAN of each network. Which
+// ones a trunk adds to it v2.0 does not say.
+func (n vmNIC) carries(vlans map[string]int) *inventory.Carries {
+	v, ok := vlans[n.NetworkUUID]
+	if !ok {
+		return nil
+	}
+	k := &inventory.Carries{VLAN: v}
+	if strings.HasPrefix(strings.ToLower(n.VLANMode), "trunk") {
+		k.Tagged = inventory.SomeVLANs
+	}
+	return k
 }
 
 type vmGPU struct {
@@ -350,7 +368,7 @@ func (c *Client) ListVMsContext(ctx context.Context) ([]VMSummary, error) {
 	if err != nil {
 		return nil, err
 	}
-	names := c.entityNames(ctx)
+	names, vlans := c.entityNames(ctx)
 	name := func(uuid string) string {
 		if n := names[uuid]; n != "" {
 			return n
@@ -378,7 +396,7 @@ func (c *Client) ListVMsContext(ctx context.Context) ([]VMSummary, error) {
 			}
 		}
 		for _, n := range v.VMNICs {
-			s.Networks = append(s.Networks, name(n.NetworkUUID))
+			s.Networks, s.Carries = append(s.Networks, name(n.NetworkUUID)), append(s.Carries, n.carries(vlans))
 		}
 		out = append(out, s)
 	}
@@ -450,14 +468,18 @@ type vmInfo struct {
 	cfg      vmConfig
 	disks    []vdisk               // data disks in bus/index order
 	vgDisks  []vdisk               // of volume groups, as the VM's own disk list names them
-	stay     []inventory.OtherDisk // the disks of its volume groups (volumeGroups)
+	stay     []inventory.OtherDisk // the disks of its volume groups (attachedGroups)
 	boot     int                   // index in disks of the configured boot disk, -1 if none
 	notes    []string
 	networks map[string]string
+	vlans    map[string]int // of each network
 	// pds: the cluster's protection domains (pdErr when they could not be
 	// listed), read once for the notes and the protection-domain route.
 	pds   []pdDTO
 	pdErr error
+	// vgs: its volume groups, for the notes and for what a copy before left.
+	vgs   []vgDTO
+	vgErr error
 	// inPD: the protection domain hcimig did not make that holds the VM
 	// (nil when none does, or the list could not be read).
 	inPD *pdDTO
@@ -465,6 +487,19 @@ type vmInfo struct {
 	cluster string
 	nodes   int
 	partial bool // a list of the cluster could not be read
+}
+
+// cards: the graphics cards of its host that the VM has, or a part of one.
+func (v *vmConfig) cards() []inventory.Attached {
+	var devs []inventory.Device
+	for _, g := range v.VMGPUs {
+		devs = append(devs, inventory.Device{Bus: "pci", Passed: true, Name: g.DeviceName, Maker: g.GPUVendor})
+	}
+	out := inventory.Attach(devs)
+	if v.GPUsAssigned && len(out) == 0 {
+		out = []inventory.Attached{{Kind: inventory.AttachedCard, Name: "GPU"}}
+	}
+	return out
 }
 
 // vmConfig reads the VM's own description: one call.
@@ -500,53 +535,59 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 		return nil, err
 	}
 	v := *cfg
-	vi := &vmInfo{cfg: v, networks: map[string]string{}}
+	vi := &vmInfo{cfg: v, networks: map[string]string{}, vlans: map[string]int{}}
 	vi.cluster, vi.nodes = c.storage()
 	vi.disks, vi.vgDisks, vi.notes = sortedDisks(&v)
 	vi.boot = bootIndex(&v, vi.disks)
 
-	// Network names for the NICs.
+	// Three lists, side by side: a final copy waits for them with its source off.
 	need := false
 	for _, n := range v.VMNICs {
 		if n.NetworkUUID != "" {
 			need = true
 		}
 	}
-	if need {
-		var nl struct {
-			Entities []struct {
-				UUID   string `json:"uuid"`
-				Name   string `json:"name"`
-				VLanID *num   `json:"vlan_id"`
-			} `json:"entities"`
+	var nl struct {
+		Entities []struct {
+			UUID   string `json:"uuid"`
+			Name   string `json:"name"`
+			VLanID *num   `json:"vlan_id"`
+		} `json:"entities"`
+	}
+	var nerr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		if need {
+			_, nerr = c.call(ctx, "GET", v2Base, "/networks", nil, nil, &nl)
 		}
-		if _, err := c.call(ctx, "GET", v2Base, "/networks", nil, nil, &nl); err != nil {
+	}()
+	go func() {
+		defer wg.Done()
+		vi.vgs, vi.vgErr = c.listVGs(ctx)
+	}()
+	vi.pds, vi.pdErr = c.listPDs(ctx)
+	wg.Wait()
+
+	// Network names for the NICs.
+	if need {
+		if nerr != nil {
 			vi.partial = true
-			c.logf("nutanix: reading network names (NICs keep their network uuid): %v", err)
+			c.logf("nutanix: reading network names (NICs keep their network uuid): %v", nerr)
 		} else {
 			for _, n := range nl.Entities {
 				if n.UUID != "" && n.Name != "" {
 					vi.networks[n.UUID] = n.Name
+				}
+				if n.VLanID != nil {
+					vi.vlans[n.UUID] = int(*n.VLanID)
 				}
 			}
 		}
 	}
 
 	// Hardware a person must know about.
-	if v.GPUsAssigned || len(v.VMGPUs) > 0 {
-		var kinds []string
-		for _, g := range v.VMGPUs {
-			k := strings.TrimSpace(g.GPUVendor + " " + g.GPUType + " " + g.DeviceName)
-			if k != "" {
-				kinds = append(kinds, k)
-			}
-		}
-		n := "the VM has GPU(s) assigned"
-		if len(kinds) > 0 {
-			n += " (" + strings.Join(kinds, "; ") + ")"
-		}
-		vi.notes = append(vi.notes, n+"; GPUs and passthrough devices are not migrated, set them up on the new VM by hand")
-	}
 	for _, d := range vi.disks {
 		if d.Shared {
 			vi.notes = append(vi.notes, fmt.Sprintf("disk %s is shared with other VMs; it is copied as it is in the snapshot, but other VMs may be writing it", d.Label))
@@ -558,10 +599,10 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 	if ps := strings.ToUpper(v.PowerState); ps != "" && ps != "ON" && ps != "OFF" {
 		vi.notes = append(vi.notes, "power state is "+ps)
 	}
-	stay, err := c.volumeGroups(ctx, id, vi.vgDisks)
-	if err != nil {
+	stay := attachedGroups(vi.vgs, id, vi.vgDisks)
+	if vi.vgErr != nil {
 		vi.partial = true
-		vi.notes = append(vi.notes, "could not check for attached volume groups (their disks would not be copied): "+err.Error())
+		vi.notes = append(vi.notes, "could not check for attached volume groups (their disks would not be copied): "+strings.TrimPrefix(vi.vgErr.Error(), "listing volume groups: "))
 		// Those of the last whole look keep their names: a person's word that
 		// they stay behind is for these names.
 		c.kmu.Lock()
@@ -571,19 +612,18 @@ func (c *Client) vmInfo(ctx context.Context, id string) (*vmInfo, error) {
 		c.kmu.Unlock()
 	}
 	vi.stay = stay
-	vi.pds, vi.pdErr = c.listPDs(ctx)
 	vi.partial = vi.partial || vi.pdErr != nil
 	vi.notes = append(vi.notes, protectionNotes(vi.pds, vi.pdErr, id)...)
 	vi.inPD = foreignPD(vi.pds, id)
 	return vi, nil
 }
 
-// volumeGroups lists the disks of the volume groups attached to the VM (GET
+// attachedGroups gives the disks of the volume groups attached to the VM (GET
 // v2.0 /volume_groups, attachment_list[].vm_uuid, or named by the VM's own
 // disk list). They are no part of the VM: neither its snapshot nor its
 // protection domain holds them, so no copy has them. What the VM's disk list
-// alone names is returned with the error too.
-func (c *Client) volumeGroups(ctx context.Context, vm string, vgDisks []vdisk) ([]inventory.OtherDisk, error) {
+// alone names is among them also where the groups could not be listed.
+func attachedGroups(vgs []vgDTO, vm string, vgDisks []vdisk) []inventory.OtherDisk {
 	named := map[string][]vdisk{} // by volume group, not seen in the list yet
 	var order []string
 	for _, d := range vgDisks {
@@ -592,25 +632,11 @@ func (c *Client) volumeGroups(ctx context.Context, vm string, vgDisks []vdisk) (
 		}
 		named[d.VolumeGroup] = append(named[d.VolumeGroup], d)
 	}
-	var l struct {
-		Entities []struct {
-			UUID        string `json:"uuid"`
-			Name        string `json:"name"`
-			Attachments []struct {
-				VMUUID string `json:"vm_uuid"`
-			} `json:"attachment_list"`
-			Disks []struct {
-				Index int  `json:"index"`
-				Size  *num `json:"vmdisk_size_bytes"`
-			} `json:"disk_list"`
-		} `json:"entities"`
-	}
-	_, err := c.call(ctx, "GET", v2Base, "/volume_groups", nil, nil, &l)
 	var out []inventory.OtherDisk
-	for _, vg := range l.Entities {
+	for _, vg := range vgs {
 		mine := named[vg.UUID] != nil
 		for _, a := range vg.Attachments {
-			mine = mine || a.VMUUID == vm
+			mine = mine || a.VM == vm
 		}
 		if !mine || len(vg.Disks) == 0 {
 			continue
@@ -629,7 +655,7 @@ func (c *Client) volumeGroups(ctx context.Context, vm string, vgDisks []vdisk) (
 			out = append(out, inventory.OtherDisk{Name: d.Label, Size: d.Size, On: "volume group " + id})
 		}
 	}
-	return out, err
+	return out
 }
 
 // protectionNotes reports protection domains that list the VM (GET v2.0
@@ -648,6 +674,16 @@ func protectionNotes(pds []pdDTO, err error, vm string) []string {
 	return notes
 }
 
+// secondCopy: the protection domain that keeps the VM at another site too, "" for none.
+func secondCopy(pds []pdDTO, vm string) string {
+	for i := range pds {
+		if to := pds[i].remote(); len(to) > 0 && pds[i].holds(vm) {
+			return fmt.Sprintf("the Nutanix protection domain %q (to %s)", pds[i].Name, strings.Join(to, ", "))
+		}
+	}
+	return ""
+}
+
 func (v *vmInfo) running() bool { return !strings.EqualFold(v.cfg.PowerState, "OFF") }
 
 // machine builds the inventory: data disks in bus/index order, the boot
@@ -657,7 +693,7 @@ func (v *vmInfo) machine() *inventory.Machine {
 	cfg := &v.cfg
 	m := &inventory.Machine{
 		Platform: "nutanix", Hostname: cfg.Name, OS: cfg.GuestOS, Firmware: "bios", CPUs: cfg.cpus(), MemoryMB: int64(cfg.MemoryMB),
-		AgentInfo: "agentless Nutanix AHV", StorageCluster: v.cluster, StorageNodes: v.nodes, OffFirst: true,
+		AgentInfo: "agentless Nutanix AHV", HardwareID: inventory.NewHardwareID(cfg.UUID, false), StorageCluster: v.cluster, StorageNodes: v.nodes, OffFirst: true,
 		Tracking: &inventory.Tracking{Short: false, How: "none (whole-disk compare)",
 			Why: "Prism Element reports changed regions only between protection-domain snapshots (seen on AOS 7.3), and this copy was not read through one: it read the whole disk and sent only the blocks that differ"},
 	}
@@ -687,10 +723,12 @@ func (v *vmInfo) machine() *inventory.Machine {
 		if net == "" {
 			net = n.NetworkUUID
 		}
-		m.NICs = append(m.NICs, inventory.NIC{Name: fmt.Sprintf("nic%d", i), MAC: strings.ToLower(n.MacAddress), Network: net})
+		m.NICs = append(m.NICs, inventory.NIC{Name: fmt.Sprintf("nic%d", i), MAC: strings.ToLower(n.MacAddress), Network: net, Carries: n.carries(v.vlans), Seen: inventory.SeenAddrs(n.IP)})
 	}
 	m.StayBehind = v.stay
+	m.Attached = cfg.cards()
 	m.Notes = append(m.Notes, v.notes...)
+	m.SecondCopy = secondCopy(v.pds, cfg.UUID)
 	return m
 }
 
@@ -713,7 +751,7 @@ func (c *Client) InventoryContext(ctx context.Context, vm string) (*inventory.Ma
 	m.TPM = c.vtpm(ctx, vm)
 	if !v.partial {
 		c.kmu.Lock()
-		c.last = looked{vm: vm, cfg: v.cfg, m: copyOf(m), at: time.Now()}
+		c.last = looked{vm: vm, cfg: v.cfg, m: m.Copy(), at: time.Now()}
 		c.kmu.Unlock()
 	}
 	return m, nil
@@ -748,15 +786,17 @@ func (c *Client) vtpm(ctx context.Context, id string) string {
 }
 
 // entityNames maps the uuids of hosts, networks and storage containers to
-// their names, best effort: what cannot be read is left out (and logged).
-func (c *Client) entityNames(ctx context.Context) map[string]string {
-	out := map[string]string{}
+// their names, and those of the networks to their VLANs as well, best effort:
+// what cannot be read is left out (and logged).
+func (c *Client) entityNames(ctx context.Context) (out map[string]string, vlans map[string]int) {
+	out, vlans = map[string]string{}, map[string]int{}
 	for _, path := range []string{"/hosts", "/networks", "/storage_containers"} {
 		var l struct {
 			Entities []struct {
 				UUID          string `json:"uuid"`
 				ContainerUUID string `json:"storage_container_uuid"`
 				Name          string `json:"name"`
+				VLAN          *num   `json:"vlan_id"` // a network
 			} `json:"entities"`
 		}
 		if _, err := c.call(ctx, "GET", v2Base, path, nil, nil, &l); err != nil {
@@ -771,7 +811,10 @@ func (c *Client) entityNames(ctx context.Context) map[string]string {
 			if id != "" && e.Name != "" {
 				out[id] = e.Name
 			}
+			if e.VLAN != nil {
+				vlans[id] = int(*e.VLAN)
+			}
 		}
 	}
-	return out
+	return out, vlans
 }

@@ -6,6 +6,7 @@
 // the manager's certificate (lab, 2026-12-15).
 //
 // Usage: hcimig-report REPORT.CONF BODY.JSON
+// (more of it: self.go, later.go, announce.go)
 //
 // It writes one line per address tried and ends with 0 (sent), 3 (the
 // manager refused the report code) or 4 (not sent). Any other status means
@@ -52,6 +53,12 @@ func main() {
 	if len(os.Args) > 2 && os.Args[1] == "later" {
 		os.Exit(laterMain(os.Args[2:], os.Stdout))
 	}
+	if len(os.Args) == 2 && os.Args[1] == "announce" {
+		os.Exit(announceMain(os.Stdout))
+	}
+	if len(os.Args) == 4 && os.Args[1] == "look" {
+		os.Exit(lookMain(os.Args[2], os.Args[3]))
+	}
 	if len(os.Args) != 3 {
 		fmt.Println("usage: hcimig-report REPORT.CONF BODY.JSON")
 		os.Exit(2)
@@ -70,12 +77,13 @@ func run(confPath, bodyPath string, out io.Writer) int {
 		fmt.Fprintln(out, "not sent: the report cannot be read")
 		return notSent
 	}
-	return deliver(parseConf(confText), body, out)
+	rc, _ := deliver(parseConf(confText), body, out)
+	return rc
 }
 
 // deliver sends body to the addresses of conf, in their order, until one
-// has taken or refused it.
-func deliver(conf map[string]string, body []byte, out io.Writer) int {
+// has taken or refused it. answer: what the one that took it said.
+func deliver(conf map[string]string, body []byte, out io.Writer) (rc int, answer []byte) {
 	limit := 15 * time.Second
 	if n, err := strconv.Atoi(conf["limit"]); err == nil && n > 0 && n <= 999 {
 		limit = time.Duration(n) * time.Second
@@ -88,21 +96,21 @@ func deliver(conf map[string]string, body []byte, out io.Writer) int {
 		if i == maxURLs {
 			break
 		}
-		code, err := post(u, conf["token"], pins, body, limit)
+		code, answer, err := post(u, conf["token"], pins, body, limit)
 		switch {
 		case err != nil:
 			fmt.Fprintf(out, "not sent to %s: %s\n", u, oneLine(err.Error()))
 		case code >= 200 && code < 300:
 			fmt.Fprintf(out, "sent to %s (HTTP %d)\n", u, code)
-			return sent
+			return sent, answer
 		case code >= 400 && code < 500 && code != http.StatusTooManyRequests:
 			fmt.Fprintf(out, "refused by %s (HTTP %d): the report code is not valid there any more\n", u, code)
-			return refused
+			return refused, nil
 		default:
 			fmt.Fprintf(out, "not sent to %s: HTTP %d\n", u, code)
 		}
 	}
-	return notSent
+	return notSent, nil
 }
 
 func readFile(p string) ([]byte, error) {
@@ -136,10 +144,10 @@ func oneLine(s string) string {
 // its own, so it is held to the fingerprints the job was given and to
 // nothing else; the report code is written only after that. limit covers the
 // whole exchange.
-func post(base, token string, pins map[string]bool, body []byte, limit time.Duration) (int, error) {
+func post(base, token string, pins map[string]bool, body []byte, limit time.Duration) (code int, answer []byte, err error) {
 	u, err := url.Parse(base + "/api/tools-report")
 	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return 0, errors.New("not an https address")
+		return 0, nil, errors.New("not an https address")
 	}
 	port := u.Port()
 	if port == "" {
@@ -148,7 +156,7 @@ func post(base, token string, pins map[string]bool, body []byte, limit time.Dura
 	end := time.Now().Add(limit)
 	raw, err := (&net.Dialer{Deadline: end}).Dial("tcp", net.JoinHostPort(u.Hostname(), port))
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	defer raw.Close()
 	raw.SetDeadline(end)
@@ -166,22 +174,24 @@ func post(base, token string, pins map[string]bool, body []byte, limit time.Dura
 		},
 	})
 	if err := c.Handshake(); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	rq, err := http.NewRequest("POST", u.String(), bytes.NewReader(body))
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	rq.Header.Set("Content-Type", "application/json")
 	rq.Header.Set("Authorization", "HcimigTools "+token)
+	rq.Header.Set("X-Hcimig-Time", time.Now().UTC().Format(time.RFC3339Nano)) // what the clock of this system shows
 	rq.Close = true
 	if err := rq.Write(c); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	rs, err := http.ReadResponse(bufio.NewReader(io.LimitReader(c, 64<<10)), rq)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	rs.Body.Close()
-	return rs.StatusCode, nil
+	defer rs.Body.Close()
+	answer, _ = ioutil.ReadAll(rs.Body)
+	return rs.StatusCode, answer, nil
 }

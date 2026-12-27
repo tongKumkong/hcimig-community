@@ -59,7 +59,18 @@ func TestWindowsMachineID(t *testing.T) {
 			t.Errorf("%q %q: %q, want %q", c.uuid, c.guid, got, c.want)
 		}
 	}
-	if UsableUUID("03000200-0400-0500-0006-000700080009") {
-		t.Error("the known placeholder must not be usable")
+	// What firmware says that has none to give: one byte sixteen times, or a
+	// placeholder of some maker, read in either order of the first three fields.
+	for _, u := range []string{"03000200-0400-0500-0006-000700080009", "00020003-0004-0005-0006-000700080009", "03020100-0504-0706-0809-0a0b0c0d0e0f",
+		"10000000-0000-8000-0040-000000000000", "00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff", "fefefefe-fefe-fefe-fefe-fefefefefefe",
+		"", "4c4c4544-0042-3510-8050", "4c4c4544004235108050b4c04f4d4a320000"} {
+		if UsableUUID(u) {
+			t.Errorf("%q tells no machine from another", u)
+		}
+	}
+	for _, u := range []string{"4c4c4544-0042-3510-8050-b4c04f4d4a32", "00000000-0000-0000-0000-ac1f6b000001", "03000200-0400-0500-0006-00070008000a"} {
+		if !UsableUUID(u) {
+			t.Errorf("%q is one machine's own", u)
+		}
 	}
 }

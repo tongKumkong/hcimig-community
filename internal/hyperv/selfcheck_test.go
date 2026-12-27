@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hcimig/internal/compat"
 )
@@ -30,6 +31,29 @@ func selfCheckWith(t *testing.T, answer string, err error) (*compat.Report, map[
 		m[x.ID] = x
 	}
 	return r, m
+}
+
+// Hyper-V hangs, and its host agent is where it belongs: the advice is not to
+// start that one, but what to look at on the host.
+func TestSelfCheckOfAHostThatHangs(t *testing.T) {
+	old := compat.Timeout
+	compat.Timeout = 20 * time.Millisecond
+	defer func() { compat.Timeout = old }()
+	over := make(chan struct{})
+	defer close(over)
+	c := New(Config{Runner: RunnerFunc(func(ctx context.Context, op, script string) ([]byte, error) { <-over; return nil, ctx.Err() })})
+	r := c.SelfCheck(context.Background(), "hv01")
+	ck := r.Checks[0]
+	if r.Verdict != compat.Blocked || ck.ID != "powershell" || !strings.HasPrefix(ck.Detail, "no answer within") {
+		t.Fatalf("%s %+v", r.Verdict, ck)
+	}
+	if strings.Contains(ck.Fix, "run the hcimig host agent") || !strings.Contains(ck.Fix, "Hyper-V Manager") || !strings.Contains(ck.Fix, "System log") {
+		t.Fatalf("the advice: %s", ck.Fix)
+	}
+	// It answers with an error: the advice is about the host agent and its rights.
+	if _, m := selfCheckWith(t, "", errors.New("exit status 1: access denied")); !strings.Contains(m["powershell"].Fix, "run the hcimig host agent") {
+		t.Fatalf("the advice: %s", m["powershell"].Fix)
+	}
 }
 
 func TestSelfCheckReady(t *testing.T) {

@@ -74,7 +74,7 @@ func TestAServicesChildrenStandInItsLine(t *testing.T) {
 	listens := []inventory.Listen{{Port: 8096, By: "helper", Unit: "labman2"}, {Port: 8097, By: "labload", Unit: "labman2"}, {Port: 8098, By: "labman", Unit: "labman"}, {Port: 8099, By: "labload"}}
 	want := []inventory.ByHand{{What: "service labman2 (helper, port 8096; labload, port 8097)", Fix: "set its start type to automatic"},
 		{What: "service labman (labman, port 8098)", Fix: "set its start type to automatic"}}
-	if got := servicesByHand(listens, func(string) (uint32, bool) { return 3, false }, func(string) bool { return false }, true); !reflect.DeepEqual(got, want) {
+	if got := servicesByHand(listens, func(string) (uint32, bool) { return 3, false }, func(string) bool { return false }, func(string) bool { return true }, nil); !reflect.DeepEqual(got, want) {
 		t.Errorf("%+v", got)
 	}
 }

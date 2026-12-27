@@ -62,6 +62,9 @@ const srcShutAllow = 17 * time.Minute
 // source: usual when nothing was done to it, and the plain fact when it was
 // shut down before the final copy (srcBackOnTick then starts it again).
 func srcUntouched(j *Job, usual string) string {
+	if j.sourceGone() {
+		return goneUntouched
+	}
 	if j.SrcOffFirst {
 		return srcBackOffSaid
 	}
@@ -79,10 +82,11 @@ func srcUntouched(j *Job, usual string) string {
 
 // srcBackOffSaid, srcBackNetSaid: what the machine's line says of a source
 // put back for a cutover that did not happen until its reader answers
-// (givenUpSourceEvent).
+// (givenUpSourceEvent). srcBackStillSaid: of one that is still at its shutdown.
 const (
-	srcBackOffSaid = "the source, which was shut down before the final copy, is started again through its platform (the log says whether that worked)"
-	srcBackNetSaid = "the source, which was taken off the network before the final copy, has its network cards connected again through its platform (the log says whether that worked)"
+	srcBackOffSaid   = "the source VM is started again through its platform" + goBackAsked
+	srcBackStillSaid = "the source was told to shut down for this cutover and is still on: it is started again through its platform as soon as it is off" + goBackAsked
+	srcBackNetSaid   = "the source, which was taken off the network for this cutover, has its network cards connected again through its platform" + goBackAsked
 )
 
 // srcUntouchedNow is srcUntouched for a source that is to be left as it is
@@ -126,7 +130,8 @@ func (m *Manager) keptOff(j *Job) bool {
 // was done to the source", and the source stayed off. m.mu held.
 func (m *Manager) heldSourceBack(j *Job, usual string) string {
 	cut := j.CutSrc
-	if cut == "" {
+	if cut == "" || cut == "was-off" && !j.SrcWasOff { // it was to be left as it is
+		j.CutSrc = ""
 		return m.srcUntouchedNow(j, usual)
 	}
 	j.CutSrc = ""
@@ -232,7 +237,7 @@ func (m *Manager) heldSrcState(j *Job) string {
 	case j.SrcStarted != nil:
 		return "the source was started (or connected) again after the final copy, not by hcimig: the new VM is not started from this copy"
 	case j.CutSrc == "off":
-		return "the source was shut down for this cutover and stays off while the cutover waits, with no time limit" + back + watched
+		return "the source was " + j.switchedOff() + " for this cutover and stays off while the cutover waits, with no time limit" + back + watched
 	case j.CutSrc == "net-off":
 		return "the source was taken off the network for this cutover and stays off it while the cutover waits, with no time limit" + back + watched
 	case j.CutSrc == "was-off":
@@ -278,8 +283,11 @@ const srcWatched = "hcimig asks its platform about once a minute: if it is start
 func srcHeldText(j *Job, usual string) string { return begunLike(usual, srcHeldSaid(j, usual)) }
 
 func srcHeldSaid(j *Job, usual string) string {
+	if j.sourceGone() {
+		return goneUntouched
+	}
 	if j.SrcOffFirst {
-		return "the source was shut down before the final copy and stays off while the cutover waits, with no time limit. If you give this cutover up, it is started again. " + srcWatched
+		return "the source was " + j.switchedOff() + " before the final copy and stays off while the cutover waits, with no time limit. If you give this cutover up, it is started again. " + srcWatched
 	}
 	if j.SrcNetOffFirst {
 		return "the source was taken off the network before the final copy and stays off it while the cutover waits, with no time limit. If you give this cutover up, its network cards are connected again. " + srcWatched

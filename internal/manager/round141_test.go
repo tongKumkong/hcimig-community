@@ -399,6 +399,11 @@ func TestOneVerdict(t *testing.T) {
 		if c.want == resLook && j.Check.row(rowReport) != nil && j.Check.Why == "" {
 			t.Errorf("%s: no reason", c.id)
 		}
+		// In Thai too, where it is the report's: the page had it in English (lab, 2026-12-27).
+		if row := j.Check.row(rowReport); (row != nil && row.Text == j.Check.Why) != (j.Check.WhyTH != "") ||
+			row != nil && (row.TextTH == "" || !strings.ContainsAny(row.TextTH, "กขคงจชดตทนบปพมยรลวสหอ")) {
+			t.Errorf("%s: in Thai: %q, its row %+v", c.id, j.Check.WhyTH, row)
+		}
 		if c.id == "warned" && !strings.Contains(j.Check.Why, "eth1") {
 			t.Errorf("the reason names what was found: %q", j.Check.Why)
 		}
@@ -423,6 +428,30 @@ func TestOneVerdict(t *testing.T) {
 	defer m.mu.Unlock()
 	if j.Check.row(rowReport) != nil {
 		t.Error("the row stays")
+	}
+}
+
+// What only the report finds counts also beside something that no other machine waits for;
+// where the report has nothing more than that, it adds nothing.
+func TestTheReportsFindingBesideALesserOne(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	for _, c := range []struct {
+		id, log string
+		more    bool
+	}{{"clock", "", false}, {"clock-and-warned", "[finalize] WARN: the network settings of eth1 could not be carried over", true}} {
+		m.mu.Lock()
+		r.source("src-"+c.id, "", true, "Ubuntu 22.04")
+		j := r.cut(t, c.id, c.log, nil)
+		m.checkUp(j, "the platform says the guest tools run")
+		m.wayRow(j, rowClock, rowLook, "its clock is 4 min ahead of the manager's", false, nil)
+		m.mu.Unlock()
+		m.verdictNow(c.id)
+		m.mu.Lock()
+		if more := j.Check.row(rowReport) != nil; more != c.more || j.Check.wayOnly() == c.more || strings.Contains(j.Check.Why, "eth1") != c.more {
+			t.Errorf("%s: a row of the report %v, want %v; the machine's line %q", c.id, more, c.more, j.Check.Why)
+		}
+		m.mu.Unlock()
 	}
 }
 

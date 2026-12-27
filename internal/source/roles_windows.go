@@ -1,7 +1,12 @@
 package source
 
 import (
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"hcimig/internal/inventory"
@@ -42,18 +47,102 @@ func localRoles(listens []inventory.Listen) []inventory.Role {
 		}
 		add(n)
 	}
-	if st, ok := regDword(services+`\LanmanServer`, "Start"); inventory.ServiceCounts(st, ok) {
-		f.Shares = sharedFolders(regValues(sharesKey))
-	}
-	if f.Shares > 0 {
+	if f.Shares = len(localShares()); f.Shares > 0 {
 		add("LanmanServer")
+	}
+	var files []string
+	if f.Licences, files = inventory.WindowsLicences(liveRegistry{}); len(files) > 0 {
+		host, _ := os.Hostname()
+		f.LicenceHosts = liveHosts.read(files, host, func(p string) string { return p })
+	}
+	for n := range f.Licences { // only one that does not run is told apart
+		if run, _ := serviceRunning(n); run == 0 && !inventory.InterestingService(n) {
+			f.Stopped = append(f.Stopped, n)
+		}
 	}
 	for _, l := range listens {
 		if inventory.LicenceProc(l.By) {
 			f.Procs = append(f.Procs, l.By)
+		} else if inventory.KMSProgram(l.By) {
+			f.Licences["sppsvc"] = inventory.LicenceKMS
 		}
 	}
+	procs := processes()
+	var names []string
+	for _, p := range procs {
+		names = append(names, p.name)
+	}
+	f.VMHost, f.VMs = inventory.VMHostOf("windows", names)
+	f.Engines, f.OldTables, f.OldTablesSize = localEngines(procs)
+	databasePartners(&f, procs)
+	f.StandIns = inventory.WindowsStandIns(liveRegistry{}, "")
+	// The Linux inside a PC's Windows (WSL) runs as such a machine as well, but
+	// without the service that manages virtual machines.
+	if run, _ := serviceRunning("vmms"); f.VMHost == "Hyper-V" && run != 1 {
+		f.VMHost, f.VMs = "", 0
+	}
 	return f.Roles()
+}
+
+// localEngines: the database servers of this Windows. A service that starts one says
+// so in its ImagePath, whatever its name is; one behind a wrapper is found by the
+// program that runs (serviceFinder). Of the services that do not run only those
+// count that Windows starts by itself. And the tables of a MySQL that do not recover.
+func localEngines(procs map[uint32]proc) (out []inventory.Engine, tables int, tablesSize int64) {
+	const services = `SYSTEM\CurrentControlSet\Services`
+	have := map[string]bool{} // by the server's kind, and by the service
+	add := func(e inventory.Engine) {
+		have[inventory.EngineOf(e.Program)], have["service "+strings.ToLower(e.Service)] = true, true
+		out = append(out, e)
+	}
+	for _, n := range regSubKeys(services) {
+		image := regString(services+`\`+n, "ImagePath")
+		p := inventory.ImageProgram(image)
+		kind := inventory.EngineOf(p)
+		if kind == "" {
+			continue
+		}
+		st, ok := regDword(services+`\`+n, "Start")
+		run, _ := serviceRunning(n)
+		if !inventory.ServiceCounts(st, ok) || run != 1 && st != 2 {
+			continue
+		}
+		add(inventory.Engine{Program: p, Service: n, Stopped: run == 0})
+		if kind == inventory.RoleMySQL && run == 1 {
+			dir := mysqlDataDir(image, func(path string) string {
+				if fi, err := os.Stat(path); err != nil || fi.Size() > 1<<20 {
+					return ""
+				}
+				return readSmall(path)
+			})
+			if filepath.IsAbs(dir) {
+				t, size := oldTables(dir, time.Now())
+				tables, tablesSize = tables+t, tablesSize+size
+			}
+		}
+	}
+	var alone []inventory.Engine
+	var serviceOf func(uint32) string
+	for pid, p := range procs {
+		if inventory.EngineOf(p.name) == "" {
+			continue
+		}
+		if serviceOf == nil {
+			serviceOf = serviceFinder(procs, servicePIDs(), startedAt)
+		}
+		if s := serviceOf(pid); s == "" {
+			alone = append(alone, inventory.Engine{Program: p.name})
+		} else if !have["service "+strings.ToLower(s)] {
+			add(inventory.Engine{Program: p.name, Service: s})
+		}
+	}
+	for _, e := range alone {
+		if !have[inventory.EngineOf(e.Program)] {
+			add(e)
+		}
+	}
+	sort.SliceStable(out, func(i, k int) bool { return out[i].Service < out[k].Service })
+	return out, tables, tablesSize
 }
 
 var (

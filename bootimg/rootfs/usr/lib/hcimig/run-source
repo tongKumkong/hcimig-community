@@ -5,9 +5,10 @@
 # Without a manager nothing runs (key 7 on the console sends to a receiver).
 cfg=/run/hcimig/config.json
 # An image of a manager with a public address names both: at another site
-# only the public one leads to it. "hcimig role --reach" waits until one of
-# them answers and writes that one into the settings.
-if [ -n "$(jq -r '.manager_public // empty' "$cfg" 2>/dev/null)" ]; then
+# only the public one leads to it. One of a manager with a name holds its IP
+# too, for a network without a DNS server. "hcimig role --reach" waits until
+# one of them answers and writes that one into the settings.
+if [ -n "$(jq -r '.manager_public // .manager_ip // empty' "$cfg" 2>/dev/null)" ]; then
   /usr/bin/hcimig role --config "$cfg" --reach
 fi
 mgr=$(jq -r '.manager // empty' "$cfg" 2>/dev/null)
@@ -38,4 +39,6 @@ if [ -z "$name" ] && [ -n "$HCIMIG_GUEST_HOSTNAME" ]; then
   args+=(--name "$HCIMIG_GUEST_HOSTNAME")
   echo "source: this machine's system is \"$HCIMIG_GUEST_HOSTNAME\" (${HCIMIG_GUEST_OS:-unknown system})"
 fi
+# The program writes the manager's present addresses there (cmd/hcimig/mgraddr.go).
+export HCIMIG_BOOT_CONFIG="$cfg"
 HCIMIG_ENROLL=$(jq -r '.enroll // empty' "$cfg" 2>/dev/null) exec /usr/bin/hcimig "${args[@]}"

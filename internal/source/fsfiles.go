@@ -366,28 +366,35 @@ type skipFile struct {
 // returns the files found, the missing ones, and one line per file that is
 // read as before for another reason.
 func volumeFiles(open func(rel string) (retrievalPointers, func(), error), rels []string, base, limit, cs, clusters int64) (files []skipFile, missing, why []string) {
-	for _, rel := range rels {
+	return placeFiles(func(rel string) ([]transfer.Extent, error) {
 		rp, closeFn, err := open(rel)
-		if err == nil {
-			var ext []transfer.Extent
-			ext, err = fileRanges(rp, base, limit, cs, clusters)
-			closeFn()
-			if err == nil {
-				f := skipFile{Path: rel, Ext: ext}
-				for _, e := range ext {
-					f.Bytes += e.Length
-				}
-				if f.Bytes > 0 {
-					files = append(files, f)
-				}
-				continue
-			}
+		if err != nil {
+			return nil, err
 		}
+		defer closeFn()
+		return fileRanges(rp, base, limit, cs, clusters)
+	}, rels)
+}
+
+// placeFiles is volumeFiles for files whose places lies says.
+func placeFiles(lies func(rel string) ([]transfer.Extent, error), rels []string) (files []skipFile, missing, why []string) {
+	for _, rel := range rels {
+		ext, err := lies(rel)
 		if errors.Is(err, errFileMissing) {
 			missing = append(missing, strings.TrimPrefix(rel, `\`))
 			continue
 		}
-		why = append(why, fmt.Sprintf("%s: read as before, %v", strings.TrimPrefix(rel, `\`), err))
+		if err != nil {
+			why = append(why, fmt.Sprintf("%s: read as before, %v", strings.TrimPrefix(rel, `\`), err))
+			continue
+		}
+		f := skipFile{Path: rel, Ext: ext}
+		for _, e := range ext {
+			f.Bytes += e.Length
+		}
+		if f.Bytes > 0 {
+			files = append(files, f)
+		}
 	}
 	return files, missing, why
 }

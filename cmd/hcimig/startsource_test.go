@@ -90,7 +90,7 @@ func TestStartSourceAgain(t *testing.T) {
 	trace.SetDefault(trace.New(trace.Options{Node: "t", Role: "source", Stderr: io.Discard}))
 	starts := 0
 	running := &passSource{name: "vm", platform: "hyperv", isOff: func() (bool, error) { return false, nil }, start: func() error { starts++; return nil }}
-	running.off.done(cmd.Job, cmd.Pass, "off", nil)
+	running.off.done(cmd.Job, cmd.Pass, "off", nil, nil)
 	err := startSourceAgain(&agentBusy{}, running, cmd)
 	var end *trace.Event
 	for _, e := range tl().Recent(50) {
@@ -124,25 +124,25 @@ func TestStartSourceAgain(t *testing.T) {
 func TestShutFirstLeavesASourceThatWasOff(t *testing.T) {
 	lt := tl().With("j1", 3)
 	shut := 0
-	src := &passSource{shutdown: func() error { shut++; return nil }, isOff: func() (bool, error) { return true, nil }}
-	if did, wasOff, _ := shutFirst(lt, src, "j1"); did || !wasOff || shut != 0 {
+	src := &passSource{shutdown: justShut(func() error { shut++; return nil }), isOff: func() (bool, error) { return true, nil }}
+	if did, wasOff, _ := shutJob(lt, src, "j1"); did || !wasOff || shut != 0 {
 		t.Fatalf("a source that was off: counted as shut down by this program, shutdown called %d time(s)", shut)
 	}
 	src.isOff = func() (bool, error) { return false, nil }
-	if did, wasOff, _ := shutFirst(lt, src, "j1"); !did || wasOff || shut != 1 {
+	if did, wasOff, _ := shutJob(lt, src, "j1"); !did || wasOff || shut != 1 {
 		t.Fatalf("a running source: not shut down (calls: %d)", shut)
 	}
 	// The platform cannot say: as before, it is shut down and counted.
 	src.isOff = func() (bool, error) { return false, errors.New("no answer") }
-	if did, _, _ := shutFirst(lt, src, "j1"); !did || shut != 2 {
+	if did, _, _ := shutJob(lt, src, "j1"); !did || shut != 2 {
 		t.Fatalf("power state not known: calls %d", shut)
 	}
 	src.isOff = nil
-	if did, _, _ := shutFirst(lt, src, "j1"); !did || shut != 3 {
+	if did, _, _ := shutJob(lt, src, "j1"); !did || shut != 3 {
 		t.Fatalf("a platform without the question: calls %d", shut)
 	}
-	src.shutdown = func() error { return errors.New("refused") }
-	if did, wasOff, _ := shutFirst(lt, src, "j1"); did || wasOff {
+	src.shutdown = justShut(func() error { return errors.New("refused") })
+	if did, wasOff, _ := shutJob(lt, src, "j1"); did || wasOff {
 		t.Fatal("a shutdown that failed is counted as done")
 	}
 	// An order that ended with an error: what the VM does counts. When nobody
@@ -163,7 +163,7 @@ func TestShutFirstLeavesASourceThatWasOff(t *testing.T) {
 			}
 			return c.off, c.err
 		}
-		if did, wasOff, err := shutFirst(lt, src, "j1"); did != c.did || wasOff || (err != nil) != c.ends {
+		if did, wasOff, err := shutJob(lt, src, "j1"); did != c.did || wasOff || (err != nil) != c.ends {
 			t.Errorf("%+v: shut down %v, off before %v, %v", c, did, wasOff, err)
 		}
 	}
@@ -260,7 +260,7 @@ func TestStartOfASourceThatIsStillGoingOff(t *testing.T) {
 	looks, started := 0, 0
 	src := &passSource{name: "db1", platform: "scp", isOff: func() (bool, error) { looks++; return looks > 3, nil },
 		start: func() error { started++; return nil }}
-	src.off.done("j1", 3, "unknown", nil)
+	src.off.done("j1", 3, "unknown", nil, nil)
 	if err := startSourceAgain(&agentBusy{}, src, manager.Command{Job: "j1", Pass: 3}); err != nil || started != 1 {
 		t.Fatalf("started %d times after %d looks: %v", started, looks, err)
 	}
@@ -271,7 +271,7 @@ func TestStartOfASourceThatIsStillGoingOff(t *testing.T) {
 	}
 	// The order came after the final copy, and failed.
 	looks = 0
-	src.shutdown = func() error { return errors.New("scp: the task failed") }
+	src.shutdown = justShut(func() error { return errors.New("scp: the task failed") })
 	if _, err := shutdownSource(src, manager.Command{Job: "j1", Pass: 5}); err == nil {
 		t.Fatal("the failed shutdown is not said")
 	}
@@ -279,7 +279,7 @@ func TestStartOfASourceThatIsStillGoingOff(t *testing.T) {
 		t.Fatalf("after a shutdown that failed: started %d times after %d looks: %v", started, looks, err)
 	}
 	// It worked: a source that runs later was started by somebody.
-	src.shutdown = func() error { return nil }
+	src.shutdown = justShut(func() error { return nil })
 	shutdownSource(src, manager.Command{Job: "j1", Pass: 6})
 	looks = 0
 	if err := startSourceAgain(&agentBusy{}, src, manager.Command{Job: "j1", Pass: 6}); err != nil || started != 2 || looks != 1 {

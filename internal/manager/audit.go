@@ -30,6 +30,39 @@ type AuditEntry struct {
 	Remote string    `json:"remote,omitempty"`
 	Result string    `json:"result,omitempty"` // "" = done; else why it was refused
 	F      trace.F   `json:"f,omitempty"`
+	// Name: what the machine of Target is called now. Looked up for the
+	// answer (hAudit): the record has the id, which no rename changes.
+	Name string `json:"name,omitempty"`
+}
+
+// called: the name of the machine an entry is about, "" when it is about
+// none. names: by id, of the machines that are here (auditNames); of one
+// that is gone, the entry of its removal and those of an order for many
+// machines have the name.
+func (e *AuditEntry) called(names map[string]string) string {
+	if n := names[e.Target]; n != "" || !strings.HasPrefix(e.Action, "job.") && !strings.HasPrefix(e.Action, "machines.") {
+		return n
+	}
+	n, _ := e.F["name"].(string)
+	return n
+}
+
+// auditNames: what the machines are called, by id: those that are here and
+// those in the archive.
+func (m *Manager) auditNames() map[string]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	names := make(map[string]string, len(m.archive)+len(m.Nodes)+len(m.Jobs))
+	for _, a := range m.archive {
+		names[a.ID] = a.Name
+	}
+	for id, n := range m.Nodes {
+		names[id] = n.Name
+	}
+	for id, j := range m.Jobs {
+		names[id] = j.Name
+	}
+	return names
 }
 
 type auditLog struct {
@@ -138,7 +171,7 @@ func (m *Manager) auditActor(actor, remote, action, target, result string, f tra
 	m.aud.mu.Unlock()
 }
 
-// hAudit: GET /api/audit?limit=N&target=X: the newest entries first.
+// hAudit: GET /api/audit?limit=N&target=X&q=words: the newest entries first.
 func (m *Manager) hAudit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		wrongMethod(w, "GET")
@@ -165,8 +198,10 @@ func (m *Manager) hAudit(w http.ResponseWriter, r *http.Request) {
 			*x.t = t
 		}
 	}
+	names, words := m.auditNames(), strings.ToLower(strings.TrimSpace(q.Get("q")))
 	keep := func(e *AuditEntry) bool {
 		return (target == "" || e.Target == target) && (action == "" || e.Action == action) && (actor == "" || e.Actor == actor) &&
+			(words == "" || strings.Contains(strings.ToLower(e.Target+"\n"+e.called(names)), words)) &&
 			(prefix == "" || strings.HasPrefix(e.Action, prefix)) && (since.IsZero() || !e.At.Before(since)) &&
 			(until.IsZero() || !e.At.After(until)) && (before.IsZero() || e.At.Before(before))
 	}
@@ -203,6 +238,9 @@ func (m *Manager) hAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	for a, b := 0, len(out)-1; a < b; a, b = a+1, b-1 {
 		out[a], out[b] = out[b], out[a]
+	}
+	for i := range out {
+		out[i].Name = out[i].called(names)
 	}
 	if out == nil {
 		out = []AuditEntry{}

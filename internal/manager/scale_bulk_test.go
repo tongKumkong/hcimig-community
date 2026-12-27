@@ -47,6 +47,47 @@ func TestScaleBulkPlanCutover(t *testing.T) {
 	}
 }
 
+// bulkOrders: what the other orders on 5,000 machines may take, until on disk. Measured
+// on a Linux VM with 12 cores: start 8.2 s, verify 6.7 s and remove 4.0 s while each of
+// them walked the whole list for each machine; 3.3, 1.7 and 0.6 s since they do not
+// (manyorder.go).
+var bulkOrders = []struct {
+	action string
+	budget time.Duration
+}{{"start", 7 * time.Second}, {"stop", 4 * time.Second}, {"verify", 5 * time.Second}, {"pause", 4 * time.Second}, {"resume", 4 * time.Second}, {"stop", 4 * time.Second}, {"remove", 3 * time.Second}}
+
+// TestScaleBulkOrders: each of them on 5,000 machines. HCIMIG_SCALE=1.
+func TestScaleBulkOrders(t *testing.T) {
+	scaleOn(t)
+	const n = 5000
+	m := newScaleManager(t, t.TempDir())
+	scaleFill(m, n)
+	m.mu.Lock()
+	m.save()
+	var ids []string
+	for id := range m.Jobs {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	m.Flush()
+	srv := httptest.NewServer(m.Handler())
+	defer srv.Close()
+	for _, o := range bulkOrders {
+		body, _ := json.Marshal(map[string]interface{}{"action": o.action, "ids": ids})
+		t0 := time.Now()
+		code, out := apiDo(t, m, "POST", srv.URL+"/api/machines/act", string(body))
+		took := time.Since(t0)
+		m.Flush()
+		onDisk := time.Since(t0)
+		var res ActResult
+		json.Unmarshal(out, &res)
+		t.Logf("BULK %s %d machines: %d done, %d refused; answer %s, on disk %s (budget %s)", o.action, n, len(res.Done), len(res.Refused), took.Round(time.Millisecond), onDisk.Round(time.Millisecond), o.budget)
+		if code != 200 || len(res.Done) < n/3 || onDisk > o.budget {
+			t.Errorf("%s: %d, %d done, %s", o.action, code, len(res.Done), onDisk)
+		}
+	}
+}
+
 func bulkPlanCutover(t *testing.T, n int) (answer, onDisk time.Duration, saves int64) {
 	m := newScaleManager(t, t.TempDir())
 	scaleFill(m, n)

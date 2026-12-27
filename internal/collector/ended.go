@@ -8,7 +8,7 @@ import (
 )
 
 // KilledWords begin what is said of a reader the system killed.
-const KilledWords = "the reader was killed by the system, as a rule because the machine it runs on is out of memory"
+const KilledWords = "the reader was stopped by the system, as a rule because the machine it runs on is out of memory"
 
 // EndWords says how a reader's process ended: err is what waiting for it
 // gave, last the last line it wrote.

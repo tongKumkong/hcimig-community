@@ -18,13 +18,20 @@
 # It also says what the system is used for where that decides how it may be
 # migrated ("look"): the Windows services of a domain controller, SQL
 # Server, Exchange, a failover cluster or a licence service that are not
-# disabled, what Windows calls itself (ProductType), the units of databases
+# disabled, those that start another database server, what Windows calls itself (ProductType), the units of databases
 # and licence services a Linux starts,
 # and whether /etc/oratab names a database. The manager judges them
 # (internal/inventory/roles.go; keep the two lists of names the same):
 #
 #   {"hostname":"dc01","os":"Windows Server 2019 Standard","platform":"windows",
 #    "look":{"product_type":"LanmanNT","services":["NTDS"]}}
+#
+# What goes by rules of more than a few names is read by the program itself, once
+# the system's disk is mounted ("hcimig guest-look", cmd/hcimig/guestlook.go), and
+# put into the same "look": what hangs on the machine and does not come along, every
+# other service that keeps licences, what a FlexNet licence is bound to. Of a system
+# that is neither Linux nor Windows: the MAC addresses that its settings name, for a
+# router knows its ports by them.
 #
 # What a person has to know before the first copy, because this image cannot
 # do it, is in "notes", sentence by sentence (the manager shows them in its
@@ -34,13 +41,24 @@
 #
 #   {"notes":["the file system on sda2 is ReiserFS, ..."]}
 #
+# A disk on USB that is not the machine's own holds a backup, or another
+# machine's system: no system is looked for there, only which of the shared
+# folders lie on it ("usb_shares" in "look": {"sdb":["Scan"]}). Which disks
+# these are says the agent (internal/source/usbdisk.go).
+#
 # The same look is taken in a NEW VM, between two copies, on the disks the
 # copy has written (the receiver asks for it when the manager wants to
 # know): HCIMIG_PROBE_DISKS="/dev/sda /dev/sdb" names those disks. They are
 # switched to read-only for the look, their partition tables are read
 # again, and afterwards everything is released and they are writable again
 # for the next copy. "probe-guest --release" does that last part alone: the
-# receiver runs it after every look, also one that was cut short.
+# receiver runs it after every look, also one that was cut short. The
+# adaptation asks for it once more ("--let-go").
+#
+# In a new VM that was cut over and does not start (run-look, hcimig look):
+# HCIMIG_PROBE_WHY names the manager's answer that says what to look for. Then
+# the disks are asked, too, why it does not start ("hcimig guest-why",
+# cmd/hcimig/guestwhy.go), and what they say is in "why".
 #
 # Test hooks: HCIMIG_PROBE_DEVS="dev:fstype ..." replaces the disk scan (and
 # skips the read-only switch and LVM/RAID handling); HCIMIG_PROBE_ROOT=DIR
@@ -51,20 +69,43 @@ export LC_ALL=C LVM_SUPPRESS_FD_WARNINGS=1
 P=${HCIMIG_PROBE_MNT:-/mnt/hcimig-guest}
 mkdir -p "$P"
 
-# release: nothing of the disks stays in use, and the disks named in
-# HCIMIG_PROBE_DISKS can be written again.
+# release [SECONDS]: nothing of the disks stays in use, and the disks named in
+# HCIMIG_PROBE_DISKS can be written again. A look that was ended in the middle
+# holds them a little longer: a program that waits for a slow read ends only
+# when that read is over, and a mount it had begun is made all the same. So it
+# is done again until nothing is open, for ten seconds or as long as is said;
+# fails when something still is.
 release() {
-  local d
-  umount "$P" 2>/dev/null
-  vgchange -an >/dev/null 2>&1
-  mdadm --stop --scan >/dev/null 2>&1
-  udevadm settle -t 5 2>/dev/null
-  for d in ${HCIMIG_PROBE_DISKS:-}; do
-    blockdev --flushbufs "$d" 2>/dev/null
-    blockdev --setrw "$d" 2>/dev/null
+  local d until=$((SECONDS + ${1:-10}))
+  while :; do
+    # First of all: whatever still reads them, the next copy can write.
+    for d in ${HCIMIG_PROBE_DISKS:-}; do blockdev --setrw "$d" 2>/dev/null; done
+    umount "$P" 2>/dev/null
+    vgchange -an >/dev/null 2>&1
+    mdadm --stop --scan >/dev/null 2>&1
+    udevadm settle -t 5 2>/dev/null
+    for d in ${HCIMIG_PROBE_DISKS:-}; do blockdev --flushbufs "$d" 2>/dev/null; done
+    still_open || return 0
+    [ "$SECONDS" -lt "$until" ] || return 1
+    sleep 1
   done
 }
-if [ "${1:-}" = --release ]; then release; exit 0; fi
+# still_open: a file system, a volume or a RAID set is open on these disks. It
+# reads no disk.
+still_open() {
+  local d h
+  grep -qs " $P " /proc/mounts && return 0
+  for d in ${HCIMIG_PROBE_DISKS:-}; do
+    d=${HCIMIG_SYS:-/sys}/class/block/${d##*/}
+    for h in "$d"/holders/* "$d"/*/holders/*; do [ -e "$h" ] && return 0; done
+  done
+  return 1
+}
+case "${1:-}" in
+  --release) release; exit ;;
+  # Before the copied system is adapted (finalize.sh): only when something is open.
+  --let-go) ! still_open || release 60; exit ;;
+esac
 
 clean() { printf '%s' "$1" | tr -d '\r' | tr -cd 'A-Za-z0-9._-' | cut -c1-63; }
 text()  { printf '%s' "$1" | tr -d '\r\000' | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//' | cut -c1-80; }
@@ -93,16 +134,39 @@ inroot() {
 }
 
 HOST=""; OS=""; PLAT=""
-PT=""; SOLD=""; WFILTER=""; SVCS=(); UNITS=(); ORATAB=""; SAP=(); ISCSI=(); DEAD=(); FREE=""; HIB=""; CPU=""; VBS=""; LASTDISK=""
+PT=""; SOLD=""; OEM=""; WFILTER=""; SVCS=(); UNITS=(); ENGS=(); OLDT=0; OLDS=0; ORATAB=""; SAP=(); ISCSI=(); DEAD=(); FREE=""; HIB=""; CPU=""; VBS=""; LASTDISK=""; RWAIT=""; ASIDE=""; SHARES=(); MORE=""
 
 # unit_wanted NAME: a database unit or init script (inventory.InterestingUnit).
 unit_wanted() {
   case "$1" in
     postgresql|postgresql-*|postgresql@*|postgres|mysql|mysqld|mariadb|mysql@*|mariadb@*|mongod|mongodb|oracle*|dbora|etcd|etcd@*|\
-    redis|redis-server|redis@*|redis-server@*|redis_*|valkey|valkey-server|valkey@*|valkey-server@*) return 0 ;;
+    redis|redis-server|redis@*|redis-server@*|redis_*|valkey|valkey-server|valkey@*|valkey-server@*|firebird*) return 0 ;;
     hasplmd|hasplm|lmadmin|lmgrd|flexlm*|flexnet*|codemeter) return 0 ;; # licence services
   esac
   return 1
+}
+
+# engine_wanted PROGRAM: a database server's program on Windows, in lower case and
+# without ".exe" (databases in inventory/roles.go).
+engine_wanted() {
+  case "$1" in
+    postgres|pg_ctl|mysqld|mysqld-*|mariadbd|mongod|oracle|redis-server|memurai|fbguard|firebird|fbserver|fb_inet_server|\
+    dbsrv*|db2syscs|ntdbsmgr*|w3dbsmgr|zenengnsvc|oninit) return 0 ;;
+  esac
+  return 1
+}
+
+# old_tables DIR: the MyISAM tables in a MySQL's data directory that were written
+# within the last day before the copy: how many, and their size (source/engines.go).
+old_tables() {
+  local last n s
+  [ -d "$1" ] || return 0
+  last=$(find "$1" -maxdepth 2 -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1); last=${last%%.*}
+  case "$last" in ""|*[!0-9]*) return 0 ;; esac
+  read -r n s < <(find "$1" -mindepth 2 -maxdepth 2 -type f -iname '*.my[id]' -printf '%P\t%T@\t%s\n' 2>/dev/null | awk -F '\t' -v from=$((last - 86400)) '
+    tolower($1) !~ /^(mysql|performance_schema|information_schema|sys)\// { t = $1; sub(/\.[^.]*$/, "", t); size[t] += $3; if ($2 >= from) new[t] = 1; if (tolower($1) ~ /i$/) idx[t] = 1 }
+    END { for (t in new) if (t in idx) { n++; s += size[t] } printf "%d %.0f\n", n, s }')
+  OLDT=$((OLDT + ${n:-0})); OLDS=$((OLDS + ${s:-0}))
 }
 
 # linux_look: the database units this system starts, and /etc/oratab.
@@ -118,6 +182,9 @@ linux_look() {
     n=${f##*/}; n=${n#S[0-9][0-9]}
     unit_wanted "$n" && [ ${#UNITS[@]} -lt 32 ] && UNITS+=("$(printf '%s' "$n" | tr -cd 'A-Za-z0-9@._-' | cut -c1-64)")
   done
+  # (Where the data is on a file system of its own, it is not mounted here.)
+  n=$(sed -nE 's/^[[:space:]]*datadir[[:space:]]*=[[:space:]]*([^[:space:]]+).*/\1/p' "$P"/etc/my.cnf "$P"/etc/my.cnf.d/*.cnf "$P"/etc/mysql/*.cnf "$P"/etc/mysql/*/*.cnf 2>/dev/null | tail -1)
+  old_tables "$(inroot "${n:-/var/lib/mysql}")"
   f=$(inroot /etc/oratab)
   [ -f "$f" ] && grep -q '^[[:space:]]*[^#[:space:]][^:]*:' "$f" 2>/dev/null && ORATAB=1
   # SAP systems (inventory.SAPID): /usr/sap/<ID>/SYS. That folder is mostly
@@ -182,6 +249,45 @@ windows_look() {
     [ ${#SVCS[@]} -lt 64 ] && SVCS+=("$n")
   done < <(printf 'cd \\%s\\Services\nls\n' "$cs" | hivexsh "$sys" 2>/dev/null)
   return 0
+}
+
+# win_file 'C:\dir\file': where that is below $P. Only drive C: is looked at.
+win_file() {
+  local f=${1//\\//}
+  local -a part=()
+  case "$f" in [Cc]:/?*) ;; *) return 1 ;; esac
+  IFS=/ read -r -a part <<<"${f#*:/}"
+  ci "$P" "${part[@]}"
+}
+
+# mysql_data IMAGEPATH: the data directory of a MySQL that is a service, as
+# mysqlDataDir (source/engines.go) finds it.
+mysql_data() {
+  local ini d=""
+  ini=$(printf '%s\n' "$1" | sed -nE 's/.*"--defaults-file=([^"]*)".*/\1/p; t; s/.*--defaults-file="([^"]*)".*/\1/p; t; s/.*--defaults-file=([^ ]*).*/\1/p')
+  if ini=$(win_file "$ini"); then
+    d=$(tr -d '\r' < "$ini" | sed -nE "s/^[[:space:]]*datadir[[:space:]]*=[[:space:]]*[\"']?([^\"']*).*/\\1/p" | sed 's/[[:space:]]*$//' | head -1)
+    [ -n "$d" ] || d=$(tr -d '\r' < "$ini" | sed -nE "s/^[[:space:]]*basedir[[:space:]]*=[[:space:]]*[\"']?([^\"']*).*/\\1/p" | sed 's/[[:space:]]*$//;s,[\\/]*$,/data,' | head -1)
+  fi
+  [ -n "$d" ] || d=$(printf '%s\n' "$1" | sed -nE 's/^"?(.*)[\\/]bin[\\/]mysqld.*/\1\/data/p')
+  win_file "$d"
+}
+
+# engines SYSTEM-hive ControlSetNNN: the services that start a database server.
+# Their names are free, so it goes by the program in ImagePath.
+engines() {
+  local n st img p
+  while IFS=$'\t' read -r n st img; do
+    p=${img,,}; case "$p" in *.exe*) p=${p%%.exe*}; p=${p##*[\\/\"]} ;; *) continue ;; esac
+    engine_wanted "$p" && [ $((16#$st)) != 4 ] && [ ${#ENGS[@]} -lt 16 ] || continue
+    ENGS+=("$(printf '%s' "$n" | cut -c1-80)"$'\t'"$p")
+    case "$p" in mysqld|mysqld-*|mariadbd) old_tables "$(mysql_data "$img")" ;; esac
+  done < <(hivexregedit --export --unsafe-printable-strings "$1" "\\$2\\Services" 2>/dev/null | tr -d '\r' | awk '
+    function out() { if (n != "" && st != "" && img != "") print n "\t" st "\t" img; n = st = img = "" }
+    /^\[/ { out(); k = $0; sub(/\]$/, "", k); if (k ~ /\\Services\\[^\\]+$/) { sub(/.*\\/, "", k); n = k } next }
+    n != "" && tolower($0) ~ /^"start"=dword:[0-9a-f]+$/ { st = $0; sub(/.*:/, "", st) }
+    n != "" && tolower($0) ~ /^"imagepath"=/ { img = $0; sub(/^[^=]*=(str\([0-9]+\):)?"/, "", img); sub(/"$/, "", img); gsub(/\\\\/, "\\", img); gsub(/\\"/, "\"", img) }
+    END { out() }')
 }
 
 # driver_there WINDIR SERVICE IMAGEPATH: is the file of this driver on the
@@ -288,8 +394,164 @@ CLASSES
   return 0
 }
 
+# restart_wait SYSTEM-hive ControlSetNNN SOFTWARE-hive WINDIR: since when this
+# Windows has been waiting for a restart to finish what was installed in it
+# (restart_wait_since in inventory.GuestLook): the earliest of the marks its
+# component store keeps on the disk for that restart. One from before Windows was
+# last shut down was left over: its restart has been. Windows Update's own mark is
+# not looked for, a running Windows keeps it in memory only.
+restart_wait() {
+  RWAIT=$(perl -MWin::Hivex -MPOSIX=strftime -e '
+    my ($sys, $cs, $sw, $list) = @ARGV;
+    sub key { my ($h, @names) = @_; my $n = $h->root; for (@names) { $n = $h->node_get_child($n, $_) or return } $n }
+    sub unix { $_[0] / 1e7 - 11644473600 } # from steps of 100 ns since 1601
+    my ($h, @at) = Win::Hivex->open($sw);
+    my @store = (qw(Microsoft Windows CurrentVersion), "Component Based Servicing");
+    my $n = key($h, @store, "RebootPending");
+    push @at, unix($h->node_timestamp($n)) if $n;
+    $n = key($h, @store, "PackagesPending");
+    push @at, map { unix($h->node_timestamp($_)) } $h->node_children($n) if $n;
+    push @at, (stat _)[9] if $list && -f $list;
+    exit unless @at;
+    my ($off, $k) = 0;
+    $h = Win::Hivex->open($sys);
+    if ($n = key($h, $cs, "Control", "Windows") and $k = $h->node_get_value($n, "ShutdownTime")) {
+      my ($type, $data) = $h->value_value($k);
+      $off = unix(unpack "Q<", $data) if length $data == 8;
+    }
+    my ($since) = sort { $a <=> $b } grep { $_ > $off && $_ < 4e9 } @at;
+    print strftime("%Y-%m-%dT%H:%M:%SZ", gmtime $since) if $since;
+  ' "$1" "$2" "$3" "$(ci "$4" WinSxS pending.xml)" 2>/dev/null)
+}
+
+# windows_shares SYSTEM-hive ControlSetNNN: which shared folders lie on the
+# disks on USB in ASIDE. Windows keeps for each drive letter what it knows the
+# partition by: the disk's signature and where the partition starts, or its id.
+# Which shares are folders of people: sharedFolders in source/shares.go.
+windows_shares() {
+  local d dev id
+  while IFS= read -r d; do [ ${#SHARES[@]} -lt 64 ] && SHARES+=("$d"); done < <(
+    for d in $ASIDE; do
+      lsblk -lnpo NAME,TYPE,PARTUUID "/dev/$d" 2>/dev/null | awk '$2 == "part" && NF == 3 { print $1, $3 }' | while read -r dev id; do
+        echo "$d $(cat "${HCIMIG_SYS:-/sys}/class/block/${dev##*/}/start" 2>/dev/null) $id"
+      done
+    done | perl -MWin::Hivex -e '
+      my ($sys, $cs) = @ARGV;
+      my (%on, %drive);
+      while (<STDIN>) {
+        my ($disk, $start, $id) = split;
+        $on{pack "VQ<", hex $1, $start * 512} = $disk if $id =~ /^([0-9a-f]{8})-[0-9a-f]+$/i;
+        $on{"DMIO:ID:" . pack "VvvH4H12", hex $1, hex $2, hex $3, $4, $5} = $disk if $id =~ /^(\w{8})-(\w{4})-(\w{4})-(\w{4})-(\w{12})$/;
+      }
+      my $h = Win::Hivex->open($sys);
+      sub key { my $n = $h->root; for (@_) { $n = $h->node_get_child($n, $_) or exit } $n }
+      my $k = $h->node_get_value(key($cs, "Services", "LanmanServer"), "Start");
+      exit if !$k || $h->value_dword($k) == 4;
+      for ($h->node_values(key("MountedDevices"))) {
+        my ($type, $data) = $h->value_value($_);
+        $drive{uc $1} = $on{$data} if $h->value_key($_) =~ /^\\DosDevices\\(\w:)$/ && $on{$data};
+      }
+      for (sort { lc $h->value_key($a) cmp lc $h->value_key($b) } $h->node_values(key($cs, "Services", "LanmanServer", "Shares"))) {
+        my $name = $h->value_key($_);
+        my %is = map { my ($n, $v) = split /=/, $_, 2; (lc $n, $v) } $h->value_multiple_strings($_);
+        next if $is{type} !~ /^\d+$/ || $is{type} & 255 || lc $name eq "print\$" || $is{path} =~ /^.:\\Users$/i;
+        my $disk = $drive{uc substr $is{path}, 0, 2} or next;
+        print "$disk\t$name\n";
+      }
+    ' "$1" "$2" 2>/dev/null)
+}
+
+# on_usb NAME: the disk in ASIDE that has the file system which /etc/fstab calls
+# NAME (UUID=..., LABEL=..., a link in /dev/disk). None when one of the machine's
+# own disks has it too: the one on USB is a copy of that. A plain name such as
+# /dev/sdb1 says nothing, the installed system may have given it to another disk.
+on_usb() {
+  local dev n=${1//\"/} disk="" of
+  case "$n" in
+    /dev/disk/by-uuid/*) n=UUID=${n##*/} ;;
+    /dev/disk/by-label/*) n=LABEL=${n##*/} ;;
+    /dev/disk/by-partuuid/*) n=PARTUUID=${n##*/} ;;
+  esac
+  case "$n" in *=*) ;; *) return ;; esac
+  while read -r dev; do
+    for of in $(lsblk -snlpo NAME,TYPE "$dev" 2>/dev/null | awk '$2 == "disk" { print $1 }'); do
+      case " $ASIDE " in *" ${of##*/} "*) disk=${of##*/} ;; *) return ;; esac
+    done
+  done < <(blkid -o device -t "$n" 2>/dev/null)
+  echo "$disk"
+}
+
+# linux_shares: the same for the folders that Samba shares: those of its
+# settings, and those its users shared themselves. (sambaShares in
+# source/shares.go; what another file adds to the settings is only read there.)
+linux_shares() {
+  local name path at disk
+  [ -e "$P/usr/sbin/smbd" ] || return 0
+  while IFS=$'\t' read -r name path; do
+    at=$(awk -v p="$path/" '!/^[[:space:]]*#/ && NF > 2 { m = $2; gsub(/\\040/, " ", m); sub(/\/*$/, "/", m); if (index(p, m) == 1 && length(m) >= n) { n = length(m); s = $1 } } END { print (n > 1 ? s : "") }' "$(inroot /etc/fstab)" 2>/dev/null)
+    # A desktop mounts what somebody plugs in by its label.
+    [ -n "$at" ] || at=$(printf '%s\n' "$path" | sed -nE 's,^(/run)?/media/[^/]+/([^/]+).*,LABEL=\2,p')
+    disk=$(on_usb "$at")
+    [ -n "$disk" ] && [ ${#SHARES[@]} -lt 64 ] && SHARES+=("$disk"$'\t'"$name")
+  done < <(
+    tr -d '\r' < "$(inroot /etc/samba/smb.conf)" 2>/dev/null | awk '
+      /^[[:space:]]*[#;]/ { next }
+      /^[[:space:]]*\[/ { s = $0; sub(/^[[:space:]]*\[[[:space:]]*/, "", s); sub(/[[:space:]]*\].*/, "", s); next }
+      tolower($0) ~ /^[[:space:]]*(path|directory)[[:space:]]*=/ && s != "" && tolower(s) !~ /^(global|homes|printers|print\$)$/ {
+        sub(/^[^=]*=[[:space:]]*/, ""); sub(/%.*/, ""); gsub(/"|[[:space:]]+$/, ""); print s "\t" $0 }'
+    for at in "$P"/var/lib/samba/usershares/*; do
+      [ -f "$at" ] && printf '%s\t%s\n' "$(sed -n 's/^sharename=//p' "$at")" "$(sed -n 's/^path=//p' "$at")"
+    done)
+  return 0
+}
+
+# more_look: what "hcimig guest-look" says of the system that is mounted at $P. The
+# disks of a new VM are copies: what is plugged in there says nothing.
+more_look() {
+  local own=--here
+  [ -z "${HCIMIG_PROBE_DISKS:-}" ] || own=
+  MORE=$(timeout -k 1 15 "${HCIMIG_BIN:-/usr/bin/hcimig}" guest-look $own --host "$HOST" "$P" 2>/dev/null)
+}
+
+# unknown_look: no system was recognised on any of the disks of a new VM. They are
+# mounted once more, one after the other, for the MAC addresses that a router's
+# settings name. Not when one of them is encrypted: then the system is on that one.
+UNKNOWN=""; TRIED=(); MACS=""
+unknown_look() {
+  local x
+  [ -z "$PLAT" ] && [ ${#TRIED[@]} -gt 0 ] || return 0
+  case " ${TRIED[*]} " in *" BitLocker "* | *" crypto_LUKS "*) return 0 ;; esac
+  UNKNOWN=1
+  for x in "${TRIED[@]}"; do
+    [ $SECONDS -lt 12 ] || break # the whole look has half a minute
+    try "${x% *}" "${x##* }"
+  done
+  UNKNOWN=""
+  MORE=$(printf '%s' "$MACS" | jq -cs '(map(.named_macs // []) | add // []) as $n | if $n == [] then empty else {named_macs: $n} end' 2>/dev/null)
+}
+# why_look ARGS...: what the disks of a new VM that does not start say about that.
+WHY=""
+why_look() {
+  [ -n "${HCIMIG_PROBE_WHY:-}" ] || return 0
+  WHY=$(timeout -k 1 150 "${HCIMIG_BIN:-/usr/bin/hcimig}" guest-why --task "$HCIMIG_PROBE_WHY" "$@" 2>/dev/null)
+}
+# why_nothing: the same where no system was found: with every file system that could not
+# be opened, and what the kernel says about it.
+CLOSED=()
+why_nothing() {
+  local d k more=()
+  [ -z "$PLAT" ] || return 0
+  for d in ${CLOSED[@]+"${CLOSED[@]}"}; do
+    k=$(dmesg 2>/dev/null | grep -F "(${d##*/})" | tail -n 1 | sed 's/^\[[^]]*\] *//' | cut -c1-200)
+    more+=("$d" "${k:-the boot image cannot open its file system}")
+  done
+  why_look --none ${more[@]+"${more[@]}"}
+}
+macs_look() { MACS="$MACS$(timeout -k 1 4 "${HCIMIG_BIN:-/usr/bin/hcimig}" guest-look --unknown "$P" 2>/dev/null)"; }
+
 linux_root() {
   local f v
+  [ -z "$UNKNOWN" ] || { macs_look; return 1; }
   [ -f "$P/etc/fstab" ] || [ -e "$P/etc/os-release" ] || [ -L "$P/etc/os-release" ] || return 1
   [ -d "$P/etc" ] && { [ -e "$P/bin" ] || [ -L "$P/bin" ] || [ -d "$P/usr" ]; } || return 1
   f=$(inroot /etc/os-release)
@@ -310,12 +572,16 @@ linux_root() {
   case "$HOST" in localhost|localhost.localdomain) HOST="" ;; esac
   PLAT=linux
   linux_look
+  [ -z "$ASIDE" ] || linux_shares
+  more_look
   cpu_look
+  why_look --dev "${dev:-}" "$P"
   return 0
 }
 
 windows_root() {
-  local cfg sys sw cs v build it yr b ed
+  local cfg sys sw cs v build it yr b pid ed
+  [ -z "$UNKNOWN" ] || { macs_look; return 1; }
   cfg=$(ci "$P" Windows System32 config) || cfg=$(ci "$P" WINNT System32 config) || return 1
   sys=$(ci "$cfg" SYSTEM) || return 1
   sw=$(ci "$cfg" SOFTWARE) || sw=""
@@ -326,8 +592,11 @@ windows_root() {
     v=$(text "$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' ProductName 2>/dev/null)")
     build=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -cd '0-9' | cut -c1-6)
     it=$(text "$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' InstallationType 2>/dev/null)")
-    # How a Windows before Vista was sold: the second group of its product id.
-    [ "${build:-6000}" -ge 6000 ] || SOLD=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' ProductId 2>/dev/null | sed -n 's/^[0-9]*-\([0-9A-Z]\{3\}\)-.*/\1/p' | head -1)
+    # How a Windows was sold, by its product id. Before Vista: its second group. After: a
+    # maker's copy has OEM there (2008, 7), or at the end of the last group (since 8 and 2012).
+    pid=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' ProductId 2>/dev/null | tr -d '\r' | head -1)
+    if [ "${build:-6000}" -lt 6000 ]; then SOLD=$(printf '%s\n' "$pid" | sed -n 's/^[0-9]*-\([0-9A-Z]\{3\}\)-.*/\1/p')
+    else case "$pid" in [0-9]*-OEM-*|[0-9]*-*-*-*OEM) OEM=1 ;; esac; fi
     # The year from the build, not from ProductName: Windows 11 still says
     # "Windows 10", some builds of Server 2025 say "Server 2022". The same
     # rule as inventory.WindowsName (internal/inventory/winname.go): keep
@@ -349,17 +618,24 @@ windows_root() {
   [ -n "$OS" ] || OS=Windows
   PLAT=windows
   windows_look "$sys" "$cs"
+  engines "$sys" "$cs"
   windows_start "$sys" "$cs" "$(dirname "$(dirname "$cfg")")"
   last_disk "$sys" "$cs"
+  [ -z "$ASIDE" ] || windows_shares "$sys" "$cs"
+  [ -z "$sw" ] || restart_wait "$sys" "$cs" "$sw" "$(dirname "$(dirname "$cfg")")"
+  more_look
+  why_look --dev "${dev:-}" ${RWAIT:+--update} "$P" ${DEAD[@]+"${DEAD[@]}"}
   return 0
 }
 
-try() { # try DEV FSTYPE
+try() { # try DEV FSTYPE; 2: it could not be opened
   local dev=$1 fs=$2 sv found=1
+  [ -n "$UNKNOWN" ] || TRIED+=("$dev $fs")
+  case "$UNKNOWN$fs" in 1ntfs) return 1 ;; esac # that is a disk of a Windows
   case "$fs" in
-    ext2|ext3|ext4) mount -t "$fs" -o ro,noload "$dev" "$P" 2>/dev/null || mount -o ro "$dev" "$P" 2>/dev/null || return 1
+    ext2|ext3|ext4) mount -t "$fs" -o ro,noload "$dev" "$P" 2>/dev/null || mount -o ro "$dev" "$P" 2>/dev/null || return 2
                     linux_root && found=0; umount "$P" 2>/dev/null ;;
-    xfs)            mount -t xfs -o ro,norecovery "$dev" "$P" 2>/dev/null || return 1
+    xfs)            mount -t xfs -o ro,norecovery "$dev" "$P" 2>/dev/null || return 2
                     linux_root && found=0; umount "$P" 2>/dev/null ;;
     reiserfs|jfs|f2fs) mount -o ro,norecovery "$dev" "$P" 2>/dev/null || mount -o ro "$dev" "$P" 2>/dev/null || return 1
                     linux_root && found=0; umount "$P" 2>/dev/null ;;
@@ -372,7 +648,7 @@ try() { # try DEV FSTYPE
                       linux_root && found=0; umount "$P" 2>/dev/null
                       [ "$found" = 0 ] && break
                     done ;;
-    ntfs)           mount -t ntfs3 -o ro "$dev" "$P" 2>/dev/null || mount -t ntfs-3g -o ro "$dev" "$P" 2>/dev/null || return 1
+    ntfs)           mount -t ntfs3 -o ro "$dev" "$P" 2>/dev/null || mount -t ntfs-3g -o ro "$dev" "$P" 2>/dev/null || return 2
                     windows_root && found=0; umount "$P" 2>/dev/null ;;
     vfat)           mount -t vfat -o ro "$dev" "$P" 2>/dev/null || return 1 # XP and older can stand on FAT32
                     windows_root && found=0; umount "$P" 2>/dev/null ;;
@@ -410,11 +686,18 @@ take_notes() {
   fi
 }
 
+[ -n "${HCIMIG_PROBE_DISKS:-}" ] || ASIDE=$(hcimig agent --list 2>/dev/null | jq -r '.usb_disks[]?.name' 2>/dev/null | xargs)
+
 if [ -n "${HCIMIG_PROBE_ROOT:-}" ]; then
   P=$HCIMIG_PROBE_ROOT
   linux_root || windows_root
 elif [ -n "${HCIMIG_PROBE_DEVS:-}" ]; then
-  for pair in $HCIMIG_PROBE_DEVS; do try "${pair%%:*}" "${pair##*:}" && break; done
+  for pair in $HCIMIG_PROBE_DEVS; do
+    try "${pair%%:*}" "${pair##*:}"
+    case $? in 0) break ;; 2) CLOSED+=("${pair%%:*}") ;; esac
+  done
+  unknown_look
+  why_nothing
   take_notes < <(for pair in $HCIMIG_PROBE_DEVS; do echo "${pair%%:*} ${pair##*:} disk"; done)
 elif [ -n "${HCIMIG_PROBE_DISKS:-}" ]; then
   # The disks of a new VM between two copies: read-only before anything
@@ -440,19 +723,34 @@ elif [ -n "${HCIMIG_PROBE_DISKS:-}" ]; then
     [ -n "$fs" ] || continue
     try "$dev" "$fs" && break
   done < <(lsblk -lnpo NAME,TYPE $HCIMIG_PROBE_DISKS 2>/dev/null | awk '$2=="lvm" || $2 ~ /^raid/ || $2=="md"{print $1}'; lsblk -lnpo NAME,TYPE $HCIMIG_PROBE_DISKS 2>/dev/null | awk '$2=="part" || $2=="disk" || $2=="loop"{print $1}')
+  unknown_look
   trap - EXIT
   release
 else
-  for d in $(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do blockdev --setro "$d" 2>/dev/null; done
+  # own: the disks to look at when some stay aside, else empty: all.
+  own=""; lvm=()
+  for d in $(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do
+    blockdev --setro "$d" 2>/dev/null
+    case " $ASIDE " in *" ${d##*/} "*) lvm+=("\"r|^$d[0-9]*\$|\"") ;; *) own="$own $d" ;; esac
+  done
+  [ -n "$ASIDE" ] || own=""
   mdadm --assemble --scan --readonly >/dev/null 2>&1
-  vgchange -ay >/dev/null 2>&1
+  # (LVM puts no volume group together of which it finds a second one, and a
+  # backup of this machine's disk has it.)
+  if [ ${#lvm[@]} -gt 0 ]; then
+    vgchange -ay --config "devices { global_filter = [ $(IFS=,; echo "${lvm[*]}") ] }" >/dev/null 2>&1
+  else
+    vgchange -ay >/dev/null 2>&1
+  fi
   udevadm settle -t 5 2>/dev/null
   # Volumes first: where LVM is used, the system lives on a volume.
   while read -r dev fs; do
     [ -n "$fs" ] || continue
-    try "$dev" "$fs" && break
-  done < <(lsblk -lnpo NAME,FSTYPE,TYPE 2>/dev/null | awk '$3=="lvm"{print $1, $2}'; lsblk -lnpo NAME,FSTYPE,TYPE 2>/dev/null | awk '$3!="lvm" && $3!="rom" && $3!="loop"{print $1, $2}')
-  take_notes < <(lsblk -lnpo NAME,FSTYPE,TYPE 2>/dev/null | awk 'NF == 3 { print $1, $2, $3 }' | sort -u)
+    try "$dev" "$fs"
+    case $? in 0) break ;; 2) CLOSED+=("$dev") ;; esac
+  done < <(lsblk -lnpo NAME,FSTYPE,TYPE $own 2>/dev/null | awk '$3=="lvm"{print $1, $2}'; lsblk -lnpo NAME,FSTYPE,TYPE $own 2>/dev/null | awk '$3!="lvm" && $3!="rom" && $3!="loop"{print $1, $2}')
+  take_notes < <(lsblk -lnpo NAME,FSTYPE,TYPE $own 2>/dev/null | awk 'NF == 3 { print $1, $2, $3 }' | sort -u)
+  why_nothing
   umount "$P" 2>/dev/null
   vgchange -an >/dev/null 2>&1
   mdadm --stop --scan >/dev/null 2>&1
@@ -461,10 +759,15 @@ fi
 
 # arr NAME...: the names as a JSON list ([] for none).
 arr() { if [ $# -gt 0 ]; then printf '%s\n' "$@" | jq -R . | jq -cs .; else echo '[]'; fi; }
-LOOK=$(jq -cn --arg pt "$PT" --arg sold "$SOLD" --arg wf "$WFILTER" --argjson s "$(arr ${SVCS[@]+"${SVCS[@]}"})" --argjson u "$(arr ${UNITS[@]+"${UNITS[@]}"})" --arg o "$ORATAB" \
+ENGINES=$([ ${#ENGS[@]} -eq 0 ] || printf '%s\n' "${ENGS[@]}" | jq -R 'split("\t") | {service: .[0], program: .[1]}' | jq -cs .)
+USBSHARES=$([ ${#SHARES[@]} -eq 0 ] || printf '%s\n' "${SHARES[@]}" | jq -R 'split("\t")' | jq -cs 'group_by(.[0]) | map({(.[0][0]): map(.[1])}) | add')
+LOOK=$(jq -cn --argjson e "${ENGINES:-[]}" --argjson us "${USBSHARES:-[]}" --argjson ot "$OLDT" --argjson os "$OLDS" --arg pt "$PT" --arg sold "$SOLD" --arg oem "$OEM" --arg wf "$WFILTER" --argjson s "$(arr ${SVCS[@]+"${SVCS[@]}"})" --argjson u "$(arr ${UNITS[@]+"${UNITS[@]}"})" --arg o "$ORATAB" \
   --argjson sap "$(arr ${SAP[@]+"${SAP[@]}"})" --argjson i "$(arr ${ISCSI[@]+"${ISCSI[@]}"})" --argjson dead "$(arr ${DEAD[@]+"${DEAD[@]}"})" --arg free "$FREE" --arg hib "$HIB" --arg cpu "$CPU" --arg vbs "$VBS" --arg ld "$LASTDISK" \
-  '{product_type:$pt, sold_as:$sold, write_filter:$wf, last_disk:$ld, services:$s, units:$u, oratab:($o == "1"), sap:$sap, iscsi:$i, dead_filters:$dead, free_mb:($free | tonumber? // ""), hibernated:($hib == "1"), cpu_short:$cpu, vbs_must:($vbs == "1")} | with_entries(select(.value != "" and .value != [] and .value != false))' 2>/dev/null)
+  '{product_type:$pt, sold_as:$sold, oem:($oem == "1"), write_filter:$wf, last_disk:$ld, services:$s, units:$u, engines:$e, old_tables:$ot, old_tables_size:$os, oratab:($o == "1"), sap:$sap, iscsi:$i, dead_filters:$dead, free_mb:($free | tonumber? // ""), hibernated:($hib == "1"), cpu_short:$cpu, vbs_must:($vbs == "1"), usb_shares:$us} | with_entries(select(.value != "" and .value != [] and .value != false and .value != 0 or .key == "free_mb" and .value == 0))' 2>/dev/null)
 [ -n "$LOOK" ] || LOOK='{}'
-jq -cn --arg h "$HOST" --arg o "$OS" --arg p "$PLAT" --argjson l "$LOOK" --argjson n "$(arr ${NOTES[@]+"${NOTES[@]}"})" \
-  '{hostname:$h, os:$o, platform:$p, look:$l, notes:$n} | with_entries(select(.value != "" and .value != {} and .value != []))'
+[ -z "$MORE" ] || LOOK=$(jq -cn --argjson l "$LOOK" --argjson m "$MORE" 'def both(k): ($l[k] // []) as $a | $a + (($m[k] // []) - $a);
+    $l + $m | .units = both("units") | .services = both("services") | with_entries(select(.value != []))' 2>/dev/null || printf '%s' "$LOOK")
+jq -cn --arg h "$HOST" --arg o "$OS" --arg p "$PLAT" --arg rw "$RWAIT" --argjson l "$LOOK" --argjson n "$(arr ${NOTES[@]+"${NOTES[@]}"})" \
+  --argjson w "${WHY:-null}" \
+  '{hostname:$h, os:$o, platform:$p, restart_wait_since:$rw, look:$l, notes:$n} | with_entries(select(.value != "" and .value != {} and .value != [])) + (if $w == null then {} else {why: $w} end)'
 exit 0

@@ -318,9 +318,9 @@ func (u *uninstaller) run() *manager.UninstallResult {
 		takeInstallLogs(res, left)
 	}
 	if u.step == "cleanup.agent" {
-		// Write tracking ends here: this process's own, and the kernel's
-		// trace that an agent ended by force, or started anew by its update,
-		// has left running. Its test file and marker (Windows) are closed and
+		// Write tracking ends here: this process's own, and what an agent that
+		// was ended by force, or started anew by its update, has left running in
+		// the kernel. Its test file and marker (Windows) are closed and
 		// deleted with it. Seen on the lab (Windows 7): the agent removed
 		// itself with its tracker still open, and the two files kept
 		// %ProgramData%\hcimig on the source.

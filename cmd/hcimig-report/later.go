@@ -61,12 +61,7 @@ func laterMain(args []string, out io.Writer) int {
 
 func (l laterRun) loop() int {
 	kept := filepath.Join(l.dir, "later.waited")
-	var before time.Duration
-	if b, err := ioutil.ReadFile(kept); err == nil {
-		if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n > 0 {
-			before = time.Duration(n) * time.Second
-		}
-	}
+	before := waitedBefore(kept)
 	begun, pause, said := l.now(), laterFirst, false
 	for {
 		marks, _ := filepath.Glob(filepath.Join(l.dir, "later-*"))
@@ -87,7 +82,7 @@ func (l laterRun) loop() int {
 			l.sleep(laterStep)
 			changed = l.net() != was
 		}
-		ioutil.WriteFile(kept, []byte(strconv.Itoa(int((before+l.now().Sub(begun))/time.Second))), 0600)
+		keepWaited(kept, before+l.now().Sub(begun))
 		if pause *= 2; changed {
 			pause = laterFirst
 		} else if pause > laterMost {
@@ -99,6 +94,21 @@ func (l laterRun) loop() int {
 			}
 		}
 	}
+}
+
+// waitedBefore, keepWaited: how long something has gone on, over the restarts of the
+// system. Not when it began: the clock of a new VM may be set in between.
+func waitedBefore(file string) time.Duration {
+	b, _ := ioutil.ReadFile(file)
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
+
+func keepWaited(file string, d time.Duration) {
+	ioutil.WriteFile(file, []byte(strconv.Itoa(int(d/time.Second))), 0600)
 }
 
 func markOf(path string) (args, env []string) {

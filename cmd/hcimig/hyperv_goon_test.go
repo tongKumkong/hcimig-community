@@ -13,10 +13,12 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"hcimig/internal/hyperv"
+	"hcimig/internal/spaceguard"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -80,11 +82,9 @@ func TestHypervPausedCopyGoesOn(t *testing.T) {
 			map[string]interface{}{"ref_point": "Microsoft:rp-good", "ids": []string{"rct-good"}, "drive_ids": []string{`Microsoft:` + id + `\CTRL\0\0\L`}},
 		},
 		"rct-match":   []interface{}{match("rct-paused"), match("rct-good")},
-		"rct-changes": map[string]interface{}{"offsets": []string{}, "lengths": []string{}, "processed": "999999999999", "calls": 1},
+		"rct-changes": map[string]interface{}{"disks": []interface{}{map[string]interface{}{"offsets": []string{}, "lengths": []string{}, "processed": "999999999999", "calls": 1}}},
 		"rct-destroy": map[string]interface{}{"destroyed": true, "missing": false},
-		// Hyper-V still has the paused copy's point when the next copy asks.
-		"rct-list": map[string]interface{}{"asked": true, "rps": []interface{}{map[string]interface{}{"id": "Microsoft:rp-paused", "name": "hcimig-job-hv-goon-20261211T100000Z", "vm": id, "vm_name": "erp-hv"}}},
-		"status":   map[string]interface{}{"state": "Running", "status": "Operating normally", "drives": []interface{}{drv(disk, "")}},
+		"status":      map[string]interface{}{"state": "Running", "status": "Operating normally", "drives": []interface{}{drv(disk, "")}},
 	}
 	rf := filepath.Join(dir, "replay.json")
 	b, _ := json.Marshal(replay)
@@ -95,7 +95,7 @@ func TestHypervPausedCopyGoesOn(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var calls, asked []string
-	limit := regexp.MustCompile(`\$in\.LimitId = '([^']*)'`)
+	limit := regexp.MustCompile(`\$disks \+= Get-Written '[^']*' '[^']*' '([^']*)'`)
 	said := &lockedBuf{}
 	tl := trace.New(trace.Options{Node: "HV01", Role: "source", Stderr: said})
 	trace.SetDefault(tl)
@@ -275,7 +275,7 @@ func TestHypervBrokenOffCopyGoesOn(t *testing.T) {
 	h.answers["remove-checkpoint"] = map[string]interface{}{"removed": true, "missing": false}
 	var mu sync.Mutex
 	var asked []string
-	limit := regexp.MustCompile(`\$in\.LimitId = '([^']*)'`)
+	limit := regexp.MustCompile(`\$disks \+= Get-Written '[^']*' '[^']*' '([^']*)'`)
 	h.before = func(op, script string) error {
 		if op == "rct-changes" {
 			mu.Lock()
@@ -331,5 +331,64 @@ func TestHypervBrokenOffCopyGoesOn(t *testing.T) {
 	}
 	if rps, _ = c.RefPoints(); len(rps) != 1 || rps[0].Unfinished != "" {
 		t.Fatalf("on record after the good copy: %+v", rps)
+	}
+}
+
+// The checkpoint of a first copy grows until its volume may not hold it any more
+// once it is merged into a disk file that grows on demand. The copy ends by
+// itself, what it had compared stays, and the next one goes on from there. The
+// merge needed nothing (the VM writes over what it has), so the next copy, whose
+// checkpoint gets as large, is not ended for that again: it would be at every
+// part of a large VM.
+func TestHypervCopyEndsWhileItsCheckpointStillFits(t *testing.T) {
+	fastLooks(t)
+	h := newHvReplay(t)
+	h.answers["rct-checkpoint"] = []interface{}{h.checkpoint("aaaaaaaa-0000-0000-0000-000000000001"), h.checkpoint("aaaaaaaa-0000-0000-0000-000000000002")}
+	convert := func(rp, rct string) interface{} {
+		return map[string]interface{}{"ref_point": rp, "ids": []string{rct}, "drive_ids": []string{`Microsoft:` + hvReplayID + `\CTRL\0\0\L`}}
+	}
+	h.answers["rct-convert"] = []interface{}{convert("Microsoft:rp-1", "rct-1"), convert("Microsoft:rp-2", "rct-1")}
+	var looks int32
+	h.volume = func(string) (hyperv.Volume, error) {
+		return hyperv.Volume{Root: `D:\`, Capacity: 40 << 20, Free: 12 << 20}, nil // the floor: 10 MiB
+	}
+	h.size = func(path string) (int64, error) {
+		if !strings.HasSuffix(path, ".avhdx") {
+			return 4 << 20, nil // of a disk of 20 MiB
+		}
+		if atomic.AddInt32(&looks, 1) < 15 {
+			return 6 << 20, nil // it still fits
+		}
+		return 13 << 20, nil
+	}
+	src, c := h.source(t)
+	const job, tok = "job-hv-merge", "tok-hv-merge-0123456789"
+	out := filepath.Join(h.dir, "out.img")
+	addr := e2eReceiver(t, out, e2eRawSize, job, tok)
+	a := agentFlags{blockKB: 64, workers: 1, noComp: true, limitMbps: 40}
+	_, err := runPassCtl(h.tl.With(job, 1), src, addr, job, tok, false, nil, a.sendOptions(nil), 3, nil, newPassCtl(job, 1))
+	low := asSpaceLow(err)
+	if low == nil || low.When != spaceguard.Merge || !strings.Contains(err.Error(), `volume "D:\" has 12.0 MiB free of 40.0 MiB, and merging the checkpoint into the VM's disks can need up to 13.0 MiB of that, besides`) {
+		t.Fatalf("the first copy: %v\n%s", err, h.said.String())
+	}
+	if rps, _ := c.RefPoints(); len(rps) != 1 || rps[0].Unfinished != "broken off" || rps[0].Reach["SCSI 0:0"] <= 0 {
+		t.Fatalf("on record after it: %+v; %s", rps, h.ops())
+	}
+	if f := spaceFields(low); f["when"] != spaceguard.Merge || f["merge_can_need"] != int64(13<<20) {
+		t.Fatalf("what its step holds: %+v", f)
+	}
+	atomic.StoreInt32(&looks, 100) // large from its first moment on
+	a2 := agentFlags{blockKB: 64, workers: 1, noComp: true, limitMbps: 40}
+	if _, err := runPassCtl(h.tl.With(job, 2), src, addr, job, tok, false, nil, a2.sendOptions(nil), 3, nil, newPassCtl(job, 2)); err != nil {
+		t.Fatalf("the next copy: %v\n%s", err, h.said.String())
+	}
+	if !strings.Contains(h.said.String(), "this copy goes on from there") {
+		t.Fatalf("the next copy began anew:\n%s", h.said.String())
+	}
+	if n, said := atomic.LoadInt32(&looks), strings.Count(h.said.String(), "source.space FAILED"); said != 1 || n < 110 {
+		t.Fatalf("the watch ended a copy %d times, want the first only (%d looks at the next one's checkpoint)", said, n-100)
+	}
+	if got, _ := os.ReadFile(out); !bytes.Equal(got, e2eRaw()) {
+		t.Fatal("the new VM's disk differs from the source")
 	}
 }

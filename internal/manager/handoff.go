@@ -33,10 +33,12 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"hcimig/internal/inventory"
 	"hcimig/internal/proto"
 	"hcimig/internal/scp"
 	"hcimig/internal/trace"
@@ -80,6 +82,10 @@ type HandoffCard struct {
 	MACKept   bool   `json:"mac_kept,omitempty"`
 	Model     string `json:"model,omitempty"`
 	AddrsFrom string `json:"addrs_from,omitempty"`
+	// New VM only: the address (with the length of its network) and the gateway a
+	// person chose for this card instead of the source's.
+	Chosen   string `json:"chosen,omitempty"`
+	ChosenGW string `json:"chosen_gateway,omitempty"`
 }
 
 // HandoffDisk is one disk of the migration.
@@ -88,9 +94,16 @@ type HandoffDisk struct {
 	Bytes int64  `json:"bytes"`
 	// Bus: what the disk is on after the cutover (virtio | ide); "" before.
 	Bus string `json:"bus,omitempty"`
+	// Empty: the new VM gets it new and empty, as chosen: what was on it is not copied
+	// (emptydisks.go).
+	Empty bool `json:"new_empty,omitempty"`
 	// Later (a disk left out): it was added to the source after this
 	// migration was set up, not left out by a person's choice.
 	Later bool `json:"added_later,omitempty"`
+	// USB (a disk left out): it is on USB, and nobody chose it. Shares (of such
+	// a disk, and of one that is new and empty): the shared folders on it, by name.
+	USB    bool     `json:"usb,omitempty"`
+	Shares []string `json:"shares,omitempty"`
 }
 
 // HandoffSource is the machine as its source platform knows it.
@@ -113,6 +126,14 @@ type HandoffSource struct {
 	Host       string        `json:"host,omitempty"`
 	Folder     string        `json:"folder,omitempty"`
 	Cards      []HandoffCard `json:"cards,omitempty"`
+	// Maker, Model, Serial: a physical machine, as its firmware names it. Asset: the
+	// asset number in the firmware, or the one of a VM in a custom attribute (assetIn).
+	Maker  string `json:"maker,omitempty"`
+	Model  string `json:"model,omitempty"`
+	Serial string `json:"serial_number,omitempty"`
+	Asset  string `json:"asset_number,omitempty"`
+	// Limits: what somebody set for it there and the new VM does not have (limits.go).
+	Limits []inventory.Limit `json:"limits,omitempty"`
 	// Addrs: addresses set in its system whose card is not known (a machine
 	// with several cards, read from the hcimig image).
 	Addrs []string `json:"addrs,omitempty"`
@@ -141,6 +162,10 @@ type HandoffVM struct {
 	// OtherAddrs: addresses the new system reported on cards that are not
 	// the VM's own (a bond or bridge with an address of its own).
 	OtherAddrs []string `json:"other_addrs,omitempty"`
+	// OtherFrom: who said them (guest | platform), or "adaptation": nothing
+	// reported, these were set and it is not known on which card ("" in a
+	// record of an earlier release).
+	OtherFrom string `json:"other_addrs_from,omitempty"`
 	// Carried: what of the source's notes, attributes and tags was written
 	// to the new VM, in words ("tags: env=prod, tier=db"); empty = nothing
 	// (it is all in this record whatever the destination can hold).
@@ -158,8 +183,11 @@ type Handoff struct {
 	Disks   []HandoffDisk `json:"disks,omitempty"`
 	// LeftOut: the source's disks this migration does not copy, as chosen
 	// (Disks to copy): named, so that nobody takes the new VM for whole.
-	LeftOut  []HandoffDisk `json:"disks_left_out,omitempty"`
-	Firmware string        `json:"firmware,omitempty"`
+	LeftOut []HandoffDisk `json:"disks_left_out,omitempty"`
+	// Copies: other VMs with a copy of this machine: its test VM, while it exists, and
+	// deleted ones that may still lie in the platform's recycle bin.
+	Copies   []LeftCopy `json:"copies,omitempty"`
+	Firmware string     `json:"firmware,omitempty"`
 	// CutoverAt: when the new VM was switched to its own disk. CutoverBy:
 	// who ordered the cutover (an account's name, "admin" for the
 	// administrator's token, with "(planned)" when it started by itself at
@@ -173,6 +201,111 @@ var macRE = regexp.MustCompile(`^[0-9a-f]{2}(:[0-9a-f]{2}){5}$`)
 // normMAC is a MAC address as hcimig compares them: lower case, colons.
 func normMAC(s string) string {
 	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(s), "-", ":"))
+}
+
+// cardMACs: the MAC address of each card of the new VM, as its system has it from the
+// cutover on. A machine that keeps the source's addresses gets them at the switch to its
+// own disk; VM.MACs goes on holding the ones the platform gave it for the copies, which it
+// gets back with "Go back". A card that reported with one of those has kept it: the
+// platform did not take the source's.
+func (j *Job) cardMACs() []string {
+	if j.VM == nil {
+		return nil
+	}
+	reported := map[string]bool{}
+	for _, a := range j.VMAddrs {
+		reported[a.MAC] = true
+	}
+	out := make([]string, len(j.VM.MACs))
+	for i, mac := range j.VM.MACs {
+		out[i] = normMAC(mac)
+		if j.KeepMAC && j.Spec != nil && i < len(j.Spec.NICs) && j.Spec.NICs[i].MAC != "" && !reported[out[i]] {
+			out[i] = normMAC(j.Spec.NICs[i].MAC)
+		}
+	}
+	return out
+}
+
+var vmCardsRE = regexp.MustCompile(`NICs: this VM has (\d+) network card`)
+
+// vmCards: how many network cards the new VM had when its system was adapted, as the adaptation
+// says; 0: it does not. They stand in the order of the source's.
+func vmCards(j *Job) int {
+	n := 0
+	if x := vmCardsRE.FindStringSubmatch(finalLog(j)); x != nil {
+		n, _ = strconv.Atoi(x[1])
+	}
+	return n
+}
+
+// cardsHeard: the MAC addresses of the cards of a new VM that a person made, of which the manager
+// knows none, by what its system reported of them: each in the place of the source's card that had
+// one of its IP addresses, and one that had none where only one card on each side is left. "": not
+// known. A bond or a bridge reports too, after the cards.
+func cardsHeard(j *Job, src []HandoffCard) []string {
+	heard, n := j.VMAddrs, vmCards(j)
+	if n == 0 || len(heard) == 0 || heard[0].From != "guest" {
+		return nil
+	}
+	if len(heard) > n {
+		heard = heard[:n]
+	}
+	if n > len(src) {
+		n = len(src)
+	}
+	shared := func(a, b []string) bool {
+		for _, x := range a {
+			if sameAddrs([]string{x}, b) {
+				return true
+			}
+		}
+		return false
+	}
+	out, left := make([]string, n), []string(nil)
+	for _, a := range heard {
+		at := -1
+		for i := range out {
+			if out[i] == "" && at < 0 && shared(src[i].Addrs, a.Addrs) {
+				at = i
+			}
+		}
+		if at < 0 {
+			left = append(left, a.MAC)
+			continue
+		}
+		out[at] = a.MAC
+	}
+	free := -1
+	for i, mac := range out {
+		if mac != "" {
+			continue
+		}
+		if free >= 0 {
+			return out
+		}
+		free = i
+	}
+	if free >= 0 && len(left) == 1 {
+		out[free] = left[0]
+	}
+	return out
+}
+
+// newMACOf: the MAC address the source's card with this IP address has, and the one of the
+// new VM's card in its place; "" when they are the same or not known. m.mu held.
+func (m *Manager) newMACOf(j *Job, addr string) (was, now string) {
+	h := m.handoffOf(j)
+	for i, c := range h.Source.Cards {
+		if i >= len(h.New.Cards) || c.MAC == "" || c.MAC == h.New.Cards[i].MAC {
+			continue
+		}
+		for _, a := range c.Addrs {
+			if ipOf(a) == addr {
+				return c.MAC, h.New.Cards[i].MAC
+			}
+		}
+	}
+	return "", ""
 }
 
 // maskBits turns "255.255.255.0" into 24; -1 when it is not a mask.
@@ -286,10 +419,13 @@ func addrsText(as []VMAddr) string {
 
 // handoffOf builds the record of one job. m.mu held.
 func (m *Manager) handoffOf(j *Job) *Handoff {
-	h := &Handoff{Job: j.ID, Machine: j.Name, State: j.State, Wave: j.Wave, CutoverBy: j.CutoverBy}
+	h := &Handoff{Job: j.ID, Machine: j.Name, State: j.State, Wave: j.Wave, CutoverBy: j.CutoverBy, Copies: j.copiesLeft()}
 	src := m.Nodes[j.SourceNode]
 	s := &h.Source
 	s.Ref, s.After = j.SourceRef, j.after()
+	if j.sourceGone() {
+		s.After = afterGone
+	}
 	switch {
 	case j.SrcOffFirst:
 		s.BeforeFinal = "off"
@@ -313,6 +449,7 @@ func (m *Manager) handoffOf(j *Job) *Handoff {
 			for k, v := range o.Attrs {
 				s.Attrs[k] = v
 			}
+			s.Asset = assetIn(s.Attrs)
 		}
 	}
 	var srcMACs []string
@@ -322,7 +459,7 @@ func (m *Manager) handoffOf(j *Job) *Handoff {
 			s.Ref = src.VMRef
 		}
 		if mc := jobMachine(j, src.Machine); mc != nil {
-			h.Firmware = mc.Firmware
+			h.Firmware, s.Limits = mc.Firmware, mc.Limits
 			if s.Platform == "" || s.Platform == "agent" {
 				switch mc.Platform {
 				case "linux", "windows":
@@ -333,6 +470,9 @@ func (m *Manager) handoffOf(j *Job) *Handoff {
 			}
 			if s.Host == "" {
 				s.Host = mc.Host
+			}
+			if hw := mc.Hardware; hw != nil && hw.Physical {
+				s.Maker, s.Model, s.Serial, s.Asset = hw.Vendor, hw.Model, hw.Serial, orText(s.Asset, hw.Asset)
 			}
 			nets := cardNets(j, src, o)
 			addrs, rest := m.srcCardAddrs(j, mc) // what it had when the cutover started, not what it has now
@@ -386,7 +526,7 @@ func (m *Manager) handoffOf(j *Job) *Handoff {
 			}
 			h.CutoverAt = &at
 			bus = "ide"
-			if p.Virtio && j.Params["virtio"] != "off" && (j.VM == nil || !j.VM.IDEKept) {
+			if j.onVirtio(&p) {
 				bus = "virtio"
 			}
 			break
@@ -420,9 +560,12 @@ func (m *Manager) handoffOf(j *Job) *Handoff {
 	n.Carried = append([]string(nil), j.Carried...)
 	if j.VM != nil {
 		n.ID, n.Name = j.VM.ID, j.VM.Name
-		used := map[string]bool{}
-		for i, mac := range j.VM.MACs {
-			c := HandoffCard{Card: i + 1, MAC: normMAC(mac), Model: j.NICAfter}
+		used, macs := map[string]bool{}, j.cardMACs()
+		if len(macs) == 0 {
+			macs = cardsHeard(j, h.Source.Cards)
+		}
+		for i, mac := range macs {
+			c := HandoffCard{Card: i + 1, MAC: mac, Model: j.NICAfter}
 			if i < len(nets) {
 				c.Network = nets[i]
 			}
@@ -437,7 +580,21 @@ func (m *Manager) handoffOf(j *Job) *Handoff {
 		}
 		for _, a := range j.VMAddrs {
 			if !used[a.MAC] {
-				n.OtherAddrs = append(n.OtherAddrs, a.Addrs...)
+				n.OtherAddrs, n.OtherFrom = append(n.OtherAddrs, a.Addrs...), a.From
+			}
+		}
+		all := m.chosenAddrs(j)
+		at := m.gatewayCards(j, all)
+		for i, v := range all {
+			if v == nil || i >= len(n.Cards) {
+				continue
+			}
+			c := &n.Cards[i]
+			if c.Chosen = v.text(); at[i] == 0 {
+				c.ChosenGW = v.gw
+			}
+			if len(c.Addrs) == 0 && j.State == "done" && isNew(j, v.ip) {
+				c.Addrs, c.AddrsFrom = []string{v.ip}, "adaptation"
 			}
 		}
 		if len(j.VMAddrs) == 0 && j.State == "done" {
@@ -449,8 +606,8 @@ func (m *Manager) handoffOf(j *Job) *Handoff {
 				if as := scheduledAddrs(rest); len(as) > 0 {
 					if len(n.Cards) == 1 {
 						n.Cards[0].Addrs, n.Cards[0].AddrsFrom = as, "adaptation"
-					} else {
-						n.OtherAddrs = append(n.OtherAddrs, as...)
+					} else if n.OtherAddrs = setOnCards(rest, h.Source.Cards, n.Cards); len(n.OtherAddrs) > 0 {
+						n.OtherFrom = "adaptation"
 					}
 				}
 			}
@@ -459,12 +616,64 @@ func (m *Manager) handoffOf(j *Job) *Handoff {
 	return h
 }
 
+// setOnCards puts the addresses that the adaptation set on the new VM's cards, which
+// stand in the order of the source's: by the name of the card in its text ("Ethernet0:
+// 192.0.2.10/24 gw 192.0.2.1; ..."), else by the address that a card of the source had.
+// It returns those that belong to none of them.
+func setOnCards(rest string, src, cards []HandoffCard) (other []string) {
+	has := func(l []string, ip string) bool {
+		for _, a := range l {
+			if ipOf(a) == ip {
+				return true
+			}
+		}
+		return false
+	}
+	for _, part := range strings.Split(rest, ";") {
+		as := scheduledAddrs(part)
+		if len(as) == 0 {
+			continue
+		}
+		name, _, _ := strings.Cut(part, ":")
+		at := -1
+		for i := 0; i < len(src) && i < len(cards) && at < 0; i++ {
+			if n := src[i].Name; n != "" && n == strings.TrimSpace(name) {
+				at = i
+			}
+		}
+		for i := 0; i < len(cards) && at < 0; i++ {
+			if has(cards[i].Addrs, as[0]) || i < len(src) && has(src[i].Addrs, as[0]) {
+				at = i
+			}
+		}
+		if at < 0 {
+			other = append(other, as...)
+			continue
+		}
+		c := &cards[at]
+		for _, a := range as {
+			if !has(c.Addrs, a) {
+				c.Addrs = append(c.Addrs, a)
+			}
+		}
+		c.AddrsFrom = "adaptation"
+	}
+	return other
+}
+
 // netName: a destination network by its name where the record has one
 // (an SCP network is otherwise its id: the hand-off showed raw ids, lab
 // 2026-12-10). m.mu held.
 func (m *Manager) netName(j *Job, id string) string {
-	if t := j.Target; t != nil && t.NetworkNames[id] != "" {
-		return t.NetworkNames[id]
+	if t := j.Target; t != nil {
+		if t.NetworkNames[id] != "" {
+			return t.NetworkNames[id]
+		}
+		for _, c := range t.Cards {
+			if c.Network == id && c.Label != "" {
+				return c.Label // of an SCP network, whose id says nothing
+			}
+		}
 	}
 	if d := m.Dests[j.Destination]; d != nil && id != "" && d.Params["network"] == id && d.Params["network_name"] != "" {
 		return d.Params["network_name"]
@@ -492,6 +701,36 @@ var handoffCols = []string{"job_id", "wave", "source_site", "source_connection",
 	"source_notes", "source_attributes", "source_tags", "carried_to_new_vm", "disks_left_out"}
 
 func joinCells(l []string) string { return strings.Join(l, "; ") }
+
+// machine: its maker and model.
+func (s HandoffSource) machine() string {
+	return (&inventory.Hardware{Vendor: s.Maker, Model: s.Model}).Name()
+}
+
+// assetIn: the asset number among a VM's custom attributes, by what the attribute is called.
+func assetIn(a map[string]string) string {
+	names := make([]string, 0, len(a))
+	for k := range a {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		low := strings.ToLower(strings.Map(func(r rune) rune {
+			if strings.ContainsRune(" ._-#", r) {
+				return -1
+			}
+			return r
+		}, k))
+		switch low {
+		case "asset", "assetno", "assetnumber", "assetid", "assettag":
+			return a[k]
+		}
+		if strings.Contains(low, "ครุภัณฑ์") || strings.Contains(low, "ทรัพย์สิน") {
+			return a[k]
+		}
+	}
+	return ""
+}
 
 // attrsText is custom attributes as "name=value; name=value", by name.
 func attrsText(a map[string]string) string {
@@ -527,6 +766,9 @@ func handoffCells(h *Handoff) []string {
 		}
 	}
 	ni = append(ni, h.New.OtherAddrs...)
+	if f := h.New.OtherFrom; f != "" && !contains(from, f) {
+		from = append(from, f)
+	}
 	if len(h.New.Cards) > 0 {
 		all, none := true, true
 		for _, c := range h.New.Cards {
@@ -546,11 +788,18 @@ func handoffCells(h *Handoff) []string {
 		if d.Bus != "" {
 			t += " " + d.Bus
 		}
+		if d.Empty {
+			t += " new-empty"
+		}
 		disks = append(disks, t)
 	}
 	var left []string
 	for _, d := range h.LeftOut {
-		left = append(left, fmt.Sprintf("%s %d", d.Name, d.Bytes))
+		t := fmt.Sprintf("%s %d", d.Name, d.Bytes)
+		if d.USB {
+			t += " usb"
+		}
+		left = append(left, t)
 	}
 	s := h.Source
 	vals := map[string]string{"job_id": h.Job, "wave": h.Wave, "source_site": s.Site, "source_connection": s.Connection, "source_server_id": s.ServerID,
@@ -606,7 +855,7 @@ func renderCardsCSV(ms []*reportMachine) ([]byte, error) {
 				rec[12], rec[13], rec[14], rec[15], rec[16], rec[17] = nc.MAC, nc.Network, joinCells(nc.Addrs), nc.AddrsFrom, yn(nc.MACKept), nc.Model
 			}
 			if other != nil {
-				rec[14], rec[15] = joinCells(other), "guest"
+				rec[14], rec[15] = joinCells(other), orText(h.New.OtherFrom, "guest")
 			}
 			// Every cell made safe: names and notes come from the platforms
 			// and from inside guests.
@@ -623,8 +872,9 @@ func renderCardsCSV(ms []*reportMachine) ([]byte, error) {
 			line(fmt.Sprint(i+1), sc, nc, nil)
 		}
 		if len(h.New.OtherAddrs) > 0 {
-			// Addresses the new system reported on something that is not
-			// one of the VM's cards (a bond or bridge of its own).
+			// Addresses the new system reported on something that is not one of
+			// the VM's cards (a bond or bridge of its own), or that were set on
+			// a card nobody can name.
 			line("other", nil, nil, h.New.OtherAddrs)
 		}
 	}
@@ -649,10 +899,14 @@ func whoOf(r *http.Request) string {
 // ("cutover-at"; arg "" or "off" takes the plan back), and who confirmed
 // a cutover with volumes read without a shadow copy, or with a final copy that
 // may not show one moment ("accept-live"), that disks no copy has stay
-// behind ("accept-stay-behind"), or a copy under a wrong clock
-// ("accept-clock"). Other actions: nothing.
+// behind ("accept-stay-behind"), that another machine has the same address
+// ("accept-address"), or a copy under a wrong clock
+// ("accept-clock"), and who said that a new VM is in order
+// ("mark-checked"), who had one started from its last copy
+// ("start-from-copy"), and who had its source shut down after that
+// ("old-off"). Other actions: nothing.
 func (m *Manager) noteCutoverBy(id, action, arg, who string) {
-	if action != "cutover" && action != "cutover-at" && action != "go-back" && action != "accept-live" && action != "accept-stay-behind" && action != "accept-clock" {
+	if action != "cutover" && action != "cutover-at" && action != "go-back" && action != "accept-live" && action != "accept-stay-behind" && action != "accept-address" && action != "accept-clock" && action != "mark-checked" && action != "start-from-copy" && action != CmdOldOff {
 		return
 	}
 	m.mu.Lock()
@@ -663,16 +917,17 @@ func (m *Manager) noteCutoverBy(id, action, arg, who string) {
 	}
 	if action == "accept-live" {
 		// Who confirmed a cutover with volumes read without a shadow copy.
-		if l := j.ShadowLive; l != nil && l.AcceptedAt != nil && arg == "yes" {
+		l, n := j.ShadowLive, j.OneMoment
+		if l != nil && l.AcceptedAt != nil && l.AcceptedBy == "" && arg == "yes" {
 			l.AcceptedBy = who
-			m.save()
-		} else if n := j.OneMoment; n != nil && n.AcceptedAt != nil && n.AcceptedBy == "" && arg == "yes" {
-			n.AcceptedBy = who
-			m.save()
-		} else if n != nil && n.PauseAt != nil && n.PauseBy == "" && arg == "pause" {
-			n.PauseBy = who
-			m.save()
 		}
+		if n != nil && n.AcceptedAt != nil && n.AcceptedBy == "" && arg == "yes" {
+			n.AcceptedBy = who
+		}
+		if n != nil && n.PauseAt != nil && n.PauseBy == "" && arg == "pause" {
+			n.PauseBy = who
+		}
+		m.save()
 		return
 	}
 	if action == "accept-stay-behind" {
@@ -682,11 +937,32 @@ func (m *Manager) noteCutoverBy(id, action, arg, who string) {
 		}
 		return
 	}
+	if action == "accept-address" {
+		if a := j.AddrAhead; a != nil && a.AcceptedAt != nil {
+			a.AcceptedBy = who
+			m.save()
+		}
+		return
+	}
 	if action == "accept-clock" {
 		if j.HostClock.accepted() {
 			j.HostClock.AcceptedBy = who
 			m.save()
 		}
+		return
+	}
+	if action == "mark-checked" {
+		m.checkedByPersonBy(j, who)
+		m.save()
+		return
+	}
+	if action == CmdOldOff {
+		m.oldOffBy(j, who)
+		return
+	}
+	if action == "start-from-copy" {
+		m.fromCopyBy(j, who)
+		m.save()
 		return
 	}
 	if action == "go-back" {

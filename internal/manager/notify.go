@@ -5,9 +5,9 @@ package manager
 //
 // Where they go (an admin sets it, Settings > Notifications): any number of
 // destinations, each a webhook (an HTTPS POST of a small JSON document; a
-// chat tool that takes {"text": ...} works as it is) or email through the
-// customer's own SMTP relay. Each destination names the kinds of event it
-// wants.
+// chat tool that takes {"text": ...} works as it is), LINE (notifyline.go) or
+// email through the customer's own SMTP relay. Each destination names the
+// kinds of event it wants.
 //
 // What is told. There is one definition of "needs you" in the manager: the
 // rows of GET /api/machines (machines.go), whose group "problem" and cause
@@ -61,7 +61,6 @@ const (
 	notifyQueueMax       = 5000
 	notifyDestMax        = 20
 	notifyPendingMax     = 100 // messages waiting for one destination
-	notifyNamesMax       = 5   // machine names in a message's text
 	notifyListMax        = 20  // machines in a message's list
 )
 
@@ -76,7 +75,10 @@ var (
 )
 
 // The categories a destination chooses from, and the kinds in each.
-var notifyCategories = []string{"problem", "offline", "platform", "cutover-done", "wave-done"}
+var notifyCategories = []string{"problem", "offline", "platform", catStart, "cutover-done", "wave-done"}
+
+// notifyFirst: what one is told that was told everything before 2026-12-27.
+var notifyFirst = []string{"problem", "offline", "platform", "cutover-done", "wave-done"}
 
 // NotifySettings is what Settings > Notifications holds.
 type NotifySettings struct {
@@ -84,18 +86,22 @@ type NotifySettings struct {
 	GatherSeconds  int           `json:"gather_seconds,omitempty"`
 	PerHour        int           `json:"per_hour,omitempty"`
 	OfflineMinutes int           `json:"offline_minutes,omitempty"`
+	// Told: what was said of planned cutovers, by the machine's id (notifytold.go). Not in an answer of the API.
+	Told map[string]*startTold `json:"told,omitempty"`
 }
 
 // NotifyDest is one destination. The address of a webhook, its shared
-// secret and an SMTP password are not here: they are kept with the
-// sign-ins (secret names notify/<id>/url and notify/<id>/secret).
+// secret, an SMTP password and a LINE token are not here: they are kept with
+// the sign-ins (secret names notify/<id>/url and notify/<id>/secret).
 type NotifyDest struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
-	Kind string `json:"kind"` // webhook | email
+	Kind string `json:"kind"` // webhook | email | line
 	Off  bool   `json:"off,omitempty"`
-	// Events: the categories it wants; empty = all.
+	// Events: the categories it wants; empty: notifyFirst.
 	Events []string `json:"events,omitempty"`
+	// Zone: the time zone of whoever saved it last, for the times that people plan by.
+	Zone string `json:"zone,omitempty"`
 	// Webhook: Where is the address as it is shown (outWhere).
 	Where       string `json:"where,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
@@ -105,7 +111,7 @@ type NotifyDest struct {
 	TLS  string   `json:"tls,omitempty"` // starttls (default) | tls | none
 	User string   `json:"user,omitempty"`
 	From string   `json:"from,omitempty"`
-	To   []string `json:"to,omitempty"`
+	To   []string `json:"to,omitempty"` // LINE: the ids of people and groups
 
 	Created time.Time `json:"created"`
 	By      string    `json:"by,omitempty"`
@@ -126,8 +132,11 @@ type notifyEvent struct {
 	ID, Name, Wave string // the machine ("" for a wave or a thing of the manager)
 	Cause, Detail  string
 	Asked          bool   // cutover.missed: a person had ordered it for now (PlanMiss.Asked)
+	Group          string // the application group it is about
 	Text           string // set by Manager.notify
 	Counts         *waveNotifyCounts
+	start          *startSaid // of a planned cutover (notifystart.go)
+	whose
 }
 
 type waveNotifyCounts struct {
@@ -140,6 +149,7 @@ type waveNotifyCounts struct {
 type notifyMachine struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	whose
 }
 
 // NotifyMessage is the JSON document a webhook gets (docs/api.md,
@@ -159,10 +169,12 @@ type NotifyMessage struct {
 	Machine   *notifyMachine    `json:"machine,omitempty"`
 	Machines  []notifyMachine   `json:"machines,omitempty"`
 	Wave      string            `json:"wave,omitempty"`
+	AppGroup  string            `json:"app_group,omitempty"`
 	Cause     string            `json:"cause,omitempty"`
 	CauseText string            `json:"cause_text,omitempty"`
 	Detail    string            `json:"detail,omitempty"`
 	Counts    *waveNotifyCounts `json:"counts,omitempty"`
+	Cutover   *NotifyCutover    `json:"cutover,omitempty"`
 	Link      string            `json:"link,omitempty"`
 	// HeldBack: messages this destination did not get in the hour before
 	// (its limit). LimitReached: this is the last one of this hour.
@@ -192,6 +204,7 @@ type seenRow struct {
 	// it. kinds: what was told in this stretch.
 	quiet bool
 	kinds map[string]bool
+	miss  time.Time // its planned cutover was dropped then (PlanMiss.When), and no other is planned
 }
 
 // toldAs: what is told once in a stretch: a kind of event, and of a failure each
@@ -234,6 +247,7 @@ type notifyDestState struct {
 	held    int // not sent because of the hourly limit, not yet said
 	pending int
 	last    *NotifyResult
+	month   *NotifyMonth // LINE
 }
 
 // notifier is the notifications' own state, under its own lock (never
@@ -247,7 +261,7 @@ type notifier struct {
 	watched   time.Time
 	baselined bool
 	seen      map[string]*seenRow
-	waveFin   map[string]bool
+	waveFin   map[string]int // the end of a wave, as it was told: how many were cut over
 	dest      map[string]*notifyDestState
 	wg        sync.WaitGroup
 }
@@ -291,12 +305,12 @@ func (m *Manager) notifyOn() bool {
 // plain English sentence. It only puts the event in line: it never sends,
 // never blocks and never takes m.mu, so it may be called with m.mu held (as
 // wherever a job is touched) or without. Categories: problem (a person is
-// needed), offline, platform, cutover-done, wave-done. kind is a stable
+// needed), offline, platform, cutover-start, cutover-done, wave-done. kind is a stable
 // name of the event ("cutover.held").
 func (m *Manager) notify(category, kind string, j *Job, text string) {
 	ev := notifyEvent{Kind: kind, Category: category, At: time.Now().UTC(), Text: text}
 	if j != nil {
-		ev.ID, ev.Name, ev.Wave = j.ID, j.Name, j.Wave
+		ev.ID, ev.Name, ev.Wave, ev.whose = j.ID, j.Name, j.Wave, whoseJob(j)
 	}
 	m.notifyPush(ev)
 }
@@ -332,7 +346,8 @@ func (m *Manager) notifyEnsure() {
 	if n.running {
 		return
 	}
-	n.running, n.baselined, n.seen, n.waveFin, n.watched = true, false, map[string]*seenRow{}, map[string]bool{}, time.Time{}
+	n.running, n.baselined, n.seen, n.waveFin, n.watched = true, false, map[string]*seenRow{}, map[string]int{}, time.Time{}
+	m.starts = nil
 	if n.dest == nil {
 		n.dest = map[string]*notifyDestState{}
 	}
@@ -405,9 +420,11 @@ func notifyKind(r *machineRow) (kind, category string) {
 		cause = cause[:i]
 	}
 	switch cause {
+	case "pass-session-ended":
+		return "", "" // it is ended and tried again within two minutes
 	case "collector-offline":
 		return "collector.offline", "offline"
-	case "source-offline", causeSetBack:
+	case "source-offline", causeSetBack, "manager-moved", "sites-offline":
 		return "source.offline", "offline"
 	case "receiver-offline", "vm-late":
 		return "new-vm.silent", "offline"
@@ -415,7 +432,9 @@ func notifyKind(r *machineRow) (kind, category string) {
 		return "destination.unusable", "platform"
 	case "handover":
 		return "handover.failed", "problem"
-	case causePlanHeld, "vm-claimed", "vm-new-address":
+	case causeNotThrough:
+		return "machine.failed", "problem"
+	case causePlanHeld, "vm-claimed", "vm-new-address", "source-elsewhere":
 		// A claimed new VM waits for an answer, also while it is silent.
 		return "machine.waiting", "problem"
 	case "failed":
@@ -444,6 +463,7 @@ func (m *Manager) notifyWatch(now time.Time) {
 	m.mu.Lock()
 	offAfter := m.Notify.offlineAfter()
 	m.mu.Unlock()
+	m.notifyStarts(now) // before what is over by now
 	set := m.machines()
 	n := &m.ntf
 	n.mu.Lock()
@@ -451,7 +471,7 @@ func (m *Manager) notifyWatch(now time.Time) {
 	n.baselined = true
 	var evs []notifyEvent
 	here := make(map[string]bool, len(set.rows))
-	type wc struct{ total, done, problem, other int }
+	type wc struct{ total, done, problem, other, silent int }
 	waves := map[string]*wc{}
 	for _, r := range set.rows {
 		here[r.ID] = true
@@ -486,7 +506,7 @@ func (m *Manager) notifyWatch(now time.Time) {
 			case !s.quiet:
 			case r.atStart:
 				s.quiet, s.told = false, false // the start of this manager stopped its cutover
-			case r.Cause == causePlanHeld || strings.HasPrefix(r.Cause, "failed:"):
+			case r.Cause == causePlanHeld || r.Plan == "held" && strings.HasPrefix(r.Cause, "connection-locked:") || strings.HasPrefix(r.Cause, "failed:"):
 				// The first says what will happen, the second hides no other
 				// trouble, as a silent source does. What comes of them is news:
 				// that the cutover then did not start, or fails elsewhere.
@@ -497,7 +517,7 @@ func (m *Manager) notifyWatch(now time.Time) {
 				s.quiet, s.told = false, false
 			}
 			n.seen[r.ID] = s
-		} else if s.quiet && (r.State != s.state || r.wrongs != s.wrong || r.LastPass != nil && r.LastPass.After(s.since)) {
+		} else if s.quiet && r.Cause != causeNotThrough && (r.State != s.state || r.wrongs != s.wrong || r.LastPass != nil && r.LastPass.After(s.since)) {
 			// Its job did something since the watch began: what is wrong now is
 			// not from before. A source that a cutover had just shut down when the
 			// manager was started anew was only silent at the first look. A job can
@@ -507,6 +527,20 @@ func (m *Manager) notifyWatch(now time.Time) {
 			s.quiet, s.key = false, ""
 		}
 		s.state, s.wrong = r.State, r.wrongs
+		was := s.miss
+		if s.miss = (time.Time{}); r.Plan == "missed" {
+			s.miss = r.missed.When
+		}
+		if !base && kind != "cutover.missed" && s.miss.After(was) {
+			// It is news beside a trouble that is older: of a source that was silent since the
+			// afternoon nobody heard that its cutover in the night did not start.
+			evs = append(evs, notifyEvent{Kind: "cutover.missed", Category: "problem", At: now.UTC(), ID: r.ID, Name: r.Name, Wave: r.Wave,
+				Detail: r.missed.Why, Asked: r.missed.Asked, Group: r.missed.Group, whose: r.whose})
+			if s.kinds == nil {
+				s.kinds = map[string]bool{}
+			}
+			s.kinds["cutover.missed"] = true
+		}
 		if s.key != key {
 			was := s.key
 			if key == "" || key == "done" {
@@ -516,7 +550,7 @@ func (m *Manager) notifyWatch(now time.Time) {
 			if key == "done" {
 				s.told = true
 				if !base && was != "done" {
-					evs = append(evs, notifyEvent{Kind: "cutover.done", Category: "cutover-done", At: now.UTC(), ID: r.ID, Name: r.Name, Wave: r.Wave, Detail: r.Note})
+					evs = append(evs, notifyEvent{Kind: "cutover.done", Category: "cutover-done", At: now.UTC(), ID: r.ID, Name: r.Name, Wave: r.Wave, Detail: r.Note, whose: r.whose})
 				}
 			}
 		}
@@ -528,12 +562,15 @@ func (m *Manager) notifyWatch(now time.Time) {
 			wait = offAfter
 		}
 		if now.Sub(s.since) < wait {
+			if w := waves[r.Wave]; w != nil && r.Kind == "job" {
+				w.silent++ // most report again before anybody is told
+			}
 			continue
 		}
 		s.tell(kind, r.Cause)
-		ev := notifyEvent{Kind: kind, Category: cat, At: now.UTC(), ID: r.ID, Name: r.Name, Wave: r.Wave, Cause: r.Cause, Detail: r.Detail}
+		ev := notifyEvent{Kind: kind, Category: cat, At: now.UTC(), ID: r.ID, Name: r.Name, Wave: r.Wave, Cause: r.Cause, Detail: r.Detail, whose: r.whose}
 		if kind == "cutover.missed" {
-			ev.Detail, ev.Asked = r.missed.Why, r.missed.Asked
+			ev.Detail, ev.Asked, ev.Group = r.missed.Why, r.missed.Asked, r.missed.Group
 		}
 		evs = append(evs, ev)
 	}
@@ -544,14 +581,20 @@ func (m *Manager) notifyWatch(now time.Time) {
 	}
 	// A wave is finished when nothing in it moves by itself any more and
 	// nothing waits for its turn: every machine is cut over, or needs a
-	// person.
+	// person. That is told again only when more of them are cut over.
 	for name, w := range waves {
-		fin := w.total > 0 && w.other == 0 && w.done > 0
-		if fin && !n.waveFin[name] && !base {
+		said, was := n.waveFin[name]
+		if was && w.done < said { // some went back, or were removed
+			n.waveFin[name], said = w.done, w.done
+		}
+		if w.done == 0 || w.other > 0 || w.silent > 0 && !base || was && w.done == said {
+			continue
+		}
+		n.waveFin[name] = w.done
+		if !base {
 			evs = append(evs, notifyEvent{Kind: "wave.done", Category: "wave-done", At: now.UTC(), Wave: name,
 				Counts: &waveNotifyCounts{Machines: w.total, Done: w.done, Problems: w.problem}})
 		}
-		n.waveFin[name] = fin
 	}
 	for name := range n.waveFin {
 		if waves[name] == nil {
@@ -567,18 +610,30 @@ func (m *Manager) notifyWatch(now time.Time) {
 // notifyGroup: the events of one flush that say the same thing.
 type notifyGroup struct {
 	kind, category, cause, text string
+	whose                       string // of all its machines, "" when they differ
 	evs                         []notifyEvent
 }
 
+// machines: how many it is about.
+func (g *notifyGroup) machines() int {
+	if s := g.evs[0].start; s != nil {
+		return len(s.machines)
+	}
+	return len(g.evs)
+}
+
 // notifyMessages turns gathered events into messages: one per kind and
-// cause, most machines first. Pure (tests).
-func notifyMessages(evs []notifyEvent, managerID, managerName, console string, now time.Time) []*NotifyMessage {
+// cause, most machines first. zone: of the times that people plan by. Pure (tests).
+func notifyMessages(evs []notifyEvent, managerID, managerName, console string, now time.Time, zone *time.Location) []*NotifyMessage {
 	var order []string
 	groups := map[string]*notifyGroup{}
-	for _, ev := range evs {
-		k := ev.Kind + "\x00" + ev.Cause + "\x00" + ev.Text
+	for i, ev := range evs {
+		k := ev.Kind + "\x00" + ev.Cause + "\x00" + ev.Text + "\x00" + ev.Group
 		if ev.Kind == "wave.done" {
 			k += "\x00" + ev.Wave // one message per wave
+		}
+		if ev.start != nil {
+			k += fmt.Sprint("\x00", i) // it is one message already
 		}
 		g := groups[k]
 		if g == nil {
@@ -588,36 +643,42 @@ func notifyMessages(evs []notifyEvent, managerID, managerName, console string, n
 		}
 		g.evs = append(g.evs, ev)
 	}
-	sort.SliceStable(order, func(a, b int) bool { return len(groups[order[a]].evs) > len(groups[order[b]].evs) })
+	sort.SliceStable(order, func(a, b int) bool { return groups[order[a]].machines() > groups[order[b]].machines() })
 	var out []*NotifyMessage
 	for _, k := range order {
 		g := groups[k]
 		msg := &NotifyMessage{Version: 1, ID: proto.NewToken()[:16], Kind: g.kind, Category: g.category, Time: now.UTC(), Count: len(g.evs), Cause: g.cause}
 		msg.Manager.ID, msg.Manager.Name = managerID, managerName
+		if s := g.evs[0].start; s != nil {
+			s.fill(msg, console, zone)
+			out = append(out, msg)
+			continue
+		}
 		if g.cause != "" {
 			msg.CauseText = causeText(g.cause)
 		}
 		wave, sameWave := g.evs[0].Wave, true
-		var names []string
+		var on []notifyMachine
 		for _, ev := range g.evs {
 			if ev.Wave != wave {
 				sameWave = false
 			}
 			if ev.ID != "" {
-				if len(msg.Machines) < notifyListMax {
-					msg.Machines = append(msg.Machines, notifyMachine{ID: ev.ID, Name: ev.Name})
-				}
-				if len(names) < notifyNamesMax {
-					names = append(names, ev.Name)
-				}
+				on = append(on, notifyMachine{ID: ev.ID, Name: ev.Name, whose: ev.whose})
 			}
+		}
+		var names []string
+		names, g.whose = notifyNames(on)
+		if msg.Machines = on; len(on) > notifyListMax {
+			msg.Machines = on[:notifyListMax]
 		}
 		if sameWave {
 			msg.Wave = wave
 		}
 		first := g.evs[0]
+		msg.AppGroup = first.Group
 		if len(g.evs) == 1 && first.ID != "" {
-			msg.Machine = &notifyMachine{ID: first.ID, Name: first.Name}
+			msg.Machine = &notifyMachine{ID: first.ID, Name: first.Name, whose: first.whose}
 			msg.Machines = nil
 			msg.Detail = first.Detail
 			if console != "" {
@@ -633,11 +694,35 @@ func notifyMessages(evs []notifyEvent, managerID, managerName, console string, n
 				msg.Link = console + "/#/machines?view=table&group=problem"
 			}
 		}
+		if first.Group != "" && console != "" {
+			msg.Link = console + "/#/groups/" + pathEscape(first.Group)
+		}
 		msg.Counts = first.Counts
 		msg.Text = notifyText(g, msg, names)
 		out = append(out, msg)
 	}
 	return out
+}
+
+// notifyNames: how a message names these machines, and whose they are: "" where they are not
+// all of one, and then each name says it.
+func notifyNames(ms []notifyMachine) (names []string, whose string) {
+	for i, x := range ms {
+		if w := x.words(); i == 0 {
+			whose = w
+		} else if w != whose {
+			whose = ""
+			break
+		}
+	}
+	for _, x := range ms {
+		name := x.Name
+		if w := x.words(); w != "" && whose == "" {
+			name += " (" + w + ")"
+		}
+		names = append(names, name)
+	}
+	return names, whose
 }
 
 // needYou: "1 needs you", "3 need you".
@@ -657,11 +742,10 @@ func notifyText(g *notifyGroup, msg *NotifyMessage, names []string) string {
 	if msg.Wave != "" && g.kind != "wave.done" {
 		inWave = " (wave " + msg.Wave + ")"
 	}
-	list := strings.Join(names, ", ")
-	if more := n - len(names); more > 0 && len(names) > 0 {
-		list += fmt.Sprintf(" and %d more", more)
+	if g.whose != "" { // with the wave in one pair of brackets
+		inWave = strings.TrimSuffix(inWave, ")") + map[bool]string{true: " (", false: ", "}[inWave == ""] + g.whose + ")"
 	}
-	machines := ""
+	list, machines := namesOf(names), ""
 	if list != "" {
 		machines = ". Machines: " + list
 	}
@@ -695,11 +779,18 @@ func notifyText(g *notifyGroup, msg *NotifyMessage, names []string) string {
 			return s
 		}
 		return fmt.Sprintf("%d machines%s are cut over: %s", n, inWave, list)
+	case g.kind == "cutover.missed" && first.Group != "":
+		what, left := first.Name, "Its source was"
+		if n > 1 {
+			what, left = fmt.Sprintf("%d machines", n), "Their sources were"
+		}
+		return fmt.Sprintf("Application group %s%s: the cutover of %s did not start: %s. %s left as before. Plan it again, or cut the group over now%s", first.Group, inWave, what,
+			truncRunes(strings.TrimSuffix(strings.TrimSpace(first.Detail), "."), 300), left, map[bool]string{true: machines}[n > 1])
 	case g.kind == "cutover.missed":
 		if n > 1 {
 			return fmt.Sprintf("%d machines%s: their cutovers did not start. Their sources were left as they were; each machine's page says why%s", n, inWave, machines)
 		}
-		s := ": its planned cutover did not start"
+		s := ": its cutover did not start"
 		if first.Asked {
 			s = ": its cutover did not get to its final copy"
 		}
@@ -708,16 +799,20 @@ func notifyText(g *notifyGroup, msg *NotifyMessage, names []string) string {
 		}
 		return first.Name + inWave + s + ". The source was left as it was. Plan it again, or cut over now"
 	}
+	needs, need := " needs you. ", " need you. "
+	if first.Cause == causeNotThrough {
+		needs, need = ": ", ": " // nothing has to be started
+	}
 	if n > 1 {
 		if what == "" {
 			what = "Their pages in the console say why"
 		}
-		return fmt.Sprintf("%d machines%s need you. %s%s", n, inWave, what, machines)
+		return fmt.Sprintf("%d machines%s%s%s%s", n, inWave, need, what, machines)
 	}
 	if what == "" {
 		what = "Its page in the console says why"
 	}
-	s := first.Name + inWave + " needs you. " + what
+	s := first.Name + inWave + needs + what
 	if d := strings.TrimSpace(first.Detail); d != "" && !strings.Contains(what, d) {
 		s += ". " + sentenceStart(truncRunes(d, 300))
 	}
@@ -733,14 +828,18 @@ func pathEscape(s string) string {
 type notifyTarget struct {
 	NotifyDest
 	url, secret, helo string
+	zone              *time.Location
 }
 
-func (d *NotifyDest) wants(category string) bool {
+// events: the categories it wants.
+func (d *NotifyDest) events() []string {
 	if len(d.Events) == 0 {
-		return true
+		return notifyFirst
 	}
-	return listHas(d.Events, category)
+	return d.Events
 }
+
+func (d *NotifyDest) wants(category string) bool { return listHas(d.events(), category) }
 
 // notifyTargets: the destinations that are switched on. m.mu held.
 func (m *Manager) notifyTargets() []notifyTarget {
@@ -758,7 +857,7 @@ func (m *Manager) notifyTargets() []notifyTarget {
 }
 
 func (m *Manager) notifyTarget(d *NotifyDest) notifyTarget {
-	return notifyTarget{NotifyDest: *d, url: m.secretGet("notify/" + d.ID + "/url"), secret: m.secretGet("notify/" + d.ID + "/secret"), helo: m.advertise()}
+	return notifyTarget{NotifyDest: *d, url: m.secretGet("notify/" + d.ID + "/url"), secret: m.secretGet("notify/" + d.ID + "/secret"), helo: m.advertise(), zone: m.nameZone(zoneOf(d.Zone))}
 }
 
 // stillSo leaves out of the gathered events the state of a machine that is
@@ -771,7 +870,7 @@ func stillSo(evs []notifyEvent, seen map[string]*seenRow) []notifyEvent {
 	out := evs[:0:0]
 	for _, ev := range evs {
 		if ev.ID != "" && ev.Text == "" && ev.Kind != "cutover.done" && ev.Kind != "wave.done" {
-			if s := seen[ev.ID]; s == nil || s.key != ev.Kind+"|"+ev.Cause {
+			if s := seen[ev.ID]; s == nil || s.key != ev.Kind+"|"+ev.Cause && !(ev.Kind == "cutover.missed" && !s.miss.IsZero()) {
 				if s != nil {
 					s.untell(ev.Kind, ev.Cause)
 				}
@@ -779,6 +878,24 @@ func stillSo(evs []notifyEvent, seen map[string]*seenRow) []notifyEvent {
 			}
 		}
 		out = append(out, ev)
+	}
+	return out
+}
+
+// onceEach leaves out of what one receiver gets that a machine is cut over where the same messages
+// say that it is migrated and needs a look, with the same reason.
+func onceEach(evs []notifyEvent) []notifyEvent {
+	look := map[string]bool{}
+	for _, ev := range evs {
+		if ev.Kind == "check.look" {
+			look[ev.ID] = true
+		}
+	}
+	out := evs[:0:0]
+	for _, ev := range evs {
+		if ev.Kind != "cutover.done" || !look[ev.ID] {
+			out = append(out, ev)
+		}
 	}
 	return out
 }
@@ -803,14 +920,17 @@ func (m *Manager) notifyFlush() {
 		t := targets[i]
 		var mine []notifyEvent
 		for _, ev := range evs {
-			if t.wants(ev.Category) {
+			if t.wants(ev.Category) && (ev.start == nil || ev.start.to == nil || listHas(ev.start.to, t.ID)) {
 				mine = append(mine, ev)
 			}
+		}
+		if t.Kind != "webhook" { // a program goes by the kinds: it gets both
+			mine = onceEach(mine)
 		}
 		if len(mine) == 0 {
 			continue
 		}
-		msgs := notifyMessages(mine, id, name, console, now)
+		msgs := notifyMessages(mine, id, name, console, now, t.zone)
 		m.notifyQueue(t, msgs, perHour, dropped)
 	}
 }
@@ -870,6 +990,7 @@ func (m *Manager) notifyQueue(t notifyTarget, msgs []*NotifyMessage, perHour, dr
 		defer n.wg.Done()
 		ds.sendMu.Lock()
 		defer ds.sendMu.Unlock()
+		var last error
 		for _, msg := range send {
 			err := m.notifyDeliver(t, msg, true)
 			n.mu.Lock()
@@ -882,7 +1003,9 @@ func (m *Manager) notifyQueue(t notifyTarget, msgs []*NotifyMessage, perHour, dr
 			if err != nil {
 				m.tr.Event(trace.Warn, "notify.send", fmt.Sprintf("a notification could not be sent to %q: %v. Nothing else waits for it", t.Name, err), trace.F{"destination": t.Name, "kind": msg.Kind})
 			}
+			last = err
 		}
+		m.notifyCount(t, ds, last)
 	}()
 }
 
@@ -915,7 +1038,12 @@ func (m *Manager) notifyDeliver(t notifyTarget, msg *NotifyMessage, retry bool) 
 // (5xx: a recipient it does not take, a sender it may not relay for).
 // Trying again gives the same answer, so it is not tried again (the lab,
 // 2026-12-10: a 550 was tried three times). A 4xx is temporary and is.
+// LINE's refusals say themselves which they are.
 func permanentRefusal(err error) bool {
+	var lr lineRefused
+	if errors.As(err, &lr) {
+		return lr.final
+	}
 	var tp *textproto.Error
 	return errors.As(err, &tp) && tp.Code >= 500 && tp.Code < 600
 }
@@ -933,15 +1061,21 @@ func notifySend(t notifyTarget, msg *NotifyMessage) error {
 			return errors.New(res.words())
 		}
 		return nil
+	case "line":
+		return lineSend(t, msg)
 	case "email":
-		subject := "[hcimig"
-		if msg.Manager.Name != "" {
-			subject += " " + msg.Manager.Name
-		}
-		subject += "] " + truncRunes(msg.Text, 150)
+		subject := notifyFrom(msg) + truncRunes(msg.Text, 150)
 		return sendMail(smtpConf{Host: t.Host, Port: t.Port, TLS: t.TLS, User: t.User, Password: t.secret, From: t.From, To: t.To, Fingerprint: t.Fingerprint, Helo: t.helo, Timeout: notifyTimeout}, subject, notifyMailBody(msg))
 	}
 	return fmt.Errorf("a destination of kind %q cannot be sent to", t.Kind)
+}
+
+// notifyFrom is how a message to people begins: which manager says it.
+func notifyFrom(msg *NotifyMessage) string {
+	if msg.Manager.Name != "" {
+		return "[hcimig " + msg.Manager.Name + "] "
+	}
+	return "[hcimig] "
 }
 
 // notifyMailBody is the message as plain text.
@@ -993,6 +1127,7 @@ type notifyDestIn struct {
 	Password    *string   `json:"password"`
 	From        *string   `json:"from"`
 	To          *[]string `json:"to"`
+	Token       *string   `json:"token"`
 }
 
 // notifyView is the settings as the API gives them: never an address in
@@ -1007,12 +1142,15 @@ func (m *Manager) notifyView() map[string]interface{} {
 	defer n.mu.Unlock()
 	dests := []map[string]interface{}{}
 	for _, d := range s.Destinations {
-		v := map[string]interface{}{"id": d.ID, "name": d.Name, "kind": d.Kind, "off": d.Off, "events": orList(d.Events), "created": d.Created, "by": d.By,
+		v := map[string]interface{}{"id": d.ID, "name": d.Name, "kind": d.Kind, "off": d.Off, "events": d.events(), "zone": d.Zone, "created": d.Created, "by": d.By,
 			"has_secret": m.secretGet("notify/"+d.ID+"/secret") != ""}
-		if d.Kind == "webhook" {
+		switch d.Kind {
+		case "webhook":
 			v["where"], v["fingerprint"] = d.Where, d.Fingerprint
 			v["address_kept"] = m.secretGet("notify/"+d.ID+"/url") != ""
-		} else {
+		case "line":
+			v["to"], v["month"] = orList(d.To), nil
+		default:
 			v["host"], v["port"], v["tls"], v["user"], v["from"], v["to"], v["fingerprint"] = d.Host, d.Port, d.TLS, d.User, d.From, orList(d.To), d.Fingerprint
 		}
 		// Always the same fields: null and 0 while nothing was sent.
@@ -1020,6 +1158,9 @@ func (m *Manager) notifyView() map[string]interface{} {
 		if ds := n.dest[d.ID]; ds != nil {
 			if ds.last != nil {
 				v["last"] = ds.last
+			}
+			if ds.month != nil {
+				v["month"] = ds.month
 			}
 			hour := 0
 			for _, at := range ds.sent {
@@ -1100,7 +1241,7 @@ func (m *Manager) hNotifications(w http.ResponseWriter, r *http.Request) {
 		// accepted (notifyDestSave changes nothing when it refuses): a
 		// refused request changes nothing.
 		if in.Destination != nil {
-			d, created, err := m.notifyDestSave(in.Destination, actorOf(r))
+			d, created, err := m.notifyDestSave(in.Destination, actorOf(r), r.Header.Get("X-Hcimig-TZ"))
 			if err != nil {
 				m.mu.Unlock()
 				fail(w, statusOf(err, 400), err) // 404 an id it does not have, 409 a name in use
@@ -1112,7 +1253,7 @@ func (m *Manager) hNotifications(w http.ResponseWriter, r *http.Request) {
 			}
 			// Never the address, the secret or the password.
 			m.auditAs(r, act, d.Name, trace.F{"id": d.ID, "kind": d.Kind, "off": d.Off, "events": d.Events, "where": d.Where, "host": d.Host, "to": d.To,
-				"secret_changed": in.Destination.Secret != nil || in.Destination.Password != nil})
+				"secret_changed": in.Destination.Secret != nil || in.Destination.Password != nil || in.Destination.Token != nil})
 		}
 		if ns := newSettings; ns != nil {
 			m.Notify.GatherSeconds, m.Notify.PerHour, m.Notify.OfflineMinutes = ns.GatherSeconds, ns.PerHour, ns.OfflineMinutes
@@ -1183,6 +1324,7 @@ func (m *Manager) hNotifications(w http.ResponseWriter, r *http.Request) {
 		}
 		ds.last = res
 		n.mu.Unlock()
+		m.notifyCount(*t, ds, err)
 		m.auditAs(r, "notifications.test", t.Name, trace.F{"id": t.ID, "ok": res.OK, "error": res.Error})
 		writeJSON(w, 200, res)
 		return
@@ -1226,18 +1368,33 @@ func actorOf(r *http.Request) string {
 	return "admin"
 }
 
-// notifyDestSave adds a destination or changes one. m.mu held.
-func (m *Manager) notifyDestSave(in *notifyDestIn, by string) (*NotifyDest, bool, error) {
+// trimmedList: a typed list without what is empty in it.
+func trimmedList(l []string) []string {
+	var out []string
+	for _, a := range l {
+		if a = strings.TrimSpace(a); a != "" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// notifyDestSave adds a destination or changes one. zone: of whoever does it ("" = not said).
+// m.mu held.
+func (m *Manager) notifyDestSave(in *notifyDestIn, by, zone string) (*NotifyDest, bool, error) {
 	var d *NotifyDest
 	created := in.ID == ""
 	if created {
 		if len(m.Notify.Destinations) >= notifyDestMax {
 			return nil, false, fmt.Errorf("there are %d notification destinations already: remove one first", notifyDestMax)
 		}
-		if in.Kind != "webhook" && in.Kind != "email" {
-			return nil, false, errors.New("kind: webhook or email")
+		if in.Kind != "webhook" && in.Kind != "email" && in.Kind != "line" {
+			return nil, false, errors.New("kind: webhook, email or line")
 		}
-		d = &NotifyDest{ID: proto.NewToken()[:12], Kind: in.Kind, Created: time.Now().UTC(), By: by}
+		d = &NotifyDest{ID: proto.NewToken()[:12], Kind: in.Kind, Created: time.Now().UTC(), By: by, Events: notifyCategories}
+		if d.Kind == "line" {
+			d.Events = lineFirst // when nothing is said about it
+		}
 	} else {
 		for _, x := range m.Notify.Destinations {
 			if x.ID == in.ID {
@@ -1276,10 +1433,13 @@ func (m *Manager) notifyDestSave(in *notifyDestIn, by string) (*NotifyDest, bool
 				ev = append(ev, e)
 			}
 		}
-		if len(ev) == len(notifyCategories) {
-			ev = nil // all
+		if len(ev) == 0 {
+			ev = notifyCategories
 		}
 		d.Events = ev
+	}
+	if zoneOf(zone) != nil {
+		d.Zone = zone
 	}
 	if in.Fingerprint != nil {
 		fp, err := checkFingerprint(*in.Fingerprint)
@@ -1307,6 +1467,23 @@ func (m *Manager) notifyDestSave(in *notifyDestIn, by string) (*NotifyDest, bool
 				return nil, false, errors.New("the shared secret is too long (256 characters at most)")
 			}
 		}
+	case "line":
+		if in.Token != nil && strings.TrimSpace(*in.Token) != "" {
+			tok, err := lineToken(*in.Token)
+			if err != nil {
+				return nil, false, err
+			}
+			secret = tok
+		}
+		if secret == "" {
+			return nil, false, errors.New(`LINE needs the channel access token of the account that sends (LINE Developers console, the channel, tab "Messaging API")`)
+		}
+		if in.To != nil {
+			d.To = trimmedList(*in.To)
+		}
+		if err := lineTo(d.To); err != nil {
+			return nil, false, err
+		}
 	case "email":
 		if in.Host != nil {
 			d.Host = strings.TrimSpace(*in.Host)
@@ -1324,12 +1501,7 @@ func (m *Manager) notifyDestSave(in *notifyDestIn, by string) (*NotifyDest, bool
 			d.From = strings.TrimSpace(*in.From)
 		}
 		if in.To != nil {
-			d.To = nil
-			for _, a := range *in.To {
-				if a = strings.TrimSpace(a); a != "" {
-					d.To = append(d.To, a)
-				}
-			}
+			d.To = trimmedList(*in.To)
 		}
 		if in.Password != nil {
 			secret = *in.Password

@@ -283,6 +283,48 @@ func TestTooSmallDestinationIsRefused(t *testing.T) {
 	}
 }
 
+// A physical machine whose other disk is on USB lacks a disk for the copy: the
+// refusal names the one that was left alone, and how a person can use it.
+func TestARefusalNamesTheDisksOnUSB(t *testing.T) {
+	dir := t.TempDir()
+	var srcs []string
+	for i := int64(0); i < 2; i++ {
+		srcs = append(srcs, mkImage(t, dir, "s"+string(rune('0'+i)), 1<<20, i+3))
+	}
+	for _, c := range []struct {
+		srcs []string
+		want string
+	}{
+		{srcs, "the source has 2 disks but the destination only has 1. Nothing is written to its disks on USB: sdb (2.0 TiB). To use one of them for the copy, press 7 on the screen of the new machine"},
+		{srcs[:1], ""},
+	} {
+		t0, _ := OpenImageTarget(filepath.Join(dir, "t0.img"), 1<<20)
+		snd, rcv, err := pair(t, "secret", "secret")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan bool)
+		go func() {
+			(&Receiver{Disks: []TargetDisk{t0}, OnUSB: []DiskRef{{Name: "sdb", Size: 2 << 40}}}).Serve(rcv)
+			rcv.Close()
+			close(done)
+		}()
+		var disks []SourceDisk
+		for i, p := range c.srcs {
+			d, _ := OpenImage(p, i)
+			defer d.Close()
+			disks = append(disks, d)
+		}
+		_, err = Send(snd, &inventory.Machine{Platform: "linux"}, disks, SendOptions{BlockSize: 64 << 10})
+		snd.Close()
+		<-done
+		t0.Close()
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.HasSuffix(err.Error(), c.want)) {
+			t.Errorf("%d disks: %v, want %q", len(c.srcs), err, c.want)
+		}
+	}
+}
+
 // A partition table counts in sectors: on a disk with sectors of another
 // size it is not found, whatever was copied. One made for 4096 bytes is
 // written anew at the cutover, unless the disk is Windows'.

@@ -69,12 +69,17 @@ func collectorMain(args []string) {
 		// which also empties this file).
 		if ns, err := readNodeState(*nodeFile); err == nil && ns.Name == nodeName(*name) {
 			c.id, c.secret = ns.ID, ns.Secret
+			c.placesFrom(ns)
 			trace.Secret(ns.Secret)
 		}
 		c.nodeFile = *nodeFile
 	}
 	sup := &collector.Supervisor{Exe: self, Manager: *mgr, Enroll: *enroll, Self: nodeName(*name), Trace: tl()}
 	readerCodes(c, sup, *enroll)
+	c.moved = sup.ManagerAt
+	if at := c.pinnedAt(); at != *mgr {
+		sup.ManagerAt(at) // the node file knew of another one
+	}
 	// Stopping the collector stops its readers first: each removes its
 	// snapshot before it ends.
 	onSignal(func() {
@@ -124,7 +129,7 @@ func runCollector(c *mgrClient, sup *collector.Supervisor, name string) {
 		for i := 0; i < 20 && len(localIPs()) == 0; i++ {
 			time.Sleep(3 * time.Second)
 		}
-		return &manager.RegisterReq{Kind: "collector", Name: name, Version: Version, IPs: localIPs(), ConsoleNet: consoleNet()}
+		return &manager.RegisterReq{Kind: "collector", Name: name, Version: Version, IPs: localIPs(), ConsoleNet: consoleNet(), Board: boardUUID()}
 	}
 	logf("collector %s: waiting for the manager to assign VMs", name)
 	reach := &reachSet{}

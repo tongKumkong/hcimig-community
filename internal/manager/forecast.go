@@ -1,6 +1,9 @@
 package manager
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 // CutoverForecast says, before a cutover is started, what its final copy
 // will have to read and how long the cutover is expected to take. It is
@@ -63,6 +66,12 @@ func forecast(j *Job) *CutoverForecast {
 	if j.State != "synced" && j.State != "ready" && j.State != "failed" {
 		return nil
 	}
+	return copiesForecast(j)
+}
+
+// copiesForecast is that by the finished copies alone, also while another one runs: for a
+// cutover that is not about to start.
+func copiesForecast(j *Job) *CutoverForecast {
 	var last *Pass
 	copies := 0
 	for i := range j.Passes {
@@ -80,7 +89,7 @@ func forecast(j *Job) *CutoverForecast {
 	}
 	if j.trackingDead() && f.Reads == "written" {
 		f.Reads = "all" // the platform will not say what was written
-		f.Seconds = compareTime(j).Seconds()
+		f.Seconds = finalAll(j)
 	}
 	// The time of the final copy is taken from a copy of the same kind:
 	// a short one for a source that is not read again, a repeat copy (not
@@ -90,7 +99,7 @@ func forecast(j *Job) *CutoverForecast {
 	short := last.Unchanged || last.NotRead > 0
 	switch {
 	case f.Reads == "all" && copies >= 2 && !short:
-		f.Seconds = last.Seconds
+		f.Seconds = j.unslowed(last)
 	case f.Reads != "all":
 		f.Seconds = finalSeconds(j, f.Reads)
 	}
@@ -104,22 +113,78 @@ func forecast(j *Job) *CutoverForecast {
 	return f
 }
 
+// unslowed: how long p, a copy of j, would have taken with nobody's limit and at any hour, as a
+// final copy goes: without its waiting, but with the time that the line needs for what it sent
+// meanwhile. How fast the line is, is known from the fastest copy of j. Of the first copy, which
+// sent everything, only the reading counts: a final copy sends what was written since.
+func (j *Job) unslowed(p *Pass) float64 {
+	left, copies, first := p.Seconds-p.Slowed, 0, false
+	for i := range j.Passes {
+		if q := &j.Passes[i]; q.OK {
+			copies++
+			first = first || q == p && copies == 1
+		}
+	}
+	if first || p.SlowedSent == 0 {
+		return left
+	}
+	return math.Min(left+wireMbit(p.SlowedSent)/j.lineMbps(), p.Seconds)
+}
+
+// lineMbps: how fast the line of j is, by the fastest of its copies.
+func (j *Job) lineMbps() float64 {
+	line := j.FastestMbps
+	for i := range j.Passes {
+		if q := &j.Passes[i]; q.Seconds > 0 {
+			line = math.Max(line, wireMbit(q.Wire)/q.Seconds)
+		}
+	}
+	return line
+}
+
+// finalAll: how long a final copy of j takes that compares everything; 0: not known.
+// (compareTime is for the copy before it, which keeps to the limits.)
+func finalAll(j *Job) float64 {
+	s := compareTime(j).Seconds()
+	if p := fullCopy(j); p != nil {
+		s -= p.Seconds - j.unslowed(p)
+	}
+	return s
+}
+
 // lastShortSeconds: how long the last good copy that read only what was
-// written (or nothing, the source unchanged) took; 0: none did.
+// written (or nothing, the source unchanged) took, or would have taken with the
+// shadow copies that a final copy makes; 0: none did.
 func lastShortSeconds(j *Job) float64 {
 	for i := len(j.Passes) - 1; i >= 0; i-- {
 		if p := &j.Passes[i]; p.OK && !p.Final && (p.Unchanged || p.NotRead > 0) {
-			return p.Seconds
+			if p.Shadow == passLive {
+				return j.unslowed(p) + float64(j.OpenMS)/1000
+			}
+			return j.unslowed(p)
 		}
 	}
 	return 0
 }
 
+// openSaid keeps how long j's source took to be opened for a copy: until its
+// shadow copies or its snapshot were made and its disks looked at. No round
+// makes that shorter, and a file server of many terabytes needs minutes for it.
+// Not of a copy that made no shadow copies because it was ordered so. m.mu held.
+func openSaid(j *Job, ms int64) bool {
+	n := len(j.Passes)
+	if n == 0 || j.Passes[n-1].Shadow == passLive || ms <= 0 || ms > 24*3600*1000 {
+		return false
+	}
+	j.OpenMS = ms
+	return true
+}
+
 // finalSeconds: how long a final copy of j that does not read everything is
 // expected to take: as long as the last such copy, or less where rounds come
 // before it (rounds.go). They leave roundLeft of reading or what is written in
-// the last of them; opening the source is taken to need as long again. 0: no
-// copy says it.
+// the last of them; opening the source is taken to need as long again, or what
+// it needed last (catchUpTime). 0: no copy says it.
 func finalSeconds(j *Job, reads string) float64 {
 	s := lastShortSeconds(j)
 	if s == 0 || reads != "written" || j.Params["catch_up"] == "off" || !pays(j, lastCopy(j)) {

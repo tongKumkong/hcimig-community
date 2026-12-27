@@ -82,7 +82,7 @@ func TestSCPReaderGoesByTheVMWhenAnAnswerIsLost(t *testing.T) {
 			}
 		}
 		lose("POST", "/stop")
-		if did, _, err := shutFirst(tl().With("j1", 3), src, "j1"); !did {
+		if did, _, err := shutJob(tl().With("j1", 3), src, "j1"); !did {
 			t.Errorf("%s: the source was shut down, and nobody says so (%v)", how, err)
 		}
 		lose("POST", "/start")
@@ -101,5 +101,56 @@ func TestSCPReaderGoesByTheVMWhenAnAnswerIsLost(t *testing.T) {
 		if did, err := src.reconnect(cards); err != nil {
 			t.Errorf("%s: %s %v", how, did, err)
 		}
+	}
+}
+
+// recordReads: how often the VM's record was asked for after the first from calls.
+func recordReads(f *scptest.Fake, vm string, from int) (n int) {
+	for _, c := range f.Calls("")[from:] {
+		if strings.HasPrefix(c, "GET ") && strings.HasSuffix(c, "/servers/"+vm+"?") {
+			n++
+		}
+	}
+	return n
+}
+
+// The record that a new reader finds its VM by is also its first look at it. Every later look
+// asks SCP: a person who orders one has changed something.
+func TestSCPReaderDescribesTheVMItHasJustFound(t *testing.T) {
+	f, vm, src := scpReader(t, time.Millisecond)
+	for i, want := range []int{1, 2, 3} {
+		if i > 0 {
+			f.SetField(vm, "name", "db01-new")
+		}
+		m, err := src.inventory()
+		if err != nil || i > 0 != (m.Hostname == "db01-new") {
+			t.Fatalf("look %d: %+v, %v", i+1, m, err)
+		}
+		if n := recordReads(f, vm, 0); n != want {
+			t.Errorf("SCP was asked for the VM's record %d times up to look %d, want %d", n, i+1, want)
+		}
+	}
+}
+
+// SCP takes 1 to 3 s for a VM's record and up to 13 s right after an order (6.12, the lab,
+// 2026-12-26). It is asked for once before the source is told to shut down, and once when
+// the source is off.
+func TestSCPReaderLooksOnceAtASourceThatIsOff(t *testing.T) {
+	f, vm, src := scpReader(t, time.Millisecond)
+	looks := func(from int) int { return recordReads(f, vm, from) }
+	from := len(f.Calls(""))
+	if did, _, err := shutJob(tl().With("j1", 3), src, "j1"); !did || err != nil {
+		t.Fatalf("the shutdown: %v %v", did, err)
+	}
+	if n := looks(from); n != 1 {
+		t.Errorf("the VM was looked up %d times for its shutdown, want once", n)
+	}
+	f.SetField(vm, "encrypted", 1) // ends the copy after what is asked first
+	from = len(f.Calls(""))
+	if _, _, _, err := src.open(tl().With("j1", 3), true, nil); err == nil {
+		t.Fatal("a VM with encrypted disks was opened")
+	}
+	if n := looks(from); n != 1 {
+		t.Errorf("the VM that is off was looked up %d times before its snapshot, want once", n)
 	}
 }

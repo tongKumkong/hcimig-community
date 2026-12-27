@@ -159,6 +159,9 @@ func TestNewVMThatNeverReportedInIsStartedAgain(t *testing.T) {
 // adapts the copied system. The page said so before the cutover; the record and
 // the answer the command line asks for did not (the lab, 2026-12-25).
 func TestACutoverSaysThatTheNewVMRunsAnOlderBuild(t *testing.T) {
+	if s := vmOlderText(&Job{Name: "db"}, "1", "2", true); strings.Contains(s, "reimage") || !strings.Contains(s, "To use the current one, start the VM from a new download of its boot image before a cutover") {
+		t.Errorf("hcimig cannot restart a VM that a person starts: %s", s)
+	}
 	for _, v := range []string{"2026.12.22.0633", "2026.12.24.1953"} {
 		a := newAgain(t, "vmware")
 		a.with(func(m *Manager) { m.cfg.Version, a.rcv.Version = "2026.12.24.1953", v })
@@ -168,6 +171,13 @@ func TestACutoverSaysThatTheNewVMRunsAnOlderBuild(t *testing.T) {
 		if strings.Contains(w.Body.String(), `"vm_older":"2026.12.22.0633"`) != older {
 			t.Errorf("%s: the machine's answer: %.300s", v, w.Body.String())
 		}
+		a.with(func(m *Manager) {
+			a.src.Version = v // the program that reads the source: named as well
+			want := map[bool]string{true: v}[older]
+			if c := m.cutoverCheckOf(a.j); c.VMOlder != want || c.AgentOlder != want || !c.Can {
+				t.Errorf("%s: the check names the new VM's build %q and the reader's %q; it can start: %v %s", v, c.VMOlder, c.AgentOlder, c.Can, c.NotNow)
+			}
+		})
 		a.do("cutover", "")
 		a.with(func(*Manager) {
 			if loggedIn(a.j, "still runs the boot image of build 2026.12.22.0633, this manager is build 2026.12.24.1953") != older {

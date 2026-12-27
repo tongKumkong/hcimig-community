@@ -123,8 +123,17 @@ func TestTestStart(t *testing.T) {
 	if err := m.Action(j.ID, "test-start", ""); err == nil || !strings.Contains(err.Error(), "data of two different times") {
 		t.Fatalf("test start after a copy that was stopped: %v", err)
 	}
+	// Nor what a copy left that was read while Windows ran, until one from shadow
+	// copies has been made.
 	m.mu.Lock()
-	j.Passes = j.Passes[:1]
+	j.Passes = append(j.Passes[:1], Pass{Start: time.Now().Add(-5 * time.Minute), Seconds: 30, OK: true, Shadow: passLive})
+	m.mu.Unlock()
+	if err := m.Action(j.ID, "test-start", ""); err == nil || err.Error() != testLive {
+		t.Fatalf("test start after a copy that was read while Windows ran: %v", err)
+	}
+	m.mu.Lock()
+	j.Passes[1].Shadow = "writers"
+	j.Shadow = &ShadowNote{Mode: "writers", Volumes: []string{"C:"}, Live: []string{"F: (it is exFAT)"}, Settles: []string{"F:"}}
 	m.mu.Unlock()
 	if err := m.Action(j.ID, "test-start", ""); err != nil {
 		t.Fatal(err)
@@ -143,6 +152,11 @@ func TestTestStart(t *testing.T) {
 		}
 	}
 	waitTest("booting")
+	m.mu.Lock()
+	if l := strings.Join(j.Log, "\n"); !strings.Contains(l, "That copy read F: without a shadow copy") {
+		t.Errorf("the volume that was read while Windows wrote to it is not named:\n%s", l)
+	}
+	m.mu.Unlock()
 	js, tr := state()
 	if js != "synced" || tr == nil || tr.State != "booting" || tr.VM.ID != "77" || tr.VM.Name != "mig_x-test" || tr.DataAsOf == nil {
 		t.Fatalf("after the test start: job %s, test %+v", js, tr)

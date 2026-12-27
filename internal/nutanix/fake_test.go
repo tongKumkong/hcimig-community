@@ -38,6 +38,7 @@ type fNIC struct {
 	off      bool   // not connected
 	mode     string // vlan_mode ("": Access)
 	stuck    string // a change of it fails with this
+	ip       string // the address the cluster saw on it
 }
 
 type fVM struct {
@@ -100,6 +101,7 @@ type fake struct {
 	// does not answer a shutdown request.
 	powerCalls []string
 	ignoreACPI bool
+	stats      map[string]string // the figures of every VM (v1); nil: this Prism has none
 	order      []string
 	snaps      map[string]*fSnap
 	images     map[string]*fImage
@@ -165,6 +167,7 @@ type fake struct {
 	crtHook  func(start, end int64) int
 
 	crtByStart bool
+	crtNoEnd   bool // the end of a question is not heeded
 
 	upgrading bool // an AOS upgrade runs
 	// refuses: the calls answered with 401 although the password is right
@@ -295,6 +298,8 @@ func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.v2(w, r, strings.TrimPrefix(r.URL.Path, v2Base))
 	case strings.HasPrefix(r.URL.Path, v3Base+"/"):
 		f.v3(w, r, strings.TrimPrefix(r.URL.Path, v3Base))
+	case strings.HasPrefix(r.URL.Path, v1Base+"/vms/") && f.stats != nil:
+		writeJSON(w, 200, map[string]interface{}{"uuid": strings.TrimPrefix(r.URL.Path, v1Base+"/vms/"), "stats": f.stats})
 	case strings.HasPrefix(r.URL.Path, v08Base+"/"):
 		f.v08(w, r, strings.TrimPrefix(r.URL.Path, v08Base))
 	default:
@@ -389,7 +394,7 @@ func (n fNIC) json(i int) map[string]interface{} {
 		mode = "Access"
 	}
 	return map[string]interface{}{"mac_address": n.mac, "network_uuid": n.net, "nic_uuid": fmt.Sprintf("nic-%d", i),
-		"model": "", "is_connected": !n.off, "vlan_mode": mode}
+		"model": "", "is_connected": !n.off, "vlan_mode": mode, "ip_address": n.ip}
 }
 
 func meta(n int) map[string]interface{} {
@@ -1092,7 +1097,7 @@ func (f *fake) changedRegions(w http.ResponseWriter, r *http.Request) {
 	}
 	size := int64(len(cur))
 	end := size
-	if req.End != nil && *req.End < end {
+	if req.End != nil && *req.End < end && !f.crtNoEnd {
 		end = *req.End
 	}
 	if f.crtPage > 0 && req.Start+f.crtPage < end {
@@ -1212,7 +1217,7 @@ func legacyVM() *fVM {
 			{bus: "scsi", index: 0, vmdisk: "vd-scsi-0", data: d0},
 			{bus: "sata", index: 0, vmdisk: "vd-sata-0", data: d1},
 		},
-		nics: []fNIC{{mac: "50:6B:8D:AA:BB:01", net: netProd}, {mac: "50:6b:8d:aa:bb:02", net: netBackup}}}
+		nics: []fNIC{{mac: "50:6B:8D:AA:BB:01", net: netProd, ip: "192.0.2.31"}, {mac: "50:6b:8d:aa:bb:02", net: netBackup}}}
 }
 
 // uefiVM: UEFI with Secure Boot, no boot disk in the config, disks given in

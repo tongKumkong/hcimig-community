@@ -22,6 +22,9 @@ type settler struct {
 	disks []settleDisk
 	// step is track.Tracker.Step for the disks that are recorded.
 	step func(names, since []string) []track.Stepped
+	// stepAround is step with looks around its moment, where a step takes long
+	// (transfer.Looker). nil: it does not.
+	stepAround func(names, since []string, before, after []func()) []track.Stepped
 	// state names what a disk holds by the system's own count of its writes
 	// ("" = no proof): what is left for a disk that is not recorded.
 	state  func(d int) string
@@ -67,6 +70,16 @@ func (z *settler) Stop() error    { return nil }
 func (z *settler) Stopped() bool  { return false }
 
 func (z *settler) Step(first bool) (at time.Time, areas []transfer.StepAreas, err error) {
+	return z.take(first, z.step)
+}
+
+func (z *settler) Looks() bool { return z.stepAround != nil }
+
+func (z *settler) StepAround(before, after []func()) (at time.Time, areas []transfer.StepAreas, err error) {
+	return z.take(false, func(names, since []string) []track.Stepped { return z.stepAround(names, since, before, after) })
+}
+
+func (z *settler) take(first bool, step func(names, since []string) []track.Stepped) (at time.Time, areas []transfer.StepAreas, err error) {
 	areas = make([]transfer.StepAreas, len(z.disks))
 	var names, since []string
 	var of []int
@@ -81,13 +94,13 @@ func (z *settler) Step(first bool) (at time.Time, areas []transfer.StepAreas, er
 		names, since, of = append(names, d.as), append(since, d.at), append(of, i)
 	}
 	if at = time.Now(); len(names) > 0 {
-		for k, r := range z.step(names, since) {
+		for k, r := range step(names, since) {
 			d := &z.disks[of[k]]
 			if r.Err != nil {
 				return at, nil, fmt.Errorf("%s: %w", d.name, r.Err)
 			}
 			d.at, at = r.Token, r.At
-			areas[of[k]] = transfer.StepAreas{Written: d.wants(r.Written), Begun: d.wants(r.Begun), Unseen: r.Unseen}
+			areas[of[k]] = transfer.StepAreas{Written: d.wants(r.Written), Begun: d.wants(r.Begun), Unseen: r.Unseen, Late: r.Late, Soon: r.Soon}
 		}
 	}
 	// A disk without a record is fine for as long as nothing at all is

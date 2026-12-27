@@ -72,7 +72,8 @@ func TestWaves(t *testing.T) {
 	j1.State, j1.Passes = "syncing", []Pass{{}}
 	st, _ = m.waveState("w-fin")
 	// Own limit: one copy at a time.
-	room := m.waveRoom(j4)
+	full, _ := m.fullGates(j4, m.Nodes[j4.SourceNode])
+	room := len(full) == 0
 	j1.State = "synced"
 	j4.State, j4.Passes = "synced", []Pass{{}}
 	st2, _ := m.waveState("w-fin")
@@ -277,6 +278,63 @@ func TestWaveStartsAndPlansWhatItSays(t *testing.T) {
 	code, b = apiPost(t, m, srv.URL+"/api/waves/w-mix/start-copies", `{}`)
 	if got := asked(b); code != 200 || got != "failed new paused" {
 		t.Fatalf("start the copies: %d asked %q\n%s", code, got, b)
+	}
+}
+
+// One in sync whose source or new VM does not report in is a problem in the
+// list of machines, and the counts of its wave say the same; "only those that
+// are ready" passes over it. Its copies are not started again for that.
+func TestWaveCountsASilentMachineAsTheListDoes(t *testing.T) {
+	m, srv := testManager(t)
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	m.mu.Lock()
+	m.Dests["hci-a"] = &Destination{Name: "hci-a", Driver: "auto-test"}
+	kinds := []string{"both", "source", "vm", "copying"}
+	for _, k := range kinds {
+		mapNode(m, k, "sil-"+k, &Origin{Site: "local"})
+	}
+	m.mu.Unlock()
+	body, _ := json.Marshal(map[string]interface{}{"name": "w-sil", "window_start": start, "window_end": start.Add(2 * time.Hour)})
+	if code, b := apiPost(t, m, srv.URL+"/api/waves", string(body)); code != 200 {
+		t.Fatalf("create: %d %s", code, b)
+	}
+	js := map[string]*Job{}
+	for _, k := range kinds {
+		j, err := m.CreateJob(&Job{SourceNode: k, Destination: "hci-a", Wave: "w-sil"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		js[k] = j
+	}
+	m.mu.Lock()
+	for k, j := range js {
+		j.State = "synced"
+		rcv := &Node{ID: "rcv-" + k, Kind: "receiver", Name: "new-" + k, JobID: j.ID, LastSeen: time.Now(), wake: make(chan struct{}, 1)}
+		m.Nodes[rcv.ID], j.Receiver = rcv, rcv.ID
+	}
+	js["copying"].State = "syncing"
+	m.Nodes["source"].LastSeen = time.Now().Add(-10 * time.Minute)
+	m.Nodes["rcv-vm"].LastSeen, m.Nodes["rcv-copying"].LastSeen = time.Now().Add(-10*time.Minute), time.Now().Add(-10*time.Minute)
+	_, c := m.waveState("w-sil")
+	all := m.waveCountsAll()["w-sil"]
+	groups := map[string]int{}
+	for _, j := range js {
+		groups[m.jobRow(j, m.rowContext()).Group]++
+	}
+	m.mu.Unlock()
+	if c.Ready != 1 || c.Problems != 2 || c.Copying != 1 || c.Machines != 4 || c.ToStart != 0 || c != all {
+		t.Fatalf("counts: %+v\nall: %+v", c, all)
+	}
+	if groups["ready"] != c.Ready || groups["problem"] != c.Problems {
+		t.Fatalf("the list says %v, the wave %+v", groups, c)
+	}
+	code, b := apiPost(t, m, srv.URL+"/api/waves/w-sil/plan-cutover", `{"only_ready":true}`)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for k, j := range js {
+		if (j.CutoverPlan != nil) != (k == "both") {
+			t.Errorf("only those that are ready: %d, %s planned %v\n%s", code, k, j.CutoverPlan, b)
+		}
 	}
 }
 

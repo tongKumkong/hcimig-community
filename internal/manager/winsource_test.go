@@ -127,6 +127,66 @@ func TestPauseKeptForAMachineOfUnknownKind(t *testing.T) {
 	}
 }
 
+// A Windows service's name can hold blanks and signs ("Zabbix Agent",
+// MSSQL$MICROSOFT##WID, which the cutover dialog itself says to name). An agent that
+// takes no such name gets none, and a blank between two names parts them as before.
+func TestAServiceNameWithBlanks(t *testing.T) {
+	m, _ := testManager(t)
+	win := agentOf(t, m, "win", "00:11:22:33:44:02", "windows", false)
+	take := func(text string) (string, error) {
+		j, err := m.CreateJob(&Job{SourceNode: win.ID, Params: map[string]string{"stop_services": text}})
+		if err != nil {
+			return "", err
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		delete(m.Jobs, j.ID)
+		win.JobID = ""
+		return j.Params["stop_services"], nil
+	}
+	const wid = "MSSQL$MICROSOFT##WID"
+	if _, err := take(wid); err == nil || !strings.Contains(err.Error(), "update it first") {
+		t.Fatalf("an agent that does not take the name: %v", err)
+	}
+	if got, err := take("Zabbix Agent"); got != "Zabbix,Agent" || err != nil {
+		t.Fatalf("for an older agent: %q, %v", got, err)
+	}
+	m.locked(func() {
+		win.Knows = []string{KnowsServiceNames}
+		win.Machine.StopCandidates = []string{"MSSQLSERVER", "Zabbix Agent"}
+		win.Machine.Roles = []inventory.Role{{Kind: inventory.RoleSQL, Name: "MICROSOFT##WID", Stop: []string{wid}}}
+	})
+	for text, want := range map[string]string{
+		wid + "; Zabbix Agent":                            wid + ",Zabbix Agent",
+		"Lotus Domino Server (DDominoData), W3SVC\nw3svc": "Lotus Domino Server (DDominoData),W3SVC",
+		"MSSQLSERVER W3SVC":                               "MSSQLSERVER,W3SVC", // one of them is known here
+		"zabbix agent":                                    "zabbix agent",
+		"SvcA SvcB":                                       "SvcA SvcB", // the agent looks whether it is one or two
+	} {
+		if got, err := take(text); got != want || err != nil {
+			t.Errorf("%q: kept as %q (%v), want %q", text, got, err, want)
+		}
+	}
+	for _, bad := range []string{"a'b c", "a|b c", "Start & Go", "x*", strings.Repeat("a b", 80)} {
+		if got, err := take(bad); err == nil {
+			t.Errorf("took %q as %q", bad, got)
+		}
+	}
+	if got := StopServiceCandidates(win); len(got) != 2 || got[1] != "Zabbix Agent" {
+		t.Errorf("offered: %q", got)
+	}
+	// A list by the API: each is one name.
+	j, err := m.CreateJob(&Job{SourceNode: win.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.setSettings(j, `{"stop_services":["Lotus Domino Server (DDominoData)","MSSQL$MICROSOFT##WID"]}`); err != nil || j.Params["stop_services"] != "Lotus Domino Server (DDominoData),"+wid {
+		t.Fatalf("%q, %v", j.Params, err)
+	}
+}
+
 // Services to stop for the final copy: taken for a Windows agent only,
 // names only, and put into one spelling.
 func TestStopServicesSetting(t *testing.T) {
@@ -284,6 +344,37 @@ func TestFinalCopyHoldWords(t *testing.T) {
 	}
 }
 
+// A VM that is off is not said to keep running while its final copy is made, or
+// while it is copied at all.
+func TestAVMThatIsOffIsNotSaidToKeepRunning(t *testing.T) {
+	m, j, src := winRig(t)
+	platformSource(m, src, "hyperv")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	for _, c := range []struct {
+		off   bool
+		after string
+		want  string
+	}{
+		{false, "keep", "while the source keeps running"},
+		{true, "keep", "with the source off"},
+		{true, "shutdown", "with the source shut down"},
+	} {
+		now = now.Add(time.Second)
+		m.notePower(src, c.off, now)
+		j.SourceAfter = c.after
+		if s := m.finalHeld(j); s != c.want {
+			t.Errorf("off %v, %s: %q, want %q", c.off, c.after, s, c.want)
+		}
+	}
+	for _, p := range []string{"hyperv", "nutanix", "scp"} {
+		if s := freezeInstead(j, &Node{Machine: &inventory.Machine{Platform: p}}); strings.Contains(s, "The VM keeps running") || !strings.Contains(s, "VM that runs") {
+			t.Errorf("%s: %s", p, s)
+		}
+	}
+}
+
 // Only the final copy's order names the services; the source's word on what
 // it stopped is kept.
 func TestStopServicesGoWithTheFinalCopyOnly(t *testing.T) {
@@ -312,7 +403,7 @@ func TestStopServicesGoWithTheFinalCopyOnly(t *testing.T) {
 		t.Fatal("started during the cutover")
 	}
 	m.mu.Unlock()
-	if err := m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Services: &ServicesReport{Stopped: []string{"SQLSERVERAGENT", "MSSQLSERVER", "bad name"}}}); err != nil {
+	if err := m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Services: &ServicesReport{Stopped: []string{"SQLSERVERAGENT", "MSSQLSERVER", "bad'name"}}}); err != nil {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
@@ -544,6 +635,61 @@ func TestServicesStartedWhenTheMachineIsRemoved(t *testing.T) {
 
 // What a Windows agent says of a copy's shadow copies is kept for the copy;
 // a final copy read from less than a set with every writer is a warning.
+// The earlier states of its files that a Windows keeps for its users stay on the source:
+// kept with the machine as the last copy found them, and said in its report.
+func TestEarlierVersionsStayOnTheSource(t *testing.T) {
+	m, j, src := winRig(t)
+	since := time.Date(2026, 10, 3, 7, 0, 0, 0, time.UTC)
+	copyWith := func(final bool, v *inventory.Versions) {
+		t.Helper()
+		m.mu.Lock()
+		err := m.startPass(j, final)
+		m.mu.Unlock()
+		if err == nil {
+			err = m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: j.PassNo, Done: true, Shadow: &ShadowNote{Mode: "writers", Volumes: []string{"D:"}}, Versions: v})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(want int) {
+		t.Helper()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if v := j.Versions; (v == nil) != (want == 0) || v != nil && (v.States != want || !v.Since.Equal(since)) {
+			t.Fatalf("%+v, want %d", v, want)
+		}
+	}
+	copyWith(false, &inventory.Versions{States: 41, Since: since})
+	has(41)
+	copyWith(false, nil) // an agent that did not look this time
+	has(41)
+	copyWith(false, &inventory.Versions{})
+	has(0)
+	// Windows says it in its own time zone, and to the fraction of a second.
+	copyWith(false, &inventory.Versions{States: 2, Since: since.In(time.FixedZone("", 7*3600)).Add(318355600)})
+	if v := j.Versions; v == nil || v.Since != since.UTC() {
+		t.Errorf("kept as %v", v)
+	}
+	copyWith(true, nil)
+	has(2)
+
+	r := &reportMachine{Done: true, Versions: &inventory.Versions{States: 2, Since: since}, OldLater: oldFacts{State: "off"}}
+	for lang, want := range map[string]string{
+		"en": `Earlier versions of its files ("Previous Versions", back to 2026-10-03 14:00 UTC+07:00) are only there: fetch what is still needed before that.`,
+		"th": `ไฟล์รุ่นก่อนหน้า ("Previous Versions" ย้อนถึง 3 ต.ค. 2569 14:00 UTC+07:00) มีอยู่บนต้นทางเท่านั้น`,
+	} {
+		c := reportCtx{w: reportWords[lang], z: time.FixedZone("", 7*3600)}
+		if got := strings.Join(c.notes(r), "\n"); !strings.Contains(got, want) {
+			t.Errorf("%s: %q does not say %q", lang, got, want)
+		}
+	}
+	r.Versions = nil
+	if got := strings.Join(reportCtx{w: reportWords["en"], z: time.UTC}.notes(r), "\n"); strings.Contains(got, "Previous Versions") {
+		t.Errorf("without any: %q", got)
+	}
+}
+
 func TestShadowNoteOfACopy(t *testing.T) {
 	m, j, src := winRig(t)
 	m.mu.Lock()

@@ -21,7 +21,7 @@ func TestDecodeDiskProvider(t *testing.T) {
 	}
 	read := r
 	read.ID, read.Opcode = opDiskRead, opDiskWrite // its opcodes say nothing here
-	if _, k := decode(read); k != recOther {
+	if _, k := decode(read); k != recRead {
 		t.Fatalf("a read: %v", k)
 	}
 	r.Data = r.Data[:diskIoMin-1]

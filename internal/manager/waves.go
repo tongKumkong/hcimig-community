@@ -28,6 +28,9 @@ type Wave struct {
 	// and Mbit/s per copy (0: the machine's own).
 	MaxCopies int `json:"max_copies,omitempty"`
 	LimitMbps int `json:"limit_mbps,omitempty"`
+	// Times: how fast its copies go, and when, where LimitMbps does not say it
+	// all (timesfor.go). Read through times().
+	Times *Times `json:"times,omitempty"`
 	// Target: where its machines go unless a mapping rule says otherwise.
 	Target *Target `json:"target,omitempty"`
 	// SourceAfter: what is done to the sources at cutover; "keep" (leave
@@ -35,11 +38,13 @@ type Wave struct {
 	SourceAfter string `json:"source_after,omitempty"`
 	// NoCheckHold: the wave's planned cutovers do NOT wait when one of its
 	// machines needs a look after its cutover (they do unless this is
-	// set). Hold: they wait now, and why (goback.go); set by the manager
-	// only.
-	NoCheckHold bool      `json:"no_check_hold,omitempty"`
-	Hold        *WaveHold `json:"hold,omitempty"`
-	Created     time.Time `json:"created"`
+	// set). Hold: they wait now, and why (goback.go). HoldReleased: when a
+	// person let them go on last; what needed a look until then holds the
+	// wave no more. Both are set by the manager only.
+	NoCheckHold  bool       `json:"no_check_hold,omitempty"`
+	Hold         *WaveHold  `json:"hold,omitempty"`
+	HoldReleased *time.Time `json:"hold_released,omitempty"`
+	Created      time.Time  `json:"created"`
 }
 
 // waveExists: m.mu held.
@@ -71,6 +76,20 @@ type waveCounts struct {
 	PlanHeld    int `json:"plan_held"`
 	PlanWaiting int `json:"plan_waiting"`
 	PlanMissed  int `json:"plan_missed"`
+	// LeaveOff: machines not cut over yet whose new VM is to be left off, because they are
+	// switched off themselves (foundoff.go).
+	LeaveOff int `json:"leave_off"`
+	// OtherNet: machines whose new VM is on another network than the source, and that
+	// have no new address yet (newaddr.go).
+	OtherNet int `json:"other_network"`
+	// AddrTaken: machines whose cutover waits because another machine has an address that
+	// the new VM is to get (addrahead.go).
+	AddrTaken int `json:"address_taken"`
+	// ToDecide: machines that are copied, have no cutover planned, and whose cutover would
+	// be refused until a person has decided something (Manager.decides).
+	ToDecide int `json:"to_decide"`
+	// OldOn: machines that are cut over and whose old machine still runs (oldback.go).
+	OldOn int `json:"old_on"`
 }
 
 // toPlan: the machines a cutover can still be planned for.
@@ -86,10 +105,34 @@ func (m *Manager) waveStateFor(name string, sees func(*Job) bool) (string, waveC
 	var c waveCounts
 	for _, j := range m.Jobs {
 		if j.Wave == name && (sees == nil || sees(j)) {
-			c.add(j, m.manualDest(j), m.plannedAt(j))
+			m.countIn(&c, j)
 		}
 	}
 	return waveStateOf(c), c
+}
+
+// countIn adds j to the counts of its wave, with what the manager knows of
+// it beside the job itself. m.mu held.
+func (m *Manager) countIn(c *waveCounts, j *Job) {
+	c.add(j, m.manualDest(j), m.plannedAt(j), m.planState(j))
+	if m.silentReady(j) {
+		c.Ready--
+		c.Problems++
+	}
+	c.old(m.oldState(j))
+	if m.addressTaken(j) {
+		c.AddrTaken++
+	}
+	if m.decides(j) {
+		c.ToDecide++
+	}
+}
+
+// silentReady: j is in sync, and its source or its new VM does not report in: a
+// problem in the list of machines, and so it is not counted with the ready ones of its wave. m.mu held.
+func (m *Manager) silentReady(j *Job) bool {
+	s, _ := m.silentSide(j)
+	return s != "" && waveStage(j, m.manualDest(j)) == "ready"
 }
 
 // waveCountsAll: the counts of every wave in one walk over the jobs (the
@@ -104,7 +147,7 @@ func (m *Manager) waveCountsAll(sees ...func(*Job) bool) map[string]waveCounts {
 	for _, j := range m.Jobs {
 		if j.Wave != "" && (keep == nil || keep(j)) {
 			c := out[j.Wave]
-			c.add(j, m.manualDest(j), m.plannedAt(j))
+			m.countIn(&c, j)
 			out[j.Wave] = c
 		}
 	}
@@ -121,24 +164,40 @@ func (m *Manager) waveSees(a *Account) func(*Job) bool {
 	return func(j *Job) bool { return m.seesJob(a, j) }
 }
 
-// waveFor: the wave as an account is shown it. A hold raised by a machine
+// waveFor: the wave as an account is shown it, with its times also where only
+// its limit is kept. A hold raised by a machine
 // outside its scope says only that the wave is held, and since when; not
 // which machine or why. The stored wave is not changed. m.mu held.
 func (m *Manager) waveFor(w *Wave, sees func(*Job) bool) *Wave {
-	if sees == nil || w.Hold == nil {
-		return w
-	}
-	if h := m.Jobs[w.Hold.Job]; h != nil && sees(h) {
-		return w
-	}
 	c := *w
-	c.Hold = &WaveHold{At: w.Hold.At}
+	c.Times = w.times()
+	if sees == nil || w.Hold == nil {
+		return &c
+	}
+	if h := m.Jobs[w.Hold.Job]; h == nil || !sees(h) {
+		c.Hold = &WaveHold{At: w.Hold.At}
+	}
 	return &c
 }
 
-func (c *waveCounts) add(j *Job, manual bool, planned *time.Time) {
+// old counts the old machine of one that is cut over (OldNow.State).
+func (c *waveCounts) old(state string) {
+	if state == "on" {
+		c.OldOn++
+	}
+}
+
+// add counts j; manual: its destination is one that a person makes the VM on; planned, plan:
+// when its cutover is planned for, and where that stands (planState).
+func (c *waveCounts) add(j *Job, manual bool, planned *time.Time, plan string) {
 	c.Machines++
 	stage := waveStage(j, manual)
+	if j.FoundOff != nil && stage != "done" {
+		c.LeaveOff++
+	}
+	if j.needsAddress() {
+		c.OtherNet++
+	}
 	if planned != nil && stage != "done" && stage != "cutover" {
 		c.Planned++
 		if c.PlannedAt == nil || planned.Before(*c.PlannedAt) {
@@ -168,7 +227,7 @@ func (c *waveCounts) add(j *Job, manual bool, planned *time.Time) {
 	if waveStarts(j, manual) {
 		c.ToStart++
 	}
-	switch planState(j) {
+	switch plan {
 	case "held":
 		c.PlanHeld++
 	case "waiting":
@@ -192,8 +251,8 @@ func waveStage(j *Job, manual bool) string {
 		return "cutover"
 	case j.State == "synced":
 		return "ready"
-	case j.State == "failed" && j.RetryAt == nil && !copyWaits(j):
-		return "problem" // needs a person; one that tries again by itself is copying
+	case j.State == "failed" && (j.RetryAt == nil && !copyWaits(j) || j.notThrough()):
+		return "problem" // somebody has to look; one that tries again within minutes is copying
 	case j.State == "syncing" || j.State == "failed" || !j.Paused && waveStarted(j, manual):
 		return "copying"
 	}
@@ -232,7 +291,7 @@ func copyWaits(j *Job) bool {
 // still has to create (manual destination) waits for that person, so it
 // is "to start" in both.
 func waveStarted(j *Job, manual bool) bool {
-	if j.autoRunning || j.QueuedAt != nil && !j.QueuedAt.IsZero() {
+	if j.autoRunning && j.AutoStart || j.QueuedAt != nil && !j.QueuedAt.IsZero() {
 		return true
 	}
 	return j.AutoStart && !(manual && (j.State == "new" || j.State == "provisioned"))
@@ -266,15 +325,18 @@ type waveView struct {
 	Counts waveCounts `json:"counts"`
 }
 
-// groupNotReady: the first machine of an application group that is still to
-// cut over and not in sync, or nil. m.mu held.
-func groupNotReady(js []*Job) *Job {
+// groupLate: the first machine of an application group that is still to cut
+// over and not ready, and what it is; nil when there is none. m.mu held.
+func (m *Manager) groupLate(js []*Job) (*Job, string) {
 	for _, j := range js {
 		if j.State != "done" && j.State != "synced" {
-			return j
+			return j, "is not in sync yet"
+		}
+		if m.silentReady(j) {
+			return j, "has a source or a new VM that is not reporting in"
 		}
 	}
-	return nil
+	return nil, ""
 }
 
 // waveWindows: the waves with a cutover window still to come, soonest
@@ -302,24 +364,6 @@ func (m *Manager) waveWindows(a *Account) []interface{} {
 		out = append(out, x)
 	}
 	return out
-}
-
-// waveRoom: may another copy of j's wave start now? m.mu held.
-func (m *Manager) waveRoom(j *Job) bool {
-	w := m.Waves[j.Wave]
-	if w == nil || w.MaxCopies <= 0 {
-		return true
-	}
-	if m.idx != nil { // during a round only: nothing keeps the count up after it
-		return m.waveRun[j.Wave] < w.MaxCopies
-	}
-	n := 0
-	for _, o := range m.Jobs {
-		if o.Wave == j.Wave && o.State == "syncing" {
-			n++
-		}
-	}
-	return n < w.MaxCopies
 }
 
 // waveNightOver: j leaves the wave it is in (how: "was taken out of wave
@@ -428,10 +472,18 @@ func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]interface{}{"waves": out})
 	case rest == "" && r.Method == http.MethodPost, len(parts) == 1 && r.Method == http.MethodPut:
 		var in Wave
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
+		var named map[string]json.RawMessage
+		b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err == nil {
+			if err = json.Unmarshal(b, &named); err == nil {
+				err = json.Unmarshal(b, &in)
+			}
+		}
+		if err != nil {
 			fail(w, 400, err)
 			return
 		}
+		_, told := named["times"]
 		if len(parts) == 1 && rest != "" {
 			in.Name = parts[0]
 		}
@@ -463,10 +515,18 @@ func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		t, err := m.timesOfWave(old, &in, told, reqZone(r))
+		if err != nil {
+			m.mu.Unlock()
+			fail(w, 400, err)
+			return
+		}
+		in.setTimes(t)
+		m.speedAnew()
 		in.Created = time.Now().UTC()
-		in.Hold = nil // the manager's own
+		in.Hold, in.HoldReleased = nil, nil // the manager's own
 		if old != nil {
-			in.Created = old.Created
+			in.Created, in.HoldReleased = old.Created, old.HoldReleased
 			if !in.NoCheckHold {
 				in.Hold = old.Hold
 			}
@@ -505,15 +565,22 @@ func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 			sees := m.waveSees(acctOf(r))
 			st, c := m.waveStateFor(wv.Name, sees)
 			var ids []string
+			var js []*Job
 			for _, j := range m.Jobs {
 				if j.Wave == wv.Name && (sees == nil || sees(j)) {
-					ids = append(ids, j.ID)
+					ids, js = append(ids, j.ID), append(js, j)
 				}
 			}
 			sort.Strings(ids)
 			// own: machines that keep a choice of their own that differs
 			// from the wave's (wavegave.go).
-			out = map[string]interface{}{"wave": m.waveFor(wv, sees), "state": st, "counts": c, "jobs": ids, "own": m.waveOwn(wv, sees), "sources": m.waveSources(wv, sees)}
+			w := map[string]interface{}{"wave": m.waveFor(wv, sees), "state": st, "counts": c, "jobs": ids, "own": m.waveOwn(wv, sees), "sources": m.waveSources(wv, sees),
+				"split_networks": m.splitNets(wv.Name, sees)}
+			m.putRight(w, js)
+			if f := m.finishOf(js, time.Time{}); f != nil {
+				w["finish"] = f
+			}
+			out = w
 		}
 		m.mu.Unlock()
 		if out == nil {
@@ -566,12 +633,37 @@ func (m *Manager) hWaves(w http.ResponseWriter, r *http.Request) {
 		to := strings.TrimSpace(in.To)
 		m.audit(r, "wave.rename", parts[0], trace.F{"to": to, "machines": n})
 		writeJSON(w, 200, map[string]interface{}{"name": to, "was": parts[0], "machines": n})
+	case len(parts) == 2 && parts[1] == "together" && r.Method == http.MethodGet:
+		m.mu.Lock()
+		ok := m.Waves[parts[0]] != nil
+		m.mu.Unlock()
+		if !ok {
+			fail(w, 404, errors.New("no such wave"))
+			return
+		}
+		m.hTogether(w, r, parts[0], func(j *Job) string { return j.Wave })
+	case len(parts) == 2 && parts[1] == "cutover-time" && r.Method == http.MethodGet:
+		m.hCutoverTime(w, r, false, func() (js []*Job, wv *Wave, err error) {
+			if wv = m.Waves[parts[0]]; wv == nil {
+				return nil, nil, errors.New("no such wave")
+			}
+			// only_ready=1: of a plan for those alone that are ready now, as plan-cutover takes them.
+			sees, ready := m.waveSees(acctOf(r)), r.URL.Query().Get("only_ready") == "1"
+			for _, j := range m.Jobs {
+				if j.Wave == wv.Name && (sees == nil || sees(j)) && (!ready || waveStage(j, m.manualDest(j)) == "ready" && !m.silentReady(j)) {
+					js = append(js, j)
+				}
+			}
+			return js, wv, nil
+		})
 	case len(parts) == 2 && r.Method == http.MethodPost:
 		m.hWaveAction(w, r, parts[0], parts[1])
 	case rest == "":
 		wrongMethod(w, "GET or POST")
 	case len(parts) == 1:
 		wrongMethod(w, "GET, PUT or DELETE")
+	case parts[1] == "together" || parts[1] == "cutover-time":
+		wrongMethod(w, "GET")
 	case parts[1] == "rename" || listHas(waveActions, parts[1]):
 		wrongMethod(w, "POST")
 	default:
@@ -588,8 +680,8 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 	var in struct {
 		IDs []string   `json:"ids"`
 		At  *time.Time `json:"at"`
-		// plan-cutover: only the machines in sync now; the others are left
-		// as they are.
+		// plan-cutover: only the machines that are ready now, as the wave
+		// counts them; the others are left as they are.
 		OnlyReady bool `json:"only_ready"`
 		// plan-cutover: take the planned cutovers back instead.
 		Cancel bool `json:"cancel"`
@@ -614,15 +706,16 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 		// A person lets the wave's planned cutovers go on although one of
 		// its machines needs a look after its cutover (goback.go). An
 		// account with a scope does so only when it sees the machine that
-		// holds the wave and every machine whose cutover the release lets
-		// go on; otherwise an admin releases it.
+		// holds the wave, every other one that would hold it, and every
+		// machine whose cutover the release lets go on; otherwise an admin
+		// releases it.
 		if acct != nil && acct.Role != RoleAdmin {
 			out := wv.Hold != nil && !sees(m.Jobs[wv.Hold.Job])
 			for _, j := range m.Jobs {
 				if out {
 					break
 				}
-				out = j.Wave == name && j.State != "done" && !sees(j)
+				out = j.Wave == name && (j.State != "done" || j.holdsWave(wv.HoldReleased) != nil) && !sees(j)
 			}
 			if out {
 				m.mu.Unlock()
@@ -661,7 +754,7 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 					continue
 				}
 			case "plan-cutover":
-				if stage == "done" || stage == "cutover" || in.OnlyReady && stage != "ready" || in.Cancel && m.plannedAt(j) == nil {
+				if stage == "done" || stage == "cutover" || in.OnlyReady && (stage != "ready" || m.silentReady(j)) || in.Cancel && m.plannedAt(j) == nil {
 					continue
 				}
 			}
@@ -734,10 +827,10 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 				} else if in.Cancel {
 					err = m.waveUnplansGroup(name, g)
 					grouped = j.CutoverPlan == nil // a plan of its own is taken back below
-				} else if late := groupNotReady(js); in.OnlyReady && late != nil {
-					err = fmt.Errorf("it is in application group %s, whose machines cut over together, and %s is not in sync yet: plan the whole wave, or the group on its page", g.Name, late.Name)
-				} else {
-					err = m.wavePlansGroup(name, g, at)
+				} else if late, why := m.groupLate(js); in.OnlyReady && late != nil {
+					err = fmt.Errorf("it is in application group %s, whose machines cut over together, and %s %s: plan the whole wave, or the group on its page", g.Name, late.Name, why)
+				} else if err = m.wavePlansGroup(name, g, at); err == nil {
+					g.CutoverBy = whoOf(r) + " (planned)"
 				}
 			}
 			m.mu.Unlock()
@@ -763,7 +856,7 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 			done = append(done, id)
 		}
 	}
-	m.audit(r, "wave."+action, name, trace.F{"done": done, "refused": len(refused)})
+	m.audit(r, auditOnMembers("wave", action), name, trace.F{"done": done, "refused": len(refused)})
 	out := map[string]interface{}{"action": action, "wave": name, "done": done, "refused": refused}
 	if action == "plan-cutover" && !in.Cancel {
 		// Machines whose record is not proven compare everything first
@@ -771,6 +864,8 @@ func (m *Manager) hWaveAction(w http.ResponseWriter, r *http.Request, name, acti
 		// before the window opens (they start at once and the cutover
 		// waits for them, or runs without the compare if one fails).
 		out["compares"] = m.planCompares(done)
+		// And those that wait for the machine that stands in for them (pairs.go).
+		out["pairs"] = m.planPairsOf(done)
 	}
 	writeJSON(w, 200, out)
 }

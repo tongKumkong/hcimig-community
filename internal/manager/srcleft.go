@@ -22,6 +22,11 @@ package manager
 // without it, is believed, and nobody is told. The reader looks once more later
 // (Job.LeftAgain): a snapshot was seen coming back, and after the last copy no
 // other one would find it.
+//
+// What a final copy made is mostly still being removed when the copy is over: the
+// new VM needs nothing of it and is not kept waiting (Command.FreeLater). Until the
+// reader says that it is through, that is looked for in the same way, should the
+// reader not get to it.
 
 import (
 	"errors"
@@ -61,6 +66,10 @@ type LeftWord struct {
 	// Again: gone as far as the platform shows, without its word on it: to be
 	// looked for once more.
 	Again []inventory.Left `json:"again,omitempty"`
+	// Going: Again is still being removed, and the copy is over. Over: that has
+	// ended; what stays all the same is in Left.
+	Going bool `json:"going,omitempty"`
+	Over  bool `json:"over,omitempty"`
 }
 
 // LeftAgain is that as the job keeps it.
@@ -68,6 +77,7 @@ type LeftAgain struct {
 	Left  []inventory.Left `json:"left"`
 	Looks int              `json:"looks,omitempty"` // looked for so often
 	Next  time.Time        `json:"next"`
+	Going bool             `json:"going,omitempty"` // LeftWord.Going
 	asked time.Time        // an order is out since
 }
 
@@ -91,8 +101,12 @@ type SourceLeft struct {
 // sourceLeftSaid takes a reader's word in. m.mu held.
 func (m *Manager) sourceLeftSaid(j *Job, w *LeftWord) {
 	l, now := j.SourceLeft, m.now()
+	if a := j.LeftAgain; w.Over && a != nil && a.Going {
+		j.LeftAgain = nil
+		m.save()
+	}
 	if a := j.LeftAgain; a != nil && l == nil && w.Asked && !a.asked.IsZero() {
-		a.asked = time.Time{}
+		a.asked, a.Going = time.Time{}, false
 		if a.Looks++; len(w.Left) > 0 {
 			// It came back and stays: from here on as what a copy left.
 			j.LeftAgain, w = nil, &LeftWord{Left: w.Left, Why: w.Why}
@@ -104,7 +118,7 @@ func (m *Manager) sourceLeftSaid(j *Job, w *LeftWord) {
 		m.save()
 	}
 	if len(w.Again) > 0 {
-		j.LeftAgain = &LeftAgain{Left: w.Again, Next: now.Add(leftAgain[0]).UTC()}
+		j.LeftAgain = &LeftAgain{Left: w.Again, Going: w.Going, Next: now.Add(leftAgain[0]).UTC()}
 		m.save()
 	}
 	if len(w.Left) == 0 {
@@ -142,6 +156,10 @@ func (m *Manager) sourceLeftSaid(j *Job, w *LeftWord) {
 	}
 	m.save()
 }
+
+// removing: j's last copy is over, and its reader still removes what the copy made
+// on the source.
+func (j *Job) removing() bool { return j.LeftAgain != nil && j.LeftAgain.Going }
 
 // moreLeft: old, and what of more is not in it.
 func moreLeft(old, more []inventory.Left) []inventory.Left {

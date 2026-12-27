@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/proto"
@@ -78,7 +79,8 @@ type memView struct {
 	live   func() // called on reads of a live source: the guest writes
 	failAt int64  // a read here fails like a lost link (-1: never)
 	failed int32
-	tag    string // tells the tokens of different test sources apart
+	tag    string        // tells the tokens of different test sources apart
+	slow   time.Duration // what a read takes
 }
 
 func (s *memSource) open(name string, idx int, live func(), tag string) *memView {
@@ -116,6 +118,9 @@ func (v *memView) Info() inventory.Disk {
 func (v *memView) ReadAt(p []byte, off int64) (int, error) {
 	if v.failAt >= 0 && off <= v.failAt && v.failAt < off+int64(len(p)) && atomic.CompareAndSwapInt32(&v.failed, 0, 1) {
 		return 0, errors.New("connection to the host lost")
+	}
+	if v.slow > 0 {
+		time.Sleep(v.slow)
 	}
 	if v.live != nil {
 		v.live()
@@ -211,9 +216,15 @@ func memPass(t *testing.T, r *Receiver, disks []SourceDisk, o SendOptions) (*Sen
 		}
 	}
 	go func() { defer close(done); defer rcv.Close(); r.Serve(rcv) }()
+	// One that stands still is cut off, so that this test fails and the others go on.
+	var late atomic.Bool
+	limit := time.AfterFunc(time.Minute, func() { late.Store(true); snd.Close(); rcv.Close() })
 	res, err := Send(snd, &inventory.Machine{Hostname: "audit", OS: "test", Firmware: "bios"}, disks, o)
 	snd.Close()
 	<-done
+	if limit.Stop(); late.Load() {
+		t.Error("the copy did not end within a minute")
+	}
 	return res, err
 }
 
@@ -253,7 +264,44 @@ func memTableMatches(t *testing.T, r *Receiver, td *memTarget, srcSize int64) {
 	}
 }
 
+// portView is a disk that a platform hands out (SharedStorage). Whether it can be read
+// right away changes from one question to the next.
+type portView struct {
+	*memView
+	rint func(int64) int64
+}
+
+func (portView) SharedStorage() {}
+func (portView) ComesAs(int)    {}
+func (portView) Rests(bool)     {}
+func (v portView) Ready(bool) (now, soon bool) {
+	n := v.rint(6)
+	return n > 2, n > 0 // at times the platform has none to give
+}
+
+// someDisks is a manager that changes its mind.
+func someDisks(rint func(int64) int64) func() int {
+	n := int32(1 + rint(sideMost))
+	return func() int {
+		if rint(20) == 0 {
+			atomic.StoreInt32(&n, int32(1+rint(sideMost)))
+		}
+		return int(atomic.LoadInt32(&n))
+	}
+}
+
+// hastySide has sideJudge judge by next to nothing: disks are begun, stand still, go on and
+// change places all the time.
+func hastySide(t *testing.T) {
+	was, ahead, least, wait := sideEvery, aheadBytes, aheadBlocks, aheadTime
+	aheadBytes, aheadBlocks, aheadTime = 0, 5, 200*time.Microsecond
+	sideEvery = sideTimes{tick: 200 * time.Microsecond, begin: 200 * time.Millisecond, window: time.Millisecond, bytes: 1, hold: time.Millisecond, holdMost: 4 * time.Millisecond,
+		test: time.Millisecond, testMost: 2 * time.Millisecond, other: time.Millisecond, even: time.Millisecond}
+	t.Cleanup(func() { sideEvery, aheadBytes, aheadBlocks, aheadTime = was, ahead, least, wait })
+}
+
 func TestAuditPropertyRandomJobs(t *testing.T) {
+	hastySide(t)
 	for seed := *auditFirst; seed < *auditFirst+int64(*auditSeeds); seed++ {
 		seed := seed
 		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) { auditJob(t, seed) })
@@ -271,11 +319,11 @@ func auditJob(t *testing.T, seed int64) {
 	var rmu sync.Mutex // rng is used from the readers' goroutines too
 	rint := func(n int64) int64 { rmu.Lock(); defer rmu.Unlock(); return rng.Int63n(n) }
 
-	nd := 1 + int(rint(2))
+	nd := 1 + int(rint(5))
 	var srcs []*memSource
 	var tgts []*memTarget
 	for i := 0; i < nd; i++ {
-		size := (2+rint(6))<<20 + rint(64)*512 // not a multiple of the block size
+		size := (1+rint(6))<<20 + rint(64)*512 // not a multiple of the block size
 		s := &memSource{data: make([]byte, size)}
 		// Some data to start with, written (so it is "used").
 		for k := 0; k < 20; k++ {
@@ -357,13 +405,13 @@ func auditJob(t *testing.T, seed int64) {
 		return "adapted", nil
 	}
 	newRecv := func() *Receiver {
-		return &Receiver{Disks: targets(), Finalize: finalize, Workers: 1 + int(rint(4)), older: rint(4) == 0}
+		return &Receiver{Disks: targets(), Finalize: finalize, Workers: 1 + int(rint(4)), older: rint(4) == 0, whole: rint(5) == 0}
 	}
 	r := newRecv()
 	var memo *PassMemo
 	noMemo := false
 	bs := 64 << 10
-	own := rint(2) == 0 // the disks of a final copy go side by side
+	kind := rint(5) // of the source; the disks of a final copy go side by side when it reads them itself
 
 	for pass := 0; pass < 10; pass++ {
 		final := pass >= 8
@@ -381,6 +429,7 @@ func auditJob(t *testing.T, seed int64) {
 		}
 		var disks []SourceDisk
 		var views []*memView
+		slow := time.Duration(rint(3)*150) * time.Microsecond // long enough for some trials
 		tag := fmt.Sprintf("s%d", seed)
 		for i, s := range srcs {
 			var hook func()
@@ -394,17 +443,27 @@ func auditJob(t *testing.T, seed int64) {
 				}
 			}
 			v := s.open(fmt.Sprintf("disk%d", i), i, hook, tag)
+			if v.slow = slow; rint(4) == 0 {
+				v.slow *= 3
+			}
 			views = append(views, v)
-			if own {
+			switch kind {
+			case 0, 1:
 				disks = append(disks, ownView{v})
-			} else {
+			case 2, 3:
+				disks = append(disks, portView{v, rint})
+			default:
 				disks = append(disks, v)
 			}
 		}
-		o := SendOptions{BlockSize: bs, Workers: 1 + int(rint(6)), Compress: rint(2) == 0, Final: final, Seen: NewSeen(),
+		o := SendOptions{BlockSize: bs, Workers: int(rint(7)), Compress: rint(2) == 0, Final: final, Seen: NewSeen(),
 			Rehash: rint(8) == 0, Sample: int(rint(3)) * 5, Audit: rint(6) == 0, FixedCompression: true, older: rint(6) == 0}
 		if !noMemo {
 			o.Last = memo
+		}
+		o.Yield = live && rint(3) == 0
+		if rint(2) == 0 {
+			o.DisksAtOnce = someDisks(rint)
 		}
 		if rint(3) == 0 {
 			o.AuditAlloc = true

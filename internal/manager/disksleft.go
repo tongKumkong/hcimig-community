@@ -18,6 +18,7 @@ package manager
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
@@ -84,7 +85,23 @@ func disksNotChosen(all, keep []inventory.Disk) []transfer.DiskRef {
 // its cutover vanished from disks_left_out).
 type DisksAtCut struct {
 	Copied []transfer.DiskRef `json:"copied"`
-	Left   []transfer.DiskRef `json:"left,omitempty"`
+	// Empty: those that the new VM got new and empty, as chosen (emptydisks.go).
+	Empty []EmptyAtCut `json:"empty,omitempty"`
+	Left  []DiskLeft   `json:"left,omitempty"`
+}
+
+// EmptyAtCut is such a disk. At: its place among the new VM's disks.
+type EmptyAtCut struct {
+	DiskLeft
+	At int `json:"at"`
+}
+
+// DiskLeft is a disk of the source that a migration does not copy.
+type DiskLeft struct {
+	transfer.DiskRef
+	// USB: it is on USB, and nobody chose it. Shares: the shared folders on it.
+	USB    bool     `json:"usb,omitempty"`
+	Shares []string `json:"shares,omitempty"`
 }
 
 // freezeDisks records the source's disks as the final copy starts.
@@ -100,14 +117,88 @@ func (m *Manager) freezeDisks(j *Job, src *Node) {
 	c := &DisksAtCut{}
 	for _, d := range mc.Disks {
 		r := transfer.DiskRef{Name: d.Name, Size: d.Size}
-		if len(j.Disks) > 0 && !contains(j.Disks, d.Name) {
-			c.Left = append(c.Left, r)
-		} else {
+		switch {
+		case containsFold(j.EmptyDisks, d.Name):
+			c.Empty = append(c.Empty, EmptyAtCut{DiskLeft{DiskRef: r, Shares: d.Shares}, len(c.Copied) + len(c.Empty)})
+		case j.copied(d.Name):
 			c.Copied = append(c.Copied, r)
+		default:
+			c.Left = append(c.Left, DiskLeft{DiskRef: r})
 		}
 	}
-	c.Left = append(c.Left, stayLeft(mc)...)
+	c.Left = append(append(c.Left, usbLeft(mc)...), stayLeft(mc)...)
 	j.DisksCut = c
+}
+
+// everyDisk: the disks of a machine, or of its reader's plan, with those on USB
+// that no migration copies unless it names them.
+func everyDisk(mc *inventory.Machine, plain bool) []inventory.Disk {
+	own, usb := mc.Disks, mc.USBDisks
+	if plain && mc.Plain != nil {
+		own, usb = mc.Plain.Disks, mc.Plain.USBDisks
+	}
+	return append(append([]inventory.Disk(nil), own...), usb...)
+}
+
+// usbLeft: the disks on USB that a migration leaves out, mc being the machine as
+// it reads it (jobMachine).
+func usbLeft(mc *inventory.Machine) []DiskLeft {
+	var out []DiskLeft
+	for _, d := range mc.USBDisks {
+		out = append(out, DiskLeft{transfer.DiskRef{Name: d.Name, Size: d.Size}, true, d.Shares})
+	}
+	return out
+}
+
+// usbLines: the pre-check's lines for those of them that people work with.
+func usbLines(mc *inventory.Machine) []string {
+	var w []string
+	for _, d := range usbLeft(mc) {
+		switch n := len(d.Shares); {
+		case n == 1:
+			w = append(w, fmt.Sprintf("disk %s (%s, on USB) is not copied, and the shared folder %q is on it. Move the folder to a disk that is copied, or connect this disk to the new VM", d.Name, transfer.Human(d.Size), d.Shares[0]))
+		case n > 1:
+			w = append(w, fmt.Sprintf("disk %s (%s, on USB) is not copied, and %d shared folders are on it: %s. Move them to a disk that is copied, or connect this disk to the new VM", d.Name, transfer.Human(d.Size), n, strings.Join(d.Shares, ", ")))
+		}
+	}
+	return w
+}
+
+// usbQuiet: the others of them, for the job's record.
+func usbQuiet(mc *inventory.Machine) []string {
+	var l []string
+	for _, d := range usbLeft(mc) {
+		if len(d.Shares) == 0 {
+			l = append(l, fmt.Sprintf("%s (%s)", d.Name, transfer.Human(d.Size)))
+		}
+	}
+	return l
+}
+
+// usbStays: a migration of all disks that was set up while its reader still
+// called a disk on USB one of the machine's own goes on with it: its new VM has a
+// disk for it. was, is: the machine as its reader said it before and says it now.
+// m.mu held.
+func (m *Manager) usbStays(j *Job, was, is *inventory.Machine) {
+	if j == nil || j.State == "done" || len(j.Disks) > 0 || len(is.USBDisks) == 0 {
+		return
+	}
+	then, now := jobMachine(j, was), jobMachine(j, is)
+	var names, usb []string
+	for _, d := range then.Disks {
+		for _, u := range now.USBDisks {
+			if u.Name == d.Name && (u.Place == d.Place || u.Size == d.Size) {
+				usb = append(usb, fmt.Sprintf("%s (%s)", d.Name, transfer.Human(d.Size)))
+			}
+		}
+		names = append(names, d.Name)
+	}
+	if len(usb) == 0 {
+		return
+	}
+	j.Disks = names
+	j.logStep(trace.Info, "source.disks-left", trace.PhOK, "this migration goes on copying "+strings.Join(usb, ", ")+", as it was set up. A migration that is set up now leaves a disk on USB out unless somebody chooses it", trace.F{"disks": names, "usb": usb})
+	m.save()
 }
 
 // diskLater: a disk left out was added to the source after this
@@ -141,8 +232,14 @@ func diskSplit(j *Job, mc *inventory.Machine) (copied, left []HandoffDisk) {
 		for _, d := range c.Copied {
 			copied = append(copied, HandoffDisk{Name: d.Name, Bytes: d.Size})
 		}
+		for _, d := range c.Empty {
+			if d.At > len(copied) {
+				d.At = len(copied)
+			}
+			copied = append(copied[:d.At:d.At], append([]HandoffDisk{{Name: d.Name, Bytes: d.Size, Empty: true, Shares: d.Shares}}, copied[d.At:]...)...)
+		}
 		for _, d := range c.Left {
-			left = append(left, HandoffDisk{Name: d.Name, Bytes: d.Size, Later: diskLater(j, d.Name)})
+			left = append(left, d.handoff(diskLater(j, d.Name)))
 		}
 		return copied, left
 	}
@@ -156,10 +253,15 @@ func diskSplit(j *Job, mc *inventory.Machine) (copied, left []HandoffDisk) {
 			left = append(left, HandoffDisk{Name: d.Name, Bytes: d.Size, Later: diskLater(j, d.Name)})
 			continue
 		}
-		copied = append(copied, HandoffDisk{Name: d.Name, Bytes: d.Size})
+		h := HandoffDisk{Name: d.Name, Bytes: d.Size}
+		if containsFold(j.EmptyDisks, d.Name) {
+			h.Empty, h.Shares = true, d.Shares
+		}
+		copied = append(copied, h)
 	}
-	for _, d := range stayLeft(mc) {
-		left = append(left, HandoffDisk{Name: d.Name, Bytes: d.Size})
+	for _, d := range append(usbLeft(mc), stayLeft(mc)...) {
+		have[strings.ToLower(d.Name)] = true
+		left = append(left, d.handoff(false))
 	}
 	if j.State == "done" {
 		// Cut over before the disks were kept at the cutover: a disk left
@@ -173,6 +275,51 @@ func diskSplit(j *Job, mc *inventory.Machine) (copied, left []HandoffDisk) {
 	return copied, left
 }
 
+// disksAdded: the disks among those left out that the source got after the set-up: no copy
+// has them, and nobody chose that.
+func disksAdded(left []HandoffDisk) (out []HandoffDisk) {
+	for _, d := range left {
+		if d.Later {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// disksAddedTo: those of j. m.mu held.
+func (m *Manager) disksAddedTo(j *Job) []HandoffDisk {
+	var mc *inventory.Machine
+	if src := m.Nodes[j.SourceNode]; src != nil && src.Machine != nil {
+		mc = jobMachine(j, src.Machine)
+	}
+	_, left := diskSplit(j, mc)
+	return disksAdded(left)
+}
+
+// rowAdded: the check's row, and the report's statement, for such disks. No other machine
+// waits for it (wayRows).
+const rowAdded = "added-disk"
+
+// addedRowBegin puts the row into the check after the cutover. m.mu held.
+func (m *Manager) addedRowBegin(j *Job, now time.Time) {
+	if l := m.disksAddedTo(j); len(l) > 0 {
+		j.Check.set(rowAdded, rowLook, "not on the new VM: "+disksSaid(l)+", added to the source after this machine was set up. Copy what is needed from there before the old machine is deleted", now)
+	}
+}
+
+// disksSaid: disks in words, by name and size.
+func disksSaid(l []HandoffDisk) string {
+	var out []string
+	for _, d := range l {
+		out = append(out, d.Name+" ("+transfer.Human(d.Bytes)+")")
+	}
+	return strings.Join(out, ", ")
+}
+
+func (d DiskLeft) handoff(later bool) HandoffDisk {
+	return HandoffDisk{Name: d.Name, Bytes: d.Size, Later: later, USB: d.USB, Shares: d.Shares}
+}
+
 // noteUnusedDisks: the new VM's disks that a good copy did not write. The
 // new VM is made at set-up with a disk for each source disk to copy; a
 // disk the source lost before the first good copy is not read by any copy
@@ -183,14 +330,18 @@ func diskSplit(j *Job, mc *inventory.Machine) (copied, left []HandoffDisk) {
 // kept for the report; nothing is deleted. m.mu held.
 func (m *Manager) noteUnusedDisks(j *Job, res *transfer.SendResult) {
 	rcv := m.Nodes[j.Receiver]
-	if res == nil || len(res.Targets) == 0 || rcv == nil || len(rcv.DiskMB) <= len(res.Targets) {
+	if res == nil || len(res.Targets) == 0 || rcv == nil || len(rcv.DiskMB) <= len(res.Targets)+len(res.Empty) {
 		if res != nil && len(res.Targets) > 0 && rcv != nil && len(rcv.DiskMB) > 0 {
 			j.UnusedDisks = nil
 		}
 		return
 	}
 	left := append([]int64(nil), rcv.DiskMB...)
-	for _, t := range res.Targets {
+	written := append([]transfer.TargetInfo(nil), res.Targets...)
+	for _, d := range res.Empty { // the new VM gets these new and empty: made for them
+		written = append(written, transfer.TargetInfo{Size: d.Size})
+	}
+	for _, t := range written {
 		for i, mb := range left {
 			if mb == t.Size>>20 {
 				left = append(left[:i], left[i+1:]...)
@@ -202,7 +353,7 @@ func (m *Manager) noteUnusedDisks(j *Job, res *transfer.SendResult) {
 	for _, mb := range left {
 		unused = append(unused, mb<<20)
 	}
-	if len(unused) != len(rcv.DiskMB)-len(res.Targets) {
+	if len(unused) != len(rcv.DiskMB)-len(written) {
 		return // the sizes do not tell which (another size than reported)
 	}
 	same := len(unused) == len(j.UnusedDisks)

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -99,7 +100,11 @@ func (f *fakeProber) Ask(c Card, ips []net.IP, tries int, wait time.Duration) (m
 	}
 	out := map[string]net.HardwareAddr{}
 	for _, ip := range ips {
-		f.asked[c.Name] = append(f.asked[c.Name], ip.String())
+		w := ip.String()
+		if v := c.Tags[w]; v != 0 {
+			w += " in " + strconv.Itoa(v)
+		}
+		f.asked[c.Name] = append(f.asked[c.Name], w)
 		if m := f.answers[c.Name][ip.String()]; m != "" {
 			out[ip.String()] = mac(m)
 		}
@@ -141,6 +146,41 @@ func TestItemsOf(t *testing.T) {
 	// An address the settings name first keeps the card the source reports.
 	if got := FormatItems(ParseItems("192.0.2.10#1 bogus 198.51.100.7 192.0.2.300 10.0.0.1#x")); got != "192.0.2.10#1 198.51.100.7 10.0.0.1" {
 		t.Fatalf("parse: %q", got)
+	}
+}
+
+// A card with an address of its own and others in VLANs: each is asked for with the number
+// that its frames carry, the first time and again.
+func TestAddressesInVLANs(t *testing.T) {
+	m := &inventory.Machine{NICs: []inventory.NIC{{Name: "eth0", Addrs: []string{"192.0.2.20/24", "198.51.100.1/24", "203.0.113.1/24", "203.0.113.200/25"},
+		Within: &inventory.Within{Tagged: "10,20", On: map[string]int{"198.51.100.1": 10, "203.0.113.1": 20, "203.0.113.200": 0}}}}}
+	items := ItemsOf(m, "")
+	const want = "192.0.2.20#0 198.51.100.1#0.10 203.0.113.1#0.20" // the fourth has two numbers
+	if got := FormatItems(items); got != want {
+		t.Fatalf("items: %q, want %q", got, want)
+	}
+	p := &fakeProber{cards: twoCards()[:1], answers: map[string]map[string]string{"eth0": {"203.0.113.1": "00:50:56:aa:bb:09"}}}
+	for i := 0; i < 2; i++ {
+		p.asked = nil
+		r := Look(p, items, 1, nil)
+		if got := strings.Join(p.asked["eth0"], ", "); got != "192.0.2.20, 198.51.100.1 in 10, 203.0.113.1 in 20" {
+			t.Fatalf("asked: %s", got)
+		}
+		back, ok := ParseResult(r.String())
+		if !ok || back.Verdict != Answered || len(back.Found) != 3 || back.Found[2].VLAN != 20 || back.Found[2].MAC == "" {
+			t.Fatalf("read back: %+v", back)
+		}
+		items = nil
+		for _, f := range back.Found {
+			items = append(items, f.Item)
+		}
+	}
+	if got := FormatItems(Renew(items, ResultNew+"198.51.100.1=198.51.100.9\n"+ResultAddrs+"192.0.2.20 198.51.100.9 203.0.113.1")); got != "198.51.100.9#0.10 192.0.2.20#0 203.0.113.1#0.20" {
+		t.Errorf("a new address takes the VLAN of the old one: %q", got)
+	}
+	q := Probe(mac("fe:fc:fe:11:22:33"), net.ParseIP("192.0.2.10"))
+	if got := inVLAN(q, 300); len(got) != 64 || !bytes.Equal(got[:18], unhex(t, `ffffffffffff fefcfe112233 8100 012c 0806`)) || !bytes.Equal(got[16:], q[12:]) || !bytes.Equal(inVLAN(q, 0), q) {
+		t.Errorf("the frame: %x", got)
 	}
 }
 

@@ -23,10 +23,12 @@ import (
 // says so, and its readers come back when the platform takes a sign-in.
 
 // How long such a reader waits: readerPauseMin, doubling up to
-// readerPauseMax; one that ran for readerStable starts again from the first.
+// readerPauseMax, or to readerGoneMax when its platform says that it does not
+// have the VM; one that ran for readerStable starts again from the first.
 var (
 	readerPauseMin = 5 * time.Second
 	readerPauseMax = 5 * time.Minute
+	readerGoneMax  = collector.GonePause
 	readerStable   = 10 * time.Minute
 )
 
@@ -37,7 +39,7 @@ func childKey(conn, vm string) string { return conn + "/" + vm }
 func (m *Manager) readerEnded(ch *child, err error, last string) {
 	conns.mu.Lock()
 	ch.done = true
-	ch.err = trace.Redact(collector.EndWords(err, last))
+	ch.err, ch.gone = trace.Redact(collector.EndWords(err, last)), strings.Contains(last, collector.GoneMark)
 	mine, renew, said := conns.children[childKey(ch.conn, ch.vm)] == ch && !ch.quit, ch.renew, ch.err
 	conns.mu.Unlock()
 	switch {
@@ -74,14 +76,18 @@ func (m *Manager) readerLater(ch *child) {
 	if time.Since(ch.started) >= readerStable {
 		ch.tries = 0
 	}
-	pause := readerPauseMin
-	for i := 0; i < ch.tries && pause < readerPauseMax; i++ {
+	pause, most := readerPauseMin, readerPauseMax
+	if ch.gone {
+		most = readerGoneMax
+	}
+	for i := 0; i < ch.tries && pause < most; i++ {
 		pause *= 2
 	}
-	if pause > readerPauseMax {
-		pause = readerPauseMax
+	if pause > most {
+		pause = most
 	}
 	ch.tries++
+	ch.later = time.AfterFunc(pause, func() { m.readerAgain(ch) })
 	said, full, first := ch.err, ch.full, false
 	if full && time.Since(conns.fullSaid) >= time.Hour {
 		conns.fullSaid, first = time.Now(), true // said once for all that wait
@@ -94,7 +100,18 @@ func (m *Manager) readerLater(ch *child) {
 	case first:
 		m.tr.Event(trace.Warn, "connection", "VMs wait to be read: "+said, trace.F{"vm": ch.vm, "connection": ch.conn, "error": said})
 	}
-	time.AfterFunc(pause, func() { m.readerAgain(ch) })
+}
+
+// goneSooner: a copy is to start from src, and its reader, one of this manager's own,
+// waits because the platform did not have the VM. It is tried now, but not more often
+// than any other.
+func (m *Manager) goneSooner(src *Node) {
+	conns.mu.Lock()
+	defer conns.mu.Unlock()
+	ch := conns.children[childKey(src.Conn, src.VMRef)]
+	if ch != nil && ch.gone && time.Since(ch.started) >= readerPauseMax && ch.later != nil && ch.later.Stop() {
+		go m.readerAgain(ch)
+	}
 }
 
 // readerAgain starts the reader of ch again, unless it is not wanted any
@@ -122,7 +139,7 @@ func (m *Manager) readerAgain(ch *child) {
 	if err := m.attachVM(c, ch.vm, ch.name); err != nil && !errors.Is(err, errAlreadyAdded) {
 		var full *noRoomError
 		conns.mu.Lock()
-		ch.err, ch.full = trace.Redact(err.Error()), errors.As(err, &full)
+		ch.err, ch.full, ch.gone = trace.Redact(err.Error()), errors.As(err, &full), false
 		conns.mu.Unlock()
 		m.readerLater(ch)
 	}
@@ -151,13 +168,27 @@ func (m *Manager) readerSays(c *Connection, ref string) (why string) {
 	}
 	conns.mu.Unlock()
 	if _, n := m.collectorOf(m.curConn(c)); n != nil {
-		for _, s := range collectorStatus(n).VMs {
-			if s.VM == ref {
-				why = s.Error
-			}
+		if said, ok := n.readersSaid()[ref]; ok {
+			why = said
 		}
 	}
 	return why
+}
+
+// readersSaid: the last error of each VM's reader, as collector n reported it; "" where all is well.
+// Taken apart once for each report: while a collector is silent, every copy that waits for it asks,
+// which held the manager up for 3 s a minute with 1,000 of them. m.mu held.
+func (n *Node) readersSaid() map[string]string {
+	if len(n.Status) == 0 {
+		return nil
+	}
+	if at := &n.Status[0]; n.readersOf != at {
+		n.readers, n.readersOf = map[string]string{}, at
+		for _, s := range collectorStatus(n).VMs {
+			n.readers[s.VM] = s.Error
+		}
+	}
+	return n.readers
 }
 
 // readerKilled: the words for a reader of n that the system killed a short

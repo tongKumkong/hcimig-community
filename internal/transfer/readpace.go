@@ -53,6 +53,7 @@ import (
 	"time"
 
 	"hcimig/internal/ownthread"
+	"hcimig/internal/trace"
 )
 
 // SharedDisk is optionally implemented by a SourceDisk of the machine that
@@ -443,13 +444,7 @@ func (c *paceJudge) learn(v paceView, others bool) {
 		// Another part of the disk, or somebody else has come or gone: what is known of
 		// the other steps no longer holds. (Without this a copy that had seen every size
 		// while the storage was slow for a minute stayed with a small one long after.)
-		for i := range c.seen {
-			c.seen[i].views = 0
-		}
-		c.odd, c.since = 0, c.view
-		if h := float64(v.holds) * v.part; h*h < c.held {
-			c.harm, c.held = c.harm*h*h/c.held, h*h // it counts like one view
-		}
+		c.forget(float64(v.holds) * v.part)
 	} else if !c.knows(c.step) {
 		s.views = 0
 	}
@@ -466,6 +461,18 @@ func (c *paceJudge) learn(v paceView, others bool) {
 	}
 	if one && others && v.quiet > 0 && v.wait > 0 {
 		c.hurt(v.wait-v.quiet, c.cost(c.step, c.rest, 1), 0.9)
+	}
+}
+
+// forget: what is known of the steps no longer holds. What was found of hurts counts like
+// one view in which the copy's reads held the disk for h.
+func (c *paceJudge) forget(h float64) {
+	for i := range c.seen {
+		c.seen[i].views = 0
+	}
+	c.odd, c.since = 0, c.view
+	if h*h < c.held {
+		c.harm, c.held = c.harm*h*h/c.held, h*h
 	}
 }
 
@@ -519,7 +526,16 @@ func (c *paceJudge) gets() float64 {
 	return c.brings(c.step, c.rest)
 }
 
-func inMB(bytes float64) float64 { return float64(int64(bytes/1e5)) / 10 }
+// inMB is a rate for a field of the record.
+func inMB(bytes float64) float64 { return trace.Round(bytes/1e6, 1) }
+
+// readsNow is what the copy reads of a disk in a second, for the end of a sentence.
+func readsNow(bytes float64) string {
+	if bytes < 1e6 {
+		return " and reads less than 1 MB/s now"
+	}
+	return " and reads about " + trace.Num(bytes/1e6, 0) + " MB/s now"
+}
 
 // cost: how much longer a small read would take there, in ns, when it waits hurts
 // times as long as the copy's reads hold the disk.
@@ -625,8 +641,14 @@ type PaceConfig struct {
 	// Yield: the machine's own programs come first. Off: only the gain counts
 	// (a final copy, which they wait for; a machine that runs nothing else).
 	Yield bool
+	// Watched: somebody else looks at what the machine's writes feel, for all of its disks
+	// together, and says so (heeds).
+	Watched bool
 	// Through: a platform hands the disk out (SharedStorage; Disk is nil then).
 	Through bool
+	// Full: the copy gives way to nobody, so not to those either who use that
+	// storage as well (Through; SetFull).
+	Full bool
 	// Say, when set, gets what belongs into the record; first: the copy
 	// steps back for the machine's programs for the first time.
 	Say func(first bool, msg string, f map[string]interface{})
@@ -638,7 +660,10 @@ type ReadPace struct {
 	o  PaceConfig
 	tm paceTimes
 
+	stands sync.Mutex // the copy is made to stand still by one at a time (whileStill, standStill); taken before mu
+
 	mu      sync.Mutex
+	yield   bool // as it is to be (SetYield)
 	c       paceJudge
 	line    []paceTurn // who waits for a turn
 	running int
@@ -677,7 +702,8 @@ type ReadPace struct {
 	wrote    time.Time     // somebody did, as far as is known
 	usual    time.Duration // how long a write took when the copy last stood still
 	slow     bool          // in the last view the writes took much longer than that, or none was done
-	doubt    bool          // the last look said that the copy may hold them up (paceHeldTwice)
+	holds    bool          // the last look said that the copy holds them up ...
+	doubt    bool          // ... or that it may (paceHeldTwice)
 	burst    time.Time     // the stretch of reading began; zero: none has
 	ended    time.Time     // the last read of the copy
 	cycle    time.Duration // the last stretch with the break after it
@@ -689,6 +715,15 @@ type ReadPace struct {
 	data  []int64 // some places that hold data (see at)
 	datas int64   // how many were offered
 
+	// For whoever finds how many disks are read at once (sidepace.go).
+	aside   bool              // the copy does not read this disk for now
+	among   int               // so many are read, with this one; 0: nobody has said
+	found   map[int]paceFound // what was found with another number of them
+	gaveWay int               // so often it stepped back for the machine's programs
+	probed  []time.Duration   // the small reads since it was asked last
+	ask     bool              // others are wanted, without the copy's reads ...
+	stills  []time.Duration   // ... which are these
+
 	most    int           // the most reads at once so far
 	yielded time.Duration // how long the copy held back for the others
 	views   int           // judgements so far
@@ -696,6 +731,13 @@ type ReadPace struct {
 	stepped bool          // it was said that the copy gives way
 
 	quit, done chan struct{}
+}
+
+// paceFound is what a pace has found out (Among).
+type paceFound struct {
+	c     paceJudge
+	g     writeGuard
+	looks []paceLook
 }
 
 // paceTurn is a read that waits for its turn, and is told how much it may ask.
@@ -734,7 +776,7 @@ func newReadPace(o PaceConfig) *ReadPace {
 	if o.Most <= 0 {
 		o.Most = paceSteps[len(paceSteps)-1].reads
 	}
-	p := &ReadPace{o: o, tm: paceEvery, quit: make(chan struct{}), done: make(chan struct{})}
+	p := &ReadPace{o: o, yield: o.Yield, tm: paceEvery, quit: make(chan struct{}), done: make(chan struct{})}
 	p.still = sync.NewCond(&p.mu)
 	p.c = paceJudge{yield: o.Yield, others: o.Yield, most: paceStepFor(o.Most), step: paceStepFor(o.Start)}
 	if p.c.step > p.c.most {
@@ -928,11 +970,15 @@ func (p *ReadPace) run() {
 		p.mu.Unlock()
 	}
 	for {
+		p.turnTo()
 		ask := p.tm.ask
-		if p.asks() {
+		if p.asks() && !p.standing() { // otherwise it would not be beside the copy
 			if took, ok := p.small(); ok {
 				p.mu.Lock()
 				p.waits = append(p.waits, took)
+				if len(p.probed) < 100 { // nobody asks when there is only this disk
+					p.probed = append(p.probed, took)
+				}
 				p.mu.Unlock()
 				// The small reads take 3 % of the disk's time at the most.
 				if ask < 32*took {
@@ -958,10 +1004,16 @@ func (p *ReadPace) run() {
 			return
 		case <-time.After(ask):
 		}
-		if p.asks() && !time.Now().Before(p.nextLook) {
+		if p.asks() && p.looksNow() {
 			p.look()
 		}
 	}
+}
+
+func (p *ReadPace) looksNow() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !time.Now().Before(p.nextLook)
 }
 
 // asks: the machine's own programs come first and are at work, as far as is
@@ -969,7 +1021,142 @@ func (p *ReadPace) run() {
 func (p *ReadPace) asks() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.o.Yield && !p.over && (!p.known || time.Now().Before(p.othersTill))
+	return p.o.Yield && !p.over && !p.aside && (!p.known || time.Now().Before(p.othersTill))
+}
+
+// breaks: how long a stretch of reading takes with the break after it, while the copy takes
+// breaks for the machine's writes; otherwise 0.
+func (p *ReadPace) breaks() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.g.level == 0 {
+		return 0
+	}
+	return p.cycle
+}
+
+// standing: the copy is made to stand still.
+func (p *ReadPace) standing() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.held && !p.over
+}
+
+// goes: there is a pace, and its pass is not over.
+func (p *ReadPace) goes() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.over
+}
+
+// SetYield: from now on the machine's own programs come first, or only the gain counts
+// (PaceConfig.Yield; for a SharedDisk).
+func (p *ReadPace) SetYield(yes bool) {
+	p.mu.Lock()
+	p.yield = yes
+	p.mu.Unlock()
+}
+
+// SetFull: from now on the copy gives way to nobody, or it does so again
+// (PaceConfig.Full; for a SharedStorage).
+func (p *ReadPace) SetFull(yes bool) {
+	p.mu.Lock()
+	p.o.Full = yes
+	p.mu.Unlock()
+}
+
+// turnTo does what SetYield asked for. What is known of the disk stays; whether anybody
+// else is there is looked at as when a pace begins.
+func (p *ReadPace) turnTo() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.o.Yield == p.yield {
+		return
+	}
+	now := time.Now()
+	p.o.Yield, p.c.yield, p.c.others = p.yield, p.yield, p.yield
+	p.c.rest, p.c.try, p.c.scan, p.c.gave, p.c.stands, p.c.hold, p.c.fails = 0, false, false, false, 0, 0, 0
+	p.g = writeGuard{keep: p.tm.keepLevel, since: now}
+	p.holds, p.doubt = false, false
+	p.found = nil // with another number of disks it was found in the other manner
+	p.from, p.burst = now, time.Time{}
+	p.known, p.busy, p.othersTill = false, 0, now.Add(5*p.tm.judge)
+	p.last, p.nextLook, p.lookAgain, p.gap = paceLoad{}, now, now, p.tm.first/2
+	p.anew(now)
+	p.marks = p.marks[:0]
+	p.give()
+}
+
+// Aside says that the copy does not read this disk for now, or that it goes on.
+func (p *ReadPace) Aside(yes bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.aside = yes; !yes {
+		p.anew(time.Now()) // what was counted while it stood still says nothing
+		p.marks = p.marks[:0]
+	}
+}
+
+// Among: so many disks are read at once from now on. What was found holds for one number
+// of them: beside another disk of the same storage this one brings less with every size,
+// and small reads take longer. When it was read alone again after a trial it stayed for
+// minutes with what had seemed best meanwhile, at half its speed.
+func (p *ReadPace) Among(n int) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	was := p.among
+	if p.among = n; was == n || was == 0 {
+		return
+	}
+	if p.found == nil {
+		p.found = map[int]paceFound{}
+	}
+	now := paceFound{c: p.c, g: p.g, looks: append([]paceLook(nil), p.looks...)}
+	now.c.seen = append([]paceSeen(nil), p.c.seen...)
+	p.found[was] = now
+	if f, ok := p.found[n]; ok {
+		p.c, p.g, p.looks = f.c, f.g, f.looks
+		delete(p.found, n)
+	} else {
+		p.c.forget(0)
+		p.c.here = 0
+	}
+	at := time.Now()
+	if p.doubt, p.holds = false, false; n > 1 {
+		// The copy goes back to one of them when it holds the writes up (sidepace.go).
+		p.g, p.c.stands = writeGuard{keep: p.tm.keepLevel, since: at}, 0
+	} else if p.gap = p.tm.first; p.nextLook.After(at.Add(p.gap)) {
+		if p.nextLook = at.Add(p.gap); p.nextLook.Before(p.lookAgain) {
+			p.nextLook = p.lookAgain
+		}
+	}
+	p.anew(at)
+	p.marks = p.marks[:0]
+	p.give()
+}
+
+// tell says how this disk is read. ask: small reads are wanted from now on that are made
+// while the copy stands still on it.
+func (p *ReadPace) tell(now time.Time, d *sideCount, ask bool) {
+	if p == nil {
+		d.steady = true
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d.steady = !p.c.try && !p.c.scan && (p.c.hold > 0 || p.c.here >= 3)
+	d.gave, d.small, d.still, d.quiet = p.gaveWay, p.probed, p.stills, p.quiet(now)
+	d.gives = p.g.level > 0 || p.g.trial || p.doubt || p.holds // which can be without breaks, for its quarter of the speed
+	p.ask, p.probed, p.stills = ask, nil, nil
 }
 
 // small: one small read. ok is false when the disk did not answer it.
@@ -988,6 +1175,9 @@ func (p *ReadPace) small() (took time.Duration, ok bool) {
 func (p *ReadPace) fair() (say func()) {
 	var still, beside []time.Duration
 	at := time.Now()
+	p.mu.Lock()
+	among := p.among
+	p.mu.Unlock()
 	p.whileStill(func(on func() bool) {
 		for i := 0; i < paceFair && on(); i++ {
 			if took, ok := p.small(); ok && on() {
@@ -998,10 +1188,12 @@ func (p *ReadPace) fair() (say func()) {
 	for i := 0; i < paceFair && len(still) > 0; i++ {
 		// Not one right after the other: each would meet the copy's reads at the
 		// same moment of theirs.
-		select {
-		case <-p.quit:
-			return nil
-		case <-time.After(1 + time.Duration(rand.Int63n(int64(p.tm.ask)/2))):
+		for wait := true; wait; wait = p.standing() {
+			select {
+			case <-p.quit:
+				return nil
+			case <-time.After(1 + time.Duration(rand.Int63n(int64(p.tm.ask)/2))):
+			}
 		}
 		if took, ok := p.small(); ok {
 			beside = append(beside, took)
@@ -1012,11 +1204,15 @@ func (p *ReadPace) fair() (say func()) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.among != among {
+		return nil // half of them met other reads of the copy than the rest
+	}
 	was, rest, b, q := p.c.step, p.c.rest, usualOf(beside), usualOf(still)
 	p.looks = append(p.looks, paceLook{at: at, quiet: q, all: still, fair: true})
 	if p.over || !p.c.compared(b, q) {
 		return nil
 	}
+	p.gaveWay++
 	return p.changed(time.Now(), was, rest, b, q, true)
 }
 
@@ -1042,6 +1238,13 @@ func (p *ReadPace) at() int64 {
 // not at all when the pass is over. still says, inside f, whether that is so
 // yet: nothing holds the copy longer than tm.hold.
 func (p *ReadPace) whileStill(f func(still func() bool)) {
+	p.stands.Lock()
+	defer p.stands.Unlock()
+	p.stand(f)
+}
+
+// stand is whileStill for who has p.stands.
+func (p *ReadPace) stand(f func(still func() bool)) {
 	p.mu.Lock()
 	p.held = true
 	letGo := time.AfterFunc(p.tm.hold, func() {
@@ -1076,7 +1279,7 @@ func (p *ReadPace) whileStill(f func(still func() bool)) {
 }
 
 // look asks how long a small read takes while the copy does not read, and what the
-// machine's writes do then.
+// machine's writes do then (unless they are looked at for all of its disks together).
 func (p *ReadPace) look() {
 	at := time.Now()
 	var on, off paceFlow
@@ -1098,8 +1301,10 @@ func (p *ReadPace) look() {
 			p.looks = append(p.looks, paceLook{at: at, quiet: usualOf(w), all: w})
 			p.mu.Unlock()
 		}
-		on = p.beside(p.load)
-		off, end = p.watch(p.load, on, still)
+		if !p.o.Watched {
+			on = p.beside(p.load)
+			off, end = p.watch(p.load, on, still)
+		}
 	})
 	p.compare(at, on, off, end)
 }
@@ -1107,13 +1312,30 @@ func (p *ReadPace) look() {
 // readLoad reads the system's counters. The copy's own reads are taken off,
 // which is exact only while none of them is under way: a part of one may be
 // counted already, and on an idle machine that looked like somebody else. The
-// wait costs the copy less than the time of one read.
+// wait costs the copy less than the time of one read. The small reads that are made without
+// the copy's while another disk is on trial (sidepace.go) take that moment as well.
 func (p *ReadPace) readLoad() {
 	if !p.o.Yield {
 		return
 	}
 	p.load = paceLoad{}
-	p.whileStill(func(func() bool) { p.load = p.loadNow() })
+	p.whileStill(func(still func() bool) {
+		p.load = p.loadNow()
+		p.mu.Lock()
+		ask := p.ask && len(p.stills) < 100 // otherwise nobody takes them any more
+		p.mu.Unlock()
+		for i := 0; i < paceProbes && ask && p.asks(); i++ {
+			took, ok := p.small()
+			if !still() {
+				return // the copy reads again
+			}
+			if ok {
+				p.mu.Lock()
+				p.stills = append(p.stills, took)
+				p.mu.Unlock()
+			}
+		}
+	})
 }
 
 func (p *ReadPace) loadNow() paceLoad {
@@ -1127,6 +1349,17 @@ func (p *ReadPace) loadNow() paceLoad {
 		timed: l.Timed, at: time.Now(), writeMS: l.WriteMS, waiting: l.Waiting}
 }
 
+// middle returns w in order, and how many of them do not belong to the middle half at each
+// end.
+func middle(w []time.Duration) (s []time.Duration, cut int) {
+	s = append([]time.Duration(nil), w...)
+	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	if cut = (len(s) + 3) / 4; 2*cut >= len(s) {
+		cut = (len(s) - 1) / 2
+	}
+	return s, cut
+}
+
 // usualOf: the mean of the middle half. Of the answers of storage that other
 // machines use too, one in ten takes twenty times as long as the rest, copy or no
 // copy: a plain mean of a few says how many of those were among them.
@@ -1134,18 +1367,35 @@ func usualOf(w []time.Duration) time.Duration {
 	if len(w) == 0 {
 		return 0
 	}
-	s := append([]time.Duration(nil), w...)
-	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
-	cut := (len(s) + 3) / 4
-	if 2*cut >= len(s) {
-		cut = (len(s) - 1) / 2
-	}
+	s, cut := middle(w)
 	s = s[cut : len(s)-cut]
 	var sum time.Duration
 	for _, d := range s {
 		sum += d
 	}
 	return sum / time.Duration(len(s))
+}
+
+// errorOf: usualOf(w) is off by about so much (its standard error, in ns), going by how far
+// apart they are. A few of them do not say.
+func errorOf(w []time.Duration) float64 {
+	if len(w) < 2*paceProbes {
+		return math.Inf(1)
+	}
+	s, cut := middle(w)
+	n, sum, squares := float64(len(s)), 0.0, 0.0
+	for i := range s {
+		k := i // one beyond the middle half counts like the last one in it, however long it took
+		if k < cut {
+			k = cut
+		}
+		if k > len(s)-1-cut {
+			k = len(s) - 1 - cut
+		}
+		d := float64(s[k])
+		sum, squares = sum+d, squares+d*d
+	}
+	return math.Sqrt(math.Max(0, squares-sum*sum/n)) / (n - 2*float64(cut))
 }
 
 // quiet: how long a small read takes without the copy, from the looks of the
@@ -1225,13 +1475,13 @@ func (p *ReadPace) judge(now time.Time) (say func(), ask bool) {
 	if len(p.waits) > 0 {
 		v.wait = usualOf(p.waits)
 		if p.o.Through {
-			v.late = v.quiet > 0 && float64(v.wait) > paceLate*float64(v.quiet) && v.wait > v.quiet+paceLateMin
+			v.late = !p.o.Full && v.quiet > 0 && float64(v.wait) > paceLate*float64(v.quiet) && v.wait > v.quiet+paceLateMin
 			p.looks = append(p.looks, paceLook{at: now, quiet: v.wait})
 		}
 	}
 	// Some drivers count nothing on some kernels: then not even the copy's own
 	// reads are in the count.
-	if p.known = p.load.ok && p.last.ok && p.load.bytes > p.last.bytes-int64(DefaultBlockSize); p.known {
+	if p.known = p.load.ok && p.last.ok && p.load.bytes > p.last.bytes-int64(DefaultBlockSize) && p.load.writes >= p.last.writes; p.known {
 		b := float64(p.load.writes-p.last.writes) / secs / paceBusyWrites
 		if r := float64(p.load.bytes - p.last.bytes); r > 0 {
 			b += r / secs / paceBusyBytes
@@ -1245,10 +1495,12 @@ func (p *ReadPace) judge(now time.Time) (say func(), ask bool) {
 		}
 		v.others = now.Before(p.othersTill)
 	}
+	nobody := !v.others
 	if f := paceFlowOf(p.last, p.load); f.secs > 0 {
 		if f.writes > 0 || f.waiting {
 			p.wrote = now
 		}
+		nobody = nobody || now.Sub(p.wrote) > p.tm.others // who is at work only reads, and no look asks for writes any more (watch)
 		// Writes that take much longer all of a sudden: a look at once.
 		slow := f.waiting && (f.writes == 0 || f.took > 4*atLeast(p.usual, paceWriteRoom))
 		if slow && !p.slow {
@@ -1259,13 +1511,12 @@ func (p *ReadPace) judge(now time.Time) (say func(), ask bool) {
 			p.marks = append(p.marks[:0], p.marks[1:]...)
 		}
 	}
-	if !v.others {
-		p.g.level, p.g.trial, p.c.stands = 0, false, 0
+	if nobody && !p.o.Watched {
+		p.noWrites()
 	}
 	p.last = p.load
 	idle := p.reads == 0
-	p.since, p.wantedFor, p.readFor, p.sum, p.squares = now, 0, 0, 0, 0
-	p.bytes, p.reads, p.datasWas, p.waits, p.stood = 0, 0, p.datas, p.waits[:0], 0
+	p.anew(now)
 	if idle {
 		return nil, false // nothing was read: nothing to say about reading
 	}
@@ -1279,6 +1530,12 @@ func (p *ReadPace) judge(now time.Time) (say func(), ask bool) {
 		return nil, ask
 	}
 	return p.changed(now, was, rest, v.wait, v.quiet, false), false
+}
+
+// anew begins to count for the next judgement (p.mu held).
+func (p *ReadPace) anew(now time.Time) {
+	p.since, p.wantedFor, p.readFor, p.sum, p.squares = now, 0, 0, 0, 0
+	p.bytes, p.reads, p.datasWas, p.waits, p.stood = 0, 0, p.datas, p.waits[:0], 0
 }
 
 // changed: the copy reads at another pace from now on (p.mu held). It returns what
@@ -1313,12 +1570,12 @@ func (p *ReadPace) changed(now time.Time, was, rest int, wait, quiet time.Durati
 	if first {
 		msg = fmt.Sprintf("this machine's own programs wait longer for the disk because of the copy (a small read takes %.1f ms beside it, %.1f right before without it): the copy gives way", ms(wait), ms(quiet))
 		if gets > 0 {
-			msg += fmt.Sprintf(" and reads about %.0f MB/s now", gets/1e6)
+			msg += readsNow(gets)
 			if p.c.top > gets {
-				msg += fmt.Sprintf(", %.0f at the best so far", p.c.top/1e6)
+				msg += ", " + trace.Num(p.c.top/1e6, 0) + " at the best so far"
 			}
 		}
-		msg += ". It takes more again as soon as they wait less. With the machine's setting copy_priority=normal it does not give way"
+		msg += ". It takes more again as soon as they wait less. Set to full speed (Times and speed) it does not give way"
 	}
 	return func() { p.o.Say(first, msg, f) }
 }

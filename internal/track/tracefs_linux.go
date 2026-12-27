@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"hcimig/internal/platform"
 )
 
 // Start sets up the private tracing instance and starts reading it. The
@@ -29,11 +31,39 @@ func Start(cfg Config) (*Tracker, error) {
 	if boot == "" {
 		return nil, errors.New("the kernel gives no boot id")
 	}
+	k, err := openKernel(cfg)
+	if err != nil {
+		return nil, err
+	}
+	t := newTracker(cfg, k, boot)
+	if err := t.ping(3 * time.Second); err != nil {
+		t.Close()
+		return nil, err
+	}
+	return t, nil
+}
+
+// openKernel: a tracing instance, or, where the kernel is too old for one, its perf
+// events (perf_linux.go).
+func openKernel(cfg Config) (kernel, error) {
+	release := readTrim(filepath.Join(cfg.Proc, "sys/kernel/osrelease"))
+	if platform.OldLinux(release) {
+		if !cfg.PerfEvents {
+			return nil, errors.New(platform.LinuxOldOff)
+		}
+		if cfg.Tracing == "" { // it has no instances: nothing is mounted to look for them
+			k, err := openPerf(cfg)
+			if err != nil {
+				return nil, err // not a nil *perfTrace
+			}
+			return k, nil
+		}
+	}
 	root, mounted, err := findTracefs(cfg)
 	if err != nil {
 		return nil, err
 	}
-	k, err := openInstance(root, cfg, readTrim(filepath.Join(cfg.Proc, "sys/kernel/osrelease")))
+	k, err := openInstance(root, cfg, release)
 	if err != nil {
 		if mounted != "" {
 			syscall.Unmount(mounted, 0)
@@ -41,12 +71,7 @@ func Start(cfg Config) (*Tracker, error) {
 		return nil, err
 	}
 	k.mounted = mounted
-	t := newTracker(cfg, k, boot)
-	if err := t.ping(3 * time.Second); err != nil {
-		t.Close()
-		return nil, err
-	}
-	return t, nil
+	return k, nil
 }
 
 // findTracefs returns the tracefs root that has instances, mounting tracefs
@@ -86,7 +111,8 @@ func findTracefs(cfg Config) (root, mounted string, err error) {
 // StopLeftover removes the tracing instance that an hcimig which ended without
 // closing it has left: killed, or started anew by its own update. The kernel
 // records every write into it until the machine restarts. One that another
-// process reads stays, with an error. was: there was one.
+// process reads stays, with an error. A kernel without instances has taken away by
+// itself what such an hcimig had there (perf_linux.go). was: there was one.
 func StopLeftover(cfg Config) (was bool, err error) {
 	cfg = cfg.withDefaults()
 	roots := []string{"/sys/kernel/tracing", "/sys/kernel/debug/tracing"}
@@ -323,8 +349,8 @@ func (p tracePipe) Read(b []byte) (int, error) {
 	}
 }
 
-func (k *tracefsInstance) mark(msg string) error {
-	_, err := k.markF.WriteString(msg + "\n")
+func (k *tracefsInstance) mark(msg ...string) error {
+	_, err := k.markF.WriteString(strings.Join(msg, "\n") + "\n")
 	return err
 }
 
@@ -367,24 +393,33 @@ func startKB(cpus, total, free int) int {
 // (140,000 writes a second) fill in half a second.
 const growMostKB = 32 << 10
 
-// grow makes the buffer up to four times as large: every loss costs a compare
+// largerKB is a buffer up to four times as large as kb: every loss costs a compare
 // of whole disks. The machine's memory is its programs': all buffers together
 // take a sixty-fourth of it at the most, and what is added an eighth of what is
-// free. tried: the kernel was asked, and may have recorded nothing meanwhile.
+// free. 0: what there is room for is not worth it.
+func largerKB(kb, cpus int, meminfo string) int {
+	total, free := memKB(meminfo)
+	n := 4 * kb
+	for _, most := range []int{growMostKB, total / 64 / cpus, kb + free/8/cpus} {
+		if n > most {
+			n = most
+		}
+	}
+	if n < 2*kb {
+		return 0
+	}
+	return n
+}
+
+// grow makes the buffer larger. tried: the kernel was asked, and may have recorded
+// nothing meanwhile.
 func (k *tracefsInstance) grow() (kb int, tried bool) {
 	cpus, err := k.cpuStats(nil)
 	if err != nil || len(cpus) == 0 {
 		return 0, false
 	}
-	total, free := memKB(filepath.Join(k.proc, "meminfo"))
-	kb = 4 * k.kb
-	for _, most := range []int{growMostKB, total / 64 / len(cpus), k.kb + free/8/len(cpus)} {
-		if kb > most {
-			kb = most
-		}
-	}
-	if kb < 2*k.kb {
-		return 0, false // not worth it
+	if kb = largerKB(k.kb, len(cpus), filepath.Join(k.proc, "meminfo")); kb == 0 {
+		return 0, false
 	}
 	if writeFile(filepath.Join(k.dir, "buffer_size_kb"), strconv.Itoa(kb)) != nil {
 		return 0, true // the kernel had no memory for it
@@ -394,7 +429,8 @@ func (k *tracefsInstance) grow() (kb int, tried bool) {
 }
 
 // memKB: the machine's memory, and what is available of it (free, on a kernel
-// that does not say: before 3.14).
+// that does not say: before 3.14). Of a 32-bit kernel the low part, less than 1 GiB:
+// it takes its buffers from there, and ends programs when that is used up.
 func memKB(meminfo string) (total, free int) {
 	b, _ := os.ReadFile(meminfo)
 	v := map[string]int{}
@@ -403,11 +439,16 @@ func memKB(meminfo string) (total, free int) {
 			v[f[0]], _ = strconv.Atoi(f[1])
 		}
 	}
+	if low := v["LowTotal:"]; low > 0 {
+		return low, v["LowFree:"]
+	}
 	if a, ok := v["MemAvailable:"]; ok {
 		return v["MemTotal:"], a
 	}
 	return v["MemTotal:"], v["MemFree:"]
 }
+
+func (k *tracefsInstance) old() bool { return false }
 
 func (k *tracefsInstance) describe() string {
 	f := "reads filtered by the agent"

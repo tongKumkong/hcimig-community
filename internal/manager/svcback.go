@@ -55,6 +55,9 @@ const (
 	// CmdKeepServices: the new VM took over; what was stopped for its final
 	// copy stays stopped on the old machine.
 	CmdKeepServices = "keep-services"
+	// KnowsServiceNames: this agent takes every name that a Windows service can
+	// have here (winSvcName), and what the Services window displays.
+	KnowsServiceNames = "service-names"
 	// The stages an agent says of what it stopped (ServicesHeld.Stage).
 	ServicesCopied = "copied" // the final copy ended well, no word yet that the new VM took over
 	ServicesStay   = "stay"   // the new VM is about to be started: the agent does not start them by itself any more
@@ -163,7 +166,7 @@ func StartServicesBy(goos string, names []string) string {
 // new VM is not started). m.mu held.
 func svcUndecided(j *Job) bool {
 	copyOpen := j.State == "syncing" && (j.Progress == nil || j.progPass != j.PassNo)
-	return j.State == "cutover" || copyOpen || j.RetryAt != nil || j.busy != "" || j.Stopping != nil || j.GroupWait != nil || j.SourceHold != nil || cutoverHeld(j) || startUnknown(j) || handOverOpen(j)
+	return j.State == "cutover" || copyOpen || j.RetryAt != nil && !j.notThrough() || j.busy != "" || j.Stopping != nil || j.GroupWait != nil || j.SourceHold != nil || cutoverHeld(j) || startUnknown(j) || handOverOpen(j)
 }
 
 // servicesOut: the source of a cutover that waits runs, and the services that
@@ -350,7 +353,7 @@ func (m *Manager) svcUnsureOver(j *Job, ran string) {
 // its record of them. m.mu held.
 func (m *Manager) svcUnconfirmed(j *Job) bool {
 	src := m.Nodes[j.SourceNode]
-	return len(j.SrcSvcStopped) > 0 && j.SrcSvcAgain == "" && j.SrcSvcStay != svcStaySaid && src != nil && contains(src.Knows, KnowsServices) && (j.CutSrc == "" || !offOrderTaken(j, src))
+	return !j.sourceGone() && len(j.SrcSvcStopped) > 0 && j.SrcSvcAgain == "" && j.SrcSvcStay != svcStaySaid && src != nil && contains(src.Knows, KnowsServices) && (j.CutSrc == "" || !offOrderTaken(j, src))
 }
 
 // svcHolds: j's new VM is not started before that word, because nothing else

@@ -48,6 +48,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hcimig/internal/trace"
 	"hcimig/internal/vmware/nfc"
 )
 
@@ -663,7 +664,7 @@ func (n *nfcDisk) read(off int64, buf []byte) error {
 	}
 	if big {
 		if changed, now, rate := n.tune.done(int64(len(buf)), took, time.Now()); changed {
-			n.p.c.logf("vmware: disk %s: %d NFC session(s) at once now (%.0f MB/s with the number before)", n.path, now, rate/1e6)
+			n.p.c.logf("vmware: disk %s: %d NFC session(s) at once now (%s MB/s with the number before)", n.path, now, trace.Num(rate/1e6, 0))
 		}
 	}
 	return nil

@@ -44,7 +44,7 @@ func TestFlushHives(t *testing.T) {
 		defer mu.Unlock()
 		order = append(order, n)
 		return nil
-	}, time.Minute)
+	}, time.Minute, hivesBeforeSet)
 	if warn || !strings.HasPrefix(line, "registry written to the disk before the shadow copies: 4 part(s) in ") {
 		t.Errorf("all written: %v %q", warn, line)
 	}
@@ -61,7 +61,7 @@ func TestFlushHives(t *testing.T) {
 			return errors.New("Access is denied.")
 		}
 		return nil
-	}, time.Minute)
+	}, time.Minute, hivesBeforeSet)
 	if !warn || !strings.Contains(line, "3 of 4 part(s) in ") || !strings.Contains(line, "not SYSTEM (Access is denied.): ") {
 		t.Errorf("one refused: %v %q", warn, line)
 	}
@@ -75,7 +75,7 @@ func TestFlushHives(t *testing.T) {
 			<-stuck
 		}
 		return nil
-	}, 100*time.Millisecond)
+	}, 100*time.Millisecond, hivesBeforeSet)
 	if took := time.Since(t0); !warn || !strings.Contains(line, "3 of 4 part(s)") || !strings.Contains(line, "not SYSTEM (no answer in time)") || took > 5*time.Second {
 		t.Errorf("one stuck: %v %q after %s", warn, line, took)
 	}
@@ -83,10 +83,10 @@ func TestFlushHives(t *testing.T) {
 	for i := 0; i < 400; i++ {
 		many = append(many, `\REGISTRY\USER\S-1-5-21-`+strings.Repeat("9", i%7+1))
 	}
-	if line, warn = flushHives(many, func(string) error { return errors.New("no") }, time.Minute); !warn || len(line) > 500 {
+	if line, warn = flushHives(many, func(string) error { return errors.New("no") }, time.Minute, hivesBeforeSet); !warn || len(line) > 500 {
 		t.Errorf("many: %v, %d characters", warn, len(line))
 	}
-	if line, warn = flushHives(nil, nil, time.Minute); !warn || !strings.Contains(line, "could not be written") {
+	if line, warn = flushHives(nil, nil, time.Minute, hivesBeforeEnd); !warn || !strings.Contains(line, "could not be written") {
 		t.Errorf("none named: %v %q", warn, line)
 	}
 }

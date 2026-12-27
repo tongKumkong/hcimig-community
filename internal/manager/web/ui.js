@@ -137,14 +137,14 @@
   function runBusy(b, fn) {
     if (b.getAttribute('aria-busy') === 'true') return;
     var r;
-    try { r = fn(); } catch (e) { HC.ui.toast(String(e && e.message || e), 'bad'); return; }
+    try { r = fn(); } catch (e) { HC.ui.toast(HC.core.managerText(e && e.message || e), 'bad'); return; }
     if (r && typeof r.then === 'function') {
       b.setAttribute('aria-busy', 'true');
       b.classList.add('is-busy');
       var wasDisabled = b.disabled;
       b.disabled = true;
       var done = function () { b.removeAttribute('aria-busy'); b.classList.remove('is-busy'); b.disabled = wasDisabled; };
-      r.then(done, function (e) { done(); if (e && !e.handled) HC.ui.toast(String(e.message || e), 'bad'); });
+      r.then(done, function (e) { done(); if (e && !e.handled) HC.ui.toast(HC.core.managerText(e.message || e), 'bad'); });
     }
   }
   // menuSide: on which side of its button (from top to bottom) a menu of
@@ -302,8 +302,7 @@
   function hintText(id, hint, o) {
     o = o || {};
     var lines = o.lines || 1, txt = o.text || (typeof hint === 'string' ? hint : '');
-    var h = el(o.tag || 'span', { class: (o.cls || 'check-hint') + (lines > 1 ? ' clamp-' + lines : ''), id: id });
-    add(h, hint);
+    var h = el(o.tag || 'span', { class: (o.cls || 'check-hint') + (lines > 1 ? ' clamp-' + lines : ''), id: id }, hint);
     var long = txt.length > (o.min || 90 * lines);
     if (!long) return h;
     var was = !!openHints[txt];
@@ -372,9 +371,10 @@
   // --------------------------------------------------------------- blocks
   function callout(tone, title, body, o) {
     o = o || {};
+    var acts = (o.actions || []).filter(Boolean);
     return el('div', { class: 'callout tone-' + tone + (o.cls ? ' ' + o.cls : ''), role: o.role },
       icon(o.icon || (tone === 'bad' ? 'alert' : tone === 'warn' ? 'alert' : tone === 'ok' ? 'check' : 'info'), 'callout-icon'),
-      el('div', { class: 'callout-body' }, title ? el('p', { class: 'callout-title' }, title) : null, body, o.actions ? el('div', { class: 'row' }, o.actions) : null));
+      el('div', { class: 'callout-body' }, title ? el('p', { class: 'callout-title' }, title) : null, body, acts.length ? el('div', { class: 'row' }, acts) : null));
   }
   // problem: an inline error with what to do about it.
   function problem(title, detail, todo, actions) {
@@ -498,6 +498,22 @@
       return el('div', { class: 'dl-row' }, el('dt', null, r[0]), el('dd', null, r[1] == null || r[1] === '' ? '—' : r[1]));
     }));
   }
+  // refusals: machines that something was not done for, or that are not ready, with the reason in the manager's words.
+  // A reason stands once, with the machines it holds for: many are refused for the same one.
+  var REFUSALS_MAX = 200; // names in all
+  function refusals(list, o) {
+    var by = Object.create(null), order = [], left = REFUSALS_MAX;
+    list.forEach(function (x) { var k = x.reason || ''; if (!by[k]) { by[k] = []; order.push(k); } if (x.id || x.name) by[k].push(x); });
+    return el('ul', Object.assign({ class: 'fl-refused', 'data-refused': String(list.length) }, o), order.map(function (k) {
+      var all = by[k], l = all.slice(0, Math.max(1, left)), why = el('span', { class: 'muted server-text' }, HC.core.managerText(k));
+      var names = l.map(function (x, i) {
+        return [i ? ', ' : '', x.id && x.name ? el('a', { href: '#/machine/' + encodeURIComponent(x.id) }, x.name) : el('span', { class: x.name ? null : 'mono' }, x.name || x.id)];
+      });
+      left -= l.length;
+      if (all.length > l.length) names.push(' +' + (all.length - l.length));
+      return el('li', null, all.length > 8 ? [HC.tn('common.machines', all.length, { n: all.length }), ': ', why, el('div', null, names)] : [names, all.length ? ': ' : '', why]);
+    }));
+  }
   function section(title, body, o) {
     o = o || {};
     var id = nextId('sec');
@@ -553,14 +569,17 @@
         say(typeof err === 'string' ? err : '');
         if (!err) finish(true);
       } });
+      var head = el('h2', { class: 'dialog-title', id: 'dlg-title', tabindex: '-1' }, o.title);
       d.addEventListener('input', function () { say(''); });
-      var cancel = button(o.cancel || t(ok ? 'common.cancel' : 'common.close'), { variant: 'secondary', onClick: function () { finish(false); } });
+      // Not "Cancel" beside a button that begins with that word ("ยกเลิก" and "ยกเลิก Cutover นี้").
+      var twice = String(o.confirm || '').indexOf(t('common.cancel')) === 0;
+      var cancel = button(o.cancel || t(ok && !twice ? 'common.cancel' : 'common.close'), { variant: 'secondary', onClick: function () { finish(false); } });
       // handle: the caller may close the dialog from inside its body (a
       // link in it that leads to another page).
       if (o.handle) o.handle.close = function () { finish(false); };
       d.appendChild(el('div', { class: 'dialog-inner' },
         el('div', { class: 'dialog-head' }, o.icon ? el('span', { class: 'dialog-icon', 'aria-hidden': 'true' }, icon(o.icon)) : null,
-          el('h2', { class: 'dialog-title', id: 'dlg-title' }, o.title)),
+          head),
         o.intro ? el('p', { class: 'dialog-intro', id: 'dlg-intro' }, o.intro) : null,
         lines, o.body || null,
         o.typed ? field(o.typedLabel || t('confirm.typeName', { name: o.typed }), typedInput) : null,
@@ -570,7 +589,10 @@
       HC.ui.dialogOpen++;
       if (d.showModal) d.showModal(); else d.setAttribute('open', '');
       first = typedInput || (o.body && o.body.querySelector && o.body.querySelector('select,input')) || cancel;
-      if (first && first.focus) first.focus();
+      // A dialog that is longer than the window is read from its head: the focus in the field at its end would scroll there
+      // before the person has read what they confirm.
+      var below = first.getBoundingClientRect && first.getBoundingClientRect().bottom > d.getBoundingClientRect().bottom;
+      if (first.focus) (below ? head : first).focus();
     });
   }
 
@@ -598,6 +620,6 @@
     el: el, frag: frag, tf: tf, icon: icon, button: button, more: more, menuSide: menuSide, linkButton: linkButton, runBusy: runBusy, badge: badge,
     steps: steps, stepLine: stepLine, progress: progress, ring: ring, field: field, input: input, select: select, checkbox: checkbox,
     copyText: copyText, radios: radios, choiceCards: choiceCards, illustration: illustration, hintText: hintText, callout: callout, problem: problem, empty: empty, skeleton: skeleton, copyBox: copyBox, copyText: copyText,
-    dl: dl, section: section, dialog: dialog, toast: toast, announce: announce, dialogOpen: 0, onDialogClosed: null
+    dl: dl, refusals: refusals, section: section, dialog: dialog, toast: toast, announce: announce, dialogOpen: 0, onDialogClosed: null
   };
 })(typeof window !== 'undefined' ? window : globalThis);

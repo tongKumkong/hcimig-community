@@ -18,7 +18,8 @@ Thai: [quick-start.th.md](quick-start.th.md)
    - 2 vCPU, 4 GB memory (2 GB is the minimum)
    - CD drive: `hcimig-manager.iso`
    - **one empty disk, 5 GB.** The manager keeps its data on it. Without it, a restart starts from nothing.
-   - one network card, on a network that the sources and the new VMs can reach
+   - one network card, on a network that the sources and the new VMs can reach (a closed network, or none that
+     reaches everything: [operations.md](operations.md#25-a-closed-network), section 2.5)
    - Secure Boot off
 3. Start the VM and open its console. After about a minute it shows:
    - the manager's **address**
@@ -35,7 +36,8 @@ Thai: [quick-start.th.md](quick-start.th.md)
 2. Press **Add a Sangfor HCI** and sign in: the HCI's address, an administrator's name and password.
 3. Pick the **network and datastore** for the new VMs. *Automatic* uses only the virtual datastore
    (aSAN). An iSCSI, FC or NFS datastore is used only when you pick it here. The own disk of one node
-   (local) cannot be used when the HCI has several.
+   (local) cannot be used when the HCI has several. New VMs copy in that network: they need an address there (DHCP) and a
+   way to the manager. A closed network has neither? Open **Copy over another network** and choose one that has.
 4. Press **Save destination**. The manager uploads its boot image to that HCI in the background.
 
 From now on hcimig creates each new VM on that HCI by itself.
@@ -55,6 +57,7 @@ Press **Add a machine** (top right) and choose what the machine is.
 | Any Linux machine | **Linux** | Choose the card that names its system. Copy the one line shown then and run it on the machine as root. |
 | Any Windows machine | **Windows** | Choose the card that names its Windows. Copy the one line shown then and run it in PowerShell as Administrator. |
 | A VM on Hyper-V | **Hyper-V VM** | Choose the card that names the host's Windows. Copy the one line shown then and run it on the Hyper-V host in PowerShell as Administrator. It installs a service on the host (nothing in the VMs), and the window can then be closed. Tested on one host version so far (Windows Server 2022); the check on the host says so on another. With `--foreground` added, it runs in the window instead and stops when the window is closed. |
+| A VM on another platform (Proxmox VE, KVM, Xen, a cloud) | **Linux** or **Windows** | Run the one line inside the VM, as for any machine. Too old for the agent, or switched off: start the VM from `hcimig-source.iso`, or send its disk from the host ([how](hardware.md#a-vm-on-proxmox-ve-or-kvm)). |
 | A physical machine that is too old for the agent, or any machine that is switched off | **Powered-off machine** | Download `hcimig-source.iso` from the page and start the machine from it. It finds the manager by itself and only reads the disks. |
 
 An old VM (Windows XP or Server 2003, CentOS 5) stays on while it is copied: choose the platform it runs
@@ -110,8 +113,8 @@ diagnostics file to whoever supports you:
 - **Everything** (the manager's log and every machine's copy log of the last 24 hours): the
   download icon at the top of the console, or **Settings**, section **Troubleshooting**,
   **Download diagnostics**. When in doubt, send this one.
-- **One machine only** (its whole history): open the machine, tab **Activity**, press
-  **Download diagnostics**.
+- **One machine only** (its whole history): open the machine and press **Download diagnostics**. It
+  is under **Actions** while something is wrong with it, otherwise in the tab **Activity**.
 
 The files have host names and IP addresses in them. They have no passwords and no tokens. Add one
 sentence: what you did, and what you expected.

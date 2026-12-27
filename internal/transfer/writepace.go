@@ -27,7 +27,10 @@ package transfer
 
 import (
 	"fmt"
+	"math"
 	"time"
+
+	"hcimig/internal/trace"
 )
 
 // paceBreaks: how long the copy stands still after a stretch of reading, in the
@@ -58,7 +61,7 @@ type paceFlow struct {
 }
 
 func paceFlowOf(from, to paceLoad) paceFlow {
-	if !from.timed || !to.timed {
+	if !from.timed || !to.timed || to.writes < from.writes { // (a count of 32 bits began anew)
 		return paceFlow{}
 	}
 	f := paceFlow{secs: to.at.Sub(from.at).Seconds(), writes: float64(to.writes - from.writes), waiting: to.waiting > 0}
@@ -66,6 +69,14 @@ func paceFlowOf(from, to paceLoad) paceFlow {
 		f.took = time.Duration(float64(to.writeMS-from.writeMS) / f.writes * float64(time.Millisecond))
 	}
 	return f
+}
+
+// each: so many are done in a second.
+func (f paceFlow) each() float64 {
+	if f.secs <= 0 {
+		return 0
+	}
+	return f.writes / f.secs
 }
 
 // slow: the writes wait long.
@@ -76,14 +87,16 @@ func (f paceFlow) slow() bool { return f.waiting && f.took >= paceWriteSlow }
 // each waits for that: from the end of one to the end of the next, or as the system
 // counts it (a flush is not in its count everywhere). Each of the two is taken for
 // itself, and counts when that is more than room: a program that writes less just now is
-// not held up. x 0: neither does, or next to nothing was written.
+// not held up. Where fewer than half as many come, that counts whatever room says: a
+// program that writes one after the other gets half as much done. x 0: neither does, or
+// next to nothing was written.
 func heldUp(on, off paceFlow, room time.Duration) (x float64, more time.Duration) {
 	if off.writes < paceFewest || on.secs <= 0 || off.secs <= 0 {
 		return 0, 0
 	}
-	beside, without := on.secs/(on.writes+1), off.secs/off.writes
-	if d := time.Duration((beside - without) * 1e9); d > room {
-		x, more = beside/without, d
+	beside, without := time.Duration(on.secs/(on.writes+1)*1e9), time.Duration(off.secs/off.writes*1e9)
+	if d := beside - without; d > room || beside >= paceHeldUp*atLeast(without, paceWriteRoom) {
+		x, more = float64(beside)/float64(without), d
 	}
 	if d := on.took - off.took; on.writes >= paceFewest && d > room {
 		if s := float64(on.took) / float64(atLeast(off.took, paceWriteRoom)); s > x {
@@ -94,6 +107,18 @@ func heldUp(on, off paceFlow, room time.Duration) (x float64, more time.Duration
 		}
 	}
 	return x, more
+}
+
+// askAgain: after n comparisons right one after the other, in which the writes came at least
+// x times faster without the copy, another one has to say so as well. Somebody may have begun
+// to write just then. And where few writes are done without the copy (off), a third one has to:
+// they may have come together by chance, and the copy would stand still for a machine that has
+// hardly anything to write.
+func askAgain(n int, x float64, off paceFlow) bool {
+	if off.slow() {
+		return n == 1 && x >= paceHeldSlow
+	}
+	return x >= paceHeldTwice && (n == 1 || n == 2 && off.writes < 2*paceFewest)
 }
 
 func atLeast(d, least time.Duration) time.Duration {
@@ -110,10 +135,18 @@ type writeGuard struct {
 	since time.Time     // it has been that
 	keep  time.Duration // so long before less is tried
 	trial bool          // it was made less, and no comparison has said yet whether that will do
+	each  float64       // so many writes a second come when they are not held up: the most that two looks in a row found
+	last  float64       // and the last look
+	fewer int           // so many looks in a row found clearly fewer
 }
 
-// held: the writes come faster without the copy; much: far faster.
-func (g *writeGuard) held(much bool, now time.Time, tm paceTimes) {
+// held: the writes come faster without the copy; much: far faster. each: so many come in a
+// second beside it.
+func (g *writeGuard) held(much bool, each float64, now time.Time, tm paceTimes) {
+	if !g.trial || g.fewer > 1 { // nothing is known of the program yet, or it was wrong
+		g.each, g.last = each, 0
+	}
+	g.fewer = 0
 	switch {
 	case g.trial:
 		g.level++ // back to where they were not held up
@@ -128,13 +161,20 @@ func (g *writeGuard) held(much bool, now time.Time, tm paceTimes) {
 	g.trial, g.since = false, now
 }
 
-// fine: they come about as fast beside the copy. least: the level that it may come
-// down to.
-func (g *writeGuard) fine(now time.Time, tm paceTimes, least int) {
+// fine: they come about as fast beside the copy, each of them in a second. least: the level
+// that it may come down to. Less is tried after a while, and at once when two looks in a row
+// find clearly fewer writes than there were: the program has ended, or does something else.
+// (How many there were does not go by one look. That may find what had piled up beside the
+// copy, and a program that goes on as before would be held up again and again.)
+func (g *writeGuard) fine(each float64, now time.Time, tm paceTimes, least int) {
 	if g.trial {
 		g.trial, g.keep = false, tm.keepLevel
 	}
-	if g.level > least && now.Sub(g.since) >= g.keep {
+	g.each, g.last = math.Max(g.each, math.Min(each, g.last)), each
+	if g.fewer++; g.level == 0 || each*paceHeldTwice > g.each {
+		g.fewer = 0
+	}
+	if g.level > least && (g.fewer > 1 || now.Sub(g.since) >= g.keep) {
 		g.level, g.trial, g.since = g.level-1, true, now
 	}
 }
@@ -228,12 +268,15 @@ func (p *ReadPace) watch(from paceLoad, on paceFlow, still func() bool) (off pac
 // draws the conclusion.
 func (p *ReadPace) compare(from time.Time, on, off paceFlow, end paceLoad) {
 	if !end.timed {
-		// Nothing is known of the writes: the system does not count them, or the
-		// copy's reads took so long that no look came about.
+		// Nothing is known of the writes: the system does not count them, the
+		// copy's reads took so long that no look came about, or they are looked at for all
+		// disks together.
+		p.mu.Lock()
 		if p.gap *= 2; !p.last.timed || p.gap > p.tm.look {
 			p.gap = p.tm.look
 		}
 		p.nextLook = from.Add(p.gap)
+		p.mu.Unlock()
 		return
 	}
 	still := time.Since(from)
@@ -241,7 +284,7 @@ func (p *ReadPace) compare(from time.Time, on, off paceFlow, end paceLoad) {
 	room, _ := p.writeRoom(off)
 	p.mu.Unlock()
 	x, more := heldUp(on, off, room)
-	if x >= paceHeldTwice || off.slow() && x >= paceHeldSlow {
+	for n := 1; askAgain(n, x, off); n++ {
 		p.mu.Lock()
 		d := 2 * p.tm.watch
 		if p.g.level > 0 && d < 3*p.cycle {
@@ -274,6 +317,33 @@ func (p *ReadPace) compare(from time.Time, on, off paceFlow, end paceLoad) {
 	}
 }
 
+// heeds draws the conclusion of a look at the writes to all disks of the machine, made while
+// this one was read (sidewrite.go). nil: nobody writes. again: the next one is to come soon.
+func (p *ReadPace) heeds(now time.Time, l *sideLook) (again bool) {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	if l == nil || !p.o.Yield { // it goes another way since that look
+		p.noWrites()
+		p.mu.Unlock()
+		return false
+	}
+	say := p.heed(now, l.still, l.x, l.more, l.on, l.off)
+	again = p.gap <= p.tm.first
+	p.mu.Unlock()
+	if say != nil {
+		say()
+	}
+	return again
+}
+
+// noWrites: there is nobody to stand still for (p.mu held).
+func (p *ReadPace) noWrites() {
+	p.g.level, p.g.trial, p.c.stands = 0, false, 0
+	p.holds, p.doubt = false, false
+}
+
 // writeRoom: how much longer a write may take because of the copy: as much as a small
 // read of the same disk (paceRoom), or more where the writes are the slower ones, and
 // on top of what the small reads wait. That was weighed against the speed already
@@ -304,11 +374,13 @@ func (p *ReadPace) heed(now time.Time, still time.Duration, x float64, more time
 		p.usual = off.took
 	}
 	step, level, slow := p.c.step, p.g.level, off.slow()
+	each := paceFlow{secs: on.secs + off.secs, writes: on.writes + off.writes}.each()
 	_, far := p.writeRoom(off)
 	held := x >= paceHeldUp || x >= paceHeldTwice && p.doubt || slow && x >= paceHeldSlow && level < paceQuarter
-	p.doubt = !held && x >= paceHeldTwice
+	p.holds, p.doubt = held, !held && x >= paceHeldTwice
 	switch {
 	case held:
+		p.gaveWay++
 		one := paceStepFor(1)
 		much := x >= paceHeldFar && more > far
 		if step > one && level == 0 && !much {
@@ -317,7 +389,7 @@ func (p *ReadPace) heed(now time.Time, still time.Duration, x float64, more time
 			if step > one {
 				p.c.step = one
 			}
-			p.g.held(much, now, p.tm)
+			p.g.held(much, on.each(), now, p.tm)
 		}
 		if more <= paceRoomFar {
 			for p.c.step < step && !p.c.keeps(p.c.step, 0) {
@@ -337,12 +409,12 @@ func (p *ReadPace) heed(now time.Time, still time.Duration, x float64, more time
 			p.heldMost = x
 		}
 	case off.secs > 0 && slow:
-		p.g.fine(now, p.tm, paceQuarter)
+		p.g.fine(each, now, p.tm, paceQuarter)
 	case off.secs > 0:
-		p.g.fine(now, p.tm, 0)
+		p.g.fine(each, now, p.tm, 0)
 	}
 	p.c.stands = paceBreaks[p.g.level]
-	if p.c.step != step || p.g.level != level || p.g.trial || p.doubt {
+	if p.c.step != step || p.g.level != level || p.g.trial || p.doubt || p.g.fewer == 1 {
 		p.gap = p.tm.first
 	} else if p.gap *= 2; p.gap > p.tm.look {
 		p.gap = p.tm.look
@@ -360,27 +432,22 @@ func (p *ReadPace) heed(now time.Time, still time.Duration, x float64, more time
 		return nil
 	}
 	ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
-	a := func(f paceFlow) float64 {
-		if f.secs == 0 {
-			return 0
-		}
-		return float64(int64(f.writes/f.secs*10)) / 10
-	}
+	a := func(f paceFlow) float64 { return trace.Round(f.each(), 1) }
 	f := map[string]interface{}{"writes_per_s": a(on), "writes_per_s_without": a(off), "write_ms": ms(on.took), "write_ms_without": ms(off.took),
 		"reads_at_once": paceSteps[p.c.step].reads, "read_kb": paceSteps[p.c.step].bytes >> 10, "breaks": paceBreaks[p.g.level],
 		"mb_per_s": inMB(p.c.gets())}
-	msg := fmt.Sprintf("this machine's writes are held up by the copy (%.0f a second beside it, %.0f without; one takes %.1f ms, %.1f without)", a(on), a(off), ms(on.took), ms(off.took))
+	msg := fmt.Sprintf("this machine's writes are held up by the copy (%s a second beside it, %s without; one takes %.1f ms, %.1f without)", trace.Num(a(on), 0), trace.Num(a(off), 0), ms(on.took), ms(off.took))
 	switch {
 	case !held:
 		p.saidSlow = true
-		msg = fmt.Sprintf("writes to this disk take %.0f ms while the copy stands still, too: the storage is slow for everybody, and the copy gives way no further for them than to a quarter of the time", ms(off.took))
+		msg = fmt.Sprintf("this machine's writes take %.0f ms while the copy stands still, too: the storage is slow for everybody, and the copy gives way no further for them than to a quarter of the time", ms(off.took))
 	case first:
 		p.saidHeld, p.told = true, now
 		msg += ": the copy gives way"
 		if gets := p.c.gets(); gets > 0 {
-			msg += fmt.Sprintf(" and reads about %.0f MB/s now", gets/1e6)
+			msg += readsNow(gets)
 		}
-		msg += ". It reads less at once and stands still after each stretch of reading, until they come about as fast as without it. With the machine's setting copy_priority=normal it does not give way"
+		msg += ". It reads less at once and stands still after each stretch of reading, until they come about as fast as without it. Set to full speed (Times and speed) it does not give way"
 	default:
 		p.told = now
 		msg += fmt.Sprintf(": %d read(s) of %d KiB at once now, and %g times as long still as reading", paceSteps[p.c.step].reads, paceSteps[p.c.step].bytes>>10, paceBreaks[p.g.level])

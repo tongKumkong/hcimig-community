@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -135,6 +136,10 @@ type Row struct {
 	WindowEnd   *time.Time        `json:"window_end,omitempty"`
 	Owner       string            `json:"owner,omitempty"`
 	Note        string            `json:"note,omitempty"`
+	// The new VM's addresses as the list has them (NewAddrs reads them).
+	NewAddress string `json:"new_address,omitempty"`
+	NewGateway string `json:"new_gateway,omitempty"`
+	NewDNS     string `json:"new_dns,omitempty"`
 	// Problems: plan columns of this row that could not be read ("window
 	// start: not a date").
 	Problems []string `json:"problems,omitempty"`
@@ -149,7 +154,53 @@ type Row struct {
 // HasPlan: a person filled in a plan column of the row.
 func (r *Row) HasPlan() bool {
 	return r.Wave != "" || r.Group != "" || r.Order != 0 || r.Destination != "" || r.Datastore != "" || len(r.NetworkMap) > 0 ||
-		r.WindowStart != nil || r.WindowEnd != nil || r.Owner != "" || r.Note != ""
+		r.WindowStart != nil || r.WindowEnd != nil || r.Owner != "" || r.Note != "" || r.NewAddress != ""
+}
+
+// NewAddr is what a list says of one network card of the new VM.
+type NewAddr struct {
+	Card int // from 1
+	// Address, with the length of its network; "" for a card that keeps the source's.
+	Address, Gateway string
+	DNS              []string
+}
+
+// AsSource is written in new_address for a card that keeps the source's address:
+// nothing is asked about it any more.
+const AsSource = "source"
+
+// NewAddrs reads the columns new_address, new_gateway and new_dns: one value for each
+// network card in their order, with ; between two. A card with none is left out.
+func (r *Row) NewAddrs() ([]NewAddr, error) {
+	split := func(s string) []string {
+		if strings.TrimSpace(s) == "" {
+			return nil
+		}
+		return strings.Split(s, ";")
+	}
+	addrs, gws, dns := split(r.NewAddress), split(r.NewGateway), split(r.NewDNS)
+	at := func(l []string, i int) string {
+		if i < len(l) {
+			return strings.TrimSpace(l[i])
+		}
+		return ""
+	}
+	var out []NewAddr
+	for i := 0; i < len(addrs) || i < len(gws) || i < len(dns); i++ {
+		a := NewAddr{Card: i + 1, Address: at(addrs, i), Gateway: at(gws, i), DNS: strings.FieldsFunc(at(dns, i), func(c rune) bool { return c == ' ' || c == ',' })}
+		switch keep := strings.EqualFold(a.Address, AsSource); {
+		case a.Address == "" && a.Gateway == "" && len(a.DNS) == 0:
+			continue
+		case (a.Address == "" || keep) && (a.Gateway != "" || len(a.DNS) > 0):
+			return nil, errors.New("a gateway or DNS servers need an address in new_address, for the same network card")
+		case keep:
+			a.Address = ""
+		case !strings.Contains(a.Address, "/") || net.ParseIP(strings.SplitN(a.Address, "/", 2)[0]) == nil:
+			return nil, errors.New("write it with the length of its network, for example 192.0.2.20/24, with ; between the network cards")
+		}
+		out = append(out, a)
+	}
+	return out, nil
 }
 
 // List is a read list.
@@ -797,6 +848,9 @@ var planCols = map[string][]string{
 	"window_end":   {"windowend", "cutoverwindowend"},
 	"owner":        {"owner", "contact"},
 	"note":         {"note", "notes"},
+	"new_address":  {"newaddress", "newip", "newipaddress"},
+	"new_gateway":  {"newgateway"},
+	"new_dns":      {"newdns", "newdnsservers"},
 }
 
 // Columns of hcimig's own CSV that it writes and does not read back (the
@@ -1272,6 +1326,11 @@ func read(src source, kind string, loc *time.Location, lim Limits) (*List, error
 			r.WindowStart, r.WindowEnd = nil, nil
 		}
 		r.Owner, r.Note = Clean(get("owner"), 120), Clean(get("note"), 400)
+		r.NewAddress, r.NewGateway, r.NewDNS = Clean(get("new_address"), 200), Clean(get("new_gateway"), 200), Clean(get("new_dns"), 400)
+		if _, err := r.NewAddrs(); err != nil {
+			r.Problems = append(r.Problems, "new address: "+err.Error())
+			r.NewAddress, r.NewGateway, r.NewDNS = "", "", ""
+		}
 
 		r.Key = rowKey(&r)
 		if first := seen[r.Key]; first > 0 {
@@ -1325,7 +1384,8 @@ var knownFlag = map[string]bool{FlagRDM: true, FlagIndependent: true, FlagShared
 func (r *Row) textBytes() int {
 	n := len(r.Key) + len(r.Name) + len(r.Ref) + len(r.UUID) + len(r.BIOSUUID) + len(r.Datacenter) + len(r.Cluster) + len(r.Host) +
 		len(r.Folder) + len(r.Power) + len(r.OS) + len(r.Firmware) + len(r.DNSName) + len(r.IP) + len(r.Platform) +
-		len(r.Wave) + len(r.Group) + len(r.Destination) + len(r.Datastore) + len(r.Owner) + len(r.Note)
+		len(r.Wave) + len(r.Group) + len(r.Destination) + len(r.Datastore) + len(r.Owner) + len(r.Note) +
+		len(r.NewAddress) + len(r.NewGateway) + len(r.NewDNS)
 	for _, x := range r.Networks {
 		n += len(x) + 16
 	}

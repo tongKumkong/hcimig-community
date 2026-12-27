@@ -13,6 +13,7 @@ package manager
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
 	"hcimig/internal/inventory"
@@ -38,6 +39,17 @@ func (m *Manager) osFromLook(j *Job, src *Node, g *inventory.GuestLook) {
 	if said != g.OS {
 		j.logStep(trace.Info, "guest.look", trace.PhOK, fmt.Sprintf("the copied disks say the system is %q; the source platform calls it %q. hcimig names it by the disks from now on", g.OS, said), trace.F{"os": g.OS, "platform_os": said})
 	}
+}
+
+// vlansFromLook takes the VLANs that a Linux has on its cards from a look at the copied disks.
+// m.mu held.
+func (m *Manager) vlansFromLook(j *Job, src *Node, g *inventory.GuestLook) {
+	if src == nil || src.Machine == nil || g.Facts == nil || g.Facts.Within == nil || !platform.IsAgentless(src.Machine.Platform) || reflect.DeepEqual(src.SeenWithin, g.Facts.Within) {
+		return
+	}
+	src.SeenWithin = g.Facts.Within
+	src.Machine = seenOS(src, src.Machine)
+	m.sayNets(j)
 }
 
 // osFromAdapt takes the system's name from what the cutover's adaptation
@@ -69,13 +81,26 @@ func adaptedOS(j *Job) string {
 	return ""
 }
 
-// seenOS: the machine as a reader reported it, named by its copied disks
-// when they were looked at. mc is not changed.
+// seenOS: the machine as a reader reported it, with what its copied disks said
+// when they were looked at: its name, since when it waits for a restart
+// (restartwait.go), its VLANs, and what it starts by itself at certain times. mc is
+// not changed.
 func seenOS(n *Node, mc *inventory.Machine) *inventory.Machine {
-	if n == nil || n.SeenOS == "" || mc == nil || !platform.IsAgentless(mc.Platform) || mc.OS == n.SeenOS {
+	if n == nil || mc == nil || !platform.IsAgentless(mc.Platform) {
 		return mc
 	}
 	c := *mc
+	c.RestartWaitSince, c.Scheduled = n.SeenWait, n.SeenScheduled
+	c.NICs = n.SeenWithin.OnCards(mc.NICs, func(i int) bool {
+		has := mc.NICs[i].Carries
+		if o := n.Origin; has == nil && o != nil && len(o.Carries) == len(mc.NICs) {
+			has = o.Carries[i]
+		}
+		return has != nil && has.Tagged != ""
+	})
+	if n.SeenOS == "" || mc.OS == n.SeenOS {
+		return &c
+	}
 	if c.PlatformOS == "" {
 		c.PlatformOS = mc.OS
 	}

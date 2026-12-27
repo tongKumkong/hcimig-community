@@ -318,26 +318,29 @@ func (b *branchHost) do(ctx context.Context, op, script string) ([]byte, error) 
 		b.say("rct-match: %v", disks)
 		return json.Marshal(map[string]interface{}{"disks": disks})
 	case "rct-changes":
-		path := reInPath.FindStringSubmatch(script)[1]
-		rp, file := idOf(reInLimit.FindStringSubmatch(script)[1])
-		n := b.shows(path)
-		if b.merged[path] || file != b.bottom(path) || !b.above(b.born[rp], n) {
-			return nil, errors.New("GetVirtualDiskChanges failed with code 32768")
-		}
-		offs, lens := []string{}, []string{}
-		// Seen on the lab: it answers for the id of a point that was
-		// destroyed too. That is worth nothing.
-		if _, there := b.rps[rp]; there {
-			for ; n != b.born[rp]; n = b.up[n] {
-				if w, ok := b.wrote[n]; ok && w.file == file {
-					offs, lens = append(offs, strconv.Itoa(w.block*branchBlock)), append(lens, strconv.Itoa(branchBlock))
-				}
-			}
-		}
-		b.say("%s: written since %s: %v", path, rp, offs)
-		return json.Marshal(map[string]interface{}{"offsets": offs, "lengths": lens, "processed": reSize.FindStringSubmatch(script)[1], "calls": 1})
+		return answerWritten(script, b.written)
 	}
 	return b.rctFake.Run(ctx, op, script)
+}
+
+func (b *branchHost) written(point, path, limit string, size int64) (map[string]interface{}, error) {
+	rp, file := idOf(limit)
+	if _, there := b.rps[point]; !there {
+		b.say("%s: %s is gone", path, point)
+		return map[string]interface{}{"gone": true}, nil
+	}
+	n := b.shows(path)
+	if rp != point || b.merged[path] || file != b.bottom(path) || !b.above(b.born[rp], n) {
+		return nil, errors.New("GetVirtualDiskChanges failed with code 32768")
+	}
+	offs, lens := []string{}, []string{}
+	for ; n != b.born[rp]; n = b.up[n] {
+		if w, ok := b.wrote[n]; ok && w.file == file {
+			offs, lens = append(offs, strconv.Itoa(w.block*branchBlock)), append(lens, strconv.Itoa(branchBlock))
+		}
+	}
+	b.say("%s: written since %s: %v", path, rp, offs)
+	return map[string]interface{}{"offsets": offs, "lengths": lens, "processed": strconv.FormatInt(size, 10), "calls": 1}, nil
 }
 
 // idOf: the reference point and the disk of a change tracking id

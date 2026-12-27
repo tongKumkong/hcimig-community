@@ -85,7 +85,7 @@ func TestChangedRegionsOnePartFails(t *testing.T) {
 	f := newFake(t)
 	f.addVM(legacyVM())
 	c := connectT(t, f, nil)
-	c.crt.part, c.crt.partMin, c.crt.partSlow = 1<<20, 1<<20, 1<<20
+	c.crt.part, c.crt.partMin, c.crt.partSlow, c.crt.partMax = 1<<20, 1<<20, 1<<20, 2<<20 // (however fast it answers, no part is all of the disk)
 	d, tok := twoPasses(t, f, c, func() { f.writeDisk(1, 9<<20, []byte("written")) })
 	f.crtHook = func(start, end int64) int {
 		if start < 4<<20 && end > 3<<20 {
@@ -166,6 +166,45 @@ func TestChangedRegionsPartsRefused(t *testing.T) {
 	ext, err := d.ChangedSince(tok)
 	if err != nil || len(ext) != 1 || ext[0].Offset != 9<<20 {
 		t.Fatalf("named %v, %v", ext, err)
+	}
+}
+
+// A cluster that answers for all that follows, whatever end is asked for: it is
+// asked about the whole disk in one question, and so is every further disk at
+// once; not in ever smaller parts that each name all the rest.
+func TestChangedRegionsEndNotHeeded(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		writes int
+		ok     bool // so many are believed in one answer
+	}{{"few", 90, true}, {"many", 150, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			f.addVM(legacyVM())
+			f.crtBlock, f.crtNoEnd = 512, true
+			c := connectT(t, f, nil)
+			c.crt.part, c.crt.partMin, c.crt.regions = 2<<20, 1<<20, 100
+			d, tok := twoPasses(t, f, c, func() {
+				for i := 0; i < tc.writes; i++ {
+					f.writeDisk(1, 10<<20+i*1024, []byte("written"))
+				}
+			})
+			calls := func() int {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return f.crtCalls
+			}
+			for i, most := range []int{crtAtOnce + 1, 1} {
+				before := calls()
+				ext, err := d.ChangedSince(tok)
+				if (err == nil) != tc.ok || tc.ok && len(ext) != tc.writes {
+					t.Fatalf("question %d: %d regions named, %d written, %v", i+1, len(ext), tc.writes, err)
+				}
+				if n := calls() - before; n > most {
+					t.Fatalf("question %d: %d calls, at most %d are needed", i+1, n, most)
+				}
+			}
+		})
 	}
 }
 

@@ -29,7 +29,7 @@ ok()   { echo "ok   $*"; }
 is()   { [ "$1" = "$2" ] && ok "$3" || fail "$3 (got: $1, want: $2)"; }
 log()  { echo "[finalize] $*"; }
 fact() { local s=$1 k=$2; shift 2; echo "##hcimig step=$s status=fact key=$k msg=$*"; }
-eval "$(sed -n '/^# BEGIN guestaddrs/,/^# END guestaddrs/p' "$FIN")"
+for b in winwrite guestaddrs; do eval "$(sed -n "/^# BEGIN $b/,/^# END $b/p" "$FIN")"; done
 type ga_linux >/dev/null 2>&1 && type ga_windows >/dev/null 2>&1 && type ga_result >/dev/null 2>&1 && ok "the guestaddrs block loads on its own" || { fail "block not found"; exit 1; }
 sum() { (cd "$1" && find . -type f -exec sha256sum {} + | sort -k2 | sha256sum); }
 

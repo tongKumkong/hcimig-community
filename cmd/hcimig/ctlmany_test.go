@@ -80,11 +80,11 @@ func TestCtlMachinesPagesAndCSV(t *testing.T) {
 	if refs := readCSVColumnOpt(f, "ref"); refs != nil {
 		t.Fatalf("ref column found: %v", refs)
 	}
-	// The columns of before stay where they were; source_ref is the last
-	// one, and a value a spreadsheet would run as a formula is made text.
+	// The columns of before stay where they were, new ones come after them, and a
+	// value a spreadsheet would run as a formula is made text.
 	head := strings.Split(strings.TrimSpace(strings.SplitN(b.String(), "\n", 2)[0]), ",")
 	before := "id,kind,name,source,status,group,cause,site,platform,connection,datacenter,cluster,host,folder,destination,wave,os,ips,percent,created"
-	if strings.Join(head[:len(head)-1], ",") != before || head[len(head)-1] != "source_ref" {
+	if strings.Join(head, ",") != before+",source_ref,old" {
 		t.Fatalf("columns: %v", head)
 	}
 	if refs := readCSVColumn(f, "source_ref"); len(refs) != 3 || refs[2] != "'=vm-2" {
@@ -137,5 +137,88 @@ func TestMachinesSayWhyInWords(t *testing.T) {
 	printMachines(rows, causes, true, &b)
 	if !strings.Contains(b.String(), "failed:pass.done") {
 		t.Errorf("the CSV lost the key:\n%s", b.String())
+	}
+}
+
+// A command about one machine or one connection does not ask for the whole state: at 20,000
+// machines that is 138 MB, and the manager does nothing else for the time that it takes.
+func TestCtlAsksForWhatItNeeds(t *testing.T) {
+	var asked []string
+	removed := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Method+" "+r.URL.RequestURI())
+		var v interface{} = map[string]interface{}{}
+		switch r.URL.Path {
+		case "/api/state":
+			v = map[string]interface{}{"options": map[string]interface{}{"version": "2026.12.27.0000"},
+				"connections": []map[string]interface{}{{"name": "vc", "kind": "vsphere", "collector": map[string]interface{}{"name": "reader-vc", "state": "ready", "online": true}}}}
+		case "/api/nodes":
+			if r.URL.Query().Get("kind") == "agent" {
+				v = map[string]interface{}{"nodes": []map[string]interface{}{{"id": "n1", "name": "web01", "kind": "agent"}}}
+			}
+		case "/api/nodes/n1":
+			if removed {
+				w.WriteHeader(404)
+				v = map[string]string{"error": "no such node"}
+				break
+			}
+			v = map[string]interface{}{"id": "n1", "machine": map[string]interface{}{"boot_image": true}}
+		case "/api/nodes/n1/uninstall":
+			removed = true
+		case "/api/jobs/j1":
+			v = map[string]interface{}{"id": "j1", "name": "web01", "source_node": "n1", "state": "synced"}
+		case "/api/connections/vc/check":
+			v = map[string]interface{}{"report": map[string]interface{}{"verdict": "ready"}}
+		}
+		json.NewEncoder(w).Encode(v)
+	}))
+	defer srv.Close()
+	tok := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tok, []byte("t\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &ctl{base: srv.URL, hc: srv.Client(), token: "t"}
+	if k := c.sourceKind("n1"); k != "image" {
+		t.Errorf("the source started from the boot image is %q", k)
+	}
+	if v := c.managerVersion(); v != "2026.12.27.0000" {
+		t.Errorf("the manager's release: %q", v)
+	}
+	for _, x := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"cutover", "j1", "--yes"}, `"ok"`},
+		{[]string{"collector", "status", "vc"}, "reader-vc"},
+		{[]string{"check", "vc"}, "ready"},
+		{[]string{"node", "uninstall", "web01", "--yes"}, "removed"},
+	} {
+		if out := stdoutOf(t, func() { ctlMain(append([]string{"--manager", srv.URL, "--token-file", tok, "--json"}, x.args...)) }); !strings.Contains(out, x.want) {
+			t.Errorf("%v: %s", x.args, out)
+		}
+	}
+	for _, a := range asked {
+		if strings.HasPrefix(a, "GET /api/state") && a != "GET /api/state?jobs=0" {
+			t.Errorf("asked for every machine: %v", asked)
+			break
+		}
+	}
+}
+
+// "ctl job db1" says the job's status and cause also where the names of more than a page of
+// machines have "db1" in them: without a word it left out both.
+func TestCtlJobAmongManyOfItsName(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query().Get("q"); q == "job-of-db1" {
+			w.Write([]byte(`{"machines":[{"id":"job-of-db1","name":"db1","status":"failed","cause":"space"}],"cause_text":{"space":"the datastore is full"}}`))
+			return
+		}
+		w.Write([]byte(`{"machines":[` + strings.Repeat(`{"id":"other","name":"a-db1","status":"done"},`, 49) + `{"id":"other","name":"a-db1","status":"done"}]}`))
+	}))
+	defer srv.Close()
+	c := &ctl{base: srv.URL, hc: srv.Client()}
+	row, cause := c.jobRow(map[string]interface{}{"id": "job-of-db1", "name": "db1"})
+	if str(row, "status") != "failed" || cause != "the datastore is full (space)" {
+		t.Errorf("%v, %q", row, cause)
 	}
 }

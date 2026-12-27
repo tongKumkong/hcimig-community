@@ -75,7 +75,7 @@ func TestGoBackRefusalsAndOrder(t *testing.T) {
 		t.Fatalf("the reader's order: %+v", c)
 	}
 	if j.State != "failed" || j.FailedStep != stepGoBack || !j.Passes[len(j.Passes)-1].GivenUp || j.Check != nil || j.Tools != "" || m.checkOpen["a"] ||
-		!strings.Contains(j.Detail, "start the new VM from the boot image again") || !strings.Contains(j.Detail, "on its disks only") {
+		!strings.Contains(j.Detail, "start the new VM from the boot image again") || !strings.Contains(j.Detail, "on its disks only. The next copy overwrites it") {
 		t.Fatalf("the machine after going back: state %s step %s detail %q", j.State, j.FailedStep, j.Detail)
 	}
 	if j.VM == nil {
@@ -102,6 +102,43 @@ func TestGoBackRefusalsAndOrder(t *testing.T) {
 	m.mu.Lock()
 }
 
+// hcimig is not signed in to the new VM's platform (the manager was started again without
+// its password): the new VM may run, and the source is not started beside it. Asked for
+// again soon after, the person has shut it down there, as they were told.
+func TestGoBackWithoutThePlatform(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	m.mu.Lock()
+	src := r.source("src-a", "192.0.2.80", true, "Windows Server 2019")
+	j := r.cut(t, "a", "", func(j *Job) { j.SourceAfter = "shutdown" })
+	sent := len(src.queue)
+	was := m.Dests[j.Destination]
+	m.Dests[j.Destination] = &Destination{Name: was.Name, Driver: was.Driver, Params: map[string]string{"connection": "hci1"}}
+	m.Conns["hci1"] = &Connection{Name: "hci1", Kind: "hci"}
+	m.mu.Unlock()
+	back := func() error { return m.Action("a", "go-back", "a") }
+	if err := back(); err == nil || !strings.Contains(err.Error(), "could not be powered off: sign in to hci1 again") || !strings.Contains(err.Error(), "the source is left as it is. Shut the new VM down on the platform") {
+		t.Fatalf("not signed in there: %v", err)
+	}
+	m.mu.Lock()
+	if j.State != "done" || j.Back != nil || len(src.queue) != sent {
+		t.Fatalf("the source is brought back beside a new VM that may run: state %s, orders %+v", j.State, src.queue)
+	}
+	j.giveUpAsked = time.Now().Add(-giveUpAgain - time.Minute)
+	m.mu.Unlock()
+	if back() == nil {
+		t.Fatal("an answer of long ago counts as one of now")
+	}
+	if err := back(); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c := lastCmdLocked(src); c.Cmd != "start-source" || !strings.Contains(j.Back.VM, "could not reach the destination") || r.stopped != 0 {
+		t.Fatalf("the source after the person's second word: %+v, %+v", c, j.Back)
+	}
+}
+
 // What is done to the source, by how the cutover took it off; where
 // hcimig cannot do it, the words say what a person must do.
 func TestGoBackSourceByHowItWasTakenOff(t *testing.T) {
@@ -115,17 +152,19 @@ func TestGoBackSourceByHowItWasTakenOff(t *testing.T) {
 		cmd     string
 		byHand  bool
 		says    string
+		not     string
 		vmSays  string
 		stopped int
 	}
 	cases := []tc{
 		{id: "keep", reader: true, after: "keep", says: "Nothing was done to the source at the cutover", stopped: 1},
-		{id: "shut-agent", after: "shutdown", byHand: true, says: "hcimig cannot start a machine that is off. Start it yourself", stopped: 1},
+		{id: "shut-agent", after: "shutdown", byHand: true, says: "hcimig cannot start a machine that is off. Start it yourself" + agentGoneSaid, stopped: 1},
+		{id: "shut-agent-kept", after: "shutdown", mod: func(j *Job, _ *Node) { j.KeepAgent = true }, byHand: true, says: "Start it yourself", not: agentGoneSaid, stopped: 1},
 		{id: "shut-silent", reader: true, after: "shutdown", mod: func(_ *Job, src *Node) { src.LastSeen = src.LastSeen.Add(-1e12) }, byHand: true, says: "its reader is not reporting in", stopped: 1},
 		{id: "disc", reader: true, after: "disconnect", mod: func(j *Job, _ *Node) { j.SrcNetCards = []NetCard{{ID: "4000"}, {ID: "4001"}} }, cmd: "reconnect-source",
 			says: "network cards that were disconnected (2) are connected again", stopped: 1},
 		{id: "disc-nocards", reader: true, after: "disconnect", byHand: true, says: "no record of which of its network cards", stopped: 1},
-		{id: "disc-agent", after: "disconnect", byHand: true, says: "Enable them on its console", stopped: 1},
+		{id: "disc-agent", after: "disconnect", byHand: true, says: "another Linux: restart it)" + agentGoneSaid, stopped: 1},
 		{id: "image", after: "shutdown", mod: func(_ *Job, src *Node) { src.Machine.BootImage = true }, byHand: true, says: "Start it from its own disk", stopped: 1},
 		{id: "svc", reader: true, after: "keep", mod: func(j *Job, _ *Node) { j.SvcLeftStopped = []string{"MSSQLSERVER"} }, byHand: true, says: "start them yourself (MSSQLSERVER)", stopped: 1},
 		{id: "hand", reader: true, after: "shutdown", mod: func(j *Job, _ *Node) { j.Destination = "hand" }, cmd: "start-source",
@@ -147,7 +186,7 @@ func TestGoBackSourceByHowItWasTakenOff(t *testing.T) {
 		}
 		m.mu.Lock()
 		b := j.Back
-		if b == nil || b.ByHand != c.byHand || !strings.Contains(b.Source, c.says) {
+		if b == nil || b.ByHand != c.byHand || !strings.Contains(b.Source, c.says) || c.not != "" && strings.Contains(b.Source, c.not) {
 			t.Fatalf("%s: %+v, want by hand %v with %q", c.id, b, c.byHand, c.says)
 		}
 		var sent Command

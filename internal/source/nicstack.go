@@ -12,10 +12,13 @@ package source
 
 import (
 	"fmt"
+	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"hcimig/internal/inventory"
@@ -26,12 +29,69 @@ import (
 type netIf struct {
 	name, mac string
 	addrs     []string
+	leased    string // the first of them that a DHCP server gave it
+	gw        string // the router of the default route through it
+	down      bool   // switched off
+}
+
+// DefaultRouters: the router of each interface's default route on this Linux
+// (nothing on any other system).
+func DefaultRouters() map[string]string {
+	b, _ := os.ReadFile("/proc/net/route")
+	r, _ := defaultRouters(string(b))
+	return r
+}
+
+// WaysOut: the interfaces over which this Linux sends what no other route is
+// for. Of more than one (their default routes have the same metric) it takes
+// sometimes the one and sometimes the other.
+func WaysOut() []string {
+	b, _ := os.ReadFile("/proc/net/route")
+	return waysOut(string(b))
+}
+
+func waysOut(text string) (out []string) {
+	_, metric := defaultRouters(text)
+	least := uint64(math.MaxUint64)
+	for name, m := range metric {
+		if m < least {
+			least, out = m, nil
+		}
+		if m == least {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// defaultRouters reads /proc/net/route: the router of each interface's default
+// route, the one the kernel prefers, and its metric.
+func defaultRouters(text string) (out map[string]string, best map[string]uint64) {
+	out, best = map[string]string{}, map[string]uint64{}
+	for _, l := range strings.Split(text, "\n") {
+		f := strings.Fields(l) // Iface Destination Gateway Flags RefCnt Use Metric Mask
+		if len(f) < 8 || f[1] != "00000000" || f[7] != "00000000" {
+			continue
+		}
+		gw, err := strconv.ParseUint(f[2], 16, 32)
+		metric, err2 := strconv.ParseUint(f[6], 10, 64)
+		if err != nil || err2 != nil || gw == 0 {
+			continue
+		}
+		if b, ok := best[f[0]]; !ok || metric < b {
+			best[f[0]] = metric
+			out[f[0]] = net.IPv4(byte(gw), byte(gw>>8), byte(gw>>16), byte(gw>>24)).String()
+		}
+	}
+	return out, best
 }
 
 // nicStack reads below root ("/": this machine) what is built on what.
 type nicStack struct {
 	root string
 	perm func(card string) string // the address a card was built with ("": not known)
+	vlan map[string]int           // the VLAN of each interface that has one (nics)
 }
 
 func (s nicStack) sys(name, file string) string {
@@ -157,6 +217,48 @@ func (s nicStack) kind(name string) string {
 	return ""
 }
 
+// vlans reads /proc/net/vlan/config: "eth0.20        | 20  | eth0".
+func (s nicStack) vlans() map[string]int {
+	out := map[string]int{}
+	for _, l := range strings.Split(readSmall(filepath.Join(s.root, "proc/net/vlan/config")), "\n") {
+		if f := strings.Split(l, "|"); len(f) == 3 {
+			if id, err := strconv.Atoi(strings.TrimSpace(f[1])); err == nil {
+				out[strings.TrimSpace(f[0])] = id
+			}
+		}
+	}
+	return out
+}
+
+// tag: the VLAN whose number the frames of name have on the card below it, 0 for none. two:
+// they have a second one inside.
+func (s nicStack) tag(name string, depth int) (id int, two bool) {
+	if s.card(name) || depth > 8 {
+		return 0, false
+	}
+	for _, n := range s.below(name) {
+		if len(s.cards(n, depth+1)) == 0 {
+			continue
+		}
+		id, two = s.tag(n, depth+1)
+		if v := s.vlan[name]; v != 0 && id != 0 {
+			return id, true
+		} else if v != 0 {
+			return v, false
+		}
+		return id, two
+	}
+	return 0, false
+}
+
+// shared: name is a port of a bridge or of Open vSwitch, which are there for the VMs and
+// containers of this machine, running now or not.
+func (s nicStack) shared(name string) bool {
+	_, err := os.Stat(s.sys(name, "brport"))
+	to, _ := os.Readlink(s.sys(name, "master"))
+	return err == nil || filepath.Base(to) == "ovs-system"
+}
+
 // ownMAC: the address a card in a bond was built with. The kernel shows the
 // bond's for it.
 func (s nicStack) ownMAC(card, bond string) string {
@@ -179,14 +281,31 @@ func (s nicStack) ownMAC(card, bond string) string {
 
 // nics lists the cards among ifs, each with the address of its own, and
 // credits the addresses of what is built on cards to the first card below
-// it. notes: which cards form which bond.
+// it, with the VLAN whose number their frames carry there. notes: which cards
+// form which bond.
 func (s nicStack) nics(ifs []netIf) (out []inventory.NIC, notes []string) {
+	s.vlan = s.vlans()
+	tags, others := map[string][]int{}, map[string]bool{}
+	for _, i := range ifs {
+		tagged, shared := s.vlan[i.name] != 0 && !i.down, s.shared(i.name)
+		if !tagged && !shared {
+			continue
+		}
+		id, _ := s.tag(i.name, 0)
+		for _, c := range s.cards(i.name, 0) { // of a bond every one: any of them may carry the frames
+			if tagged {
+				tags[c] = append(tags[c], id)
+			}
+			others[c] = others[c] || shared && id == 0 // else theirs is the VLAN of that interface
+		}
+	}
 	at := map[string]int{}
 	for _, i := range ifs {
 		if !s.card(i.name) {
 			continue
 		}
-		n := inventory.NIC{Name: i.name, MAC: i.mac, Addrs: append([]string(nil), i.addrs...)}
+		n := inventory.NIC{Name: i.name, MAC: i.mac, Addrs: append([]string(nil), i.addrs...), Gateway: i.gw, DHCP: i.leased,
+			Within: &inventory.Within{Tagged: inventory.VLANList(tags[i.name]...), Others: others[i.name]}}
 		if b := s.bond(i.name); b != "" {
 			if m := s.ownMAC(i.name, b); m != "" && m != i.mac {
 				n.MAC, n.UsedMAC = m, i.mac
@@ -202,13 +321,30 @@ func (s nicStack) nics(ifs []netIf) (out []inventory.NIC, notes []string) {
 			continue
 		}
 		if k, ok := at[cards[0]]; ok {
+			// Not a virtual router's (VRRP), with which the other server answers as well.
+			if n := &out[k]; i.mac != "" && i.mac != n.MAC && i.mac != n.UsedMAC && !strings.HasPrefix(i.mac, "00:00:5e:00:") && !containsStr(n.AboveMACs, i.mac) {
+				n.AboveMACs = append(n.AboveMACs, i.mac)
+			}
+			if out[k].Gateway == "" {
+				out[k].Gateway = i.gw
+			}
+			id, two := s.tag(i.name, 0)
+			if id != 0 && out[k].Within.On == nil {
+				out[k].Within.On = map[string]int{}
+			}
 			for _, a := range i.addrs {
 				if !containsStr(out[k].Addrs, a) {
 					out[k].Addrs = append(out[k].Addrs, a)
+					if id != 0 {
+						out[k].Within.On[strings.SplitN(a, "/", 2)[0]] = map[bool]int{false: id}[two]
+					}
 				}
 				if !strings.HasPrefix(a, "fe80:") {
 					held[cards[0]] = append(held[cards[0]], a+" on "+i.name)
 				}
+			}
+			if out[k].DHCP == "" {
+				out[k].DHCP = i.leased
 			}
 		}
 	}
@@ -226,9 +362,12 @@ func (s nicStack) nics(ifs []netIf) (out []inventory.NIC, notes []string) {
 		}
 		line := fmt.Sprintf("network cards %s form %s (%s)", strings.Join(cards, ", "), i.name, kind)
 		if h := held[cards[0]]; len(h) > 0 {
-			line += ", which holds " + strings.Join(h, ", ")
+			if n := len(h); n > 8 {
+				h = append(h[:6], fmt.Sprintf("+%d", n-6))
+			}
+			line += ". Its addresses: " + strings.Join(h, ", ")
 		}
-		notes = append(notes, line+": the new VM keeps the bond. When it gets more than one of these cards, put them on the same network")
+		notes = append(notes, line+". The new VM keeps the bond. When it gets more than one of these cards, put them on the same network")
 	}
 	return out, notes
 }

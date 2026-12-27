@@ -378,3 +378,54 @@ func poke(t *testing.T, path string, off int64) {
 		t.Fatal(err)
 	}
 }
+
+// muteDisk is a disk of the new VM that is not read to its end: from the block
+// at from on, the new VM never says what it holds.
+type muteDisk struct {
+	TargetDisk
+	from  int64
+	until chan struct{}
+}
+
+func (d *muteDisk) ReadAt(p []byte, off int64) (int, error) {
+	if off >= d.from {
+		<-d.until
+		return 0, errors.New("the copy is over")
+	}
+	return d.TargetDisk.ReadAt(p, off)
+}
+
+// How far a copy got decides whether the machine is given up when its copies
+// are ended again and again (manager/spacefloor.go), so it is what the new VM
+// is known to hold: a block counts when the new VM has said what it has there
+// (it is the same, or it is sent now), not when it was read from the source.
+func TestABlockCountsWhenTheNewVMHasAnswered(t *testing.T) {
+	const bs, answered = 64 << 10, 256
+	_, _, r, open := goOnWorld(t)
+	snd, rcv, err := pair(t, "secret", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	over := make(chan struct{})
+	r.Disks[0] = &muteDisk{r.Disks[0], answered * bs, over}
+	d := open()
+	// Its workers read on, a block each, and wait for the answer. There it ends.
+	d.cutAt, d.cut = answered+4, func() { snd.Close(); close(over) }
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		defer rcv.Close()
+		r.Serve(rcv)
+	}()
+	var last Progress
+	_, err = Send(snd, &inventory.Machine{Hostname: "test", OS: "test", Firmware: "bios"}, []SourceDisk{d},
+		SendOptions{BlockSize: bs, Workers: 8, Progress: func(p Progress) { last = p }})
+	snd.Close()
+	<-served
+	if err == nil {
+		t.Fatal("the cut copy ended well")
+	}
+	if read := atomic.LoadInt64(&d.reads); read < answered+4 || last.TotalDone > answered*bs || last.TotalDone < answered*bs/2 {
+		t.Fatalf("%d blocks were read and the new VM answered for %d of them: %d count", read, answered, last.TotalDone/bs)
+	}
+}

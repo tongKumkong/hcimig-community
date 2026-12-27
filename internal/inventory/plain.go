@@ -27,6 +27,8 @@ type PlainPlan struct {
 	// that are still copied (some with Blank parts) and one disk per set
 	// that was turned.
 	Disks []Disk `json:"disks"`
+	// USBDisks: as Machine.USBDisks, with their places among these Disks.
+	USBDisks []Disk `json:"usb_disks,omitempty"`
 	// Changes: one entry per set that becomes a plain disk.
 	Changes []PlainChange `json:"changes,omitempty"`
 	// Dropped: disks of the source that are not copied at all then
@@ -109,6 +111,8 @@ func (m *Machine) AsPlain(pick []string) (*Machine, error) {
 	}
 	c := *m
 	c.Disks = nil
+	disks, usb := joinUSB(m.Plain.Disks, m.Plain.USBDisks, pick)
+	c.USBDisks = usb
 	want := map[string]bool{}
 	for _, n := range pick {
 		if n = strings.TrimSpace(n); n != "" {
@@ -116,7 +120,7 @@ func (m *Machine) AsPlain(pick []string) (*Machine, error) {
 		}
 	}
 	found := map[string]bool{}
-	for _, d := range m.Plain.Disks {
+	for _, d := range disks {
 		if len(want) > 0 && !want[strings.ToLower(d.Name)] {
 			continue
 		}
@@ -130,8 +134,9 @@ func (m *Machine) AsPlain(pick []string) (*Machine, error) {
 		}
 	}
 	if len(missing) > 0 || len(c.Disks) == 0 {
+		offered := append(append([]Disk(nil), disks...), usb...)
 		return nil, fmt.Errorf("the disks of this migration (%s) are not all among what this machine offers now with its software RAID turned into plain disks (%s): missing %s. A RAID set was stopped, removed or changed on the source since the migration was set up",
-			strings.Join(pick, ", "), diskNames(m.Plain.Disks), strings.Join(missing, ", "))
+			strings.Join(pick, ", "), diskNames(offered), strings.Join(missing, ", "))
 	}
 	c.Disks = OrderBootFirst(c.Disks)
 	turned := map[string]bool{}
@@ -189,6 +194,7 @@ func (p *PlainPlan) Clone() *PlainPlan {
 	}
 	c := *p
 	c.Disks = append([]Disk(nil), p.Disks...)
+	c.USBDisks = append([]Disk(nil), p.USBDisks...)
 	for i := range c.Disks {
 		c.Disks[i].Blank = append([]BlankPart(nil), c.Disks[i].Blank...)
 	}
@@ -230,6 +236,17 @@ func setNameLess(a, b string) bool {
 func (p *PlainPlan) FollowIDs(ids map[string]string) (moved []string, err error) {
 	if p == nil || len(ids) == 0 {
 		return nil, nil
+	}
+	if len(p.USBDisks) > 0 {
+		// A set on USB can have changed its number with one of the others.
+		usb := append([]Disk(nil), p.USBDisks...)
+		var every []string
+		for i := range usb {
+			usb[i].Aside = true
+			every = append(every, usb[i].Name)
+		}
+		p.Disks, _ = joinUSB(p.Disks, usb, every)
+		defer func() { p.Disks, p.USBDisks = PartUSB(p.Disks) }()
 	}
 	byID := map[string]int{}
 	for i, d := range p.Disks {

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/platform"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -283,6 +284,7 @@ func TestListVMs(t *testing.T) {
 	f := newFake(t)
 	f.addVM(legacyVM())
 	f.addVM(uefiVM())
+	f.networks[netProd], f.networks[netBackup] = "Production", "Backup"
 	c := connectT(t, f, nil)
 	vms, err := c.ListVMs()
 	if err != nil {
@@ -312,11 +314,17 @@ func TestListVMs(t *testing.T) {
 			t.Fatalf("network shown by uuid although it has a name: %v", w.Networks)
 		}
 	}
+	// And what those networks hand to the cards; db01's card is on one the cluster does not list.
+	if len(w.Carries) != 2 || w.Carries[0] == nil || *w.Carries[0] != (inventory.Carries{VLAN: 10}) || len(d.Carries) != 1 || d.Carries[0] != nil {
+		t.Fatalf("what the networks carry: %+v %+v", w.Carries, d.Carries)
+	}
 }
 
 func TestInventoryLegacy(t *testing.T) {
 	f := newFake(t)
-	f.addVM(legacyVM())
+	vm := legacyVM()
+	vm.nics[1].mode = "Trunked"
+	f.addVM(vm)
 	f.networks[netProd] = "Production"
 	f.networks[netBackup] = "Backup"
 	f.pds = []map[string]interface{}{{"name": "pd-gold", "active": true, "vms": []map[string]interface{}{{"vm_id": legacyUUID, "vm_name": "web01"}}},
@@ -329,12 +337,21 @@ func TestInventoryLegacy(t *testing.T) {
 	if m.Platform != "nutanix" || m.Firmware != "bios" || m.CPUs != 4 || m.MemoryMB != 4096 || m.Hostname != "web01" || m.OS != "Windows Server 2019" {
 		t.Fatalf("%+v", m)
 	}
+	if m.ShownUUID() != legacyUUID || m.GiveUUID() != legacyUUID { // the VM's own id is what its system shows (not looked at on a real cluster)
+		t.Fatalf("hardware id %+v", m.HardwareID)
+	}
 	if len(m.Disks) != 2 || m.Disks[0].Name != "sata.0" || !m.Disks[0].Boot || m.Disks[1].Name != "scsi.0" || m.Disks[1].Boot ||
 		m.Disks[0].Size != 3<<20 || m.Disks[1].Size != 12<<20+4096 || m.Disks[0].Path != "vd-sata-0" || m.Disks[0].Index != 0 || m.Disks[1].Index != 1 {
 		t.Fatalf("disks (configured boot disk sata.0 first, CD-ROM skipped): %+v", m.Disks)
 	}
 	if len(m.NICs) != 2 || m.NICs[0].MAC != "50:6b:8d:aa:bb:01" || m.NICs[0].Network != "Production" || m.NICs[1].Network != "Backup" {
 		t.Fatalf("nics: %+v", m.NICs)
+	}
+	if strings.Join(m.NICs[0].Seen, " ") != "192.0.2.31" || m.NICs[1].Seen != nil {
+		t.Fatalf("addresses the cluster saw: %+v", m.NICs)
+	}
+	if a, b := m.NICs[0].Carries, m.NICs[1].Carries; a == nil || *a != (inventory.Carries{VLAN: 10}) || b == nil || *b != (inventory.Carries{VLAN: 10, Tagged: inventory.SomeVLANs}) {
+		t.Fatalf("what the networks hand to the cards: %+v %+v", a, b)
 	}
 	notes := strings.Join(m.Notes, "\n")
 	if !strings.Contains(notes, `protection domain "pd-gold"`) || strings.Contains(notes, "pd-other") {
@@ -373,10 +390,16 @@ func TestInventoryUEFI(t *testing.T) {
 	if got := fmt.Sprint(m.StayBehind); got != `[{sqldata disk 0 1073741824 volume group "sqldata"} {scsi.2 1048576 volume group vg-uuid-1}]` {
 		t.Fatalf("disks of attached volume groups: %s", got)
 	}
-	for _, want := range []string{"GPU", "Secure Boot"} {
-		if !strings.Contains(notes, want) {
-			t.Fatalf("notes lack %q:\n%s", want, notes)
-		}
+	if !strings.Contains(notes, "Secure Boot") {
+		t.Fatalf("notes lack Secure Boot:\n%s", notes)
+	}
+	card := inventory.Attached{Kind: inventory.AttachedCard, Name: "Tesla T4 (NVIDIA)"}
+	if len(m.Attached) != 1 || m.Attached[0] != card {
+		t.Fatalf("the host's card: %+v", m.Attached)
+	}
+	card.Name = "GPU"
+	if got := (&vmConfig{GPUsAssigned: true}).cards(); len(got) != 1 || got[0] != card || (&vmConfig{}).cards() != nil {
+		t.Fatalf("a card without a name, and none: %+v", got)
 	}
 }
 
@@ -1165,23 +1188,23 @@ func TestShutdownThroughPrism(t *testing.T) {
 		f.mu.Unlock()
 	}
 	set("on", false)
-	if err := c.Shutdown(ctx, legacyUUID, time.Second); err != nil {
+	if _, err := c.Shutdown(ctx, legacyUUID, time.Second, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := calls(); got != "ACPI_SHUTDOWN" {
 		t.Fatalf("a guest that answers is only asked: %s", got)
 	}
 	set("on", true)
-	if err := c.Shutdown(ctx, legacyUUID, 30*time.Millisecond); err != nil {
+	if _, err := c.Shutdown(ctx, legacyUUID, 30*time.Millisecond, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := calls(); got != "ACPI_SHUTDOWN,OFF" {
 		t.Fatalf("a guest that does not answer is powered off: %s", got)
 	}
-	if err := c.Shutdown(ctx, legacyUUID, time.Second); err != nil || calls() != "" {
+	if _, err := c.Shutdown(ctx, legacyUUID, time.Second, nil); err != nil || calls() != "" {
 		t.Fatalf("a VM that is off is left alone: %v", err)
 	}
-	if err := c.Shutdown(ctx, "no-such-vm", time.Second); err == nil {
+	if _, err := c.Shutdown(ctx, "no-such-vm", time.Second, nil); err == nil {
 		t.Fatal("an unknown VM must be an error")
 	}
 	// And back on, when the cutover did not happen.
@@ -1194,6 +1217,71 @@ func TestShutdownThroughPrism(t *testing.T) {
 	}
 	if off, err := c.IsOff(ctx, legacyUUID); err != nil || off {
 		t.Fatalf("started again, and off: %v %v", off, err)
+	}
+}
+
+// A guest that had its time and still runs is not powered off before whoever waits
+// for it has judged it, and why a VM lost its power goes back.
+func TestAGuestThatHadItsTimeIsJudged(t *testing.T) {
+	old := powerPoll
+	powerPoll = 5 * time.Millisecond
+	defer func() { powerPoll = old }()
+	over := errors.New("left as it is")
+	for _, x := range []struct {
+		what   string
+		gone   bool
+		err    error
+		refuse bool
+		cut    string
+		orders string
+	}{
+		{what: "it went off meanwhile", gone: true, orders: "ACPI_SHUTDOWN"},
+		{what: "it is left as it is", err: over, orders: "ACPI_SHUTDOWN"},
+		{what: "it hangs", cut: platform.CutLate, orders: "ACPI_SHUTDOWN,OFF"},
+		{what: "it cannot be asked", gone: true, refuse: true, cut: platform.CutUnasked, orders: "OFF"},
+	} {
+		f := newFake(t)
+		f.addVM(legacyVM())
+		f.ignoreACPI = true
+		c := connectT(t, f, nil)
+		if x.refuse {
+			f.failNext("POST", v2Base+"/vms/"+legacyUUID+"/set_power_state", 422, 1, `{"message":"no ACPI"}`)
+		}
+		cut, err := c.Shutdown(context.Background(), legacyUUID, 20*time.Millisecond, func() (bool, error) { return x.gone, x.err })
+		f.mu.Lock()
+		orders := strings.Join(f.powerCalls, ",")
+		f.mu.Unlock()
+		if cut != x.cut || !errors.Is(err, x.err) || orders != x.orders {
+			t.Errorf("%s: cut %q, %v; orders %s", x.what, cut, err, orders)
+		}
+	}
+}
+
+// What a VM does comes from the first version of Prism's API, as texts; "-1" and a
+// Prism without it say nothing.
+func TestLoadOfAVM(t *testing.T) {
+	f := newFake(t)
+	vm := legacyVM()
+	vm.vcpus, vm.cores = 2, 2
+	f.addVM(vm)
+	c := connectT(t, f, nil)
+	if l, err := c.Load(context.Background(), legacyUUID); err == nil || l.Known() {
+		t.Fatalf("%+v, %v", l, err)
+	}
+	for _, x := range []struct {
+		stats map[string]string
+		want  platform.Load
+	}{
+		{map[string]string{"hypervisor_cpu_usage_ppm": "250000", "controller_num_write_iops": "42"}, platform.Load{CPUs: 1, Of: 4, Writes: 42}},
+		{map[string]string{"hypervisor_cpu_usage_ppm": "-1", "controller_num_write_iops": "0"}, platform.Load{CPUs: -1, Of: 4, Writes: 0}},
+		{map[string]string{}, platform.Load{CPUs: -1, Of: 4, Writes: -1}},
+	} {
+		f.mu.Lock()
+		f.stats = x.stats
+		f.mu.Unlock()
+		if l, err := c.Load(context.Background(), legacyUUID); err != nil || l != x.want {
+			t.Errorf("%v: %+v, %v", x.stats, l, err)
+		}
 	}
 }
 
@@ -1235,7 +1323,7 @@ func TestShutdownWhilePrismIsAway(t *testing.T) {
 		f.mu.Lock()
 		f.vms[legacyUUID].power, f.powerCalls, looks, ends = "on", nil, 0, x.ends
 		f.mu.Unlock()
-		err := c.Shutdown(context.Background(), legacyUUID, x.wait)
+		_, err := c.Shutdown(context.Background(), legacyUUID, x.wait, nil)
 		f.mu.Lock()
 		orders := strings.Join(f.powerCalls, ",")
 		f.mu.Unlock()
@@ -1387,6 +1475,34 @@ func dialVia(to map[string]string) func(ctx context.Context, addr string) (net.C
 	}
 }
 
+// A connection that is read encrypted only: iSCSI has no encryption, so nothing is even
+// tried there, also not with a protection domain asked for.
+func TestEncryptedOnlyReadsOverHTTPS(t *testing.T) {
+	f := newFake(t)
+	f.snapShape = "real"
+	f.addVM(legacyVM())
+	_, _ = iscsiFake(t, f)
+	c := connectT(t, f, nil)
+	s, err := c.Open(legacyUUID, Options{Owner: "0a0b0c0d", NoISCSI: true, ProtectionDomain: PDAuto, ISCSIDial: func(context.Context, string) (net.Conn, error) {
+		t.Error("an iSCSI connection was opened")
+		return nil, errors.New("no")
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if w := s.Way(); w != (platform.Way{How: "HTTPS"}) {
+		t.Errorf("how it was read: %+v", w)
+	}
+	if n := strings.Join(s.Machine.Notes, "\n"); !strings.Contains(n, "the image download over HTTPS (this connection is read encrypted only") {
+		t.Errorf("not said: %s", n)
+	}
+	b := make([]byte, 4096)
+	if _, err := s.Disks[0].ReadAt(b, 0); err != nil && err != io.EOF {
+		t.Errorf("reading: %v", err)
+	}
+}
+
 // A cluster with a network of its own for iSCSI (network segmentation) serves it
 // at an address there, and often at that one only: the one that answers is
 // taken, the next copy asks it first, and an answer that hcimig does not
@@ -1460,8 +1576,11 @@ func TestISCSIRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if !strings.Contains(strings.Join(s.Machine.Notes, "\n"), "disks read through iSCSI from temporary volume groups (Data Services IP 192.0.2.19)") {
+	if !strings.Contains(strings.Join(s.Machine.Notes, "\n"), "disks read through iSCSI, which is not encrypted, from temporary volume groups (Data Services IP 192.0.2.19)") {
 		t.Fatalf("route not said: %v", s.Machine.Notes)
+	}
+	if w := s.Way(); w != (platform.Way{How: "iSCSI", Clear: true, From: "192.0.2.19"}) {
+		t.Errorf("how it was read: %+v", w)
 	}
 	if f.count("POST "+v2Base+"/images") != 0 {
 		t.Fatalf("an image was made although iSCSI works: %v", f.calls)
@@ -1642,6 +1761,59 @@ func TestISCSIControllerGone(t *testing.T) {
 				}
 			} else if !transfer.IsSourceGone(err) || !strings.Contains(err.Error(), "controller VM of the cluster restarted") {
 				t.Fatalf("%v", err)
+			}
+			s.Close()
+			checkClean(t, f)
+		})
+	}
+}
+
+// The controller VM that serves a disk takes every sign-in and ends the
+// connection at every read: the disk is read on through a new volume group. When
+// the reads end the connections there too, the error comes back after a few, and
+// the reader is still one that can be read when that is over.
+func TestISCSIReadsEndTheConnection(t *testing.T) {
+	for _, heals := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a new one works %v", heals), func(t *testing.T) {
+			f := newFake(t)
+			f.snapShape = "real"
+			vm := legacyVM()
+			f.addVM(vm)
+			dial, tg := iscsiFake(t, f)
+			c := connectT(t, f, nil)
+			s, err := c.Open(legacyUUID, Options{ISCSIDial: dial})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := s.Disks[0].(*Disk)
+			want := diskData(vm, d.Info().Name)
+			made := 0
+			f.mu.Lock()
+			f.onVGOpen = func(vg *fVG) {
+				made++
+				if heals {
+					tg.CutReads(false)
+				}
+				serveVG(tg, vg, "")
+			}
+			f.mu.Unlock()
+			tg.CutReads(true)
+			buf := make([]byte, 1<<20)
+			for i := 0; i < 4; i++ {
+				_, err = d.ReadAt(buf, 2<<20)
+				if heals != (err == nil) || transfer.IsSourceGone(err) {
+					t.Fatalf("read %d: %v", i+1, err)
+				}
+			}
+			tg.CutReads(false)
+			if !bytes.Equal(readParallel(t, d, 4), want) {
+				t.Fatal("the disk differs")
+			}
+			f.mu.Lock()
+			n := made
+			f.mu.Unlock()
+			if heals && n != 1 || !heals && n != vgBrokeMost {
+				t.Fatalf("%d new volume groups", n)
 			}
 			s.Close()
 			checkClean(t, f)

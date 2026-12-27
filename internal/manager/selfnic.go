@@ -53,6 +53,6 @@ func nicNotice(slow []string) *Notice {
 	return &Notice{ID: "manager-nic",
 		Text: "This manager's network card is " + list + ". An emulated card is slow and costs CPU, and every copy that the manager reads itself comes in through it. " +
 			"Shut the manager down from its console menu, change its network card to VirtIO on the platform, and start it. The migrations are kept.",
-		TextTH: "การ์ดเครือข่ายของ manager นี้คือ " + list + " การ์ดแบบจำลองช้าและกิน CPU และทุกการคัดลอกที่ manager อ่านเองต้องผ่านการ์ดนี้ " +
-			"ให้ปิด manager จากเมนูใน console ของมัน เปลี่ยนการ์ดเครือข่ายเป็น VirtIO บนแพลตฟอร์ม แล้วเปิดใหม่ การย้ายทั้งหมดยังอยู่"}
+		TextTH: "การ์ดเครือข่ายของ manager นี้คือ " + list + " การ์ดแบบจำลองช้าและใช้ CPU มาก และทุกการคัดลอกที่ manager อ่านเองต้องผ่านการ์ดนี้ " +
+			"ให้ปิด manager จากเมนูใน console ของ VM นั้น เปลี่ยนการ์ดเครือข่ายเป็น VirtIO บนแพลตฟอร์ม แล้วเปิดใหม่ การย้ายทั้งหมดยังอยู่"}
 }

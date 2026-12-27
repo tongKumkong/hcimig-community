@@ -272,7 +272,7 @@ func TestReadCalls(t *testing.T) {
 		t.Fatalf("groups %+v", gs)
 	}
 	s, err := c.Server(cx, "srv-mig")
-	if err != nil || s.HostName != "<自动选择>" || len(s.Cards) != 1 || s.Cards[0].SwitchID != "dvs-admin" || len(s.Disks) != 2 || s.MemoryMB != 4096 {
+	if err != nil || s.HostName != "<自动选择>" || s.Node() != "" || (Server{HostName: "node-2"}).Node() != "node-2" || len(s.Cards) != 1 || s.Cards[0].SwitchID != "dvs-admin" || len(s.Disks) != 2 || s.MemoryMB != 4096 {
 		t.Fatalf("server %+v %v", s, err)
 	}
 }

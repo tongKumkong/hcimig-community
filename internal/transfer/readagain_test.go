@@ -177,6 +177,41 @@ func TestABadPlaceOfAVolumeIsStillZeros(t *testing.T) {
 	}
 }
 
+// A read that is neither answered nor refused. In the lab (2026-12-26) two
+// copies of a Hyper-V VM stood still on one, the first for 50 minutes: their
+// record repeated the same numbers and nothing said why.
+func TestAReadThatIsNotAnsweredIsSaid(t *testing.T) {
+	was := unansweredAfter
+	unansweredAfter = 300 * time.Millisecond
+	t.Cleanup(func() { unansweredAfter = was })
+	free := make(chan struct{})
+	d := newPartDisk(func(n, off, ln int64) bool {
+		if n == 40 {
+			<-free
+		}
+		return false
+	})
+	time.AfterFunc(7*time.Second, func() { close(free) }) // the record is written every 2 s
+	tg := &memTarget{name: "vda", data: make([]byte, len(d.data))}
+	lt := trace.New(trace.Options{Stderr: io.Discard})
+	res, err := memPass(t, &Receiver{Disks: []TargetDisk{tg}}, []SourceDisk{d}, SendOptions{BlockSize: 64 << 10, Workers: 4, Trace: lt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Disks[0].ReadErrors != 0 || !bytes.Equal(tg.data, d.data) {
+		t.Fatalf("%d read errors, the same data: %v", res.Disks[0].ReadErrors, bytes.Equal(tg.data, d.data))
+	}
+	var said []string
+	for _, e := range lt.Recent(1000) {
+		if strings.Contains(e.Msg, "has not answered a read") && e.Level == "warn" || strings.Contains(e.Msg, "answered after") && e.Level == "info" {
+			said = append(said, e.Msg)
+		}
+	}
+	if len(said) != 2 || !strings.Contains(said[0], "has not answered") || !strings.Contains(said[1], "answered after") {
+		t.Fatalf("said once that a read is not answered, and once that it was: %q", said)
+	}
+}
+
 // A copy that is stopped, or whose connection ends, while it waits for its
 // source ends at once.
 func TestACopyThatWaitsForItsSourceCanBeStopped(t *testing.T) {

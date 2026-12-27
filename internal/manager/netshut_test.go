@@ -29,6 +29,7 @@ func netRig(t *testing.T, after string) (*Manager, *Job, *Node) {
 // inside a Windows that knows how, and only where the setting says so.
 func TestNetworkIsShutOnlyWhereItFits(t *testing.T) {
 	win := &Node{Machine: &inventory.Machine{Platform: "windows"}, Knows: []string{KnowsNetShut}}
+	stays := &Node{Machine: &inventory.Machine{Platform: "windows", NetStays: "its disk PhysicalDrive2 is reached over the network (iSCSI)"}, Knows: win.Knows}
 	on, set := map[string]string{"net_shut": "on"}, func(kv ...string) map[string]string {
 		p := map[string]string{}
 		for i := 0; i < len(kv); i += 2 {
@@ -56,10 +57,26 @@ func TestNetworkIsShutOnlyWhereItFits(t *testing.T) {
 		{"a VMware VM", &Job{SourceAfter: "shutdown", Params: on}, &Node{Machine: &inventory.Machine{Platform: "vmware"}, Knows: win.Knows}, false},
 		{"no machine known", &Job{SourceAfter: "shutdown", Params: on}, &Node{}, false},
 		{"no source", &Job{SourceAfter: "shutdown", Params: on}, nil, false},
+		{"its disks come over the network", &Job{SourceAfter: "shutdown", Params: on}, stays, false},
 	} {
 		if got := netShutFits(c.j, c.src, c.j.after()); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
+	}
+	// Such a machine's agent is asked all the same (it decides at that moment), but
+	// nothing is promised: neither before the cutover, nor when the source is said to
+	// have gone on (its network was never shut).
+	j := &Job{SourceAfter: "shutdown", Params: on}
+	if !netShutAsked(j, stays) {
+		t.Error("the agent is not asked")
+	}
+	if s := finalCopyHold(j, stays) + freezeInstead(j, stays); strings.Contains(s, "network is shut") || strings.Contains(s, "network shut") {
+		t.Errorf("promised: %s", s)
+	}
+	m, _ := testManager(t)
+	m.Nodes["s"], j.SourceNode = stays, "s"
+	if s := m.sourceWentOn(j, m.now(), false, false); s != "" {
+		t.Errorf("it went on: %q", s)
 	}
 }
 
@@ -69,6 +86,10 @@ func TestNetworkShutThroughTheCutover(t *testing.T) {
 	for _, after := range []string{"shutdown", "disconnect"} {
 		m, j, src := netRig(t, after)
 		m.mu.Lock()
+		vms := after == "disconnect" // it runs virtual machines of its own, which that does not hold
+		if vms {
+			src.Machine.Roles = inventory.GuestFacts{VMHost: "Hyper-V", VMs: 1}.Roles()
+		}
 		if err := m.startPass(j, false); err != nil {
 			t.Fatal(err)
 		}
@@ -91,6 +112,9 @@ func TestNetworkShutThroughTheCutover(t *testing.T) {
 		if j.SrcNetShut == nil || t0.Sub(*j.SrcNetShut) < 4*time.Second || !strings.Contains(j.Detail, "network is shut") {
 			t.Fatalf("%s: the word: since %v, %q", after, j.SrcNetShut, j.Detail)
 		}
+		if loggedIn(j, "(Hyper-V host; when it last reported: 1 virtual machine runs on it now) are not held by that") != vms {
+			t.Errorf("%s: its own virtual machines: %s", after, strings.Join(j.Log, "\n"))
+		}
 		moment := time.Now().UTC()
 		j.FinalMoment = &moment
 		m.srcPauseTick()
@@ -109,6 +133,9 @@ func TestNetworkShutThroughTheCutover(t *testing.T) {
 		m.sourceSaid(j, true, 10*time.Second)
 		if r := j.RanOn; r == nil || !r.Kept || !r.Net || r.Seconds < 14 || !loggedIn(j, "served nobody after its final copy") || loggedIn(j, "went on running") {
 			t.Fatalf("%s: the record: %+v", after, j.RanOn)
+		}
+		if loggedIn(j, "served nobody after its final copy, except through the virtual machines") != vms {
+			t.Errorf("%s: whom it served: %s", after, strings.Join(j.Log, "\n"))
 		}
 		if got := awaySince(j, &Pass{}); !got.Equal(*j.SrcNetShut) {
 			t.Errorf("%s: users are without it since %v, want %v", after, got, *j.SrcNetShut)
@@ -384,7 +411,7 @@ func TestNetShutSetting(t *testing.T) {
 // it; the documents say it in one sentence per language, which has to be
 // changed with it.
 func TestDocsSayWhatNetShutAutoIs(t *testing.T) {
-	if want := fmt.Sprintf("W.NET_SHUT = %v;", netShutAuto); !strings.Contains(string(webAssets["demo.js"].body), want) {
+	if want := fmt.Sprintf("W.NET_SHUT = %v;", netShutAuto); !strings.Contains(string(webAssetsAll()["demo.js"].body), want) {
 		t.Errorf("the demo is served without %q", want)
 	}
 	is, not := "on", "off"

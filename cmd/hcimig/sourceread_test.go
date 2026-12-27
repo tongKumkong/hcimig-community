@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/source"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -69,5 +70,13 @@ func TestSourceThatFailsAtOnePlaceEndsThePass(t *testing.T) {
 	}
 	if time.Since(t0) > 20*time.Second {
 		t.Fatalf("took %s", time.Since(t0))
+	}
+}
+
+// An image sent without --name is called like its file: it was called like this computer.
+func TestAnImageIsNotCalledLikeThisComputer(t *testing.T) {
+	image, own := localSource(source.Options{Images: []string{"/exports/web01.raw"}}).name, localSource(source.Options{}).name
+	if image != "web01" || own != "" {
+		t.Errorf("an image file is called %q, this computer %q", image, own)
 	}
 }

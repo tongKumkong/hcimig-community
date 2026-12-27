@@ -2,6 +2,7 @@ package vmware
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -241,5 +242,36 @@ func TestTheDeepCheckLooksAtTheHostsClockFirst(t *testing.T) {
 	_, c := probe(f, "pw", ProbeOptions{Deep: true, VM: "web01"})
 	if s := c["snapshot"]; s.Status != compat.Warn || len(f.created) != 0 || !strings.Contains(s.Detail, "2 h ahead") || !strings.Contains(s.Detail, "esx01.example") || s.Fix == "" {
 		t.Fatalf("%+v, snapshots %v", s, f.created)
+	}
+}
+
+// Less than a minute: nobody is asked, and whoever looks later for a jump in the
+// machine's logs finds a line about it.
+func TestASmallDifferenceOfTheHostsClockIsInTheRecord(t *testing.T) {
+	for ahead, want := range map[time.Duration]string{40 * time.Second: " s ahead of", -40 * time.Second: " s behind", 3 * time.Second: ""} {
+		f := newFake(t)
+		f.webVM("vm-1", "poweredOn")
+		f.hostAhead = ahead
+		var mu sync.Mutex
+		var said []string
+		c, err := Connect(Config{URL: f.srv.URL, User: "admin", Password: "pw", Logf: func(s string, a ...interface{}) {
+			mu.Lock()
+			defer mu.Unlock()
+			if s = fmt.Sprintf(s, a...); strings.Contains(s, "can set the clock") {
+				said = append(said, s)
+			}
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e := asked(t, c, Options{}); e != nil {
+			t.Fatal(e)
+		}
+		c.Close()
+		mu.Lock()
+		if (len(said) == 1) != (want != "") || want != "" && !strings.Contains(said[0], want+" this computer's") {
+			t.Errorf("%s: %q", ahead, said)
+		}
+		mu.Unlock()
 	}
 }

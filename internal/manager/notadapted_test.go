@@ -1,10 +1,13 @@
 package manager
 
 import (
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/transfer"
 )
 
@@ -67,5 +70,84 @@ func TestCutoverThatAdaptedNothingSaysSo(t *testing.T) {
 	j = cut("enc", "[finalize] RESULT virtio=yes")
 	if j.NotAdapted != "" {
 		t.Fatalf("after a second cutover: %q", j.NotAdapted)
+	}
+}
+
+// A router is copied as it is and mostly knows its ports by the MAC addresses. The
+// same ones are proposed, by name where its settings were seen to name a card.
+func TestARouterKnowsItsPortsByTheMACAddresses(t *testing.T) {
+	look := func(l ...inventory.NamedMAC) *inventory.GuestLook {
+		return &inventory.GuestLook{Facts: &inventory.GuestFacts{NamedMACs: l}}
+	}
+	const (
+		ports  = "Routers and firewalls often know their ports by the MAC address"
+		names  = "the settings of this system name the MAC address of its network card eth1 (config.boot). The new VM needs the same address, or its ports can come up without their settings. The setting \"Keep the same MAC addresses\" of this machine does that"
+		unseen = "no Linux or Windows was recognised on the copied disks (the source's platform calls it Other 5.x Linux (64-bit))"
+	)
+	at := time.Now().UTC()
+	router := func(t *testing.T) (*Manager, *Job) {
+		m, _ := testManager(t)
+		j, n := restartWaitRig(t, m, "src", "gw07")
+		n.Machine.OS = "Other 5.x Linux (64-bit)"
+		return m, j
+	}
+	t.Run("its settings name a card", func(t *testing.T) {
+		m, j := router(t)
+		m.mu.Lock()
+		for i := 0; i < 2; i++ { // the first address is a neighbour's
+			looked(m, j, at.Add(time.Duration(i)*time.Minute), look(inventory.NamedMAC{MAC: "00:50:56:00:09:09", File: "hosts"}, inventory.NamedMAC{MAC: "00:50:56:00:00:02", File: "config.boot"}))
+		}
+		if preflightLines(j, names) != 1 || preflightLines(j, unseen) != 1 || preflightLines(j, ports) != 0 {
+			t.Errorf("the check before starting:\n%s", strings.Join(j.Log, "\n"))
+		}
+		want := &keepMACFor{Why: "system", What: "config.boot", Card: "eth1", MAC: "00:50:56:00:00:02", By: "settings"}
+		if got := m.cutoverCheckOf(j).KeepMACFor; !reflect.DeepEqual(got, want) || !reflect.DeepEqual(m.jobKinds(j), []string{"mac"}) {
+			t.Errorf("%+v, in the list %v", got, m.jobKinds(j))
+		}
+		if points, _ := openKeys(m, j); !contains(points, "mac") {
+			t.Errorf("left to do: %v", points)
+		}
+		// A look that could not mount its disk says nothing.
+		looked(m, j, at.Add(time.Hour), &inventory.GuestLook{})
+		if m.keepMACOf(j).What != "config.boot" {
+			t.Error("forgotten")
+		}
+		m.mu.Unlock()
+		if err := m.Action(j.ID, "settings", `{"keep_mac": true}`); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if points, _ := openKeys(m, j); !m.keepMACOf(j).On || m.jobKinds(j) != nil || contains(points, "mac") {
+			t.Errorf("with the same addresses: %+v %v %v", m.keepMACOf(j), m.jobKinds(j), points)
+		}
+	})
+	t.Run("nothing seen in its settings", func(t *testing.T) {
+		m, j := router(t)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		looked(m, j, at, look(inventory.NamedMAC{MAC: "00:50:56:00:09:09", File: "hosts"}))
+		if preflightLines(j, unseen) != 1 || preflightLines(j, ports) != 1 || preflightLines(j, "the settings of this system") != 0 {
+			t.Errorf("the check before starting:\n%s", strings.Join(j.Log, "\n"))
+		}
+		points, _ := openKeys(m, j)
+		if got := m.keepMACOf(j); !reflect.DeepEqual(got, &keepMACFor{Why: "system", By: "settings"}) || m.jobKinds(j) != nil || contains(points, "mac") {
+			t.Errorf("%+v, in the list %v, in the report %v", got, m.jobKinds(j), points)
+		}
+	})
+	t.Run("a Linux", func(t *testing.T) {
+		m, j := router(t)
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		g := look(inventory.NamedMAC{MAC: "00:50:56:00:00:02", File: "config.boot"})
+		g.Platform, g.OS = "linux", "Debian GNU/Linux 12"
+		looked(m, j, at, g)
+		if m.keepMACOf(j) != nil || preflightLines(j, "MAC address") != 0 {
+			t.Errorf("%+v\n%s", m.keepMACOf(j), strings.Join(j.Log, "\n"))
+		}
+	})
+	// A disk image has no cards.
+	if s := unadaptedAheadText("FreeBSD", &inventory.Machine{Platform: "image"}); strings.Contains(s, ports) {
+		t.Error(s)
 	}
 }

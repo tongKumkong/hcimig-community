@@ -36,6 +36,28 @@ func (m *Manager) driverName(j *Job) string {
 	return ""
 }
 
+// takesCores is the number of cores that destination name gives a system that has n:
+// HCI and SCP take 1 or an even number (dest.EvenCores).
+func (m *Manager) takesCores(name string, n int) int {
+	if d := m.Dests[name]; d != nil && (d.Driver == "hci" || d.Driver == "scp") {
+		return dest.EvenCores(n)
+	}
+	return n
+}
+
+// evenCores gives the new VM of j a number of cores that its platform takes, and
+// returns what is to be said of it; "" when it had one. m.mu held.
+func (m *Manager) evenCores(j *Job) string {
+	if j.Spec == nil {
+		return ""
+	}
+	was := j.Spec.CPUs
+	if j.Spec.CPUs = m.takesCores(j.Destination, was); j.Spec.CPUs == was {
+		return ""
+	}
+	return fmt.Sprintf("the new VM gets %d CPU instead of %d: %s takes only 1 or an even number", j.Spec.CPUs, was, platformWord(m.driverName(j)))
+}
+
 func specName(j *Job) string {
 	if j.Spec != nil && j.Spec.Name != "" {
 		return j.Spec.Name

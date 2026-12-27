@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"hcimig/internal/proto"
 	"hcimig/internal/trace"
 )
 
@@ -27,7 +28,10 @@ type paceKey struct {
 func (s *sender) startPace(sd *sendDisk) func() {
 	d, own := sd.src.(SharedDisk)
 	_, through := sd.src.(SharedStorage)
-	if !own && !through || (s.workers && !s.o.Yield) {
+	s.now.mu.Lock()
+	defer s.now.mu.Unlock()
+	yield := s.now.is.Yield
+	if !own && !through || s.workers && !yield && s.o.Speed == nil {
 		return func() {}
 	}
 	key := paceKey{sd.src.Info().Path, sd.size}
@@ -35,15 +39,16 @@ func (s *sender) startPace(sd *sendDisk) func() {
 	if v, ok := paceKept.Load(key); ok {
 		was = v.(int)
 	}
-	o := PaceConfig{Disk: d, Size: sd.size, Start: s.o.Workers, Yield: s.o.Yield && own, Through: !own, Say: func(first bool, msg string, f map[string]interface{}) {
-		f["disk"] = sd.idx
-		lvl := trace.Debug
-		if first {
-			lvl = trace.Info
-			msg += s.hoursAt(sd, f)
-		}
-		sd.span.Event(lvl, msg, f)
-	}}
+	o := PaceConfig{Disk: d, Size: sd.size, Start: s.o.Workers, Yield: yield && own, Watched: s.disks.watched, Through: !own,
+		Full: s.o.Speed != nil && s.now.is.Line == proto.TakeAll, Say: func(first bool, msg string, f map[string]interface{}) {
+			f["disk"] = sd.idx
+			lvl := trace.Debug
+			if first {
+				lvl = trace.Info
+				msg += s.hoursAt(sd, f)
+			}
+			sd.span.Event(lvl, msg, f)
+		}}
 	if o.Through {
 		o.Start = 2
 	}
@@ -57,13 +62,21 @@ func (s *sender) startPace(sd *sendDisk) func() {
 		o.Start = was
 	}
 	p := NewReadPace(o)
+	if s.now.paces == nil {
+		s.now.paces = map[*ReadPace]bool{}
+	}
+	s.now.paces[p] = own
 	sd.mu.Lock()
 	sd.pace = p
 	if sd.fail != nil {
 		p.Release()
 	}
+	p.Aside(sd.at == sideWaits) // it may have lost its place by now
 	sd.mu.Unlock()
 	return func() {
+		s.now.mu.Lock()
+		delete(s.now.paces, p)
+		s.now.mu.Unlock()
 		p.Close()
 		if st := p.Stats(); st.Views > 0 {
 			paceKept.Store(key, st.AtOnce)
@@ -92,6 +105,7 @@ func (s *sender) hoursAt(sd *sendDisk, f map[string]interface{}) string {
 // each when its turn has come. failed are the unreadable places; an error with
 // none: the pass ended, or a strict source did not answer.
 func (sd *sendDisk) readTurns(p []byte, off int64) (failed []int64, err error) {
+	add(&sd.tTurn, int64(sd.limit.wait(len(p), func() bool { return sd.failed() != nil })))
 	for len(p) > 0 {
 		t0 := time.Now()
 		n := sd.pace.Begin(off)
@@ -104,7 +118,9 @@ func (sd *sendDisk) readTurns(p []byte, off int64) (failed []int64, err error) {
 			return nil, err
 		}
 		t0 = time.Now()
+		sd.open.asked()
 		bad, err := readFull(sd.src, p[:n], off, sd.size, sd.strict)
+		sd.readBack()
 		took := time.Since(t0)
 		sd.pace.End(n, took)
 		if err == nil && sd.pace.through() && !IsZero(p[:n]) {

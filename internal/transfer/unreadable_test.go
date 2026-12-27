@@ -48,7 +48,7 @@ func TestFinalPassWithUnreadableRangesIsRefused(t *testing.T) {
 	if !IsUnreadable(err) || adapted != 0 || res == nil || res.FinalizeOK {
 		t.Fatalf("refusal: err=%v adapted=%d", err, adapted)
 	}
-	if !strings.Contains(err.Error(), "4 KiB of the source could not be read (disk 0 at") {
+	if !strings.Contains(err.Error(), "4 KiB of the source could not be read (s.img at") {
 		t.Fatalf("sentence: %v", err)
 	}
 	res, err = send(SendOptions{BlockSize: 1 << 20, Final: true, FinalID: "u2", AcceptUnreadable: true})

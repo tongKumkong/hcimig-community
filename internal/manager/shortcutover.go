@@ -6,6 +6,7 @@ import (
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/nutanix"
+	"hcimig/internal/platform"
 )
 
 // ShortCutover is a machine's "short cutover: yes/no, why": whether its
@@ -51,6 +52,9 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 		// and the protection domain the VM is in, not what the last
 		// copy's inventory said.
 		s = nutanixTracking(mach, nutanixPDMode(j))
+		if m.encryptedOnly(n) {
+			s = &ShortCutover{Why: "the disks of this cluster are read encrypted only, over HTTPS, and that way does not say what changed: every copy, the final one too, compares the whole disks. hcimig's agent inside the machine encrypts and reads only what changed"}
+		}
 	}
 	// One source of truth (round 10): proven, record and from are the
 	// trust rule's (recordTrust), the same that cutover-check shows, never
@@ -78,8 +82,7 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 		s.Why = fmt.Sprintf("the change record of %s missed %d block(s) on %s: %s; short cutovers are off for this machine, every copy compares the whole disks%s", orWord(s.How, t.Kind), j.RecordWrong.Missed, j.RecordWrong.At.Format("2006-01-02"), missRepaired(!j.recordMissOpen()), writersMissWords(j.RecordWrong))
 		return s
 	case t.Mode == RecordOff:
-		s.Short = false
-		s.Why = "the source's record of what changed is switched off for this kind of source (Settings) or this machine: every copy compares the whole disks"
+		s.off()
 		return s
 	case t.Mode == RecordChecked && s.Short:
 		s.Why += ". " + checkedWords(t)
@@ -87,6 +90,10 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 	if f := forecast(j); f != nil {
 		s.Reads = f.Reads
 		switch {
+		case m.runsAgain(j): // f goes by the last copy, which found it off
+			if s.Reads = "all"; s.Short {
+				s.Why = runsAgainWords + ": the next copy compares the whole disks once while the source keeps running (a cutover started before that copy runs it first), and the cutovers after it are short again"
+			}
 		case f.Reads == "all" && j.trackingDead():
 			s.Short = false
 			s.Why = trackingDeadWords(j) + trackingResetWords(m.Nodes[j.SourceNode])
@@ -109,6 +116,12 @@ func (m *Manager) shortCutover(n *Node, j *Job) *ShortCutover {
 		}
 	}
 	return s
+}
+
+// off: its record is switched off.
+func (s *ShortCutover) off() {
+	s.Short = false
+	s.Why = "the source's record of what changed is switched off for this kind of source (Settings) or this machine: every copy compares the whole disks"
 }
 
 // checkedWords: why a record is checked (the trust rule's "checked"): it has
@@ -190,6 +203,9 @@ func baseTracking(mach *inventory.Machine, noCBT bool) *ShortCutover {
 	case mach.BootImage:
 		return &ShortCutover{Short: true, How: "the kernel's write counters of the hcimig image",
 			Why: "the machine is off and started from the hcimig image: when nothing was written, the final copy checks 256 places per disk"}
+	case mach.Platform == "linux" && platform.OldLinux(mach.Kernel):
+		return &ShortCutover{Short: true, How: "perf events of the kernel (managed agent)",
+			Why: "the agent records what the kernel writes between copies; a restart of the agent or of the machine, or a CPU switched on, makes the next copy compare the whole disks once. A CPU that is switched off ends the record until the agent starts again"}
 	case mach.Platform == "linux":
 		return &ShortCutover{Short: true, How: "the kernel's block trace (managed agent)",
 			Why: "the agent records what the kernel writes between copies; a restart of the agent or of the machine makes the next copy compare the whole disks once"}
@@ -212,16 +228,21 @@ func lastCopyEnd(j *Job) (time.Time, bool) {
 
 // forecastFor is forecast(j) with what the source's tracking says. m.mu
 // held.
-func (m *Manager) forecastFor(j *Job) *CutoverForecast {
-	f := forecast(j)
+func (m *Manager) forecastFor(j *Job) *CutoverForecast { return m.forecastWith(j, forecast(j)) }
+
+func (m *Manager) forecastWith(j *Job, f *CutoverForecast) *CutoverForecast {
 	if f == nil {
 		return nil
+	}
+	if f.Reads == "unchanged" && m.runsAgain(j) {
+		f.Reads, f.Seconds = "all", finalAll(j)
+		setOverhead(f)
 	}
 	s := m.shortCutover(m.Nodes[j.SourceNode], j)
 	if s != nil {
 		f.Why, f.How = s.Why, s.How
 	}
-	if f.Seconds > 0 {
+	if f.Seconds > 0 && j.FoundOff == nil { // (that one stays off)
 		f.UpSeconds = m.upTookUsual(j.Destination).Seconds()
 	}
 	t := m.recordTrust(j)

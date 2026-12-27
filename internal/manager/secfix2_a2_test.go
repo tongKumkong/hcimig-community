@@ -2,11 +2,13 @@ package manager
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,30 @@ func a2InstallCode(t *testing.T, m *Manager, url, name string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.installCodes[name+"|24h"].code
+}
+
+// The record names who made an install code, and has the code of a Hyper-V host's command
+// too: "node" stood there as the one who made it, and nothing about the other.
+func TestInstallCodesAreRecordedWithTheirMaker(t *testing.T) {
+	a2Fast(t)
+	m, srv := testManager(t)
+	a2Operator(t, m, srv.URL, "op1", "{}")
+	a2InstallCode(t, m, srv.URL, "op1")
+	if code, _ := api(t, m, srv, "GET", "/api/enroll?valid=7d&hyperv_hosts=3", nil); code != 200 {
+		t.Fatalf("enroll: %d", code)
+	}
+	_, b := apiDo(t, m, "GET", srv.URL+"/api/audit?action=code.created", "")
+	var a struct{ Entries []AuditEntry }
+	if err := json.Unmarshal(b, &a); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, e := range a.Entries {
+		got[fmt.Sprint(e.Actor, " ", e.F["for"], " ", e.F["hosts"])]++
+	}
+	if want := map[string]int{"op1 agent <nil>": 1, "op1 hyperv 1": 1, "admin agent <nil>": 1, "admin hyperv 3": 1}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the record: %v, want %v", got, want)
+	}
 }
 
 // A new account that takes the name of a removed one starts with exactly

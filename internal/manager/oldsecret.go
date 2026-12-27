@@ -95,31 +95,45 @@ const (
 	theNewVM
 )
 
-// whichAsks: by its hardware's UUID, else by a network card of the source that the
-// new VM of j was not given as well. r: what it showed (nil: nothing was read).
+// whichAsks: by its hardware's UUID, else by a network card that only one of the two has,
+// else, where the new VM of j was given that UUID (hwid.go), by the maker of the machine
+// and its disks. r: what it showed (nil: nothing was read).
 func whichAsks(n *Node, j *Job, r *RegisterReq) askedBy {
 	if r == nil || r.Machine == nil || n.Machine == nil {
 		return cannotTell
 	}
+	given := j.VM != nil && j.VM.GivenUUID != ""
 	if hw, was := hardwareUUID(r.Machine), hardwareUUID(n.Machine); hw != "" && was != "" {
-		if hw == was {
+		if hw != was {
+			return theNewVM
+		}
+		if !given {
 			return theSource
 		}
-		return theNewVM
 	}
 	mine := map[string]bool{}
 	for _, c := range append(append([]string{}, r.Cards...), nicMACs(r.Machine)...) {
 		mine[strings.ToLower(c)] = c != ""
 	}
+	src := map[string]bool{}
+	for _, c := range nicMACs(n.Machine) {
+		src[strings.ToLower(c)] = true
+	}
 	if j.VM != nil {
 		for _, c := range j.VM.MACs {
-			delete(mine, strings.ToLower(c))
+			if c = strings.ToLower(c); mine[c] && !src[c] {
+				return theNewVM
+			}
+			delete(mine, c)
 		}
 	}
-	for _, c := range nicMACs(n.Machine) {
-		if mine[strings.ToLower(c)] {
+	for c := range src {
+		if mine[c] {
 			return theSource
 		}
+	}
+	if given {
+		return byHardware(n.Machine, r.Machine)
 	}
 	return cannotTell
 }
@@ -151,7 +165,7 @@ func (m *Manager) setBack(id, secret, remote string, r *RegisterReq, refused err
 	moved, by := m.newVMOf(id), theSource
 	if moved != nil {
 		if by = whichAsks(n, moved, r); by == theNewVM {
-			return errEnrol{"copied-agent", copyWhy(moved, r.AgentFiles)}
+			return errEnrol{"copied-agent", copyWhy(moved, r.AgentFiles, hasCardOf(moved, r))}
 		}
 	}
 	b := &SetBack{At: time.Now().UTC(), From: hostOf(remote)}

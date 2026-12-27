@@ -32,7 +32,8 @@ var (
 
 // toolsGap: how long after the VM's start the next question waits. Gentle
 // at thousands of VMs: most answer in the first minutes, the rest are
-// asked more and more rarely.
+// asked more and more rarely, and from toolsWait on one after the other
+// (restTurn).
 func toolsGap(after time.Duration) time.Duration {
 	switch {
 	case after < toolsWait:
@@ -63,14 +64,25 @@ func toolsScheduled(log string) bool {
 // m.mu held.
 func (m *Manager) toolsExpect(j *Job, drv dest.Driver) {
 	j.Tools, j.ToolsSince, j.ToolsSeen, j.toolsErr, j.toolsHinted = "", nil, nil, "", false
+	if j.StartDest {
+		m.toolsFromNow(j, drv)
+	}
+}
+
+// toolsFromNow: the new VM starts now for the first time, at the end of its cutover or
+// later when a person has one started that was left off, or found off. m.mu held.
+func (m *Manager) toolsFromNow(j *Job, drv dest.Driver) {
 	now := time.Now()
 	if j.ToolsKey != nil && j.ToolsKey.Expires.Before(now.Add(toolsReportTTL)) {
 		// 7 days from the new VM's start. Also without a tools install: the
 		// first start reports "I am up" with the same code (aftercheckrun.go).
 		j.ToolsKey.Expires = now.Add(toolsReportTTL)
 	}
-	if !j.StartDest || len(j.Passes) == 0 || !j.Passes[len(j.Passes)-1].Tools {
+	if len(j.Passes) == 0 || !j.Passes[len(j.Passes)-1].Tools {
 		return
+	}
+	if i := strings.Index(j.Detail, "; guest tools:"); i >= 0 {
+		j.Detail = j.Detail[:i] // of an earlier start
 	}
 	j.ToolsSince = &now
 	j.ToolsLog = m.toolsLogOf(j)
@@ -94,22 +106,30 @@ func (m *Manager) toolsExpect(j *Job, drv dest.Driver) {
 // not answer holds up only its own VMs (and backs off).
 func (m *Manager) toolsTick() {
 	type ask struct {
-		id string
-		vm dest.VM
+		id, row string // row: restPlat, of one that stood there
+		vm      dest.VM
 	}
-	now := time.Now()
-	batch := map[string][]ask{}
+	now := m.now()
+	batch, late := map[string][]ask{}, map[string]int{}
 	drivers := map[string]dest.ToolsReporter{}
 	for _, j := range m.Jobs {
 		if j.Tools == "missing" || j.Tools == "unknown" {
 			j.Tools = "waiting" // a job from before: no deadline any more
 		}
-		if j.Tools != "waiting" || j.VM == nil || j.ToolsSince == nil || j.toolsAsking {
-			continue
+		again, soon, gap := m.lateDue(j, now), j.toolsNow, lateEvery
+		if j.toolsAsked.Before(j.toolsWant) {
+			gap = lateWanted
 		}
-		after := now.Sub(*j.ToolsSince)
-		if after > toolsStopAfter || now.Sub(j.toolsAsked) < toolsGap(after) {
+		if again {
+			if m.lateBusy[j.Destination] || late[j.Destination] >= lateMost {
+				continue // one round after the other
+			}
+		} else if j.Tools != "waiting" || j.VM == nil || j.ToolsSince == nil || j.toolsAsking || j.nsOpen() {
+			continue // (nsOpen: it runs the boot image, which looks why it does not start)
+		} else if after := now.Sub(*j.ToolsSince); after > toolsStopAfter || now.Sub(j.toolsAsked) < toolsGap(after) {
 			continue
+		} else {
+			soon, gap = soon || after < toolsWait, toolsGap(after)
 		}
 		if m.toolsBack == nil {
 			m.toolsBack = map[string]*toolsBackoff{}
@@ -125,25 +145,50 @@ func (m *Manager) toolsTick() {
 			}
 			var ok bool
 			if tr, ok = drv.(dest.ToolsReporter); !ok {
-				j.Tools = "not-known"
+				if j.toolsAsked = now; j.Tools == "waiting" {
+					j.Tools = "not-known"
+				}
 				continue
 			}
 			drivers[j.Destination] = tr
 		}
-		j.toolsAsking, j.toolsAsked = true, now
-		batch[j.Destination] = append(batch[j.Destination], ask{j.ID, *j.VM})
+		row := ""
+		if !soon {
+			if row = m.restPlat(j); !m.restTurn(row, "tools "+j.ID, gap, 1) {
+				continue
+			}
+		}
+		if again {
+			late[j.Destination]++
+		}
+		j.toolsAsking, j.toolsAsked, j.toolsNow = true, now, false
+		batch[j.Destination] = append(batch[j.Destination], ask{j.ID, row, *j.VM})
 	}
 	for d, asks := range batch {
-		go func(d string, tr dest.ToolsReporter, asks []ask) {
+		if late[d] > 0 {
+			if m.lateBusy == nil {
+				m.lateBusy = map[string]bool{}
+			}
+			m.lateBusy[d] = true
+		}
+		go func(d string, tr dest.ToolsReporter, asks []ask, late bool) {
+			if late {
+				defer func() {
+					m.mu.Lock()
+					delete(m.lateBusy, d)
+					m.mu.Unlock()
+				}()
+			}
 			for i, a := range asks {
 				vm := a.vm
 				running, err := tr.ToolsRunning(&vm)
 				m.mu.Lock()
+				m.restOver(a.row)
 				if j := m.Jobs[a.id]; j != nil {
 					j.toolsAsking = false
 					m.toolsAnswer(j, running, err)
 				}
-				if err != nil && !strings.Contains(err.Error(), "not found") {
+				if err != nil && !vmGone(err) {
 					// The destination does not answer: the rest of this
 					// round waits for the next one, later.
 					b := m.toolsBack[d]
@@ -155,6 +200,7 @@ func (m *Manager) toolsTick() {
 					}
 					b.until = time.Now().Add(b.gap)
 					for _, r := range asks[i+1:] {
+						m.restOver(r.row)
 						if j := m.Jobs[r.id]; j != nil {
 							j.toolsAsking = false
 						}
@@ -165,8 +211,16 @@ func (m *Manager) toolsTick() {
 				delete(m.toolsBack, d)
 				m.mu.Unlock()
 			}
-		}(d, drivers[d], asks)
+		}(d, drivers[d], asks, late[d] > 0)
 	}
+}
+
+// vmGone: the platform has no VM with this id any more. That is its answer: the
+// destination is there, and the others of the round are asked about. (Of a VM deleted
+// on an HCI the round ended there, and the next one came a minute later, then two …
+// up to thirty: the tools of the others were seen that much later.)
+func vmGone(err error) bool {
+	return err != nil && (errors.Is(err, dest.ErrVMGone) || strings.Contains(strings.ToLower(err.Error()), "not found"))
 }
 
 // toolsNeedRestart: Windows Vista and Server 2008 (6.0; not 2008 R2) need
@@ -180,6 +234,7 @@ func toolsNeedRestart(osName string) bool {
 // toolsAnswer records one answer of the platform. m.mu held.
 func (m *Manager) toolsAnswer(j *Job, running bool, err error) {
 	if j.Tools != "waiting" || j.ToolsSince == nil {
+		m.lateAnswer(j, running, err)
 		return
 	}
 	lt := m.jt(j)
@@ -198,7 +253,7 @@ func (m *Manager) toolsAnswer(j *Job, running bool, err error) {
 		j.toolsErr = ""
 	}
 	switch {
-	case err != nil && (errors.Is(err, dest.ErrVMGone) || strings.Contains(strings.ToLower(err.Error()), "not found")):
+	case vmGone(err):
 		j.Tools = "vm-gone"
 		set("not asked any more: the new VM is no longer on the platform")
 		msg := fmt.Sprintf("the platform no longer has VM %q (id %s): %v. Its guest tools are not asked about any more", j.VM.Name, j.VM.ID, err)

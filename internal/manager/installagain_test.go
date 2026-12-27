@@ -14,7 +14,7 @@ func TestInstalledAgainTakesTheRecordAMigrationWaitsFor(t *testing.T) {
 	c := newAddrCase(t)
 	m := c.m
 	m.mu.Lock()
-	code, _, err := m.installCode("", "24h", 24*time.Hour)
+	code, _, err := m.installCode(nil, "", "24h", 24*time.Hour)
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

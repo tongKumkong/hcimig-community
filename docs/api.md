@@ -63,7 +63,8 @@ way and `-k` can go; hcimig's own programs keep using the built-in one.
   `read-only` (looks only). The account signs in with
   [`POST /api/login`](api-reference.md#post-apilogin) and gets a session token that ends
   12 hours after the sign-in, or after 2 hours without a call, whichever
-  is first. The recipe [Get a token and make a first call](#get-a-token-and-make-a-first-call)
+  is first. An account with a second factor needs a code each time
+  (`otp`): give a script an account of its own. The recipe [Get a token and make a first call](#get-a-token-and-make-a-first-call)
   shows both ways step by step.
 
 **Two headers.**
@@ -306,12 +307,14 @@ node id `smail010000`); the destination is `hci-a`.
 
 1. Make the migration. Say what is done to the source at the cutover and
    that the new VM is started then (`start_destination` is false when left
-   out). Add `"auto_start": true` to make the new VM at once and start the
-   first copy when it reports in (then skip step 2).
+   out). With `"off_stays_off": true`, as the console sends it, the new VM of
+   a machine that is switched off now is left off too. Add
+   `"auto_start": true` to make the new VM at once and start the first copy
+   when it reports in (then skip step 2).
 
    ```sh
    curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs" \
-     -d '{"source_node":"smail010000","destination":"hci-a","source_after":"shutdown","start_destination":true,"freeze":true}'
+     -d '{"source_node":"smail010000","destination":"hci-a","source_after":"shutdown","start_destination":true,"off_stays_off":true,"freeze":true}'
    ```
    ```json
    {"id": "jmail01dddd",
@@ -406,7 +409,7 @@ node id `smail010000`); the destination is `hci-a`.
    ```sh
    curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/jobs/batch" \
      -d '{"key":"wave1-ops","connection":"vc-a","refs":["vm-101","vm-404"],"selects":[{"folder":"Ops"}],
-          "setup":{"destination":"hci-a","interval_min":60,"freeze":true,"start_destination":true,"path":"auto"},"wave":"wave-1"}'
+          "setup":{"destination":"hci-a","interval_min":60,"freeze":true,"start_destination":true,"off_stays_off":true,"path":"auto"},"wave":"wave-1"}'
    ```
    ```json
    {"id": "b7f3a9c01b", "key": "wave1-ops", "state": "running", "total": 3, "added": 0, "skipped": 1, "refused": 1, "cursor": 3,
@@ -488,9 +491,9 @@ the filter itself and sends `expect`; exit 5 when something was refused).
 
 For many machines, `settings` on [POST /api/machines/act](api-reference.md#post-apimachinesact) with a JSON object
 of what changes; for one, [POST /api/jobs/{id}/settings](api-reference.md#post-apijobsidsettings) with the same object
-in `arg`. The keys: `limit_mbps`, `path`, `freeze`, `stop_services`, `shadow_set`,
-`start_destination`, `keep_agent`, `keep_mac`, `virtio`, `pause_hold`, `cpus`, `memory_mb`,
-`nutanix_pd`, `tpm`, `display`, `copy_priority`, `net_shut`. A change holds from the next copy; none can change once the cutover has started.
+in `arg`. The keys: `times`, `first_copy_at`, `limit_mbps`, `path`, `freeze`, `stop_services`, `shadow_set`,
+`start_destination`, `keep_agent`, `keep_mac`, `keep_uuid`, `virtio`, `pause_hold`, `cpus`, `memory_mb`,
+`nutanix_pd`, `tpm`, `display`, `copy_priority`, `net_shut`, `pair_wait`, `start_by_hand`, `no_compress`, `empty_disks`. A change holds from the next copy, that of the speed (`times`, `limit_mbps`, `copy_priority`) also for one that runs; none can change once the cutover has started.
 
 1. Many machines:
 
@@ -519,7 +522,8 @@ in `arg`. The keys: `limit_mbps`, `path`, `freeze`, `stop_services`, `shadow_set
    ```
 
 Where it goes is not a setting: `set-target` on [POST /api/machines/act](api-reference.md#post-apimachinesact), or
-[PUT /api/jobs/{id}/target](api-reference.md#put-apijobsidtarget).
+[PUT /api/jobs/{id}/target](api-reference.md#put-apijobsidtarget). Another address for the new VM, where it goes into
+another network than its source: [POST /api/jobs/{id}/addresses](api-reference.md#post-apijobsidaddresses).
 
 The same with `hcimig ctl act settings --ids jweb01aaaa --arg '{"limit_mbps":200,"path":"relay"}' --yes`.
 
@@ -599,7 +603,7 @@ Follow the cutover in `cutover` of `GET /api/app-groups/shop`; when `hold` is se
 `retry`, `start-good` or `give-up` (POST `/api/app-groups/shop/<choice>`). When the wave is held for a
 machine that needs a look and the rest may go on: `POST /api/waves/wave-1/release-hold`.
 
-From the command line: `hcimig ctl app-group create|add|tier|cutover|plan|retry|start-good|give-up`,
+From the command line: `hcimig ctl app-group create|add|tier|cutover|plan|retry|start-good|give-up|go-back`,
 `hcimig ctl act set-wave ... --yes`, `hcimig ctl act plan-cutover ... --yes`.
 
 ### Go back after a cutover
@@ -638,19 +642,33 @@ application does not work on the new VM).
    everything and sends only what differs; [boot](api-reference.md#post-apijobsidboot) is
    refused for the old copy.
 
-### The report and the hand-off CSV
+### The report, what is open in it, and the Excel file
+
+1. See what the report of a wave leaves to a person, and mark what is done. `expect` is the number the
+   first call gave (`open`); when it is another one by then, nothing is marked:
 
 ```sh
-curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/report-settings" -d '{"customer":"Example Co."}'
-curl -sk -H "Authorization: Bearer $T" "$M/api/migration-report?wave=wave-1" -o report.html
-curl -sk -H "Authorization: Bearer $T" "$M/api/migration-report?format=csv&wave=wave-1" -o machines.csv
-curl -sk -H "Authorization: Bearer $T" "$M/api/migration-report?format=csv&rows=cards&wave=wave-1" -o cards.csv
+curl -sk -H "Authorization: Bearer $T" "$M/api/migration-report/open?wave=wave-1"
+curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/migration-report/marks?wave=wave-1" -d '{"points":["*"],"expect":3,"note":"looked at on site"}'
 ```
 
-`machines.csv` carries the [hand-off record](api-reference.md#the-hand-off-record) after the report's columns, for the
-CMDB and backup teams; `cards.csv` gives one line per card for firewall rules and DHCP. One machine's
+2. Take the report to hand over, and one Excel file with everything in it:
+
+```sh
+curl -sk -H "Authorization: Bearer $T" "$M/api/migration-report?wave=wave-1" -o report.html
+curl -sk -H "Authorization: Bearer $T" "$M/api/migration-report?format=xlsx&wave=wave-1" -o report.xlsx
+curl -sk -H "Authorization: Bearer $T" "$M/api/migration-report?format=plan&wave=wave-1" -o plan.html
+```
+
+What stands on every report (customer, logo, project, who signs) is set once with
+[POST /api/report-settings](api-reference.md#post-apireport-settings), and all of it is optional.
+
+For scripts there are two CSVs whose columns never move: `format=csv` (one line per machine, with the
+[hand-off record](api-reference.md#the-hand-off-record) for the CMDB and backup teams) and
+`format=csv&rows=cards` (one line per network card, for firewall rules and DHCP). One machine's
 record as JSON (any account that sees it): `GET /api/jobs/jweb01aaaa?handoff=1`. From the command
-line: `hcimig ctl report --wave wave-1 --csv`, `--cards`, `--lang th`, `--full`.
+line: `hcimig ctl report --wave wave-1`, with `--as-plan`, `--open`, `--mark all --yes`, `--xlsx`, `--csv`, `--cards`,
+`--lang th`, `--full`.
 
 ### Hooks and notifications
 
@@ -676,9 +694,13 @@ curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/notifica
 curl -sk -H "Authorization: Bearer $T" -H 'X-Hcimig: 1' -X POST "$M/api/notifications/nd3f9a2b7c1e/test"
 ```
 
+Add `cutover-start` to `events` for the front desk or the night shift: one message 30 minutes before the planned
+cutover of a wave or an application group, one when it starts, and one when it has to wait and until when. If the
+time is changed or cancelled after that, one more says so.
+
 Your receiver checks `X-Hcimig-Signature` (HMAC-SHA256 of the body with the shared secret) before it
 trusts the body. From the command line: `hcimig ctl hooks show|set|none|remove|test`,
-`hcimig ctl notify list|add-webhook|add-email|set|test|remove|limits`.
+`hcimig ctl notify list|add-webhook|add-line|add-email|set|test|remove|limits`.
 
 ### Plan from a list
 
@@ -757,9 +779,9 @@ The same with `hcimig ctl backup mgr-2026-12-11.json` (written mode 600) and
    ```sh
    curl -sk -H "Authorization: Bearer $T" "$M/api/audit?action_prefix=account.&limit=2&before=2026-12-11T15:18:42.094Z"
    ```
-4. What happened to one machine (its job id is the target of `job.*` entries):
+4. What happened to one machine, by its name or its job id:
    ```sh
-   curl -sk -H "Authorization: Bearer $T" "$M/api/audit?target=jweb01aaaa"
+   curl -sk -H "Authorization: Bearer $T" "$M/api/audit?q=web01"
    ```
 
 There is no `hcimig ctl` command for the audit record; the console shows it under Settings.
@@ -781,16 +803,19 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | DELETE | /api/tls | go back to the built-in certificate | admin | [→](api-reference.md#delete-apitls) |
 | GET | /api/me | who the caller is, its role, scope and abilities | any | [→](api-reference.md#get-apime) |
 | POST | /api/me/password | a named account changes its own password | any (named accounts) | [→](api-reference.md#post-apimepassword) |
+| POST | /api/me/second-factor | set up, renew or turn off the second factor of one's own sign-in | any | [→](api-reference.md#post-apimesecond-factor) |
 | GET | /api/capabilities | release, API level and feature names of this manager | any | [→](api-reference.md#get-apicapabilities) |
 | GET | /api/manager | this manager's id, name, uploaded boot images, new VMs' key | admin | [→](api-reference.md#get-apimanager) |
 | POST | /api/manager | set the manager's display name, or replace the admin token | admin | [→](api-reference.md#post-apimanager) |
+| GET | /api/manager/address | how machines call this manager: name or IP; who lost it | admin | [→](api-reference.md#get-apimanageraddress) |
+| POST | /api/manager/address | give it a name, or take it back | admin | [→](api-reference.md#post-apimanageraddress) |
 | GET | /api/manager/network | the manager machine's address, gateway, DNS | admin | [→](api-reference.md#get-apimanagernetwork) |
 | PUT | /api/manager/network | change them (rolled back unless confirmed in 60 s; boot image only) | admin | [→](api-reference.md#put-apimanagernetwork) |
 | POST | /api/manager/network/confirm | keep the waiting network change | admin | [→](api-reference.md#post-apimanagernetworkconfirm) |
 | | **[Accounts](api-reference.md#accounts)** | | | |
 | GET | /api/accounts | every named account and its open sessions | admin | [→](api-reference.md#get-apiaccounts) |
 | POST | /api/accounts | create an account | admin | [→](api-reference.md#post-apiaccounts) |
-| PUT | /api/accounts/{name} | change an account's role, scope, password, disabled | admin | [→](api-reference.md#put-apiaccountsname) |
+| PUT | /api/accounts/{name} | change an account's role, scope, password, disabled; turn its second factor off | admin | [→](api-reference.md#put-apiaccountsname) |
 | DELETE | /api/accounts/{name} | remove an account | admin | [→](api-reference.md#delete-apiaccountsname) |
 | POST | /api/accounts/{name}/signout | end every session of an account | admin | [→](api-reference.md#post-apiaccountsnamesignout) |
 | | **[Connections](api-reference.md#connections)** | | | |
@@ -804,6 +829,7 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | GET | /api/connections/{name}/tree?by=folder | datacenter > VM folders with counts | any (scope) | [→](api-reference.md#get-apiconnectionsnametreebyfolder) |
 | GET | /api/connections/{name}/check | the connection's last check | admin | [→](api-reference.md#get-apiconnectionsnamecheck) |
 | POST | /api/connections/{name}/check | check the connection again now | admin | [→](api-reference.md#post-apiconnectionsnamecheck) |
+| POST | /api/connections/{name}/encrypted-only | read the disks of a Nutanix cluster or an SCP over encrypted connections or not at all | admin | [→](api-reference.md#post-apiconnectionsnameencrypted-only) |
 | POST | /api/connections/{name}/certificate | trust the server's new certificate, or the first one of a connection with none pinned | admin | [→](api-reference.md#post-apiconnectionsnamecertificate) |
 | POST | /api/connections/{name}/attach | start reading one VM as a source | admin | [→](api-reference.md#post-apiconnectionsnameattach) |
 | POST | /api/connections/{name}/detach | stop reading one VM | admin | [→](api-reference.md#post-apiconnectionsnamedetach) |
@@ -839,15 +865,22 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | GET | /api/machines?slim=1 | the same for a list: rows without what it does not show | any (scope) | [→](api-reference.md#get-apimachinesslim1) |
 | GET | /api/options | the manager's settings, ceilings and floor | admin | [→](api-reference.md#get-apioptions) |
 | POST | /api/options | change settings, ceilings and floor | admin | [→](api-reference.md#post-apioptions) |
+| GET | /api/times | how fast copies go, and when: what is set, and what it says now | admin | [→](api-reference.md#get-apitimes) |
+| POST | /api/times | set or remove that of everything, a source, a place, a destination or a wave | admin | [→](api-reference.md#post-apitimes) |
+| POST | /api/times/ask | when a first copy would be ready with a setting, before it is set | admin; operator (one machine in its scope) | [→](api-reference.md#post-apitimesask) |
 | | **[Jobs](api-reference.md#jobs)** | | | |
 | POST | /api/jobs | make a migration for one source | operator (scope) | [→](api-reference.md#post-apijobs) |
 | GET | /api/jobs/{id} | one job, whole: log, passes, forecast, its nodes | any (scope) | [→](api-reference.md#get-apijobsid) |
 | GET | /api/jobs/{id}?handoff=1 | the job with its hand-off record | any (scope) | [→](api-reference.md#get-apijobsidhandoff1) |
 | GET | /api/jobs/{id}/cutover-check | what a cutover chosen now would do | any (scope) | [→](api-reference.md#get-apijobsidcutover-check) |
+| GET | /api/jobs/{id}/cutover-time | what is known of a time for its cutover: when least and most changes, which of its scheduled jobs are due | any (scope) | [→](api-reference.md#get-apijobsidcutover-time) |
 | GET | /api/jobs/{id}/trail | every step of the job, as events | any (scope) | [→](api-reference.md#get-apijobsidtrail) |
 | GET | /api/jobs/{id}/bundle | the job's diagnostics bundle (.tar.gz) | any (scope) | [→](api-reference.md#get-apijobsidbundle) |
 | GET | /api/jobs/{id}/vm-state | whether the new VM runs, asked of its platform | any (scope) | [→](api-reference.md#get-apijobsidvm-state) |
+| GET | /api/jobs/{id}/used-by | who used the source and has not come back to the new VM | any (scope) | [→](api-reference.md#get-apijobsidused-by) |
+| GET | /api/jobs/{id}/calls | whom the source connects to, and whom of them the new VM has reached | any (scope) | [→](api-reference.md#get-apijobsidcalls) |
 | PUT | /api/jobs/{id}/target | change where the machine goes | operator (scope) | [→](api-reference.md#put-apijobsidtarget) |
+| POST | /api/jobs/{id}/addresses | another address on the new VM than on its source | operator (scope) | [→](api-reference.md#post-apijobsidaddresses) |
 | | **[Job actions](api-reference.md#job-actions)** | | | |
 | POST | /api/jobs/{id}/sync | start a copy now | operator (scope) | [→](api-reference.md#post-apijobsidsync) |
 | POST | /api/jobs/{id}/verify | a copy that compares every block | operator (scope) | [→](api-reference.md#post-apijobsidverify) |
@@ -862,6 +895,11 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | POST | /api/jobs/{id}/remove-half-made | delete a VM a failed creation left | operator (scope) | [→](api-reference.md#post-apijobsidremove-half-made) |
 | POST | /api/jobs/{id}/tidy-source | try again to remove a snapshot a copy left on the source | operator (scope) | [→](api-reference.md#post-apijobsidtidy-source) |
 | POST | /api/jobs/{id}/accept-clock | a person's word to copy although the clock of the VM's host differs from hcimig's | operator (scope) | [→](api-reference.md#post-apijobsidaccept-clock) |
+| POST | /api/jobs/{id}/start-from-copy | the source is gone: start the new VM from its last good copy, without a final one | operator (scope) | [→](api-reference.md#post-apijobsidstart-from-copy) |
+| POST | /api/jobs/{id}/mark-checked | a person's word that the new VM is in order after its cutover | operator (scope) | [→](api-reference.md#post-apijobsidmark-checked) |
+| POST | /api/jobs/{id}/see-why | read the disks of a new VM that does not start, to say why | operator (scope) | [→](api-reference.md#post-apijobsidsee-why) |
+| POST | /api/jobs/{id}/see-why-end | end that, and give the new VM its own disk back | operator (scope) | [→](api-reference.md#post-apijobsidsee-why-end) |
+| POST | /api/jobs/{id}/source-take | a machine asks from another network to go on as the source: it is the same machine | operator (scope) | [→](api-reference.md#post-apijobsidsource-take) |
 | POST | /api/jobs/{id}/claim-take | the new VM came back with another address: take it | operator (scope) | [→](api-reference.md#post-apijobsidclaim-take) |
 | POST | /api/jobs/{id}/claim-keep | two claim the new VM: keep the first | operator (scope) | [→](api-reference.md#post-apijobsidclaim-keep) |
 | POST | /api/jobs/{id}/claim-recreate | two claim the new VM: make it again | operator (scope) | [→](api-reference.md#post-apijobsidclaim-recreate) |
@@ -874,8 +912,11 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | POST | /api/jobs/{id}/accept-role | a person's word for a domain controller | operator (scope) | [→](api-reference.md#post-apijobsidaccept-role) |
 | POST | /api/jobs/{id}/accept-live | a person's word for a copy that may not be of one moment | operator (scope) | [→](api-reference.md#post-apijobsidaccept-live) |
 | POST | /api/jobs/{id}/accept-stay-behind | a person's word for disks that are not copied | operator (scope) | [→](api-reference.md#post-apijobsidaccept-stay-behind) |
+| POST | /api/jobs/{id}/accept-address | do not wait for a machine that has the new VM's IP address | operator (scope) | [→](api-reference.md#post-apijobsidaccept-address) |
 | POST | /api/jobs/{id}/boot | start the new VM of a cutover that stopped before the start | operator (scope) | [→](api-reference.md#post-apijobsidboot) |
 | POST | /api/jobs/{id}/source-off | tell the source again, then start the new VM | operator (scope) | [→](api-reference.md#post-apijobsidsource-off) |
+| POST | /api/jobs/{id}/cut-power | cut the power of a source that is still shutting down | operator (scope) | [→](api-reference.md#post-apijobsidcut-power) |
+| POST | /api/jobs/{id}/old-off | shut the source down after the cutover | operator (scope) | [→](api-reference.md#post-apijobsidold-off) |
 | POST | /api/jobs/{id}/start-vm | start the new VM of a finished migration | operator (scope) | [→](api-reference.md#post-apijobsidstart-vm) |
 | POST | /api/jobs/{id}/handover | hand the new VM to SCP again | operator (scope) | [→](api-reference.md#post-apijobsidhandover) |
 | POST | /api/jobs/{id}/start-anyway | start the new VM after a failed SCP hand-over | operator (scope) | [→](api-reference.md#post-apijobsidstart-anyway) |
@@ -905,12 +946,15 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | GET | /api/mappings | the mapping rules and site defaults | admin | [→](api-reference.md#get-apimappings) |
 | PUT | /api/mappings | replace the mapping rules and site defaults | admin | [→](api-reference.md#put-apimappings) |
 | POST | /api/mappings/resolve | dry run: where the rules send these VMs, and whether it fits | operator (scope) | [→](api-reference.md#post-apimappingsresolve) |
+| POST | /api/mappings/networks | the networks of the machines that a rule or a batch takes, with their VLANs | operator (scope) | [→](api-reference.md#post-apimappingsnetworks) |
 | | **[Waves](api-reference.md#waves)** | | | |
 | GET | /api/waves | waves with state and counts | any (waves in scope) | [→](api-reference.md#get-apiwaves) |
 | POST | /api/waves | create a wave | admin | [→](api-reference.md#post-apiwaves) |
 | GET | /api/waves/{wave} | one wave, its machines and counts | any (wave in scope) | [→](api-reference.md#get-apiwaveswave) |
 | PUT | /api/waves/{wave} | replace a wave's settings | admin | [→](api-reference.md#put-apiwaveswave) |
 | DELETE | /api/waves/{wave} | remove a wave | admin | [→](api-reference.md#delete-apiwaveswave) |
+| GET | /api/waves/{wave}/together | machines that may be missing in the wave | any (wave in scope) | [→](api-reference.md#get-apiwaveswavetogether) |
+| GET | /api/waves/{wave}/cutover-time | what is known of a time for the cutover of its machines, and when they are finished | any (wave in scope) | [→](api-reference.md#get-apiwaveswavecutover-time) |
 | POST | /api/waves/{wave}/add | put machines into a wave | operator (wave in scope) | [→](api-reference.md#post-apiwaveswaveadd) |
 | POST | /api/waves/{wave}/remove | take machines out of a wave | operator (wave in scope) | [→](api-reference.md#post-apiwaveswaveremove) |
 | POST | /api/waves/{wave}/start-copies | start every copy of a wave | operator (wave in scope) | [→](api-reference.md#post-apiwaveswavestart-copies) |
@@ -925,6 +969,8 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | GET | /api/app-groups/{group} | one group, members, cutover | any (group in scope) | [→](api-reference.md#get-apiapp-groupsgroup) |
 | PUT | /api/app-groups/{group} | change a group's note and times | operator (group in scope) | [→](api-reference.md#put-apiapp-groupsgroup) |
 | DELETE | /api/app-groups/{group} | remove a group | operator (group in scope) | [→](api-reference.md#delete-apiapp-groupsgroup) |
+| GET | /api/app-groups/{group}/together | machines that may be missing in the group | any (group in scope) | [→](api-reference.md#get-apiapp-groupsgrouptogether) |
+| GET | /api/app-groups/{group}/cutover-time | what is known of a time for the cutover of its machines, and when they are finished | any (group in scope) | [→](api-reference.md#get-apiapp-groupsgroupcutover-time) |
 | POST | /api/app-groups/{group}/add | put machines into a group | operator (group in scope) | [→](api-reference.md#post-apiapp-groupsgroupadd) |
 | POST | /api/app-groups/{group}/remove | take machines out of a group | operator (group in scope) | [→](api-reference.md#post-apiapp-groupsgroupremove) |
 | POST | /api/app-groups/{group}/set-tier | change machines' tier | operator (group in scope) | [→](api-reference.md#post-apiapp-groupsgroupset-tier) |
@@ -934,6 +980,7 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | POST | /api/app-groups/{group}/retry | held cutover: try again or wait | operator (group in scope) | [→](api-reference.md#post-apiapp-groupsgroupretry) |
 | POST | /api/app-groups/{group}/start-good | held cutover: go on without some | operator (group in scope) | [→](api-reference.md#post-apiapp-groupsgroupstart-good) |
 | POST | /api/app-groups/{group}/give-up | give a group's cutover up | operator (group in scope) | [→](api-reference.md#post-apiapp-groupsgroupgive-up) |
+| POST | /api/app-groups/{group}/go-back | the whole group back to its sources after its cutover | operator (group in scope) | [→](api-reference.md#post-apiapp-groupsgroupgo-back) |
 | | **[Plans from a list](api-reference.md#plans-from-a-list)** | | | |
 | GET | /api/plans | imported lists | any (own lists) | [→](api-reference.md#get-apiplans) |
 | POST | /api/plans | import a list | operator | [→](api-reference.md#post-apiplans) |
@@ -963,10 +1010,14 @@ Every call a script may use. **Who**: `admin` (the admin token, the console pass
 | POST | /api/notifications/{id}/test | send a test message | admin | [→](api-reference.md#post-apinotificationsidtest) |
 | | **[Reports](api-reference.md#reports)** | | | |
 | GET | /api/migration-report | the HTML report | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-report) |
-| GET | /api/migration-report?format=csv | report CSV, one line per machine | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-reportformatcsv) |
+| GET | /api/migration-report?format=plan | the plan of what is still to be cut over, to print and have approved | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-reportformatplan) |
+| GET | /api/migration-report?format=xlsx | the report as one Excel file | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-reportformatxlsx) |
+| GET | /api/migration-report/open | what the report leaves open, and what is marked as done | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-reportopen) |
+| POST | /api/migration-report/marks | mark points of the report as done, or as open again | admin; operator (own scope) | [→](api-reference.md#post-apimigration-reportmarks) |
+| GET | /api/migration-report?format=csv | report CSV for scripts, one line per machine | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-reportformatcsv) |
 | GET | /api/migration-report?format=csv&rows=cards | report CSV, one line per card | admin; operator and read-only (own scope) | [→](api-reference.md#get-apimigration-reportformatcsvrowscards) |
-| GET | /api/report-settings | customer name and logo | admin | [→](api-reference.md#get-apireport-settings) |
-| POST | /api/report-settings | set customer name and logo | admin | [→](api-reference.md#post-apireport-settings) |
+| GET | /api/report-settings | what stands on every report: customer, logo, project, signatures | admin | [→](api-reference.md#get-apireport-settings) |
+| POST | /api/report-settings | set it | admin | [→](api-reference.md#post-apireport-settings) |
 | | **[Audit](api-reference.md#audit)** | | | |
 | GET | /api/audit | the audit record, newest first, filtered and paged | admin | [→](api-reference.md#get-apiaudit) |
 | | **[Housekeeping](api-reference.md#housekeeping)** | | | |
@@ -998,6 +1049,7 @@ Not for scripts: hcimig's agents, readers, boot images and the console use them,
 | POST | /api/node/logs | a node sends a batch of its log | node credentials |
 | POST | /api/node/child-code | a collector or Hyper-V host asks a code for a reader | node credentials |
 | POST | /api/node/role | a boot image asks what it is | install code or new VMs' key |
+| POST | /api/node/look | a boot image that looks at the disks of a new VM says what it found | the code of that look |
 | GET | /api/node/relay | a node's copy data through the public listener | node credentials |
 | POST | /api/tools-report | a migrated VM reports its guest tools install | the job's report code |
 | GET | / and /ui/{file} | the web console | none (the console then signs in) |

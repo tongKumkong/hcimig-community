@@ -51,3 +51,23 @@ func parseCPUStats(s string) (cpuStat, error) {
 	}
 	return st, nil
 }
+
+// cpuList reads a list of CPUs as the kernel writes it: "0-3,6".
+func cpuList(s string) ([]int, error) {
+	var out []int
+	for _, part := range strings.Split(s, ",") {
+		from, to, some := strings.Cut(part, "-")
+		a, err := strconv.Atoi(from)
+		b := a
+		if err == nil && some {
+			b, err = strconv.Atoi(to)
+		}
+		if err != nil || a < 0 || b < a || b > 1<<16 {
+			return nil, errors.New("unexpected list of CPUs " + strconv.Quote(s))
+		}
+		for ; a <= b; a++ {
+			out = append(out, a)
+		}
+	}
+	return out, nil
+}

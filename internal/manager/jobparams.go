@@ -21,7 +21,7 @@ var jobParamKeys = map[string]bool{
 	"storage": true, "storage_policy": true, "network": true, "networks": true, "preallocate": true, "cpu": true,
 	"drop_dead_shadow_storage": true, "adapt": true, "firmware": true, "nutanix_pd": true, "address_check": true,
 	"stop_services": true, "shadow_set": true, "answer_look": true, "tpm": true, "display": true,
-	"copy_priority": true, "net_shut": true,
+	"copy_priority": true, "net_shut": true, "pair_wait": true, "start_by_hand": true,
 }
 
 // jobFixKeys are the switches of the adaptation a job may turn: each one
@@ -86,6 +86,12 @@ func checkJobParams(p map[string]string) error {
 		}
 		if k == "copy_priority" && p[k] != "low" && p[k] != "normal" {
 			return fmt.Errorf("a job's setting %q is low (the default: an agent on a running machine, or on a Hyper-V host, copies below that machine's own programs) or normal (it copies at normal priority), not %q; a final copy always runs at normal priority", k, p[k])
+		}
+		if k == "pair_wait" && p[k] != "on" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is on (the default: the cutover waits while a machine that stands in for this one is being cut over or not checked yet) or off (both can be off at the same time), not %q", k, p[k])
+		}
+		if k == "start_by_hand" && p[k] != "on" && p[k] != "off" {
+			return fmt.Errorf("a job's setting %q is on (the default: the new VM starts the services that run on the source and are set to start by hand) or off (it does not), not %q", k, p[k])
 		}
 		if k == "tpm" && p[k] != "on" && p[k] != "off" {
 			return fmt.Errorf("a job's setting %q is on (the new VM gets a TPM 2.0 of its own) or off (it gets none), not %q; without it the new VM gets a TPM 2.0 when the source has a TPM", k, p[k])

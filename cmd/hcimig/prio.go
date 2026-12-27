@@ -23,8 +23,8 @@ import (
 // the priority only helps where it counts.
 //
 // A final (cutover) pass runs at normal priority: the applications are
-// paused or stopped then and wait for it. So does every pass of a machine
-// whose setting copy_priority is normal (the manager's order says so).
+// paused or stopped then and wait for it. So does a copy at full speed, for as
+// long as Times and speed say that of it (copyspeed.go).
 // Not on a machine started from the
 // hcimig boot image (nothing else runs there), and not for readers that
 // run on a collector (vSphere, Nutanix, SCP).
@@ -52,6 +52,9 @@ var prioOn bool    // the agent lowered itself; a pass at normal priority raises
 var prioLow bool   // lowered now (false during such a pass)
 var prioRaised int // passes at normal priority under way
 
+// lowPriority asks the system for it: a test has none that lets it.
+var lowPriority = setLowPriority
+
 // prioRefresh sets the low priority again on threads made since: on Linux
 // a new thread takes nice from the thread that makes it, but not always the
 // disk priority (seen on a 6.x kernel).
@@ -59,7 +62,7 @@ func prioRefresh() {
 	prioMu.Lock()
 	defer prioMu.Unlock()
 	if prioLow {
-		setLowPriority(true)
+		lowPriority(true)
 	}
 }
 
@@ -67,7 +70,7 @@ func prioRefresh() {
 func prioLowAtStart() {
 	prioMu.Lock()
 	defer prioMu.Unlock()
-	if err := setLowPriority(true); err != nil {
+	if err := lowPriority(true); err != nil {
 		tl().Event(trace.Warn, "priority", "could not run below the machine's own programs: "+err.Error()+"; the copy runs at normal priority", nil)
 		return
 	}
@@ -90,7 +93,7 @@ func prioNormal(why string) func() {
 		return func() {}
 	}
 	if prioRaised == 0 {
-		if err := setLowPriority(false); err != nil {
+		if err := lowPriority(false); err != nil {
 			tl().Event(trace.Warn, "priority", "could not go back to normal priority for "+why+": "+err.Error()+"; it runs below the machine's own programs", nil)
 			return func() {}
 		}
@@ -104,7 +107,7 @@ func prioNormal(why string) func() {
 			return
 		}
 		prioLow = true
-		if err := setLowPriority(true); err != nil {
+		if err := lowPriority(true); err != nil {
 			tl().Event(trace.Warn, "priority", "could not go back below the machine's own programs after "+why+": "+err.Error(), nil)
 		}
 	}

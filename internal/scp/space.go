@@ -17,9 +17,34 @@ import (
 	"hcimig/internal/spaceguard"
 )
 
-// stores reads the free space of the datastores that a snapshot of s grows on:
-// those of its disks. (Of a shared or physical disk there is no snapshot.)
-func (c *Client) stores(ctx context.Context, s Server) ([]spaceguard.Store, error) {
+// storesSeen is what SCP said of a pool's datastores, or why it did not.
+type storesSeen struct {
+	pool string
+	at   time.Time
+	all  []Datastore
+	err  error
+}
+
+// datastores are those of a pool, read again when they were read longer ago
+// than age.
+func (c *Client) datastores(ctx context.Context, pool string, age time.Duration) ([]Datastore, error) {
+	c.seenMu.Lock()
+	s := c.seen
+	c.seenMu.Unlock()
+	if s == nil || s.pool != pool || time.Since(s.at) >= age {
+		s = &storesSeen{pool: pool, at: time.Now()}
+		s.all, s.err = c.Datastores(ctx, pool)
+		c.seenMu.Lock()
+		c.seen = s
+		c.seenMu.Unlock()
+	}
+	return s.all, s.err
+}
+
+// stores says the free space of the datastores that a snapshot of s grows on:
+// those of its disks, as it was at most age ago (0: read now). Of a shared or
+// physical disk there is no snapshot.
+func (c *Client) stores(ctx context.Context, s Server, age time.Duration) ([]spaceguard.Store, error) {
 	on, kept := map[string]bool{}, s.keptDisks()
 	for _, d := range s.Disks {
 		at := d.StorageID
@@ -33,7 +58,7 @@ func (c *Client) stores(ctx context.Context, s Server) ([]spaceguard.Store, erro
 	if len(on) == 0 {
 		return nil, errors.New("SCP does not say on which datastore the VM's disks are")
 	}
-	all, err := c.Datastores(ctx, s.PoolID)
+	all, err := c.datastores(ctx, s.PoolID, age)
 	if err != nil {
 		return nil, err
 	}
@@ -62,12 +87,12 @@ func (c *Client) SetSpace(cfg *spaceguard.Config) {
 
 // spaceNotes: a line for each datastore under the floor that a running VM has a
 // disk on (shown when a machine is added).
-func (c *Client) spaceNotes(ctx context.Context, s Server) (notes []string) {
+func (c *Client) spaceNotes(ctx context.Context, s Server, age time.Duration) (notes []string) {
 	cfg, _ := c.space.Load().(*spaceguard.Config)
 	if cfg == nil || s.Off() {
 		return nil
 	}
-	stores, err := c.stores(ctx, s)
+	stores, err := c.stores(ctx, s, age)
 	if err != nil {
 		return nil
 	}
@@ -87,7 +112,7 @@ func (c *Client) CheckSpace(ctx context.Context, id string, cfg spaceguard.Confi
 	if err != nil || s.Off() {
 		return nil
 	}
-	stores, err := c.stores(ctx, s)
+	stores, err := c.stores(ctx, s, 0)
 	if err != nil {
 		return nil
 	}
@@ -106,7 +131,7 @@ func (s *SourceSession) Space() ([]spaceguard.Store, error) {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
 	defer cancel()
-	stores, err := s.c.stores(ctx, s.Server)
+	stores, err := s.c.stores(ctx, s.Server, 0)
 	if s.ctx.Err() != nil {
 		return nil, nil // closed meanwhile
 	}

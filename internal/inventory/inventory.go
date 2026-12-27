@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"strings"
+	"time"
 )
 
 // Machine is the inventory of one source.
@@ -47,16 +49,29 @@ type Machine struct {
 	// NotCopied: disks of the source that this copy leaves out because the
 	// job chose others ("Disks to copy"); set by the reader for one copy.
 	NotCopied []Disk `json:"not_copied,omitempty"`
+	// EmptyDisks: disks that the new VM gets new and empty (newdisk.go), as a
+	// person chose; set by the reader for one copy, with Disk.New. They are not
+	// among Disks. Index: the place among all disks of the new VM (Whole).
+	EmptyDisks []Disk `json:"empty_disks,omitempty"`
 	// StayBehind: disks this machine uses that its reader sees and cannot
 	// copy (a Nutanix VM's disks on a volume group). They are not among
 	// Disks. A cutover waits until a person says that they stay behind on
 	// purpose (manager/staybehind.go).
 	StayBehind []OtherDisk `json:"stay_behind,omitempty"`
+	// USBDisks: the disks on USB that are not the machine's own. They are not
+	// among Disks, and a migration copies one only when it is named (WithUSB).
+	// Index: how many of Disks come before it in the reader's order, where a
+	// copy puts it when it is named.
+	USBDisks []Disk `json:"usb_disks,omitempty"`
 	// OffFirst: the reader of this VM can shut it down, or take its network
 	// cards off, before the final copy, and put it back as it was when the
 	// cutover does not happen. Set by the Nutanix reader, which could not in
 	// earlier releases; those of VMware, Hyper-V and SCP always can.
 	OffFirst bool `json:"off_first,omitempty"`
+	// StartsWithHost: its platform starts this VM when its host starts, also when
+	// it was off before (the start list of an ESXi host, Hyper-V's "always start"):
+	// shut down for a cutover, it would come back beside the new VM.
+	StartsWithHost bool `json:"starts_with_host,omitempty"`
 	// BootImage: the machine was powered off and read from the hcimig boot
 	// image. Interface names in NICs are then the image's view of the
 	// hardware, not the names the installed system uses.
@@ -74,6 +89,13 @@ type Machine struct {
 	// between two copies, which is what keeps a cutover short whatever the
 	// size of the disks. nil: the reader does not say.
 	Tracking *Tracking `json:"tracking,omitempty"`
+	// NoShadows: a Windows whose agent makes no shadow copies (--no-snapshot):
+	// every copy reads its volumes while it runs.
+	NoShadows bool `json:"no_shadow_copies,omitempty"`
+	// NetStays: why the network of this Windows cannot be shut for its final copy
+	// (its disks are reached over it, it is a node of a failover cluster), as its
+	// agent last saw it; "": it can, or the agent does not say.
+	NetStays string `json:"net_stays,omitempty"`
 	// ProtectionDomain (Nutanix): the protection domain the VM is already
 	// in, one hcimig did not make; nil when it is in none.
 	ProtectionDomain *ProtectionDomain `json:"protection_domain,omitempty"`
@@ -92,6 +114,9 @@ type Machine struct {
 	// Hardware: whether this is a physical machine or a VM, and what the
 	// firmware calls it (hardware.go). nil: the reader does not say.
 	Hardware *Hardware `json:"hardware,omitempty"`
+	// HardwareID: its hardware id, which licences can be bound to (hwid.go; HWID reads
+	// it). nil: the reader does not say.
+	HardwareID *HardwareID `json:"hardware_id,omitempty"`
 	// Roles: what the system is used for where that decides how it may be
 	// migrated (a domain controller, a database server: roles.go). Filled
 	// in by an agent in the running system and by the boot image on a
@@ -103,13 +128,53 @@ type Machine struct {
 	// read through its platform, an older agent). The source and its new VM
 	// are one computer account there, whose password each of them changes.
 	Domain string `json:"domain,omitempty"`
+	// RestartWaitSince: since when this Windows has been waiting for a restart
+	// to finish what was installed in it: updates, or a role or a feature. That
+	// is done while it shuts down and at its next start, so a cutover would take
+	// as much longer. nil: it waits for none, or its reader cannot say. An agent
+	// in the running system reads Windows' own marks; of a VM read through its
+	// platform the look at the copied disks tells (GuestLook).
+	RestartWaitSince *time.Time `json:"restart_wait_since,omitempty"`
+	// ShutdownNeeds: what does not run in this VM, although its platform can ask
+	// the system to shut down only through it ("VMware Tools"). "": nothing is
+	// missing, or its reader cannot say.
+	ShutdownNeeds string `json:"shutdown_needs,omitempty"`
 	// Listens: the TCP ports the running system serves to other machines,
 	// without those it hands out by itself (listens.go). An agent in the
 	// running system fills it in.
 	Listens []Listen `json:"listens,omitempty"`
+	// ListensUDP: the same of UDP, where a server only waits for packets. Not among
+	// Listens: a manager older than this field takes what is there for TCP ports. nil:
+	// its reader does not say; a machine that has none has an empty list.
+	ListensUDP []Listen `json:"listens_udp"`
+	// WebSites: the web sites behind those ports, as the settings of the machine's web
+	// server name them (its agent; internal/websites).
+	WebSites []WebSite `json:"web_sites,omitempty"`
+	// Scheduled: what it starts by itself at certain times (scheduled.go): an agent in the
+	// running system reads it, and of a VM read through its platform the look at the copied
+	// disks. nil: nobody can say.
+	Scheduled *Scheduled `json:"scheduled,omitempty"`
 	// ByHand (a running system read by its agent): what runs now and does
 	// not start by itself (byhand.go).
 	ByHand []ByHand `json:"by_hand,omitempty"`
+	// NotMounted (a running Linux read by its agent): the folders at which /etc/fstab
+	// mounts something at every start and where nothing is mounted now, as it writes them.
+	NotMounted []string `json:"not_mounted,omitempty"`
+	// Attached: what hangs on the machine and does not come along with a copy of
+	// its disks: a licence key, serial lines in use, a special card (attached.go).
+	// Empty too when its reader cannot say.
+	Attached []Attached `json:"attached,omitempty"`
+	// StandIns: what lets another machine take over from this one while it is off
+	// (standin.go), as an agent in the running system reads it, or the boot image
+	// on a powered-off source.
+	StandIns []StandIn `json:"stand_ins,omitempty"`
+	// Desktop: this is a PC, a Windows that is no server on a physical machine, and
+	// how its desktop can be reached from elsewhere (DesktopRemote, DesktopOff,
+	// DesktopNone): the new VM has no screen of its own. "" for every other machine.
+	Desktop string `json:"desktop,omitempty"`
+	// SecondCopy: what keeps a second copy of this VM elsewhere, as its platform says
+	// ("Hyper-V Replica"). The new VM has none until somebody sets one up.
+	SecondCopy string `json:"second_copy,omitempty"`
 	// StopCandidates: services of this machine that hold an application's
 	// data and that a person is offered for "Services to stop for the
 	// final copy" (their own names, as "sc query" or systemctl shows them).
@@ -117,7 +182,7 @@ type Machine struct {
 	// stopped because it is listed here.
 	StopCandidates []string `json:"stop_candidates,omitempty"`
 	// Writers: the programs that write the most to this machine's disks,
-	// those with a service of their own first (an agent in a running Linux:
+	// those with a service of their own first (an agent in the running system:
 	// source/writers.go).
 	Writers []Writer `json:"writers,omitempty"`
 	// ISCSI: the iSCSI storage this machine is signed in to (an agent in a
@@ -133,13 +198,16 @@ type Machine struct {
 	// the same source. Empty where the hardware UUID cannot be read (not
 	// root, no DMI, a machine started from the boot image).
 	MachineID string `json:"machine_id,omitempty"`
+	// Limits: what somebody set for it on its platform and hcimig does not carry over
+	// (VMware, Hyper-V; from a reader of the platform).
+	Limits []Limit `json:"limits,omitempty"`
 }
 
 // Writer is a program that writes to the machine's disks.
 type Writer struct {
 	Program string `json:"program"`
-	// Service: the unit or init script it belongs to ("": none, it runs in
-	// a person's session or in a container).
+	// Service: the unit, init script or Windows service it belongs to ("": none,
+	// it runs in a person's session, as a scheduled task or in a container).
 	Service string `json:"service,omitempty"`
 	// PerSec: about how many bytes it writes each second: 1 KB, 10 KB, 100
 	// KB, 1 MB and so on (0: less).
@@ -231,8 +299,15 @@ type Disk struct {
 	// its name to another one. Linux: its own id, or where it sits; its name
 	// where that stays. Windows: the id in its partition table. "" where
 	// nothing is known.
-	Place      string `json:"place,omitempty"`
-	Size       int64  `json:"size"`
+	Place string `json:"place,omitempty"`
+	// Serial: the number the disk itself gives, as a program on this machine reads it.
+	// See OwnID, GiveSerial.
+	Serial string `json:"serial,omitempty"`
+	Size   int64  `json:"size"`
+	// Free: so much of it is free space that a first copy does not send, by the file
+	// systems' own count and rounded down (an agent in the running system). 0: none,
+	// or not known.
+	Free       int64  `json:"free,omitempty"`
 	SectorSize int    `json:"sector_size,omitempty"`
 	Model      string `json:"model,omitempty"`
 	Bus        string `json:"bus,omitempty"`
@@ -250,6 +325,12 @@ type Disk struct {
 	// lies on others (bcache, a backup's snapshot). It is left out unless it
 	// is named, and the machine's notes say so in these words.
 	View string `json:"-"`
+	// Aside: it is on USB, not the machine's own, and nobody named it: for
+	// Machine.USBDisks (source/usbdisk.go).
+	Aside bool `json:"-"`
+	// Shares: the shared folders that lie on it, by name, where the system does not
+	// start from it: they are missing where it is not copied.
+	Shares []string `json:"shares,omitempty"`
 	// Windows: a volume on this disk is one that only Windows makes
 	// (HoldsWindows). Looked for when a copy opens the disk, and only where
 	// it decides: with sectors of another size than 512.
@@ -264,6 +345,13 @@ type Disk struct {
 	// Blank: parts of this disk that are not copied and arrive as zeros:
 	// the members of sets that became plain disks of their own.
 	Blank []BlankPart `json:"blank,omitempty"`
+	// Holds: the volumes on it that this machine uses, and NotEmpty: why it
+	// cannot be new and empty on the new VM (newdisk.go), nil when it can. Both
+	// from an agent in the running system.
+	Holds    []DiskVolume `json:"holds,omitempty"`
+	NotEmpty *Need        `json:"not_empty,omitempty"`
+	// New: this disk is new and empty on the new VM, with this on it.
+	New *NewDisk `json:"new,omitempty"`
 }
 
 // AgentFiles is what an hcimig program created on the machine it runs on,
@@ -304,20 +392,112 @@ type NIC struct {
 	// UsedMAC: the address the card answers with now, where it is not its
 	// own: in a bond it is the bond's.
 	UsedMAC string `json:"used_mac,omitempty"`
+	// AboveMACs: those of what stands on the card and has addresses here (a bridge, a
+	// macvlan), where they are others: the machine answers with them for these addresses.
+	AboveMACs []string `json:"above_macs,omitempty"`
 	// PCI: where the card sits and what it is ("0000:02:05.0 8086:100f"), on
 	// a machine started from the boot image: the Windows on its disks knows
 	// its cards by that, not by their addresses (finalize.sh, wn_places).
-	PCI     string   `json:"pci,omitempty"`
-	Addrs   []string `json:"addrs,omitempty"`
-	Network string   `json:"network,omitempty"` // port group on VMware
+	PCI   string   `json:"pci,omitempty"`
+	Addrs []string `json:"addrs,omitempty"`
+	// Gateway: the router of the system's default route on this card. The manager
+	// asks for it on the new VM's network, to know whether that is another one.
+	Gateway string `json:"gateway,omitempty"`
+	// DHCP: the IPv4 address that a DHCP server gave it, as the system the reader runs in
+	// says, or VMware Tools. "": none did, or it is not known.
+	DHCP    string `json:"dhcp,omitempty"`
+	Network string `json:"network,omitempty"` // port group on VMware; where nobody names it: CardNets
+	// Carries: what that network hands to the card, from a reader whose platform says it
+	// with the VM (of VMware's networks the list of VMs says it: manager.Origin).
+	Carries *Carries `json:"carries,omitempty"`
+	// Within: from an agent in a running Linux; nil: nobody looked.
+	Within *Within `json:"within,omitempty"`
+	// Slot: what a Linux that names its cards by their slot calls this one
+	// ("ens192"), where the platform says the slot (VMware). The adaptation
+	// looks for that name in the system's own settings.
+	Slot string `json:"slot,omitempty"`
+	// Seat: where the card sits and what it is, in the words that Windows too
+	// keeps of each of its cards, where the platform says it: "slot:192 15ad:07b0"
+	// (VMware: the number of the PCI slot), "vmbus:{id}" (Hyper-V),
+	// "pci:0000:00:13.0 8086:100e" (HCI). The adaptation finds by it which fixed
+	// settings of a copied Windows were on this card (finalize.sh, wn_cards).
+	Seat string `json:"seat,omitempty"`
+	// GUID: the id under which the Windows on this machine keeps the card's
+	// settings, as its agent reads it ("{4A1B…}"). The copied registry has the
+	// same one, so the adaptation need not guess which of its adapters is this
+	// card (finalize.sh, wn_cards). For the adaptation only: nobody is shown it.
+	GUID string `json:"guid,omitempty"`
+	// Seen: the addresses the platform itself saw on the card, for the same
+	// purpose where it does not say the seat (Nutanix). They may be old: nobody
+	// is told them as the source's.
+	Seen []string `json:"seen,omitempty"`
+	// Place: which of the source's cards it is, from 1, when the new VM has none
+	// for some of them (WithoutCards). 0: they are all here.
+	Place int `json:"place,omitempty"`
 	// Left: why the new VM gets no card for this one unless a person says
 	// so: a port without a cable, a VPN (source/cards.go). "": it gets one.
 	Left string `json:"left_out,omitempty"`
 }
 
+// SeenAddrs keeps of what a platform says of a card's addresses those that can
+// tell one card from another: no empty ones, no link-local ones.
+func SeenAddrs(said ...string) []string {
+	var out []string
+	for _, a := range said {
+		if ip := net.ParseIP(strings.TrimSpace(a)); ip != nil && !ip.IsUnspecified() && !ip.IsLinkLocalUnicast() && !ip.IsLoopback() {
+			out = append(out, ip.String())
+		}
+	}
+	return out
+}
+
 // Key names a card: the ports of a bond share one address, and Hyper-V gives
 // every adapter the same name.
 func (n NIC) Key() string { return strings.ToLower(n.MAC) + " " + n.Name }
+
+// Subnet is the network the card has its address in ("192.168.50.0/24"), "" when it
+// has none that others reach. The first IPv4 address says it, without one the first
+// IPv6 address.
+func (n NIC) Subnet() string {
+	six := ""
+	for _, a := range n.Addrs {
+		ip, sub, err := net.ParseCIDR(a)
+		if err != nil || !ip.IsGlobalUnicast() {
+			continue
+		}
+		if ones, bits := sub.Mask.Size(); ones == bits {
+			continue // an address by itself: a tunnel, a cluster's
+		}
+		if ip.To4() != nil {
+			return sub.String()
+		}
+		if six == "" {
+			six = sub.String()
+		}
+	}
+	return six
+}
+
+// CardNets names the network of each card, in their order: as the platform does,
+// else by its subnet, else, for a card without an address, by its own name.
+func CardNets(nics []NIC) []string {
+	out := make([]string, len(nics))
+	for i, n := range nics {
+		if out[i] = n.Network; out[i] == "" {
+			if out[i] = n.Untagged().Subnet(); out[i] == "" {
+				out[i] = n.Name
+			}
+		}
+	}
+	return out
+}
+
+// Copy is for whoever writes to a machine and its disks while another keeps it.
+func (m *Machine) Copy() *Machine {
+	c := *m
+	c.Disks = append([]Disk(nil), m.Disks...)
+	return &c
+}
 
 // WithoutCards is the machine without the cards named in left (NIC.Key): the
 // others are, in their order, those the new VM has cards for. m is not changed.
@@ -331,9 +511,12 @@ func (m *Machine) WithoutCards(left []string) *Machine {
 	}
 	c := *m
 	c.NICs = nil
-	for _, n := range m.NICs {
+	for i, n := range m.NICs {
 		if !out[n.Key()] {
 			c.NICs = append(c.NICs, n)
+			if l := &c.NICs[len(c.NICs)-1]; l.Place == 0 {
+				l.Place = i + 1
+			}
 		}
 	}
 	return &c
@@ -761,12 +944,14 @@ func NamesNow(places map[string]string, disks []Disk) map[string]string {
 // LeftOutNow: why the disks of a migration cannot be read by their names now,
 // where they are not known again by their places (NamesNow): one of these names
 // has gone to a disk that the migration leaves out. Its content would be
-// written over the copy of the disk that had the name. nil when that is not so
-// of any disk. left: the places of the disks left out, by their names then.
+// written over the copy of the disk that had the name. The same when the name has
+// gone to a disk on USB: one that was plugged in since is in no list. nil when
+// that is not so of any disk. left: the places of the disks left out, by their
+// names then.
 func LeftOutNow(places, left map[string]string, disks []Disk) error {
 	for _, d := range disks {
 		place, ours := places[d.Name]
-		if !ours || d.Place == "" || d.Place == place {
+		if !ours || d.Place == place {
 			continue
 		}
 		for name, p := range left {
@@ -774,6 +959,10 @@ func LeftOutNow(places, left map[string]string, disks []Disk) error {
 				return fmt.Errorf("the disk that this migration copies as %s is not on this machine now: %s is now the name of the disk that was %s when the migration was set up, and that one is left out. Nothing was read, so that it is not written over the copy of the other. "+
 					"Put the missing disk back as it was and copy again. If the change is meant, remove this migration and add the machine again, so that the new VM is made for the disks it has now", d.Name, d.Name, name)
 			}
+		}
+		if d.Bus == "usb" {
+			return fmt.Errorf("the disk that this migration copies as %s is not where it was: a disk on USB has this name now, and nothing says that it is the same one. Nothing was read, so that it is not written over the copy of the other. "+
+				"Put the missing disk back as it was, a disk on USB into the same port, and copy again. If the change is meant, remove this migration and add the machine again, so that the new VM is made for the disks it has now", d.Name)
 		}
 	}
 	return nil
@@ -832,6 +1021,48 @@ func GuessFirmware(disks []Disk) string {
 		}
 	}
 	return "bios"
+}
+
+// StartsAs is the firmware that a machine started from another medium, the boot image,
+// starts its own system with. as: how that medium was started. A PC's boot menu often
+// shows one stick twice, with UEFI and without, and a new VM of the wrong kind never
+// starts. So where these disks cannot be started that way, it is the other. disks: the
+// one it starts from first.
+func StartsAs(as string, disks []Disk) string {
+	uefi, bios := startsWith(disks)
+	switch {
+	case as == "uefi" && !uefi && bios:
+		return "bios"
+	case as == "bios" && !bios && uefi:
+		return "uefi"
+	}
+	return as
+}
+
+// startsWith: what these disks have to be started with, the one the machine starts from
+// first.
+func startsWith(disks []Disk) (uefi, bios bool) {
+	bios = len(disks) > 0 && disks[0].Table == "mbr" // (GRUB there needs no active partition)
+	for _, d := range disks {
+		uefi = uefi || d.HasESP
+		bios = bios || d.BIOSBoot || d.Table == "mbr" && d.Bootable
+	}
+	return uefi, bios
+}
+
+// StartsKnown: these disks can be started in one way only.
+func StartsKnown(disks []Disk) bool {
+	uefi, bios := startsWith(disks)
+	return uefi != bios
+}
+
+// StartsEither: the disk that the machine starts from can be started both ways.
+func StartsEither(disks []Disk) bool {
+	if len(disks) == 0 {
+		return false
+	}
+	d := disks[0]
+	return d.HasESP && (d.BIOSBoot || d.Table == "mbr" && d.Bootable)
 }
 
 // HasTPM: the source has a TPM (of either version).

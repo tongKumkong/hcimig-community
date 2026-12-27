@@ -30,7 +30,7 @@ import (
 )
 
 // readerWaitMax: how long a copy waits for a reader started again before
-// it says so and gives up.
+// it says so.
 var readerWaitMax = 15 * time.Minute
 
 // readerHost: the connection, collector (or Hyper-V host) and its node of
@@ -62,6 +62,9 @@ func (m *Manager) readerHost(src *Node) (c *Connection, col *Collector, hn *Node
 // not report in either, hostOff says so and what to do. Both "" for a
 // source that reports in, or that is not read through one. m.mu held.
 func (m *Manager) readerBack(src *Node) (started, hostOff string) {
+	if src != nil && src.putBack() {
+		return "", putBackSaid(src)
+	}
 	if src != nil && src.VMRef != "" && !src.online() && m.Conns[src.Conn] != nil {
 		if why := m.readerSays(m.Conns[src.Conn], src.VMRef); strings.HasPrefix(why, collector.NoRoomWords) {
 			return "", "the reader of this VM does not run: " + why
@@ -80,13 +83,17 @@ func (m *Manager) readerBack(src *Node) (started, hostOff string) {
 		}
 		return fmt.Sprintf("the reader of %s, which was ended after its last migration, is started again", src.Name), ""
 	}
-	if src == nil || src.Kind != "agent" || src.online() || src.Via == "" || src.VMRef == "" {
+	if src == nil || src.Kind != "agent" || src.online() || src.VMRef == "" {
+		return "", ""
+	}
+	if src.Via == "" {
+		m.goneSooner(src)
 		return "", ""
 	}
 	m.followVM(src)
 	c, col, hn, what := m.readerHost(src)
 	if c == nil || col == nil || hn == nil || !hn.online() || col.State != "ready" {
-		return "", fmt.Sprintf("the reader of this VM runs on %s, which is not reporting in: check that it is on and that hcimig runs there", what)
+		return "", fmt.Sprintf("the reader of this VM runs on %s, which is not reporting in"+lookThere, what)
 	}
 	if c.needsPin() {
 		return "", c.pinText()
@@ -126,7 +133,7 @@ func (m *Manager) ownReaderOff(src *Node) string {
 	case c.password == "" || c.Refused != nil:
 		return fmt.Sprintf(readerNoSignIn, c.Name)
 	}
-	return fmt.Sprintf("the reader of this VM is not reporting in. hcimig starts it again by itself; if this lasts, the card of the connection %s says why", c.Name)
+	return fmt.Sprintf(readerSilent+". hcimig starts it again by itself; if this lasts, the card of the connection %s says why", c.Name)
 }
 
 // readerOffNote: the line said when a job is set up for a source whose
@@ -152,7 +159,8 @@ func (m *Manager) readerOffNote(src *Node) (level, msg string) {
 const readerStarts = ": the copy starts when it reports in"
 
 // readerWaitTick starts the copies that wait for a reader started again,
-// once it reports in, and gives up after readerWaitMax. m.mu held.
+// once it reports in. After readerWaitMax it is said what to look at, and one
+// that a cutover waits for is given up; any other waits on (waitsOn). m.mu held.
 func (m *Manager) readerWaitTick() {
 	for _, j := range m.Jobs {
 		if j.ReaderWait == nil || j.Paused || j.busy != "" {
@@ -167,13 +175,19 @@ func (m *Manager) readerWaitTick() {
 		src := m.Nodes[j.SourceNode]
 		if src != nil && src.online() {
 			j.ReaderWait = nil
-			if err := m.startPass(j, false); err != nil {
+			if err := m.startWaited(j); err != nil && m.waitsOn(j) {
+				// Its new VM is away now.
+			} else if err != nil {
 				j.noCutoverAfter()
 				j.Detail = "the reader reported in, but the copy that waited for it could not start: " + err.Error()
 				j.logStep(trace.Warn, "source.reader", trace.PhFail, j.Detail, nil)
 				m.save()
 			} else {
-				j.logStep(trace.Info, "source.reader", trace.PhOK, "the reader reported in: the copy that waited for it starts", nil)
+				line := "the reader reported in"
+				if j.State == "syncing" { // or it waits in a line, which says for what
+					line += ": the copy that waited for it starts"
+				}
+				j.logStep(trace.Info, "source.reader", trace.PhOK, line, nil)
 			}
 			continue
 		}
@@ -185,12 +199,17 @@ func (m *Manager) readerWaitTick() {
 		if src != nil && src.Via != "" {
 			_, _, _, what = m.readerHost(src)
 		}
+		late := fmt.Sprintf("the reader of this VM did not report in within %s of being started on %s again: check that hcimig runs there", roundMin(readerWaitMax), what)
+		if m.waitsOn(j) {
+			j.logStep(trace.Warn, "source.reader", trace.PhFail, late+". Its copy starts by itself when it is back", nil)
+			continue
+		}
 		again := "copy again"
 		if j.ThenCutover {
 			again = "cut over again: the cutover that was to follow that copy is not started" // nor after a copy asked for later
 		}
 		j.noCutoverAfter()
-		j.Detail = fmt.Sprintf("the reader of this VM did not report in within %s of being started on %s again: check that hcimig runs there, then %s", roundMin(readerWaitMax), what, again)
+		j.Detail = late + ", then " + again
 		j.logStep(trace.Warn, "source.reader", trace.PhFail, j.Detail, nil)
 		m.save()
 	}
@@ -208,7 +227,7 @@ func (m *Manager) readerOff(j *Job, src *Node, final bool) error {
 		if src != nil && src.VMRef != "" && src.Via == "" {
 			return errors.New(m.ownReaderOff(src))
 		}
-		return errors.New("the source is not reporting in: check that it is on and that hcimig runs on it, then try again")
+		return errors.New("the source is not reporting in: check that it is on and that hcimig runs on it")
 	case final:
 		return fmt.Errorf("%s: the final copy can start when it reports in (usually within a minute)", started)
 	}

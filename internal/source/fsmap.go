@@ -10,8 +10,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"sync"
-	"time"
 
 	"hcimig/internal/transfer"
 )
@@ -85,48 +83,6 @@ func askFree(fs liveFS) (*fsFree, error) {
 		return nil, err
 	}
 	return a, nil
-}
-
-// asking: the file systems that have not answered yet, by their mount.
-var asking struct {
-	sync.Mutex
-	of map[string]bool
-}
-
-// inTime waits for the answer no longer than limit. A file system whose disk
-// hangs, or that somebody has paused, gives none; it is not asked again before
-// it has answered.
-func inTime(id string, limit time.Duration, ask func() (*fsFree, error)) (*fsFree, error) {
-	asking.Lock()
-	busy := asking.of[id]
-	if asking.of == nil {
-		asking.of = map[string]bool{}
-	}
-	asking.of[id] = true
-	asking.Unlock()
-	if busy {
-		return nil, errors.New("it has not answered an earlier copy yet")
-	}
-	type answer struct {
-		a   *fsFree
-		err error
-	}
-	ch := make(chan answer, 1)
-	go func() {
-		a, err := ask()
-		asking.Lock()
-		delete(asking.of, id)
-		asking.Unlock()
-		ch <- answer{a, err}
-	}()
-	t := time.NewTimer(limit)
-	defer t.Stop()
-	select {
-	case r := <-ch:
-		return r.a, r.err
-	case <-t.C:
-		return nil, fmt.Errorf("it did not say within %s what is free", limit)
-	}
 }
 
 // freeList takes in free areas in order. Those that are too short to hold a
@@ -353,12 +309,14 @@ func mountLines(info string) []mountLine {
 // was written to these disks past any file system, however long that takes. Each
 // file system by itself (one; false: that was not possible), because a flush of
 // everything (all) does not end while the server of a network mount is gone: it is
-// only for what is left then.
-func flushDisks(info string, disks []transfer.SourceDisk, one func(mountLine) (bool, error), all func()) (bad error) {
+// only for what is left then. Those that lie besides the disks of this copy are left
+// out: services that were stopped for it would wait for a backup disk to take what
+// a backup has just written.
+func flushDisks(info string, disks []transfer.SourceDisk, besides func(dev string) bool, one func(mountLine) (bool, error), all func()) (bad error) {
 	lines, left := mountLines(info), map[string]bool{} // by device
 	for _, l := range lines {
 		noDevice := strings.HasPrefix(l.dev, "0:") && l.kind != "btrfs" && l.kind != "zfs" && l.kind != "bcachefs"
-		if !l.ro && !noDevice {
+		if !l.ro && !noDevice && !left[l.dev] && !besides(l.dev) {
 			left[l.dev] = true
 		}
 	}

@@ -78,6 +78,11 @@ func TestLossyLinkGoesByBBR(t *testing.T) {
 	if f.name != "bbr" || len(said) != 2 || !strings.Contains(said[0], "BBR is tried in place of cubic") || !strings.Contains(said[1], "100.0 MB/s get through (3.0 with cubic)") {
 		t.Fatalf("%s, said %q", f.name, said)
 	}
+	slow, sl := newFakeLink() // so slow that one decimal would be 0
+	slow.cubic, slow.bbr, slow.loss = 0.03, 0.2, 5000
+	if said := slow.run(sl, time.Minute, 1); len(said) != 2 || !strings.Contains(said[0], ", 0.03 MB/s get through") || !strings.Contains(said[1], "0.2 MB/s get through (0.03 with cubic)") {
+		t.Errorf("a slow link: %q", said)
+	}
 	if said = f.run(l, time.Hour, 1); len(said) != 0 || len(f.named) != 1 {
 		t.Fatalf("kept, and then: %q %v", said, f.named)
 	}

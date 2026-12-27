@@ -45,7 +45,7 @@ type EarlierPass struct {
 	How string    `json:"how"`
 }
 
-// earlierWords: "paused at 07:53:42 UTC" (stopped, broke off) for the
+// earlierWords: "paused at 07:53:42 UTC" (stopped, that broke off) for the
 // lines of goOn. The reader does not know the manager's time zone: the
 // time is written in UTC, a form every view of the record shows in its
 // own zone.
@@ -53,6 +53,9 @@ func earlierWords(e *EarlierPass, at time.Time) string {
 	how := "stopped"
 	if e != nil && e.How != "" {
 		how = e.How
+	}
+	if strings.Contains(how, " ") {
+		how = "that " + how
 	}
 	return how + " at " + at.UTC().Format("15:04:05 MST")
 }
@@ -249,8 +252,9 @@ func goOn(o SendOptions, bs int, disks []SourceDisk, tokens, changes []string, d
 	u := o.Before
 	if u == nil && o.Seen != nil && o.Earlier != nil && !o.Earlier.At.IsZero() {
 		// The manager says a pass before this one ended unfinished, and
-		// this reader keeps nothing of it: it was started again since.
-		return "this reader keeps nothing of what the copy " + earlierWords(o.Earlier, o.Earlier.At) + " had compared (the reader was started again since then, and that is kept only in its memory): this copy does not go on from it", 0
+		// this reader keeps nothing of it: it was started again since, or
+		// it is not the one that read then (a VM that moved to another host).
+		return "this reader keeps nothing of what the copy " + earlierWords(o.Earlier, o.Earlier.At) + " had compared (that is kept only in the memory of the program that read it: it was started again since then, or another one reads now): this copy does not go on from it", 0
 	}
 	if u == nil || u.used || o.Seen == nil {
 		return "", 0

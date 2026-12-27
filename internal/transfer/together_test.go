@@ -265,6 +265,15 @@ type togView struct {
 // disks of a final copy are open side by side then.
 type togOwn struct{ *togView }
 
+// togPort is one that a platform hands out: several are read at once where that pays.
+type togPort struct{ *togView }
+
+func (togPort) SharedStorage() {}
+func (togPort) ComesAs(int)    {}
+func (togPort) Rests(bool)     {}
+
+func (v togPort) Ready(ask bool) (now, soon bool) { return portView{rint: v.m.rint}.Ready(ask) }
+
 func (v togOwn) ProbeRead(int64) (time.Duration, error) { return 100 * time.Microsecond, nil }
 func (v togOwn) DiskLoad() (DiskLoad, bool)             { return DiskLoad{}, false }
 
@@ -489,6 +498,8 @@ type togWorld struct {
 	inFinal func()   // called by it
 	badEnd  bool     // it fails
 	own     bool     // togOwn
+	port    bool     // togPort
+	begun   []int    // the disks in the order in which the last try began to copy them
 }
 
 func (w *togWorld) say(f string, a ...interface{}) { w.did = append(w.did, fmt.Sprintf(f, a...)) }
@@ -503,7 +514,8 @@ func newTogWorld(t *testing.T, seed int64) *togWorld {
 	w := &togWorld{t: t, bs: togBS, rint: func(n int64) int64 { mu.Lock(); defer mu.Unlock(); return rnd.Int63n(n) }}
 	w.m = &togMachine{rint: w.rint, liar: -1}
 	sizes := []int64{270 + w.rint(40), 3 + w.rint(40)}
-	if w.own = w.rint(3) > 0; w.own {
+	w.own, w.port = w.rint(3) > 0, w.rint(2) == 0
+	if w.own || w.port {
 		for k := w.rint(5); k > 0; k-- { // up to more than are open at once
 			sizes = append(sizes, []int64{1 + w.rint(20), 262 + w.rint(80)}[w.rint(2)])
 		}
@@ -520,7 +532,7 @@ func newTogWorld(t *testing.T, seed int64) *togWorld {
 				rnd.Read(data[k:min64(k+togBS, size)])
 			}
 		}
-		w.m.slow = append(w.m.slow, []time.Duration{0, 0, 50 * time.Microsecond, 300 * time.Microsecond}[w.rint(4)])
+		w.m.slow = append(w.m.slow, []time.Duration{0, 50 * time.Microsecond, 200 * time.Microsecond, 400 * time.Microsecond}[w.rint(4)])
 		w.m.data, w.m.bad, w.m.stale = append(w.m.data, data), append(w.m.bad, map[int64]bool{}), append(w.m.stale, map[int64]bool{})
 		d := &togDisk{name: fmt.Sprintf("/dev/vd%c", 'a'+i), slow: time.Duration(w.rint(2)) * time.Millisecond, stable: make([]byte, n*togBS+togBS*30), rint: w.rint,
 			cache: map[int64][]byte{}, dirty: map[int64]bool{}, fail: map[int64]bool{}, sick: map[int64]bool{}}
@@ -558,7 +570,7 @@ func (w *togWorld) start(newDisks bool) {
 		w.r.dropTables() // its background reading ends
 		w.r.session.Unlock()
 	}
-	w.r = &Receiver{Workers: 1 + int(w.rint(4)), older: w.rint(6) == 0}
+	w.r = &Receiver{Workers: 1 + int(w.rint(4)), older: w.rint(6) == 0, whole: w.rint(5) == 0}
 	for _, d := range w.tgt {
 		w.r.Disks = append(w.r.Disks, d)
 	}
@@ -623,12 +635,24 @@ func (w *togWorld) send(o SendOptions, final bool) (*SendResult, error) {
 	go func() { defer close(done); defer rcv.Close(); w.r.Serve(rcv) }()
 	var disks []SourceDisk
 	for i := range m.data {
-		if v := (&togView{m, i}); w.own {
+		switch v := (&togView{m, i}); {
+		case w.own:
 			disks = append(disks, togOwn{v})
-		} else {
+		case w.port:
+			disks = append(disks, togPort{v})
+		default:
 			disks = append(disks, v)
 		}
 	}
+	var mu sync.Mutex
+	w.begun = nil
+	o.Trace = trace.New(trace.Options{Stderr: &togLog{w: w}, Sink: func(e *trace.Event) {
+		if n, ok := e.F["disk"].(int); ok && e.Step == "disk.send" && e.Ph == trace.PhStart {
+			mu.Lock()
+			w.begun = append(w.begun, n)
+			mu.Unlock()
+		}
+	}})
 	res, err := Send(snd, &inventory.Machine{Hostname: "together", OS: "test", Firmware: "bios"}, disks, o)
 	snd.Close()
 	<-done
@@ -645,8 +669,11 @@ func (w *togWorld) copyOnce(final bool) (ok bool) {
 	m.stop, m.stopped, m.ended = final && !m.off && w.rint(3) == 0, false, 0
 	off, from, run := m.off, m.cut, m.run
 	m.mu.Unlock()
-	o := SendOptions{BlockSize: w.bs, Workers: 1 + int(w.rint(6)), FixedCompression: true, Compress: w.rint(2) == 0, Last: w.memo, Seen: NewSeen(), Before: w.old, older: w.rint(6) == 0,
-		Trace: trace.New(trace.Options{Stderr: &togLog{w: w}})}
+	o := SendOptions{BlockSize: w.bs, Workers: int(w.rint(7)), FixedCompression: true, Compress: w.rint(2) == 0, Last: w.memo, Seen: NewSeen(), Before: w.old, older: w.rint(6) == 0}
+	o.Yield = !off && w.rint(4) == 0
+	if w.rint(2) == 0 {
+		o.DisksAtOnce = someDisks(w.rint)
+	}
 	if w.old != nil {
 		o.Earlier = &EarlierPass{At: time.Now(), How: "broke off"}
 	}
@@ -712,23 +739,29 @@ func (w *togWorld) copyOnce(final bool) (ok bool) {
 	}
 	// whole: the copy compared all of the disk.
 	whole := func(i int) bool { return res.Disks[i].NotRead == 0 && res.Disks[i].Written == 0 }
-	wrong := len(m.data) // from this disk on the record was not relied on
+	at := map[int]int{} // when each disk was begun: from the one that was proven wrong on the record was not relied on
+	for i, d := range w.begun {
+		at[d] = i
+	}
+	wrong := len(m.data)
 	if res.ReportWrong {
 		if m.liar < 0 || !m.lied {
 			w.fatal("a right record was called wrong")
 		}
-		wrong = 0
-		for i := len(res.Disks) - 1; i >= 0; i-- {
-			if res.Disks[i].RecordMissed > 0 {
-				wrong = i
+		for i := range res.Disks {
+			if res.Disks[i].RecordMissed > 0 && at[i] < wrong {
+				wrong = at[i]
 			}
 		}
-		for i := wrong; i < len(res.Disks); i++ {
-			if !whole(i) {
-				w.fatal("the record of disk %d was proven wrong, and disk %d was not compared whole: %+v", wrong, i, res.Disks)
+		if wrong == len(m.data) {
+			wrong = 0
+		}
+		for i := range res.Disks {
+			if at[i] >= wrong && !whole(i) {
+				w.fatal("the record was proven wrong on the disk that was begun as number %d of %v, and disk %d was not compared whole: %+v", wrong, w.begun, i, res.Disks)
 			}
 		}
-		w.say("the record is proven wrong from disk %d on", wrong)
+		w.say("the record is proven wrong from number %d of %v on", wrong, w.begun)
 		short = false
 	}
 	if res.Disks != nil {
@@ -736,7 +769,7 @@ func (w *togWorld) copyOnce(final bool) (ok bool) {
 		for i := range res.Disks {
 			// One that goes on from a copy that did not end asks the record what
 			// was written since that one had read a block.
-			if whole(i) && (o.Before == nil || i >= wrong) {
+			if whole(i) && (o.Before == nil || at[i] >= wrong) {
 				m.stale[i] = map[int64]bool{}
 			} else {
 				all = false
@@ -977,6 +1010,9 @@ func (w *togWorld) between() {
 				if i > 20000 {
 					w.fatal("reading back does not end")
 				}
+				if i > 1000 { // the new VM reads back by itself too, and may be at it now
+					time.Sleep(time.Millisecond)
+				}
 			}
 		}
 	}
@@ -1010,6 +1046,7 @@ func (w *togWorld) between() {
 }
 
 func TestEverythingTogetherRandomJobs(t *testing.T) {
+	hastySide(t)
 	n := (*auditSeeds + 3) / 4
 	for seed := *auditFirst; seed < *auditFirst+int64(n); seed++ {
 		seed := seed

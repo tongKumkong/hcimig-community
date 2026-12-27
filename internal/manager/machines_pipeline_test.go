@@ -64,6 +64,14 @@ func TestMachinesPipelineFields(t *testing.T) {
 	if x.Total != 1 || x.Machines[0]["id"] != "p3" {
 		t.Fatalf("neither %+v", x.Machines)
 	}
+	// The machines that wait for a person: as many as the start page counts.
+	var turns struct{ Turns map[string]int }
+	if _, body := get(t, srv.URL+"/api/summary", hdr); json.Unmarshal([]byte(body), &turns) != nil || turns.Turns["you"] == 0 || turns.Turns["you"] == 3 {
+		t.Fatalf("turns %+v", turns)
+	}
+	if a, b := q("yours=yes"), q("yours=no"); a.Total != turns.Turns["you"] || a.Total+b.Total != 3 || a.Machines[0]["turn"] != "you" || b.Machines[0]["turn"] == "you" {
+		t.Fatalf("yours: %d of 3, not %d; %+v", a.Total, turns.Turns["you"], turns)
+	}
 	for _, f := range x.Facets["queued"] {
 		if f.Value == "yes" && f.Count != 1 {
 			t.Fatalf("queued facet %+v", x.Facets["queued"])

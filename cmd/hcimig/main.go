@@ -368,10 +368,20 @@ func main() {
 		source.ThawGuard(args)
 	case "hive":
 		hiveMain(args)
+	case "guest-look":
+		guestLookMain(args)
+	case "new-disks":
+		newDisksMain(args)
+	case "guest-why":
+		guestWhyMain(args)
+	case "look":
+		lookMain(args)
 	case "bootsector":
 		bootsectorMain(args)
 	case "ntfs-sds":
 		ntfsSDSMain(args)
+	case "ntfs-journal":
+		ntfsJournalMain(args)
 	case "services-back":
 		servicesBackMain()
 	case "net-shut":

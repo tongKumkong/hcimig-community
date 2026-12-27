@@ -348,7 +348,8 @@ func TestAPausedCopyKeepsToTheLimitOfItsWave(t *testing.T) {
 	w.sourceEnded()
 	room(false)
 	w.act("resume")
-	if w.j.State != "ready" || !strings.Contains(w.j.Detail, "waits: wave w-a runs 1 of its copies at a time") {
+	w.m.schedulerTick()
+	if w.j.State != "ready" || !strings.Contains(w.j.Detail, "waits its turn: wave w-a takes 1 at once; place 1 of 1 in its line") {
 		t.Fatalf("no room in its wave: %s %q", w.j.State, w.j.Detail)
 	}
 	w.act("pause")

@@ -29,7 +29,8 @@ type TrackingFail struct {
 	// Count: copies in a row the platform had no answer for.
 	Count int `json:"count"`
 	// Dead: the next copy will have no answer either: the platform refused
-	// a question about that copy's own point too, or two copies in a row.
+	// a question about that copy's own point too, or so many copies in a row
+	// had none (deadAfter).
 	Dead  bool   `json:"dead"`
 	Error string `json:"error"`
 	// Doubt: the record answers, and is known to leave writes out after what
@@ -40,6 +41,17 @@ type TrackingFail struct {
 // trackingDead: every copy of j, the final one too, compares whole disks
 // because the platform's record does not answer.
 func (j *Job) trackingDead() bool { return j.TrackingFail != nil && j.TrackingFail.Dead }
+
+// deadAfter: after so many copies in a row that had no answer the next one is
+// not expected to have one. hcimig's own agent on the machine begins its record
+// anew with the copy that found writes missing in it, and one loss there costs a
+// mirror set two such copies (the writes that were under way at the first).
+func deadAfter(src *Node) int {
+	if agentInside(src) {
+		return 3
+	}
+	return 2
+}
 
 // noteTracking keeps what a copy that ended well learned of the platform's
 // record of writes. m.mu held.
@@ -86,7 +98,7 @@ func (m *Manager) noteTracking(j *Job, res *transfer.SendResult) {
 	if j.TrackingFail != nil && res.TrackingReset != "done" {
 		n += j.TrackingFail.Count
 	}
-	j.TrackingFail = &TrackingFail{At: time.Now().UTC(), Pass: j.PassNo, Count: n, Dead: dead || n >= 2, Error: why}
+	j.TrackingFail = &TrackingFail{At: time.Now().UTC(), Pass: j.PassNo, Count: n, Dead: dead || n >= deadAfter(m.Nodes[j.SourceNode]), Error: why}
 	j.TrackingFail.Doubt = doubt
 	if j.trackingDead() {
 		j.logStep(trace.Warn, "source.tracking-dead", "", trackingDeadWords(j)+trackingResetWords(m.Nodes[j.SourceNode]), trace.F{"error": why, "copies": n})
@@ -146,7 +158,7 @@ func (m *Manager) orderTrackingReset(j *Job) error {
 	}
 	was := j.ResetTracking
 	j.ResetTracking = true
-	if err := m.startPass(j, false); err != nil {
+	if err := m.orderCopy(j); err != nil {
 		j.ResetTracking = was
 		return err
 	}

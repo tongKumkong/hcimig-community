@@ -40,6 +40,10 @@ func TestCtlFamiliesSendTheRightBody(t *testing.T) {
 			w.Write([]byte(`{"nic":"eth0","net":"dhcp"}`))
 		case "PUT /api/manager/network":
 			w.Write([]byte(`{"ok":true,"rolls_back_at":"later"}`))
+		case "GET /api/manager/address":
+			w.Write([]byte(`{"name":"","ip":"192.0.2.1","called":"192.0.2.1:8443"}`))
+		case "POST /api/manager/address":
+			w.Write([]byte(`{"name":"hcimig.example.com","called":"hcimig.example.com:8443","moved":{"was":"192.0.2.9","not":[{"name":"app01","kind":"agent","do":"install","last_seen":"2026-12-26T01:00:00Z"}]}}`))
 		case "GET /api/backup":
 			w.Write([]byte(`{"format":"hcimig-backup","notice":"only an admin"}`))
 		default:
@@ -70,6 +74,11 @@ func TestCtlFamiliesSendTheRightBody(t *testing.T) {
 	run("act", "set-target", "--ids", "j1", "--destination", "hci-a", "--datastore", "DS2", "--yes")
 	run("network")
 	run("network", "--dhcp")
+	run("network", "--name", "hcimig.example.com", "--anyway")
+	mu.Lock()
+	named := bodies["POST /api/manager/address"]
+	mu.Unlock()
+	run("network", "--name", "none")
 	backup := filepath.Join(dir, "backup.json")
 	run("backup", backup)
 	os.Stdout = stdout
@@ -104,6 +113,12 @@ func TestCtlFamiliesSendTheRightBody(t *testing.T) {
 	arg, _ := a["arg"].(map[string]interface{})
 	if a == nil || a["action"] != "set-target" || arg["destination"] != "hci-a" || arg["datastore"] != "DS2" {
 		t.Fatalf("act set-target (arg must be an object): %v", a)
+	}
+	if named["name"] != "hcimig.example.com" || named["anyway"] != true {
+		t.Fatalf("network --name: %v", named)
+	}
+	if n := bodies["POST /api/manager/address"]; n["name"] != "" || n["anyway"] != false {
+		t.Fatalf("network --name none: %v", n)
 	}
 	if n := bodies["PUT /api/manager/network"]; n == nil || n["net"] != "dhcp" {
 		t.Fatalf("network: %v", n)

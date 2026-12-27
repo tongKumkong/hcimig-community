@@ -137,7 +137,7 @@ func (m *Manager) snapshotFor(id string, a *Account) (*bundleSnap, error) {
 	fmt.Fprintf(&vb, "manager   hcimig %s, %s, %s/%s\n", m.cfg.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	if j != nil {
 		jc := *j
-		jc.Token, jc.ToolsKey = "", nil
+		jc.Token, jc.ToolsKey, jc.NoStartKey = "", nil, nil
 		js := map[string]interface{}{"job": jc}
 		if d := m.Dests[j.Destination]; d != nil {
 			js["destination"] = d

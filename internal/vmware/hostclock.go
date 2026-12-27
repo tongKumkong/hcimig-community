@@ -28,9 +28,13 @@ import (
 	"hcimig/internal/trace"
 )
 
-// clockApart: clocks further apart than this are told about. A first value: a
-// guest's time service takes less without a step.
-const clockApart = time.Minute
+// clockApart: clocks further apart than this are asked about. A first value: a
+// guest's time service takes less without a step. From clockJump on the copy has
+// a line about it: whoever looks later for a jump in a machine's logs finds it.
+const (
+	clockApart = time.Minute
+	clockJump  = 5 * time.Second
+)
 
 // HostClock is what the clock of a VM's ESXi host says, and what this
 // machine's says at the same moment, both to the second.
@@ -52,8 +56,11 @@ func (h HostClock) String() string {
 	return fmt.Sprintf("the clock of its host %s is %s %s this computer's (the host says %s UTC, this computer %s UTC)", h.Host, spanWords(off), way, h.Says.UTC().Format(at), h.Own.UTC().Format(at))
 }
 
-// spanWords: "2 h 20 min", for what is longer than a minute.
+// spanWords: "2 h 20 min".
 func spanWords(d time.Duration) string {
+	if d < time.Minute {
+		return fmt.Sprintf("%d s", d/time.Second)
+	}
 	big, small, b, s := time.Minute, time.Second, "min", "s"
 	switch {
 	case d >= 24*time.Hour:
@@ -99,6 +106,9 @@ func (c *Client) hostClock(ctx context.Context, v *vmInfo) *HostClock {
 		off = -off
 	}
 	if off-give <= clockApart {
+		if off-give >= clockJump && c.keepsItsTime(ctx, v) == "" {
+			c.logf("vmware: %s. VMware Tools can set the clock of %q to it at the start and at the end of a copy", h, v.Name)
+		}
 		return nil
 	}
 	if why := c.keepsItsTime(ctx, v); why != "" {

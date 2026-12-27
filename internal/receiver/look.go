@@ -33,6 +33,7 @@ import (
 // session is held during a look.
 var (
 	LookLimit    = 30 * time.Second
+	lookGrace    = 5 * time.Second // for one that took too long, to let go of the disks by itself
 	releaseLimit = 15 * time.Second
 )
 
@@ -65,10 +66,16 @@ func LookCommand(command string, logf func(string, ...interface{})) func(tl *tra
 		defer cancel()
 		cmd := exec.CommandContext(ctx, command)
 		cmd.Env = env
+		// With all that it started: a mount or a read that goes on alone keeps the disks open
+		// after the release, and what it opened to be read only stays so (the lab, 2026-12-27).
+		ownGroup(cmd)
+		cmd.Cancel = func() error { return endGroup(cmd, false) }
+		cmd.WaitDelay = lookGrace
 		var out, errb bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &errb
 		err := cmd.Run()
 		if ctx.Err() != nil {
+			endGroup(cmd, true)
 			return nil, fmt.Errorf("it took longer than %s and was ended", LookLimit)
 		}
 		if err != nil {
@@ -114,11 +121,28 @@ func ParseLook(b []byte) (*inventory.GuestLook, error) {
 	}
 	g.Hostname, g.OS, g.Platform = cleanText(g.Hostname, 63), cleanText(g.OS, 80), cleanText(g.Platform, 16)
 	g.Encrypted = "" // said by this side only (encryptedOn)
+	g.Needed = nil
 	if f := g.Facts; f != nil {
+		g.Needs, f.Needs = inventory.CleanNeeds(f.Needs), nil
 		f.ProductType, f.SoldAs, f.WriteFilter = cleanText(f.ProductType, 16), cleanText(f.SoldAs, 3), cleanText(f.WriteFilter, 4)
-		f.LastDisk = cleanText(f.LastDisk, 6)
+		f.LastDisk, f.KeyKind = cleanText(f.LastDisk, 6), cleanText(f.KeyKind, 32)
 		f.CPUShort = cleanText(f.CPUShort, 80)
+		f.VMHost, f.VMs = "", 0 // of a running system only
+		f.Desktop = ""          // of a source only
+		f.Licences, f.LicenceHosts, f.Attached = inventory.CleanLicences(f.Licences), inventory.CleanHosts(f.LicenceHosts), inventory.CleanAttached(f.Attached)
+		f.NamedMACs, f.Scheduled = inventory.CleanNamedMACs(f.NamedMACs), inventory.CleanScheduled(f.Scheduled)
+		f.StandIns, f.Mirrored, f.MirrorStop = inventory.CleanStandIns(f.StandIns), cleanNames(f.Mirrored, func(string) bool { return true }), ""
 		f.Services, f.Units, f.Procs = cleanNames(f.Services, inventory.InterestingService), cleanNames(f.Units, inventory.InterestingUnit), nil
+		var engines []inventory.Engine
+		for _, e := range f.Engines {
+			if e = (inventory.Engine{Program: cleanText(e.Program, 32), Service: cleanText(e.Service, 80)}); e.Service != "" && inventory.EngineOf(e.Program) != "" && len(engines) < 16 {
+				engines = append(engines, e)
+			}
+		}
+		if f.Engines = engines; f.OldTables < 0 || f.OldTablesSize < 0 {
+			f.OldTables, f.OldTablesSize = 0, 0
+		}
+		f.Partners, f.Links, f.With = nil, nil, nil // of a running system only
 		var dead []string
 		for _, d := range f.DeadFilters {
 			class, name, _ := strings.Cut(d, ": ")
@@ -130,7 +154,7 @@ func ParseLook(b []byte) (*inventory.GuestLook, error) {
 		if f.FreeMB != nil && *f.FreeMB < 0 {
 			f.FreeMB = nil
 		}
-		if f.ProductType == "" && len(f.Services) == 0 && len(f.Units) == 0 && !f.Oratab && len(f.Notes()) == 0 {
+		if f.ProductType == "" && len(f.Services) == 0 && len(f.Units) == 0 && len(f.Engines) == 0 && len(f.Licences) == 0 && len(f.Attached) == 0 && len(f.StandIns) == 0 && f.Scheduled == nil && len(f.Mirrored) == 0 && len(f.NamedMACs) == 0 && !f.Oratab && len(f.Notes()) == 0 {
 			g.Facts = nil
 		}
 	}

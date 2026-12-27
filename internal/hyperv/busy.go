@@ -13,10 +13,15 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/askonce"
+	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
+	"hcimig/internal/vhdx"
 )
 
-// opMerging: the files of removed checkpoints are being merged.
+// opMerging: the files of removed checkpoints are being merged. Hyper-V gives a
+// new checkpoint in the middle of it and goes on, and the files it merges
+// cannot be read until it is done (the lab, 2026-12-25).
 const opMerging = "merging"
 
 // opWords: what each state is, in words for the record; the number and a
@@ -25,7 +30,7 @@ var opWords = []struct{ num, name, kind, words string }{
 	{"32768", "creatingsnapshot", "checkpoint", "a checkpoint of it is being taken"},
 	{"32769", "applyingsnapshot", "apply", "a checkpoint of it is being applied"},
 	{"32770", "deletingsnapshot", "checkpoint", "a checkpoint of it is being removed"},
-	{"32772", "mergingdisks", opMerging, "Hyper-V is merging the files of a removed checkpoint"},
+	{"32772", "mergingdisks", opMerging, transfer.MergeText},
 	{"32773", "exportingvirtualmachine", "export", "it is being exported"},
 	{"32774", "migratingvirtualmachine", "move", "it is being moved to another host"},
 	{"", "storagemigration", "storage", "its disk files are being moved"},
@@ -56,8 +61,12 @@ func doing(ops []string) (kinds map[string]bool, words []string) {
 
 // merging: Hyper-V is merging files of this VM.
 func (st *psStatus) merging() bool {
-	k, _ := doing(st.Ops)
-	return k[opMerging] || strings.Contains(strings.ToLower(st.Status), "merg")
+	return mergingNow(st.Ops) || strings.Contains(strings.ToLower(st.Status), "merg")
+}
+
+func mergingNow(ops []string) bool {
+	k, _ := doing(ops)
+	return k[opMerging]
 }
 
 // youngCheckpoint: a recovery checkpoint this young is taken as a backup that
@@ -88,17 +97,20 @@ func removeLine(vm, checkpoint string) string {
 	return "Get-VMSnapshot -VMName " + psQuote(vm) + " -Name " + psQuote(checkpoint) + " | Remove-VMSnapshot"
 }
 
-// held says who else is at work on the VM, in the words of transfer.HeldText,
-// so that the manager tries again by itself; nil when nobody is seen. merge:
-// a merge counts too. It does not stop a checkpoint as a rule (Hyper-V goes on
-// with it afterwards), so it is the reason only where one was refused.
-func (st *psStatus) held(vm string, merge bool, now time.Time) error {
-	kinds, words := doing(st.Ops)
-	if !merge && len(kinds) == 1 && kinds[opMerging] {
-		words = nil
-	}
-	if len(words) > 0 {
+// atWork says what Hyper-V is doing with the VM, in the words of
+// transfer.HeldText, so that the manager tries again by itself; nil when it
+// only runs it.
+func (st *psStatus) atWork(vm string) error {
+	if _, words := doing(st.Ops); len(words) > 0 {
 		return fmt.Errorf("hyperv: %s: VM %q: %s", transfer.HeldText, vm, strings.Join(words, "; "))
+	}
+	return nil
+}
+
+// held is atWork that also takes another program's checkpoint for its work.
+func (st *psStatus) held(vm string, now time.Time) error {
+	if err := st.atWork(vm); err != nil {
+		return err
 	}
 	if cp, made := foreignRecovery(st.Checkpoints, now); cp != nil {
 		return fmt.Errorf("hyperv: %s: VM %q has a recovery checkpoint that is not hcimig's (%q, taken %s UTC), as a backup makes one while it runs. "+
@@ -107,11 +119,11 @@ func (st *psStatus) held(vm string, merge bool, now time.Time) error {
 	return nil
 }
 
-// WouldRefuse says that another program is at work on the VM right now (a
-// backup, an export, a move), so that Hyper-V may refuse the checkpoint of a
-// final copy; nil when nobody is, and when it cannot be asked (Open says it
-// then). Asked before anything is done to the source for a cutover. Nothing
-// is changed.
+// WouldRefuse says that somebody is at work on the VM right now (a backup, an
+// export, a move, a merge), so that Hyper-V may refuse the checkpoint of a
+// final copy or its files cannot be read; nil when nobody is, and when it cannot
+// be asked (Open says it then). Asked before anything is done to the source
+// for a cutover. Nothing is changed.
 func (c *Client) WouldRefuse(ctx context.Context, id, name string) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
@@ -122,7 +134,54 @@ func (c *Client) WouldRefuse(ctx context.Context, id, name string) error {
 	if err != nil {
 		return nil
 	}
-	return st.held(name, false, time.Now())
+	return st.held(name, time.Now())
+}
+
+// mergeFirst: how long a copy waits for Hyper-V to end a merge before it leaves
+// the waiting to the manager, where it holds no copy's place.
+var mergeFirst = 5 * time.Minute
+
+// afterMerge returns once Hyper-V merges no files of the VM: v, or the VM as it
+// is after the merge, which gives the disks other files. A merge that takes
+// longer than mergeFirst is an error in the words of transfer.HeldText. One
+// that failed is not waited for: Hyper-V is not at it any more, and begins it
+// again with the copy's own checkpoint (scriptMergeFailed).
+func (c *Client) afterMerge(ctx context.Context, tl *trace.Logger, v *psVMInfo, o Options) (*psVMInfo, error) {
+	if !mergingNow(v.Ops) {
+		return v, nil
+	}
+	tl.Event(trace.Info, "source.snapshot", transfer.MergeText+", and they cannot be read meanwhile: this copy begins when that is done", trace.F{"vm": v.Name})
+	o.waits("Hyper-V to merge the files of a removed checkpoint")
+	pause := c.cfg.PollEvery
+	for began := time.Now(); ; {
+		if o.Stopped != nil && o.Stopped() {
+			return nil, errors.New("hyperv: the copy was stopped before it began: Hyper-V was still merging the files of a removed checkpoint")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(pause):
+		}
+		asked := time.Now()
+		st, err := c.status(ctx, tl, v.ID)
+		pause = askonce.Pause(c.cfg.PollEvery, 4*time.Since(asked)) // as in waitMergedState
+		took := time.Since(began).Round(time.Second)
+		if err == nil && !st.merging() {
+			if v, err = c.info(ctx, tl, v.ID); err != nil {
+				return nil, err
+			}
+			if !mergingNow(v.Ops) {
+				tl.Event(trace.Info, "source.snapshot", fmt.Sprintf("the merge is over after %s", took), trace.F{"vm": v.Name})
+				return v, nil
+			}
+		}
+		if time.Since(began) >= mergeFirst {
+			if err != nil {
+				return nil, err
+			}
+			return nil, fmt.Errorf("hyperv: %s: VM %q: %s (waited for %s). No checkpoint was taken and nothing was read", transfer.HeldText, v.Name, transfer.MergeText, took)
+		}
+	}
 }
 
 // whyRefused: Hyper-V refused the pass checkpoint. When somebody else is at
@@ -137,8 +196,32 @@ func (s *Session) whyRefused(ctx context.Context, err error) error {
 	if serr != nil {
 		return err
 	}
-	if held := st.held(s.vmName, true, time.Now()); held != nil {
+	if held := st.held(s.vmName, time.Now()); held != nil {
 		return fmt.Errorf("%v. Nothing was read. %w", held, err)
 	}
 	return err
+}
+
+// whyUnreadable: a disk file could not be opened. When Hyper-V was writing to
+// it, that is no failure of the copy, which is tried again by itself: a merge
+// began after the look (afterMerge), or one that had failed began again with
+// the copy's own checkpoint. One that has ended by the time Hyper-V is asked is
+// known by the file: what was unfinished in it is not there any more.
+func (s *Session) whyUnreadable(ctx context.Context, file string, err error) error {
+	if !errors.Is(err, vhdx.ErrLogNotEmpty) {
+		return err
+	}
+	if st, serr := s.c.status(ctx, s.tl, s.vm); serr == nil {
+		if held := st.atWork(s.vmName); held != nil {
+			return fmt.Errorf("%v. Nothing was read. %w", held, err)
+		}
+	}
+	vd, now := s.c.cfg.OpenDisk(file)
+	if now == nil {
+		vd.Close()
+	}
+	if errors.Is(now, vhdx.ErrLogNotEmpty) {
+		return err
+	}
+	return fmt.Errorf("hyperv: %s: VM %q: Hyper-V was still writing to a file of its disks, as at the end of a merge. Nothing was read. %w", transfer.HeldText, s.vmName, err)
 }

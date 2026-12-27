@@ -53,7 +53,7 @@ func TestManagerStopsWhileTheNewVMStarts(t *testing.T) {
 			startTakes = c.takes
 			f := newGroupFix(t)
 			drv := &lookDriver{groupDriver: f.drv, power: c.power}
-			dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+			dest.Register(f.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 			j := f.add("db", "", 0, "shutdown", "vmware", "esx-1")
 			data := filepath.Join(f.dir, "data")
 			onDisk := ""
@@ -161,7 +161,7 @@ func TestAStartThatWasLostWaitsForAPerson(t *testing.T) {
 					copyTree(t, filepath.Join(f.dir, "data"), stopped)
 				}
 			}
-			dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+			dest.Register(f.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 			j := f.add("db", c.group, 1, c.after, c.platform, "esx-1")
 			looks := func(m *Manager) { // its platform says that it is off
 				src := m.Nodes["s-db"]

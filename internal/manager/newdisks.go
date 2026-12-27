@@ -8,8 +8,9 @@ package manager
 // Until that is over the final copy would have to wait for it, with the
 // source paused or shut down. So a cutover that is asked for before waits
 // here, while the source keeps serving, and starts by itself; so does the
-// one of an application group; and a test of the new VM is refused, because
-// its clone would hold what nobody has looked at.
+// one of an application group, and one that comes to its final copy after
+// another (cutoverGoesOn); and a test of the new VM is refused, because its
+// clone would hold what nobody has looked at.
 
 import (
 	"errors"

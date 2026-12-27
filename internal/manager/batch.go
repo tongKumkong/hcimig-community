@@ -28,10 +28,14 @@ type BatchSetup struct {
 	Path        string            `json:"path,omitempty"`
 	IntervalMin int               `json:"interval_min,omitempty"`
 	KeepMAC     bool              `json:"keep_mac,omitempty"`
+	KeepUUID    bool              `json:"keep_uuid,omitempty"`
 	Freeze      bool              `json:"freeze,omitempty"`
 	SourceAfter string            `json:"source_after,omitempty"`
 	StartDest   bool              `json:"start_destination,omitempty"`
+	OffStaysOff bool              `json:"off_stays_off,omitempty"` // with StartDest: not that of a VM that is switched off (foundoff.go)
 	LimitMbps   int               `json:"limit_mbps,omitempty"`
+	Times       *Times            `json:"times,omitempty"`         // in place of limit_mbps and copy_priority (times.go)
+	FirstCopyAt *time.Time        `json:"first_copy_at,omitempty"` // no first copy begins before
 	NoCompress  bool              `json:"no_compress,omitempty"`
 	AutoStart   bool              `json:"auto_start,omitempty"`
 	// DiskMayMove: the word of who asks to start the VMs of an HCI from the
@@ -107,6 +111,7 @@ type batchOwn struct {
 	wave, destination string
 	target            *Target
 	plan              *JobPlan
+	addrs             []CardChoice // the new VM's addresses (newaddr.go)
 }
 
 // Batch is one POST /api/jobs/batch, running or finished.
@@ -125,6 +130,7 @@ type Batch struct {
 	State      string      `json:"state"` // running | done | cancelled
 	Total      int         `json:"total"`
 	Added      int         `json:"added"`
+	LeftOff    int         `json:"left_off,omitempty"` // of these: switched off, so their new VMs are left off too (foundoff.go)
 	Skipped    int         `json:"skipped"`
 	Refused    int         `json:"refused"`
 	Progress   string      `json:"progress"`
@@ -286,6 +292,12 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 		return nil, false, err // said once, not per VM
 	}
 	m.mu.Lock()
+	t, err := m.newTimes(setup.Times, setup.LimitMbps, setup.Params, req.zone)
+	if err != nil {
+		m.mu.Unlock()
+		return nil, false, err
+	}
+	setup.Times = t
 	if req.UseMapping && (setup.Destination != "" || !setup.Target.empty()) {
 		m.mu.Unlock()
 		return nil, false, errors.New("use_mapping lets the rules decide: give no destination or target in setup")
@@ -349,8 +361,7 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 	if len(sels) > 0 {
 		fs := make([]vmFilter, len(sels))
 		for k, s := range sels {
-			fs[k] = vmFilter{q: strings.ToLower(strings.TrimSpace(s.Q)), datacenter: s.Datacenter, cluster: s.Cluster, host: s.Host,
-				folder: strings.Trim(s.Folder, "/"), power: s.Power}
+			fs[k] = s.filter()
 		}
 		for i := range l.Rows {
 			for k := range fs {
@@ -377,6 +388,10 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 		if it.State != "waiting" {
 			continue
 		}
+		if l := later[strings.ToLower(it.Ref)]; l.job != "" {
+			it.State, it.Job, it.Reason = "skipped", l.job, "already added; "+l.text
+			continue
+		}
 		if id := added[it.Ref]; id != "" {
 			if j := m.Jobs[id]; j != nil {
 				it.State, it.Job, it.Reason = "skipped", id, "already added"
@@ -396,10 +411,6 @@ func (m *Manager) startBatch(req BatchReq) (*Batch, bool, error) {
 			} else {
 				it.Node = id // a source without its job yet: the job is made
 			}
-			continue
-		}
-		if l := later[strings.ToLower(it.Ref)]; l.job != "" {
-			it.State, it.Job, it.Reason = "skipped", l.job, "already added; "+l.text
 			continue
 		}
 		if v := &l.Rows[l.byRef[it.Ref]]; v.Blocked != "" {
@@ -533,6 +544,7 @@ func (m *Manager) runBatch(b *Batch, c *Connection) {
 			n := m.batchNode(c, it)
 			var j *Job
 			var err error
+			leftOff, note := false, ""
 			waited := time.Since(it.since)
 			if n == nil && waited > batchEnrollWait {
 				err = fmt.Errorf("reading this VM did not begin within %s: check that the connection's collector or host is on, then add it again", roundMin(batchEnrollWait))
@@ -543,17 +555,30 @@ func (m *Manager) runBatch(b *Batch, c *Connection) {
 			m.mu.Unlock()
 			if n != nil {
 				nj := &Job{Name: "", SourceNode: n.ID, Destination: b.setup.Destination, Params: copyParams(b.setup.Params),
-					Path: b.setup.Path, IntervalMin: b.setup.IntervalMin, KeepMAC: b.setup.KeepMAC, Freeze: b.setup.Freeze,
-					SourceAfter: b.setup.SourceAfter, StartDest: b.setup.StartDest, LimitMbps: b.setup.LimitMbps,
-					NoCompress: b.setup.NoCompress, AutoStart: b.setup.AutoStart, Wave: b.Wave, AppGroup: b.AppGroup, AppTier: b.AppTier, Target: b.setup.Target.clone(), acct: b.acct, Account: b.Account, zone: b.zone}
+					Path: b.setup.Path, IntervalMin: b.setup.IntervalMin, KeepMAC: b.setup.KeepMAC, KeepUUID: b.setup.KeepUUID, Freeze: b.setup.Freeze,
+					SourceAfter: b.setup.SourceAfter, StartDest: b.setup.StartDest, OffStaysOff: b.setup.OffStaysOff, LimitMbps: b.setup.LimitMbps,
+					Times: b.setup.Times, FirstCopyAt: b.setup.FirstCopyAt, NoCompress: b.setup.NoCompress, AutoStart: b.setup.AutoStart, Wave: b.Wave, AppGroup: b.AppGroup, AppTier: b.AppTier, Target: b.setup.Target.clone(), acct: b.acct, Account: b.Account, zone: b.zone}
 				if o := it.own; o != nil {
 					nj.Wave, nj.Destination, nj.Target, nj.Plan = o.wave, o.destination, o.target.clone(), o.plan.clone()
 				}
-				j, err = m.CreateJob(nj)
+				if j, err = m.CreateJob(nj); err == nil {
+					m.mu.Lock()
+					leftOff = j.FoundOff != nil
+					m.mu.Unlock()
+					if it.own != nil && len(it.own.addrs) > 0 {
+						if _, aerr := m.SetAddresses(j.ID, it.own.addrs, b.acct); aerr != nil {
+							note = listAddressNo + aerr.Error()
+							m.mu.Lock()
+							j.logStep(trace.Warn, "job.addresses", trace.PhFail, note, nil)
+							m.mu.Unlock()
+						}
+					}
+				}
 			}
 			if n == nil && err == nil {
 				continue
 			}
+			most := m.batchParallelMax() // asked first: whoever has m.mu may wait for bt.mu (renameDestination)
 			m.bt.mu.Lock()
 			delete(inFlight, i)
 			if err != nil {
@@ -561,16 +586,19 @@ func (m *Manager) runBatch(b *Batch, c *Connection) {
 				b.Refused++
 				par = halve(par)
 			} else {
-				b.Items[i].State, b.Items[i].Job, b.Items[i].Node = "added", j.ID, n.ID
+				b.Items[i].State, b.Items[i].Job, b.Items[i].Node, b.Items[i].Reason = "added", j.ID, n.ID, note
 				b.Added++
+				if leftOff {
+					b.LeftOff++
+				}
 				if waited < batchQuick {
 					par++
 				} else if waited > 3*batchQuick {
 					par = halve(par)
 				}
 			}
-			if max := m.batchParallelMax(); par > max {
-				par = max
+			if par > most {
+				par = most
 			}
 			b.progress()
 			m.bt.mu.Unlock()

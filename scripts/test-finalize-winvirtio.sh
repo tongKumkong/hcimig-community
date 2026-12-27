@@ -103,12 +103,12 @@ apply() { # runs what fix_windows does around win_virtio
   tools_firstboot_windows "$R" ControlSet001
   NET_SCHEDULED=""   # the network part has its own test (test-finalize-winnet.sh)
   firstboot_windows "$R" ControlSet001 "$REG"
-  if [ "$WIN_VIRTIO" != injected ] && [ "$FIRSTBOOT_PLACED" = 1 ]; then
+  if [ "$WIN_VIRTIO" != injected ] && [ -n "$FIRSTBOOT_PLACED${FIRSTBOOT_GONE:-}" ]; then
     hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$REG" 2>"$T/merge.err" || fail "the tools service lines do not merge: $(cat "$T/merge.err")"
   fi
   if [ "$WIN_VIRTIO" = injected ]; then
     hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$REG" 2>"$T/merge.err" || fail "the generated registry lines do not merge: $(cat "$T/merge.err")"
-    win_device_path "$SW" || fail "DevicePath not set: $HIVE_WHY"
+    win_device_path "$SW"; soft_write "$SW"
   fi
 }
 val() { hivexget "$1" "$2" "$3" 2>/dev/null | tr -d '\r'; }
@@ -144,7 +144,7 @@ is "$(val "$SW" '\Microsoft\Windows\CurrentVersion' ProgramFilesDir)" 'C:\Progra
 is "$(val "$H" '\ControlSet001\Services\storahci' Start)" 3 "other services are untouched by this step"
 grep -q "copied from the tools image" "$T/log" && ok "said in the log" || fail "nothing in the log"
 # A second cutover of the same system does not stack entries.
-HCIMIG_TOOLS_DIR=$TOOLS win_device_path "$SW"; n=$(val "$SW" '\Microsoft\Windows\CurrentVersion' DevicePath | grep -o 'hcimig-virtio\\viostor' | wc -l)
+HCIMIG_TOOLS_DIR=$TOOLS win_device_path "$SW"; soft_write "$SW"; n=$(val "$SW" '\Microsoft\Windows\CurrentVersion' DevicePath | grep -o 'hcimig-virtio\\viostor' | wc -l)
 is "$n" 1 "running it again does not add the folders twice"
 
 # 1b. The platform's tools are scheduled for the first start of this Windows.
@@ -254,6 +254,18 @@ LATE='"%FB%\hcimig-report.exe" later "%FB%" %REP% <nul >> "%LOG%" 2>&1'
 printf '%s\n' "$RUN" | grep -F "$LATE" | grep -q '^if not "%OWN%"=="failed" if exist "%FB%\\hcimig-late.flag" if exist "%FB%\\report.conf" ' && ok "Windows: not from a folder others may write to, and not without the report settings" || fail "the later report is not guarded"
 GOT=$(printf '%s\n' "$RUN" | grep -Fx -f <(printf '%s\n' "$PROVEN"))
 [ "$GOT" = "$PROVEN" ] && ok "Windows: with reports, the commands proven on the lab are still all there, in their order" || fail "proven commands changed: $GOT"
+# Which ports it has open again: in the background, first of all, with a log of
+# its own, and once more before the removal; a restart then comes back to that.
+printf '%s\n' "$RUN" | grep -q '" look "' && fail "Windows: the open ports are said although the manager did not ask" || ok "Windows: nothing is said of the open ports where the manager did not ask"
+winroot wlook "$SYS10" "$SW10" 64; PROGS_WAS=$TOOLS_REPORT_PROGS; TOOLS_REPORT_PROGS=$T/wprogs; mkdir -p "$TOOLS_REPORT_PROGS"; echo exe > "$TOOLS_REPORT_PROGS/windows-amd64"
+OPT=([tools_report_token]=0123456789abcdef0123456789abcdef01234567 [tools_report_job]=job-7 [tools_report_url]='https://192.0.2.10:8443' [tools_report_look]=1 [ran_auto]='Payroll;My Sync Agent' [ran_by_hand]='Tomcat9;MSSQL$X;A & B %PATH%'); HCIMIG_TOOLS_DIR=$TOOLS apply; OPT=(); TOOLS_REPORT_PROGS=$PROGS_WAS
+is "$TOOLS_OWN $(tr '\n' '|' < "$R/Windows/Temp/hcimig-firstboot/look.services")" '1 auto Payroll|auto My Sync Agent|hand Tomcat9|hand MSSQL$X|hand A & B %PATH%|' "Windows: the services that ran on the old machine are told to the program that stays"
+RUN=$(tr -d '\r' < "$R/Windows/Temp/hcimig-firstboot/hcimig-run.cmd")
+LOOK='if not "%OWN%"=="failed" if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.exe"'
+LOOKS='"%FB%\hcimig-report.exe" look "%FB%" "%SystemRoot%\Temp\hcimig-ports.log" <nul >nul 2>&1'
+[ "$TOOLS_LOOK" = 1 ] && [ "$(lno 'if exist "%FB%\hcimig-late.flag" goto late')" -lt "$(lno "$LOOK start \"\" /b $LOOKS")" ] && [ "$(lno "$LOOK start \"\" /b $LOOKS")" -lt "$(lno '%REP% start')" ] && ok "Windows: asked for, the open ports are said beside the install" || fail "Windows: look: $TOOLS_LOOK $RUN"
+[ "$(lno "$LATE")" -lt "$(lno "$LOOK echo late > \"%FB%\hcimig-late.flag\"")" ] && [ "$(lno "$LOOK echo late > \"%FB%\hcimig-late.flag\"")" -lt "$(lno "$LOOK $LOOKS")" ] && [ "$(lno "$LOOK $LOOKS")" -lt "$(lno 'sc config hcimig-vmtools start= disabled')" ] && ok "Windows: and again before the removal; a restart in between comes back to it" || fail "Windows: look at the end: $RUN"
+grep -q '\[ "\$FIRSTBOOT_PLACED" != 1 \] || look_result' "$FIN" && ok "fix_windows says so once the registry was changed" || fail "RESULT look line not written by fix_windows"
 if command -v pwsh >/dev/null 2>&1; then
   pwsh -NoProfile -Command '$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$null, [ref]$e); if ($e.Count) { $e | % { $_.Message }; exit 1 }' "$FBD/hcimig-report.ps1" && ok "Windows: the reporter parses (pwsh)" || fail "the reporter does not parse"
 fi
@@ -318,6 +330,13 @@ is "$TOOLS_SCHEDULED" "" "tools switched off: not scheduled"
 is "$WIN_VIRTIO" injected "tools switched off: the disk driver is still injected"
 [ ! -e "$R/Windows/Temp/hcimig-vmtools" ] && ok "tools switched off: nothing copied" || fail "installer copied although switched off"
 hivexsh "$H" <<<'cd \ControlSet001\Services\hcimig-vmtools' >/dev/null 2>&1 && fail "service created although switched off" || ok "tools switched off: no service"
+#    The same on disks where an earlier run, or an earlier migration, had placed it.
+winroot woff2 "$SYS10" "$SW10" 64
+HCIMIG_TOOLS_DIR=$TOOLS apply
+is "$FIRSTBOOT_PLACED,$(val "$H" '\ControlSet001\Services\hcimig-vmtools' Start)" 1,2 "the tools are placed"
+OPT=([guest_tools]=0); HCIMIG_TOOLS_DIR=$TOOLS apply; OPT=()
+hivexsh "$H" <<<'cd \ControlSet001\Services\hcimig-vmtools' >/dev/null 2>&1 && fail "switched off after that: the service of the earlier run stays and installs them" || ok "switched off after that: the service of the earlier run is gone"
+hivexsh "$H" <<<'cd \ControlSet001\Services\viostor' >/dev/null 2>&1 && ok "and nothing else is" || fail "the disk driver's service is gone too"
 
 # 8. Linux: installer copied, one-time unit enabled.
 lroot() { L=$T/$1; rm -rf "$L"; mkdir -p "$L/etc/systemd/system" "$L/usr/lib/systemd" "$L/var/lib" "$L/usr/bin" "$L/lib/modules/5.14.0-1/kernel/drivers/char"; : > "$L/usr/lib/systemd/systemd"; : > "$L/lib/modules/5.14.0-1/modules.dep"; : > "$L/lib/modules/5.14.0-1/kernel/drivers/char/virtio_console.ko.xz"; }
@@ -510,8 +529,78 @@ grep -qx "later $RD sh $RD/report.sh" "$RR/out/late.args" && ok "Linux: hcimig's
 late :; rrun ok
 [ "$(grep -c 'installer ended' "$RR/var/log/hcimig-vmtools.log")" = 1 ] && [ ! -e "$RD" ] && [ ! -e "$RR/etc/systemd/system/hcimig-vmtools.service" ] && ok "Linux: after a restart the report is said, the installer does not run again, and everything is removed" || fail "after a restart: $(ls -la "$RD" 2>&1; cat "$RR/var/log/hcimig-vmtools.log")"
 is "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["event"], d["try"], d["exit"], d["wrapper"])' "$RR/out/late.json")" "ok 1 0 done" "Linux: the later report is the one that was lost"
+# h: the addresses are announced at every start of the script, beside the
+#    install, and the script ends only after that: systemd would end it.
+rsetup; rinst 0; own "[ \"\$1\" != announce ] || { sleep 3; ls -d $RR/var/lib/hcimig-tools >> $RR/out/own.args 2>&1; echo announced >> $RR/out/own.args; exit 0; }"; rrun ok
+[ "$(head -1 "$RR/out/own.args")" = announce ] && [ "$(grep -cx announced "$RR/out/own.args")" = 1 ] && [ "$INST_AFTER" -lt 3 ] && [ ! -e "$RD" ] && ! grep -qx "$RD" "$RR/out/own.args" && ok "Linux: the addresses are announced beside the install, the copies do not wait for it, the script does" || fail "announce: $INST_AFTER s, $(cat "$RR/out/own.args")"
+rsetup; echo 0 > "$RD/ended"; own ''; rrun ok
+[ "$(cat "$RR/out/own.args")" = announce ] && [ ! -e "$RR/out/inst-start" ] && [ ! -e "$RD" ] && ok "Linux: a start that only has the last report left announces them too" || fail "announce after a restart: $(cat "$RR/out/own.args")"
 rsetup; rinst 0; late :; sed -i 's/^  \[ -n .*exit 4; }$//' "$RD/hcimig-report"; rrun ok
 [ ! -e "$RR/out/late.args" ] && [ ! -e "$RD" ] && ok "Linux: a report that arrived is not kept" || fail "later was asked for a report that arrived"
+# h: which ports the system has open again (tools_report_look): said beside the
+#    install and once more at its end; that call waits, and the installer's copies
+#    are gone by then. Not without the manager's word, and not without the program.
+peek() { printf '#!/bin/sh\n[ "$1" = look ] || { echo "sent to https://192.0.2.10:8443 (HTTP 200)"; exit 0; }\necho "$@" $(ls %s) >> %s/out/look.args\n' "$RD" "$RR" > "$RD/hcimig-report"; chmod 700 "$RD/hcimig-report"; }
+rsetup; rinst 0; peek; rrun ok
+[ ! -e "$RR/out/look.args" ] && ok "Linux: nothing is said of the open ports where the manager did not ask" || fail "look without the manager's word"
+rsetup; rinst 0; peek; echo look=1 >> "$RD/report.conf"; : > "$RD/VMOptimizationToolsLinux.tar.gz"; rrun ok
+[ "$(grep -c "^look $RD $RR/var/log/hcimig-vmtools.log " "$RR/out/look.args")" = 2 ] && head -n 1 "$RR/out/look.args" | grep -q 'Linux.tar.gz' && ! tail -n 1 "$RR/out/look.args" | grep -q 'Linux.tar.gz\|install.sh' && ok "Linux: the open ports are said beside the install and at its end, when the installer's copies are gone" || fail "look: $(cat "$RR/out/look.args")"
+[ ! -e "$RD" ] && [ ! -e "$RR/etc/systemd/system/hcimig-vmtools.service" ] && ok "Linux: after that everything is removed as before" || fail "after look: $(ls -la "$RD" 2>&1)"
+rsetup; rinst 3; peek; echo look=1 >> "$RD/report.conf"; rrun ok
+[ "$(wc -l < "$RR/out/look.args")" = 2 ] && [ -e "$RD/install.sh" ] && [ -s "$RD/report.conf" ] && ok "Linux: a failed try waits for it too, and keeps what the next start needs" || fail "look after a failed try: $(cat "$RR/out/look.args"; ls -a "$RD")"
+rrun ok; rrun ok
+[ -e "$RD/install.sh" ] && [ -z "$(ls "$RD" | grep 'look\|report')" ] && ok "Linux: after giving up nothing of it stays" || fail "after giving up: $(ls -a "$RD")"
+TOOLS_REPORT_PROGS=$T/look-progs; mkdir -p "$TOOLS_REPORT_PROGS"; for p in linux-386 linux-amd64 windows-386 windows-amd64 windows60-386 windows60-amd64; do echo $p > "$TOOLS_REPORT_PROGS/$p"; done
+SAVEL=$L; lroot linlook; ROPT; OPT[tools_report_look]=1; : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
+[ ! -e "$L/var/lib/hcimig-tools/look.services" ] && ! grep -q 'services' "$T/log" && ok "Linux: nothing is said of services where none was named" || fail "services without a name: $(cat "$T/log")"
+OWN_PLACED=""; lroot linown; ROPT; OPT[tools_report_look]=1; OPT[ran_auto]=ledger.service; OPT[ran_by_hand]='till.service;wg-quick@shop.service'; : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; own_left
+is "$(tr '\n' '|' < "$L/var/lib/hcimig-tools/look.services")$(grep -c 'RESULT services=placed' "$T/log"),$(grep -c WARN "$T/log")" 'auto ledger.service|hand till.service|hand wg-quick@shop.service|1,0' "Linux: the same, and the RESULT line says so"
+PROGS_WAS=$TOOLS_REPORT_PROGS; TOOLS_REPORT_PROGS=$T/none; OWN_PLACED=""; lroot linown2; : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; own_left; TOOLS_REPORT_PROGS=$PROGS_WAS
+[ ! -e "$L/var/lib/hcimig-tools/look.services" ] && ! grep -q 'RESULT services' "$T/log" && grep -q 'cannot start them on this system: till.service, wg-quick@shop.service. Start them on the new VM' "$T/log" && ok "Linux: where the program cannot be placed, a person is told which to start" || fail "services without the program: $(cat "$T/log")"
+lroot linlook; ROPT; OPT[tools_report_look]=1; : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
+grep -qx look=1 "$L/var/lib/hcimig-tools/report.conf" && grep -q 'RESULT look=placed' "$T/log" && ok "Linux: asked for by the manager, the settings and the RESULT line say so" || fail "look=1: $(cat "$L/var/lib/hcimig-tools/report.conf" "$T/log")"
+TOOLS_REPORT_PROGS=$T/none; lroot linlook2; : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; OPT=(); L=$SAVEL
+grep -q 'RESULT tools=scheduled' "$T/log" && ! grep -q 'look=placed' "$T/log" && ok "Linux: an image without the program does not promise it" || fail "look without the program: $(cat "$T/log")"
+# Without the tools (switched off, no image of them, a kernel that cannot run them):
+# the system says once that it is up, tells its routers its addresses, and all goes.
+TOOLS_REPORT_PROGS=$T/look-progs
+SAVED=$LD; LU=$T/linup/var/lib/hcimig-tools; UU=$T/linup/etc/systemd/system/hcimig-vmtools.service
+for c in off none serial; do
+  lroot linup; ROPT; OPT[tools_report_look]=1; : > "$T/log"; d=$TOOLS
+  case $c in off) OPT[guest_tools]=0 ;; none) d=$T/none ;; serial) rm -rf "$L/lib/modules/5.14.0-1/kernel" ;; esac
+  HCIMIG_TOOLS_DIR=$d tools_firstboot_linux "$L"; OPT=()
+  [ -z "$TOOLS_SCHEDULED" ] && [ -x "$LU/run-once.sh" ] && [ ! -e "$LU/install.sh" ] && [ -s "$LU/report.conf" ] && [ -x "$LU/hcimig-report" ] && grep -q '^Description=First start' "$UU" && [ -L "$T/linup/etc/systemd/system/multi-user.target.wants/hcimig-vmtools.service" ] &&
+    ! grep -q 'RESULT tools=\|will be installed' "$T/log" && grep -q 'RESULT look=placed' "$T/log" && ok "Linux without the tools ($c): the first-start script is placed alone, and no install is promised" || fail "without tools, $c: $(ls -la "$LU" 2>&1; cat "$T/log")"
+done
+LD=$LU; rsetup; printf '#!/bin/sh\necho "$1" >> %s/out/calls\n[ "$1" != announce ] || { sleep 2; echo told >> %s/out/calls; }\n' "$RR" "$RR" > "$RD/hcimig-report"; chmod 700 "$RD/hcimig-report"; mkdir -p "$RR/out"; rrun ok; LD=$SAVED
+is "$(grep -c '^look$' "$RR/out/calls"),$(tail -n 1 "$RR/out/calls")" "2,told" "Linux without the tools: the open ports are looked at, and the script waits until the routers are told"
+[ ! -e "$RD" ] && [ ! -e "$RR/etc/systemd/system/hcimig-vmtools.service" ] && ! grep -q 'installing' "$RR/var/log/hcimig-vmtools.log" && ok "Linux without the tools: after that nothing of it stays" || fail "without tools, afterwards: $(ls -la "$RD" 2>&1; cat "$RR/var/log/hcimig-vmtools.log")"
+LD=$LU; rsetup; rm -f "$RD/hcimig-report"; rrun ok; LD=$SAVED
+is "$(evs | tr '\n' ',')" "up 1 None," "Linux without the tools: one word that the system is up"
+lroot linup; OPT=([guest_tools]=0); : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; OPT=()
+[ ! -e "$LU" ] && [ ! -e "$UU" ] && ok "Linux: no tools and no code from the manager: nothing is placed" || fail "placed without a code: $(ls "$LU")"
+lroot linup; rm -rf "$L/usr/lib/systemd" "$L/etc/systemd"; mkdir -p "$L/etc/rc.d/init.d"; printf '#!/bin/sh\ntouch /var/lock/subsys/local\n' > "$L/etc/rc.d/rc.local"; chmod 755 "$L/etc/rc.d/rc.local"; ROPT; OPT[guest_tools]=0; : > "$T/log"; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; OPT=()
+[ -x "$LU/run-once.sh" ] && [ "$(grep -c hcimig-vmtools "$L/etc/rc.d/rc.local")" = 2 ] && [ -z "$TOOLS_SCHEDULED" ] && grep -q 'by /etc/rc.d/rc.local' "$T/log" && ok "Linux without systemd and without the tools: started from its rc.local" || fail "rc.local: $(cat "$L/etc/rc.d/rc.local" "$T/log")"
+L=$SAVEL
+# The machine was moved by hcimig before, or this step runs again on the same disks: what stands there for a first start is not this one's.
+again() { # NAME: a system with all of it
+  lroot "$1"; mkdir -p "$LG" "$L/etc/systemd/system/multi-user.target.wants"; echo 3 > "$LG/attempts"; echo 0 > "$LG/ended"; echo token=OLD > "$LG/report.conf"
+  for f in "$LG/run-once.sh" "$LG/install.sh" "$UG"; do echo old > "$f"; done; ln -s ../hcimig-vmtools.service "$L/etc/systemd/system/multi-user.target.wants/hcimig-vmtools.service"; : > "$T/log"
+}
+SAVEL=$L; LG=$T/again/var/lib/hcimig-tools; UG=$T/again/etc/systemd/system/hcimig-vmtools.service
+again again; ROPT; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
+[ "$TOOLS_SCHEDULED" = linux ] && [ ! -e "$LG/attempts" ] && [ ! -e "$LG/ended" ] && ! grep -q OLD "$LG/report.conf" && ! grep -qx old "$LG/install.sh" && ok "Linux moved a second time: its installer begins with the first try" || fail "moved a second time: $(ls "$LG" | tr '\n' ' ')"
+grep -q 'an earlier migration' "$T/log" && ok "and the record says what was taken out" || fail "nothing about what was taken out: $(cat "$T/log")"
+again again; OPT[guest_tools]=0; HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
+[ -x "$LG/run-once.sh" ] && [ ! -e "$LG/install.sh" ] && [ ! -e "$LG/attempts" ] && ok "the same with the tools switched off: the installer that came along does not run" || fail "moved a second time, tools off: $(ls "$LG" | tr '\n' ' ')"
+again again; OPT=([guest_tools]=0); HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"
+[ ! -e "$LG" ] && [ ! -e "$UG" ] && [ ! -L "$L/etc/systemd/system/multi-user.target.wants/hcimig-vmtools.service" ] && ok "the same where nothing is placed: the earlier one does not start again" || fail "moved a second time, nothing placed: $(ls "$LG" "$UG" 2>&1 | tr '\n' ' ')"
+lroot again; rm -rf "$L/usr/lib/systemd" "$L/etc/systemd"; mkdir -p "$L/etc/rc.d/init.d"; RC=$L/etc/rc.d/rc.local; printf '#!/bin/sh\n# f\374r den Start\ntouch /var/lock/subsys/local\nexit 0\n' > "$RC"; chmod 755 "$RC"; cp "$RC" "$T/rc.was"
+ROPT; for f in 1 2 3; do HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L" > /dev/null; done
+is "$(grep -ac '^\[ -x /var/lib/hcimig-tools/run-once.sh \]' "$RC"),$(grep -ac hcimig-vmtools "$RC")" 1,2 "without systemd: three runs on the same disks leave one start in rc.local"
+OPT=([guest_tools]=0); HCIMIG_TOOLS_DIR=$TOOLS tools_firstboot_linux "$L"; OPT=()
+cmp -s "$RC" "$T/rc.was" && [ -x "$RC" ] && ok "and where nothing is placed rc.local is again what it was" || fail "rc.local: $(cat -v "$RC")"
+L=$SAVEL
 # Which build is placed: by the system's own loader / SysWOW64.
 TOOLS_REPORT_PROGS=$T/progs; mkdir -p "$TOOLS_REPORT_PROGS"; for p in linux-386 linux-amd64 windows-386 windows-amd64; do echo $p > "$TOOLS_REPORT_PROGS/$p"; done
 placed() { local root=$T/pr; rm -rf "$root"; mkdir -p "$root/d" "$root/lib64" "$root/Windows"; [ -z "$2" ] || mkdir -p "$(dirname "$root/$2")"; [ -z "$2" ] || ln -sf /nowhere "$root/$2"; tools_report_prog "$root/d" "$1"; cat "$root"/d/* 2>/dev/null; }

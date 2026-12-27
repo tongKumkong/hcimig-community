@@ -8,7 +8,7 @@ const assert = require('assert');
 const { makeWindow, mkEvent } = require('./fakedom');
 
 const WEB = path.join(__dirname, '..', 'web');
-const FILES = ['i18n.js', 'core.js', 'demo.js', 'demoapi.js', 'demoscp.js', 'demoops.js', 'demoplan.js', 'ui.js', 'trail.js', 'check.js', 'hcisrc.js', 'fleet.js', 'scp.js', 'waves.js', 'groups.js', 'acct.js', 'house.js', 'notify.js', 'plan.js', 'app.js'];
+const FILES = ['i18n.js', 'core.js', 'demo.js', 'demoapi.js', 'demoscp.js', 'demoops.js', 'demoplan.js', 'demotimes.js', 'ui.js', 'trail.js', 'check.js', 'hcisrc.js', 'times.js', 'fleet.js', 'scp.js', 'waves.js', 'groups.js', 'report.js', 'acct.js', 'house.js', 'notify.js', 'plan.js', 'app.js'];
 const SRC = {};
 FILES.forEach((f) => { SRC[f] = fs.readFileSync(path.join(WEB, f), 'utf8'); });
 
@@ -18,10 +18,19 @@ const results = [];
 // of four parts, to run them side by side (every test is in exactly one).
 const PART = /^(\d+)\/(\d+)$/.exec(process.env.WT_PART || '');
 let nth = 0;
+// A test that waits for something that never comes leaves node with nothing to do: it ends
+// there, without a word and with 0, and every test after it was never run.
+let running = '';
+process.on('exit', () => {
+  if (!running) return;
+  console.log(results.concat('FAIL ' + running + '\n     it waits for something that never comes; the tests after it were not run').join('\n'));
+  process.exitCode = 1;
+});
 async function test(name, fn) {
   if (process.env.WT_ONLY && name.indexOf(process.env.WT_ONLY) < 0) return;
   if (PART && nth++ % PART[2] !== PART[1] - 1) return;
   if (process.env.WT_TRACE) process.stderr.write('> ' + name + '\n');
+  running = name;
   try { await fn(); passed++; results.push('ok   ' + name); }
   catch (e) { failed++; results.push('FAIL ' + name + '\n     ' + String(e && e.message || e).slice(0, 2500).split('\n').join('\n     ') + '\n     ' + (e && e.stack ? e.stack.split('\n').filter((l) => /at /.test(l)).slice(0, 2).join(' / ') : '')); }
 }
@@ -78,6 +87,8 @@ function stateWith(jobs, extraNodes) {
     load(win, ['i18n.js', 'core.js', 'ui.js']);
     const e = win.HC.ui.el('p', { class: 'small server-text' }, 'paused from 2026-12-11 00:04:05 UTC');
     assert.strictEqual(e.textContent, 'paused from ' + ymd + ' ' + hm + ':05' + z, 'server text');
+    const quoted = win.HC.ui.hintText('q', 'paused from 2026-12-11 00:04:05 UTC', { cls: 'server-text', lines: 3 });
+    assert.strictEqual(quoted.textContent, e.textContent, 'and so is what stands under "The manager says"');
     assert.strictEqual(win.HC.ui.el('p', { class: 'small' }, '00:04 UTC').textContent, '00:04 UTC', 'other text is not touched');
   });
 
@@ -97,8 +108,12 @@ function stateWith(jobs, extraNodes) {
     const ids = (j, extra) => { const M = C.model(stateWith([j], extra)); return M.byId(j.id).actions.map((a) => (a.primary ? '*' : '') + a.id).join(' '); };
     const free = [node('rcv1', 'receiver', { disk_mb: [20000] }), node('small', 'receiver', { disk_mb: [100] }), node('offrcv', 'receiver', { online: false })];
     assert.strictEqual(ids(job('a', 'new')), '*provision interval delete');
-    assert.strictEqual(ids(job('a', 'provisioned', { vm: {} }), free), 'bind bind interval delete');
-    assert.strictEqual(ids(job('a', 'ready', { vm: {}, receiver: 'r1' })), '*sync interval delete');
+    // A VM that hcimig made reports in by itself: another one is offered once it is late, and at once where a person makes the VM.
+    assert.strictEqual(ids(job('a', 'provisioned', { vm: {}, provisioned_at: new Date(Date.now() - 60000).toISOString() }), free), 'interval delete');
+    assert.strictEqual(ids(job('a', 'provisioned', { vm: {}, provisioned_at: new Date(Date.now() - 600000).toISOString() }), free), 'bind bind interval delete');
+    assert.strictEqual(ids(job('a', 'provisioned', { vm: {}, destination: 'manual' }), free), 'bind bind interval delete');
+    assert.strictEqual(ids(job('a', 'ready', { vm: {}, receiver: 'r1' })), '*sync start-at interval delete');
+    assert.strictEqual(ids(job('a', 'ready', { vm: {}, receiver: 'r1', passes: [ERR] })), '*sync interval delete', 'its first copy has begun once');
     assert.strictEqual(ids(job('a', 'syncing', { vm: {}, receiver: 'r1' })), 'stop plan interval');
     assert.strictEqual(ids(job('a', 'cutover', { vm: {}, receiver: 'r1' })), 'stop interval');
     assert.strictEqual(ids(job('a', 'cutover', { vm: {}, receiver: 'r1', adapting: true })), 'interval', 'no stop once the guest adaptation runs');
@@ -109,11 +124,11 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(ids(job('a', 'failed')), '*provision interval delete');
     assert.strictEqual(ids(job('a', 'failed', { vm: {} }), free), 'bind bind interval delete');
     assert.strictEqual(ids(job('a', 'failed', { vm: {}, receiver: 'r1', passes: [OK, FINAL_OK] })), '*boot cutover delete', 'no schedule once the final copy is in and adapted');
-    assert.strictEqual(ids(job('a', 'failed', { vm: {}, receiver: 'r1', passes: [OK, FINAL_BAD] })), '*cutover plan interval delete');
+    assert.strictEqual(ids(job('a', 'failed', { vm: {}, receiver: 'r1', passes: [OK, FINAL_BAD] })), '*cutover boot plan interval delete', 'again, or started although its system could not be prepared');
     assert.strictEqual(ids(job('a', 'failed', { vm: {}, receiver: 'r1', passes: [ERR] })), '*sync interval delete');
     assert.strictEqual(ids(job('a', 'failed', { vm: {}, receiver: 'r1', passes: [OK, ERR] })), '*sync cutover plan interval delete');
     assert.strictEqual(ids(job('a', 'done', { vm: {}, receiver: 'r1' })), 'delete');
-    const M = C.model(stateWith([job('a', 'provisioned', { vm: {} })], free));
+    const M = C.model(stateWith([job('a', 'provisioned', { vm: {}, destination: 'manual' })], free));
     const binds = M.byId('a').actions.filter((x) => x.id === 'bind');
     assert.deepStrictEqual(plain(binds.map((b) => [b.node.id, b.fits])), [['rcv1', true], ['small', false]], 'offline receivers are not offered; too small ones are marked');
     const labels = C.model(stateWith([job('a', 'failed')])).byId('a').actions[0].label;
@@ -141,6 +156,9 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(st(job('a', 'failed', { vm: {}, receiver: 'r', passes: [ERR] })), 'failed/you/2');
     assert.strictEqual(st(job('a', 'synced', { vm: {}, receiver: 'r', passes: [OK] }), { 's-a': { online: false } }), 'src-offline/you/3');
     assert.strictEqual(st(job('a', 'synced', { vm: {}, receiver: 'r', passes: [OK] }), { r: { online: false } }), 'rcv-offline/you/3');
+    const back = { online: false, reader_ended: ISO(-1000), machine: { boot_image: true } };
+    assert.strictEqual(st(job('a', 'synced', { vm: {}, receiver: 'r', passes: [OK] }), { 's-a': back, r: { online: false } }), 'src-put-back/you/3', 'an HCI VM that was put back is not silent');
+    assert.strictEqual(st(job('a', 'failed', { vm: {}, receiver: 'r', passes: [OK], back: {}, failed_step: 'cutover.go-back' }), { 's-a': back }), 'failed/you/3', 'going back has its own story');
     assert.strictEqual(st(job('a', 'syncing', { vm: {}, receiver: 'r', passes: [OK] }), { r: { online: false } }), 'copying/auto/3', 'a busy pass is not flagged for a silent receiver');
     assert.strictEqual(st(job('a', 'done', { vm: {}, receiver: 'r' }), { 's-a': { online: false }, r: { online: false } }), 'done/done/5', 'finished machines are never flagged');
     const M = C.model({ nodes: [node('idle', 'agent'), node('gone', 'agent', { online: false })], jobs: [], destinations: [] });
@@ -159,8 +177,8 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(h(1, 1, 0), 'One machine needs you. One is moving on its own.');
     assert.strictEqual(h(0, 1, 5), 'Nothing needs you. One machine is moving on its own.');
     assert.strictEqual(h(0, 4, 0), 'Nothing needs you. Four machines are moving on their own.');
-    assert.strictEqual(h(0, 0, 1), 'Done. It runs on HCI now.');
-    assert.strictEqual(h(0, 0, 12), 'Done. All twelve run on HCI now.');
+    assert.strictEqual(h(0, 0, 1), 'Done. It runs on its new VM now.');
+    assert.strictEqual(h(0, 0, 12), 'Done. All twelve run on their new VMs now.');
     assert.strictEqual(h(13, 140, 47), '13 machines need you. 140 are moving on their own.');
     for (let you = 0; you < 15; you++) for (let auto = 0; auto < 15; auto++) for (const done of [0, 1, 7]) {
       const s = h(you, auto, done);
@@ -175,7 +193,7 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(h(2, 3, 0), '2 เครื่องรอคุณ อีก 3 เครื่องย้ายเองอยู่');
     assert.strictEqual(h(1, 0, 0), '1 เครื่องรอคุณ');
     assert.strictEqual(h(0, 2, 0), 'ตอนนี้ไม่มีอะไรต้องให้คุณทำ 2 เครื่องย้ายเองอยู่');
-    assert.strictEqual(h(0, 0, 5), 'เสร็จแล้ว ทั้ง 5 เครื่องอยู่บน HCI แล้ว');
+    assert.strictEqual(h(0, 0, 5), 'เสร็จแล้ว ทั้ง 5 เครื่องทำงานบน VM ใหม่แล้ว');
     for (let you = 0; you < 6; you++) for (let auto = 0; auto < 6; auto++) for (const done of [0, 3]) {
       const s = h(you, auto, done);
       assert.ok(s && !/undefined|null|NaN|\{|⟦|machine/.test(s), s);
@@ -197,7 +215,7 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(Math.round(e.bps / GB), 1, '1 GB/s');
     assert.strictEqual(e.left, 1500, 'the time left is the manager\'s, not reckoned a second time here');
     e = R.eta('j', p(20), t0 + 75000, 1500);
-    assert.ok(e.stalled && e.left === null, 'no new data for a minute: stalled, no ETA');
+    assert.ok(e.stalled === 65 && e.left === null && e.bps === 0, 'no new data for a minute: stalled, no ETA, and no speed of before: ' + JSON.stringify(e));
     R.update('j', p(1), t0 + 80000); // a new pass started: history reset
     assert.strictEqual(R.eta('j', p(1), t0 + 80000).bps, 0);
     R.forget({});
@@ -219,11 +237,11 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(C.duration(59), '59 s');
     assert.strictEqual(C.size(117 * 2 ** 30), '117 GB');
     assert.strictEqual(C.size(1.2 * 2 ** 30), '1.2 GB');
-    const parts = HC.parts('needs.failed', { name: { nodeType: 1, id: 'N' } });
-    assert.strictEqual(parts[0].node.id, 'N');
-    assert.strictEqual(parts[1].text, ': stopped. Nothing is lost.');
+    const parts = HC.parts('cut.title', { name: { nodeType: 1, id: 'N' } });
+    assert.strictEqual(parts[1].node.id, 'N');
+    assert.strictEqual(parts[2].text, ' to HCI?');
     HC.setLang('th');
-    assert.strictEqual(HC.t('needs.failed', { name: 'x' }), 'x: หยุดค้าง ข้อมูลไม่หาย');
+    assert.strictEqual(HC.t('second.title', { name: 'x' }), 'เชื่อมต่อ x ไว้แล้ว');
     assert.strictEqual(HC.tn('common.disks', 1), '1 ดิสก์');
     assert.strictEqual(C.duration(4210), '1 ชม. 10 นาที');
     assert.strictEqual(C.ago(Date.now() - 15 * 60000, Date.now()), '15 นาทีที่แล้ว');
@@ -239,6 +257,10 @@ function stateWith(jobs, extraNodes) {
     const ek = Object.keys(en).sort(), tk = Object.keys(th).sort();
     assert.deepStrictEqual(ek.filter((k) => !(k in th)), [], 'missing in Thai');
     assert.deepStrictEqual(tk.filter((k) => !(k in en)), [], 'missing in English');
+    // Written a second time, a text silently takes the place of the first one, wherever that is shown.
+    const times = {};
+    for (const m of SRC['i18n.js'].matchAll(/(?:^|[{,(\s])'([^'\n]+)': *['{"(]/g)) times[m[1]] = (times[m[1]] || 0) + 1;
+    assert.deepStrictEqual(ek.filter((k) => times[k] !== 2), [], 'once in each language');
     ek.forEach((k) => {
       assert.strictEqual(typeof en[k], typeof th[k], 'shape of ' + k);
       const vars = (s) => (JSON.stringify(s).match(/\{\w+\}/g) || []).sort().filter((v, i, a) => a.indexOf(v) === i).join();
@@ -251,7 +273,7 @@ function stateWith(jobs, extraNodes) {
   await test('every translation key used in the code exists', () => {
     const { en } = HC.i18n.dicts;
     const used = new Set();
-    ['app.js', 'ui.js', 'core.js', 'trail.js', 'check.js', 'hcisrc.js', 'fleet.js', 'scp.js', 'waves.js', 'groups.js', 'acct.js', 'house.js', 'notify.js', 'plan.js'].forEach((f) => {
+    ['app.js', 'ui.js', 'core.js', 'trail.js', 'check.js', 'hcisrc.js', 'times.js', 'fleet.js', 'scp.js', 'waves.js', 'groups.js', 'report.js', 'acct.js', 'house.js', 'notify.js', 'plan.js'].forEach((f) => {
       const re = /(?:\bt|\btn|HC\.t|HC\.tn|\btf|U\.tf|HC\.parts|label:)\s*\(?\s*'([a-z][\w.-]*\.[\w.-]+)'/g;
       let m;
       while ((m = re.exec(SRC[f]))) used.add(m[1]);
@@ -263,6 +285,14 @@ function stateWith(jobs, extraNodes) {
     const missing = [...used].filter((k) => !(k in en) && !/[.-]$/.test(k));
     assert.deepStrictEqual(missing, []);
     assert.ok(used.size > 300, 'scanned ' + used.size + ' keys');
+  });
+
+  await test('an order that is refused is said in the reader\'s words, also by a button that has nothing of its own to say about it', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'th'), said = 'the cutover has started or is over', th = win.HC.core.managerText(said);
+    const b = win.HC.ui.button('x', { onClick: () => Promise.reject(new Error(said)) });
+    b.click(); await win.timers.advance(50);
+    const toast = win.document.getElementById('toasts').textContent;
+    assert.ok(th !== said && toast.indexOf(th) >= 0 && toast.indexOf(said) < 0, toast);
   });
 
   // ------------------------------------------------------ table filter
@@ -284,6 +314,11 @@ function stateWith(jobs, extraNodes) {
   });
 
   // --------------------------------------------------- full render, demo
+  // leftEnglish: what a Thai text still has in English: four words in a row, one of them a small one. Names,
+  // commands and quoted words may.
+  function leftEnglish(th) {
+    return (th.replace(/"[^"]*"/g, '""').match(/(?:[A-Za-z][\w,;:'’()/.-]* ){3,}[A-Za-z][\w.,)]*/g) || []).filter((x) => /\b(the|is|was|it|its|of|that|to|not|and|or|on|in|are)\b/.test(x));
+  }
   function badText(win) {
     const bad = [];
     const walk = (n) => {
@@ -412,14 +447,32 @@ function stateWith(jobs, extraNodes) {
     // the groups that wait, each a way into the list.
     const S = A.summary;
     const rows = main.querySelector('.queue-list').querySelectorAll('[data-cause-row]');
-    assert.strictEqual(rows.length, S.problems.length, 'one row a cause (those past the eighth behind a fold)');
+    const asks = S.problems.filter((p) => !/^retrying:/.test(p.cause)), alone = big[0].querySelector('.turn-name').textContent;
+    assert.ok(asks.length < S.problems.length, 'the sample data has a machine that is tried again by itself');
+    const mineOnly = asks.filter((p) => !(p.count === 1 && p.sample[0] === alone));
+    assert.strictEqual(mineOnly.length, asks.length - 1, 'what is the featured machine\'s alone is said on its card, not once more as a row');
+    assert.strictEqual(rows.length, mineOnly.length, 'one row a cause that asks for somebody (those past the eighth behind a fold)');
     assert.ok(rows.every((r) => r.querySelector('a.needs-link') && /cause=/.test(r.querySelector('a.needs-link').getAttribute('href'))), 'each cause opens the list filtered on it');
     assert.ok(main.querySelector('[data-group-link="ready"]'), 'ready ones: a link with the count');
     const groups = main.querySelectorAll('[data-group]').map((g) => g.getAttribute('data-group'));
     assert.strictEqual(groups[0], 'bad', 'problems come first: ' + groups.join(','));
-    assert.ok(main.querySelectorAll('[data-group]').filter((g) => g.getAttribute('data-group') === 'bad')[0].querySelectorAll('.needs-row').every((r) => /tone-bad/.test(r.getAttribute('class'))), 'problem rows are marked as problems');
+    assert.ok(main.querySelectorAll('[data-group]').filter((g) => g.getAttribute('data-group') === 'bad')[0].querySelectorAll('.needs-row').every((r) => (r.getAttribute('data-cause-row') === 'check-look' ? /tone-warn/ : /tone-bad/).test(r.getAttribute('class'))), 'problem rows are marked as problems, a finished machine to look at as that');
+    assert.strictEqual(main.querySelectorAll('.queue-title').length, 1, '"Also waiting for you" stands below the card it is beside');
     const tiles = main.querySelectorAll('[data-tile]');
-    assert.strictEqual(tiles.map((x) => x.getAttribute('data-tile') + '=' + x.querySelector('.tile-n').textContent).join(','), 'you=' + hm[1] + ',auto=' + M.counts.auto + ',done=' + M.counts.done, 'the three counts at a glance: the first is the number the headline says');
+    assert.strictEqual(tiles.map((x) => x.getAttribute('data-tile') + '=' + x.querySelector('.tile-n').textContent).join(','), 'you=' + hm[1] + ',auto=' + M.counts.auto + ',done=' + S.groups.done, 'the three counts at a glance: the first is the number the headline says, the last the list it opens');
+    // What the tile counts is what its words name, and what stands behind it.
+    const mine = tiles[0], num = (x) => Number(/\d+/.exec(x.textContent)[0]), of = (w) => mine.querySelectorAll('.tile-chip').filter((x) => w.test(x.textContent)).map(num)[0] || 0;
+    assert.strictEqual(of(/problem/) + of(/to look at/) + of(/ready/), Number(hm[1]), 'its words make its number: ' + mine.textContent);
+    assert.ok(of(/to look at/) > 0 && of(/to start/) === 0, 'machines to look at are named, those that are only not started have their own row: ' + mine.textContent);
+    assert.ok(/[?&]yours=yes/.test(mine.getAttribute('href')), mine.getAttribute('href'));
+    assert.ok(['.sec-turn', '.sec-moving'].every((x) => !main.querySelector(x).querySelector('h2').querySelector('.count')), 'the headline and the tiles say the numbers: not once more at the heads of the lists below');
+    for (const x of [tiles[0], tiles[2]]) {
+      const n = x.querySelector('.tile-n').textContent;
+      await visit(win, x.getAttribute('href')); await win.timers.advance(1500);
+      assert.strictEqual(win.document.getElementById('main').querySelector('.table-wrap').getAttribute('data-rows'), n, 'the list behind the number has as many: ' + x.getAttribute('href'));
+    }
+    await visit(win, '#/'); await win.timers.advance(1500);
+    main = win.document.getElementById('main');
     const day = await bootDemo('?demo=1&day=1', 'en');
     const dmain = day.document.getElementById('main');
     const ready = dmain.querySelector('[data-group-link="ready"]');
@@ -594,6 +647,69 @@ function stateWith(jobs, extraNodes) {
     }
   });
 
+  for (const lang of ['en', 'th']) await test('the cutover question gives one time and one reason, and asks nothing that the choice settles already (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, I = win.HC.appInternals, C = win.HC.core, T = win.HC.t;
+    const cut = (x) => (x.actions || []).filter((a) => a.id === 'cutover')[0];
+    const plat = (p) => A.M.jobs.filter((x) => x.src && x.src.machine && x.src.machine.platform === p && !x.src.machine.boot_image && x.job.state === 'synced' && cut(x))[0].job.id;
+    const dlg = () => win.document.body.querySelectorAll('dialog').filter((x) => x.open !== false).pop();
+    // ask: the question for this machine as set by change (of its record and its source); its text and a way to choose for the source.
+    const ask = async (id, change) => {
+      const j = w.jobs[id], n = w.nodes[j.source_node];
+      change(j, n, n.machine); w._rowsClean = false; w.changed(); await win.timers.advance(6000);
+      const it = A.M.jobs.filter((x) => x.job.id === id)[0];
+      I.perform(it, cut(it)); await win.timers.advance(50);
+      const d = dlg();
+      return { text: () => d.textContent, has: (k, v) => d.textContent.indexOf(T(k, v)) >= 0,
+        choose: (v) => { const r = d.querySelectorAll('input').filter((x) => x.getAttribute('type') === 'radio' && x.value === v)[0]; r.checked = true; r.dispatchEvent(mkEvent('change')); },
+        close: async () => { d.querySelector('.dialog-actions').querySelectorAll('button')[0].click(); await win.timers.advance(50); } };
+    };
+    const lin = plat('linux'), wd = plat('windows');
+    // Who starts the new VM decides how long the downtime is.
+    let q = await ask(lin, (j) => { j.cutover_forecast = { reads: 'written', seconds: 120, up_seconds: 60 }; j.start_destination = false; delete j.one_moment; });
+    assert.ok(q.has('cc.step.final.hand', { took: C.duration(120) }) && !q.has('cc.step.final', { took: C.duration(180) }), 'a person starts it: ' + q.text());
+    assert.ok(q.has('cut.fc.written') && !q.has('cut.fc.timeUp', { took: C.duration(120), up: C.duration(60) }), 'the times stand once, in the steps');
+    assert.ok(q.has('setup.freeze.linux'), 'a pause at the end');
+    await q.close();
+    // Its writes are not recorded: the pause is for the whole copy, and the box says so.
+    q = await ask(lin, (j) => { j.freeze = true; j.one_moment = { why: 'the writes to its disks are not recorded: sdb', disks: ['sdb'], at: new Date(w.now).toISOString() }; });
+    assert.ok(q.has('setup.freeze.all') && q.has('setup.freezeHint.all') && q.has('cut.freezeAll') && !q.has('setup.freeze.linux') && !q.has('setup.freezeHint.linux'), q.text());
+    await q.close();
+    // Its storage over the network: what has to be done for it, only while it is not chosen.
+    q = await ask(lin, (j) => { delete j.one_moment; j.freeze = false; j.guest_roles = { at: new Date(w.now).toISOString(), from: 'source', roles: [{ kind: 'iscsi', name: '192.0.2.60', evidence: 'x' }] }; });
+    const what = 'iSCSI client (192.0.2.60)';
+    assert.ok(q.has('role.iscsi', { what: what }) && !q.has('role.iscsi.off', { what: what }), q.text());
+    q.choose('shutdown');
+    assert.ok(q.has('role.iscsi.off', { what: what }) && !q.has('role.iscsi', { what: what }), 'the source is off by then: ' + q.text());
+    await q.close();
+    // Windows: a long final copy, with why; what is lost is said with the shadow copy, not twice; open files without the reason again.
+    q = await ask(wd, (j, n) => { j.start_destination = true; j.cutover_forecast = { reads: 'all', seconds: 5400, up_seconds: 120, over_target: true }; j.source_after = 'shutdown'; j.net_shut = false;
+      j.guest_roles = { at: new Date(w.now).toISOString(), from: 'source', roles: [{ kind: 'file-server', evidence: 'x', stop: ['LanmanServer'] }] }; n.open_files = { files: 17, computers: 6 }; delete n.signed_in; });
+    assert.ok(q.has('cc.step.final', { took: C.duration(5520) }) && q.has('cut.fc.longAll') && !q.has('cut.fc.all') && !q.has('cut.fc.long'), q.text());
+    assert.ok(q.has('cut.winShadow') && q.has('cut.outageFinal') && !q.has('cut.outageLost'), 'the steps: ' + q.text());
+    assert.ok(q.has('role.files.stop', { stop: 'LanmanServer' }) && q.has('cut.files.askShort') && !q.has('cut.files.ask'), 'why, once: ' + q.text());
+    await q.close();
+    q = await ask(wd, (j) => { j.cutover_forecast = { reads: 'written', seconds: 900, over_target: true }; delete j.guest_roles; });
+    assert.ok(q.has('cut.fc.long') && !q.has('cut.fc.longAll') && q.has('cut.files.ask'), q.text());
+    await q.close();
+    // Its network is shut before the final copy: nobody saves anything there after it.
+    q = await ask(wd, (j) => { j.net_shut = true; });
+    assert.ok(q.has('cut.winNetShut') && q.has('cut.files.askShort') && !q.has('cut.files.ask'), q.text());
+    q.choose('keep');
+    assert.ok(q.has('cut.files.ask') && !q.has('cut.files.askShort'), 'left running it stays open: ' + q.text());
+    await q.close();
+    // No copy says how long it takes: how to get to know it.
+    q = await ask(wd, (j) => { j.cutover_forecast = { reads: 'written', seconds: 0, up_seconds: 0 }; j.source_after = 'shutdown'; });
+    assert.ok(q.has('cc.step.finalUnknown') && q.has('cut.fc.noTime'), q.text());
+    await q.close();
+    // A manager that does not answer that call: the times stand with the details.
+    const check = w.cutoverCheck; w.cutoverCheck = () => { throw Object.assign(new Error('no such call'), { status: 404 }); };
+    q = await ask(wd, (j) => { j.cutover_forecast = { reads: 'written', seconds: 120, up_seconds: 60 }; });
+    assert.ok(q.has('cut.fc.timeUp', { took: C.duration(120), up: C.duration(60) }), q.text());
+    w.cutoverCheck = check;
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
   // Keeping the pause until the source is off the network: offered to a
   // Linux agent under the pause, only while the pause is ticked and the
   // source is to be shut down or disconnected; the list of steps follows
@@ -692,6 +808,47 @@ function stateWith(jobs, extraNodes) {
   // services that are stopped before the final copy: empty by default,
   // names found on the machine are offered and never preselected, and the
   // list is saved as the job's setting stop_services.
+  for (const lang of ['en', 'th']) {
+    await test('files that others have open are said where the cutover begins, in one note with who is signed in (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, C = win.HC.core, I = win.HC.appInternals, T = (k, v) => win.HC.t(k, v);
+      const act = (x, id) => x.actions.filter((a) => a.id === id)[0];
+      const name = A.M.jobs.filter((x) => C.winAgent(x.src) && x.job.state === 'synced' && act(x, 'cutover'))[0].name;
+      const show = async (id, set) => {
+        let it = A.M.jobs.filter((x) => x.name === name)[0];
+        const n = A.demo.world.nodes[it.src.id];
+        delete n.signed_in; delete n.open_files; Object.assign(n, set);
+        A.demo.world.changed(); await win.timers.advance(3000);
+        it = A.M.jobs.filter((x) => x.name === name)[0];
+        const p = I.perform(it, act(it, id)); await win.timers.advance(3000);
+        const d = win.document.body.querySelector('dialog'), box = d.querySelectorAll('div').filter((x) => /cut-people/.test(x.getAttribute('class') || ''));
+        const pick = (v) => { const r = d.querySelectorAll('input').filter((x) => x.getAttribute('type') === 'radio' && x.value === v)[0]; r.checked = true; r.dispatchEvent(mkEvent('change')); };
+        const cut = () => box[0].querySelectorAll('span').filter((x) => x.textContent.trim() === T('cut.files.cut'))[0];
+        const close = async () => { d.querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(500); await p; };
+        return { box: box, pick: pick, cut: cut, close: close };
+      };
+      let r = await show('cutover', { open_files: { files: 12, computers: 3 } });
+      assert.ok(r.box.length === 1 && r.box[0].textContent.indexOf(T('cut.files.many', { n: 3, files: T('cut.files.n', { n: 12 }) }) + ' ' + T('cut.files.ask')) >= 0, r.box.map((x) => x.textContent).join('|'));
+      r.pick('keep'); assert.ok(r.cut().hidden, 'left running: nothing is cut off');
+      r.pick('disconnect'); assert.ok(!r.cut().hidden, 'taken off the network: what is written then is cut off');
+      r.pick('shutdown'); assert.ok(!r.cut().hidden);
+      await r.close();
+      r = await show('cutover', { open_files: { files: 1, computers: 1 }, signed_in: { people: 3 } });
+      assert.ok(r.box.length === 1 && r.box[0].textContent.indexOf(T('cut.people.many', { n: 3 })) >= 0 && r.box[0].textContent.indexOf(T('cut.files.one', { files: T('cut.files.n1', { n: 1 }) }) + ' ' + T('cut.files.askToo')) > 0 && r.box[0].textContent.indexOf(T('cut.files.ask')) < 0, 'both in one note, the reason once: ' + r.box[0].textContent);
+      await r.close();
+      r = await show('cutover', { open_files: { files: 2 } });
+      assert.ok(r.box[0].textContent.indexOf(T('cut.files.some', { files: T('cut.files.n', { n: 2 }) })) >= 0, 'Windows did not say how many computers');
+      await r.close();
+      r = await show('cutover', {});
+      assert.strictEqual(r.box.length, 0, 'nobody: nothing is said');
+      await r.close();
+      r = await show('plan', { open_files: { files: 12, computers: 3 } });
+      assert.strictEqual(r.box.length, 0, 'what is open now says nothing of the planned time');
+      await r.close();
+      assert.ok(!C.filesOpen({ online: false, open_files: { files: 2 } }), 'silent: nobody knows');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
   await test('cutover dialog: a Windows agent is never said to pause; services to stop for the final copy can be named', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app, I = win.HC.appInternals, C = win.HC.core, T = (k, v) => win.HC.t(k, v);
@@ -713,13 +870,14 @@ function stateWith(jobs, extraNodes) {
       assert.strictEqual(C.cutoverSteps({ net_shut: true }, false, true, a, shutSrc)[0], 'cut.winNetShut', a);
       assert.strictEqual(C.cutoverSteps({ net_shut: true }, false, true, a, winSrc)[0], 'cut.winShadow', a + ': an older agent');
       assert.strictEqual(C.cutoverSteps({ net_shut: false }, false, true, a, shutSrc)[0], 'cut.winShadow', a + ': the machine\'s setting net_shut says no');
+      assert.strictEqual(C.cutoverSteps({ net_shut: true }, false, true, a, { platform: shutSrc.platform, knows: shutSrc.knows, machine: Object.assign({ net_stays: 'its disk is reached over the network (iSCSI)' }, shutSrc.machine) })[0], 'cut.winShadow', a + ': its agent would leave it open');
     }
     assert.strictEqual(C.cutoverSteps({ net_shut: true }, false, true, 'keep', shutSrc)[0], 'cut.winShadow', 'never for a source that is left running');
     // The last line says what stops and what is lost, as it is for this source and this choice.
     const ends = (j, after, src) => C.cutoverSteps(Object.assign({ start_destination: true }, j), false, false, after, src).slice(-1)[0];
     const linSrc = { knows: ['pause-hold'], machine: { platform: 'linux' } }, vmSrc = { machine: { platform: 'vmware' } };
     assert.strictEqual(ends({}, 'keep', winSrc), 'cut.outage', 'left running: nobody should work on it');
-    assert.strictEqual(ends({}, 'shutdown', winSrc), 'cut.outageLost', 'it goes off after the final copy');
+    assert.strictEqual(ends({}, 'shutdown', winSrc), 'cut.outageFinal', 'it goes off after the final copy; what is lost stands with the shadow copy');
     assert.strictEqual(ends({ net_shut: true }, 'shutdown', shutSrc), 'cut.outageFinal', 'its network is shut before the final copy');
     assert.strictEqual(ends({ freeze: true }, 'keep', linSrc), 'cut.outage');
     for (const [j, after] of [[{ freeze: true }, 'shutdown'], [{ freeze: true, pause_hold: true }, 'shutdown'], [{ freeze: false }, 'disconnect']])
@@ -727,6 +885,21 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(ends({}, 'shutdown', vmSrc), 'cut.outageOff', 'shut down before the final copy');
     assert.strictEqual(ends({}, 'disconnect', vmSrc), 'cut.outageNetOff');
     assert.ok(/RDP/.test(T('cut.winNetShut')), 'remote control is cut too: said where the choice is made');
+    // A domain controller whose directory service is among them: behind the shut network it runs until the copy has ended.
+    // Where it is stopped before the copy, no shadow copy set is promised: Windows makes none then.
+    const dcSrc = Object.assign({}, winSrc, { knows: ['net-shut', 'directory-last'] });
+    const dcSteps = (services, more, src) => C.cutoverSteps(Object.assign({ net_shut: true, params: { stop_services: services } }, more), false, true, 'shutdown', src || dcSrc)
+      .filter((k) => /^cut\.(winStop|winNetShut|winShadow|winApart|final|directoryLast)$/.test(k)).join(' ');
+    assert.strictEqual(dcSteps('NTDS'), 'cut.winNetShut cut.final cut.directoryLast');
+    assert.strictEqual(dcSteps('MSSQLSERVER, ntds'), 'cut.winStop cut.winNetShut cut.final cut.directoryLast');
+    assert.strictEqual(dcSteps('NTDS', null, shutSrc), 'cut.winStop cut.winNetShut cut.final', 'an older agent');
+    assert.strictEqual(dcSteps('', { params: { stop_services: 'NTDS', shadow_set: 'off' } }), 'cut.winStop cut.winNetShut cut.final', 'no set is asked for');
+    assert.strictEqual(dcSteps('NTDS', { net_shut: false }), 'cut.winStop cut.winApart cut.final', 'its network stays open');
+    assert.strictEqual(dcSteps('NTDS', null, Object.assign({}, dcSrc, { machine: Object.assign({}, dcSrc.machine, { no_shadow_copies: true }) })), 'cut.winStop cut.winNetShut cut.final', 'its agent makes no shadow copies');
+    const idle = { guest_roles: { roles: [{ kind: 'domain-controller', state: 'stopped' }] } };
+    assert.strictEqual(dcSteps('NTDS', idle), 'cut.winStop cut.winNetShut cut.final', 'a person has stopped it before');
+    assert.strictEqual(C.directory(Object.assign({ net_shut: true, params: { stop_services: 'NTDS' } }, idle), dcSrc, 'shutdown'), 'stopped');
+    assert.strictEqual(C.directory(Object.assign({ net_shut: true, params: { stop_services: 'NTDS' }, source_services_stopped: ['NTDS'] }, idle), dcSrc, 'shutdown'), 'first', 'hcimig itself has stopped it');
     assert.strictEqual(C.stopServices({ params: { stop_services: 'MSSQLSERVER, W3SVC' } }, winSrc).join('|'), 'MSSQLSERVER|W3SVC');
     assert.strictEqual(C.stopServices({ params: { stop_services: 'mysql' } }, { machine: { platform: 'linux' } }).length, 0, 'not for a Linux agent that does not know how');
     assert.strictEqual(C.stopServices({ params: { stop_services: 'x' } }, { machine: { platform: 'windows', boot_image: true } }).length, 0);
@@ -737,7 +910,7 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(!!it.job.freeze, false, 'the demo, as the manager, keeps no pause for it');
     const name = it.name;
     // What the detection of roles will fill in: offered, not chosen.
-    A.demo.world.nodes[it.src.id].machine.stop_candidates = ['MSSQLSERVER', 'bad name', 'W3SVC'];
+    A.demo.world.nodes[it.src.id].machine.stop_candidates = ['MSSQLSERVER', "bad'name", 'Zabbix Agent', 'MSSQL$MICROSOFT##WID'];
     A.demo.world.nodes[it.src.id].signed_in = { people: 1, active_at: new Date(Date.now() - 125000).toISOString() };
     A.demo.world.changed(); await win.timers.advance(3000);
     it = A.M.jobs.filter((x) => x.name === name)[0];
@@ -769,17 +942,23 @@ function stateWith(jobs, extraNodes) {
     assert.ok(d.textContent.indexOf(T('cut.winStop')) < 0);
     const adds = stop.querySelectorAll('button').filter((b) => b.getAttribute('data-stop-add'));
     const offered = adds.map((b) => b.textContent);
-    assert.strictEqual(offered.join(','), 'MSSQLSERVER,W3SVC', 'names found on the machine are offered, only names');
+    assert.strictEqual(offered.join(','), 'MSSQLSERVER,Zabbix Agent,MSSQL$MICROSOFT##WID', 'names found on the machine are offered, only names');
+    { const older = Object.assign({}, it.src, { knows: ['services-back'] });
+      assert.strictEqual(C.svcOffered(older).join(','), 'MSSQLSERVER', 'an older agent takes no name with a blank or a sign');
+      assert.strictEqual(C.svcNames('Zabbix Agent, W3SVC', older).join('|'), 'Zabbix|Agent|W3SVC', 'and a blank parts two names');
+      assert.strictEqual(C.svcNames(' ERP Server (main) ;mssqlserver W3SVC,,zabbix agent', it.src).join('|'), 'ERP Server (main)|mssqlserver|W3SVC|zabbix agent', 'else only where one of them is known here'); }
     adds[0].click();
     assert.strictEqual(field.value, 'MSSQLSERVER');
     assert.ok(d.textContent.indexOf(T('cut.winStop')) >= 0, 'the list of steps follows');
-    field.value = 'MSSQLSERVER, SQLSERVERAGENT'; field.dispatchEvent(mkEvent('input'));
+    adds[1].click();
+    assert.strictEqual(field.value, 'MSSQLSERVER, Zabbix Agent');
+    field.value = 'MSSQLSERVER SQLSERVERAGENT, Zabbix Agent'; field.dispatchEvent(mkEvent('input'));
     const input = d.querySelectorAll('input').filter((i) => i.getAttribute('type') !== 'radio' && i.getAttribute('type') !== 'checkbox' && i.getAttribute('data-key') !== 'cut-stop-services')[0];
     input.value = name; input.dispatchEvent(mkEvent('input'));
     d.querySelectorAll('button').filter((b) => /Cut over now/.test(b.textContent))[0].click();
     await win.timers.advance(2000); await p;
     it = A.M.jobs.filter((x) => x.name === name)[0];
-    assert.strictEqual((it.job.params || {}).stop_services, 'MSSQLSERVER,SQLSERVERAGENT', 'saved as the job setting');
+    assert.strictEqual((it.job.params || {}).stop_services, 'MSSQLSERVER,SQLSERVERAGENT,Zabbix Agent', 'saved as the job setting');
     // The demo refuses what the manager refuses.
     const vm = A.M.jobs.filter((x) => x.src && x.src.machine && x.src.machine.platform === 'vmware' && ['done', 'cutover'].indexOf(x.job.state) < 0)[0];
     let refused = null;
@@ -788,10 +967,223 @@ function stateWith(jobs, extraNodes) {
     assert.ok(/only for a machine with the hcimig agent on its own system/.test(refused), 'refused for a VM read through its platform: ' + refused);
   });
 
+  // A program hcimig does not know, on a Windows: offered by what it writes, with
+  // what it means to leave it running, until it is chosen.
+  await test('cutover dialog: what writes on a Windows is offered whatever it is (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), cut = (x) => (x.actions || []).filter((a) => a.id === 'cutover')[0];
+      const it = A.M.jobs.filter((x) => x.name === 'reports')[0], m = A.demo.world.nodes[it.src.id].machine;
+      m.writers = m.writers.concat([{ program: 'sqlservr', service: 'MSSQLSERVER', per_sec: 10240 }, { program: 'pos', service: 'OldPos' }]);
+      m.stop_candidates = m.stop_candidates.concat(['MSSQLSERVER', 'OldPos', 'SQLSERVERAGENT']);
+      m.roles = [{ kind: 'sql-server', name: 'MSSQLSERVER', stop: ['SQLSERVERAGENT', 'MSSQLSERVER'] }];
+      A.demo.world.changed(); await win.timers.advance(3000);
+      const now = A.M.jobs.filter((x) => x.name === 'reports')[0];
+      win.HC.appInternals.perform(now, cut(now)); await win.timers.advance(10);
+      const d = win.document.body.querySelector('dialog'), stop = d.querySelectorAll('div').filter((x) => x.getAttribute('data-cut-stop'))[0];
+      const line = stop.querySelectorAll('p').filter((x) => x.getAttribute('data-cut-stop-open'))[0], add = (n) => stop.querySelectorAll('button').filter((b) => b.getAttribute('data-stop-add') === n)[0];
+      assert.ok(add('PlantHistorySvc').textContent.indexOf(T('setup.stopSvcRate', { rate: '1 MB' })) > 0, 'with how much it writes');
+      assert.ok(stop.textContent.indexOf(T('setup.stopSvcOther', { names: 'exportd' })) >= 0, 'what is no service is named');
+      assert.strictEqual(line.textContent, T('setup.stopSvcOpen', { names: 'PlantHistorySvc, OldPos' }), 'of SQL Server its own line says it');
+      assert.ok(!line.hidden);
+      add('PlantHistorySvc').click();
+      assert.strictEqual(line.textContent, T('setup.stopSvcOpen', { names: 'OldPos' }), 'what was chosen is not said any more');
+      add('OldPos').click();
+      assert.ok(line.hidden, 'nothing is left to say');
+      assert.deepStrictEqual(badText(win), []);
+    }
+  });
+
+  // Most machines need neither a pause nor a stop: one line that says what writes there. It is open where something of it is
+  // chosen, where a note names a service or where files can suffer; a note about a service stands at the field for it.
+  for (const lang of ['en', 'th']) {
+    await test('cutover dialog (' + lang + '): a pause and the services to stop are behind one line until something of it is chosen, found or needed; a note about a service stands at its field, and no service is named twice', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+      const open = async (name, set) => {
+        const was = A.M.jobs.filter((x) => x.name === name)[0];
+        if (set) set(w.jobs[was.id], w.nodes[was.src.id].machine);
+        w.changed(); await win.timers.advance(3000);
+        const it = A.M.jobs.filter((x) => x.name === name)[0];
+        win.HC.appInternals.perform(it, it.actions.filter((a) => a.id === 'cutover')[0]); await win.timers.advance(600);
+        const d = win.document.body.querySelectorAll('dialog').slice(-1)[0], q = (s) => d.querySelector(s), first = q('[data-cut-first]');
+        return { d: d, q: q, first: first, line: first && first.querySelector('summary').textContent, open: () => first.hasAttribute('open'),
+          offered: () => first.querySelectorAll('[data-stop-add]').filter((b) => !b.hidden && !b.parentNode.hidden).map((b) => b.getAttribute('data-stop-add')).join(','),
+          field: () => d.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'cut-stop-services')[0].value,
+          radio: async (v) => { const i = d.querySelectorAll('input').filter((x) => x.getAttribute('type') === 'radio' && x.value === v)[0]; i.checked = true; i.dispatchEvent(mkEvent('change')); await win.timers.advance(50); },
+          close: async () => { d.querySelectorAll('button').filter((x) => x.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); } };
+      };
+      // A Linux on which nothing is chosen and no database was found.
+      let o = await open('crm-app');
+      assert.ok(!o.open(), 'one line');
+      assert.strictEqual(o.line, T('cut.first') + ' ' + T('cut.first.writes', { names: 'tomcat.service, php' }), 'which says what writes there');
+      assert.ok(o.first.querySelector('[data-cut-pause]') && o.first.querySelector('[data-cut-stop]'), 'both are behind it');
+      assert.strictEqual(o.offered(), 'tomcat.service');
+      await o.close();
+      // With the pause chosen before, or a service named: open, and what is in the field is not offered beside it.
+      o = await open('crm-app', (j) => { j.freeze = true; });
+      assert.ok(o.open() && o.offered() === 'tomcat.service', 'the pause was chosen');
+      await o.close();
+      o = await open('crm-app', (j) => { j.freeze = false; j.params = Object.assign({}, j.params, { stop_services: 'tomcat' }); });
+      assert.ok(o.open() && o.field() === 'tomcat' && o.offered() === '', 'a service was named: ' + o.offered());
+      await o.close();
+      // A final copy that would not show one moment: the text speaks of the pause.
+      o = await open('crm-app', (j) => { delete j.params.stop_services; j.one_moment = { disks: ['sda (its writes are not recorded)'], why: 'the writes to sda are not recorded', at: new Date().toISOString() }; });
+      assert.ok(o.q('[data-moment-hold]') && o.open(), 'and it is in sight');
+      await o.close();
+      // A Windows with SQL Server: the note stands at the field, its services once.
+      o = await open('erp-db01');
+      const says = () => o.q('[data-cut-stop-says]'), note = () => says().querySelector('[data-role]');
+      assert.ok(o.open() && o.line === T('cut.first.stop'), 'the database is said: ' + o.line);
+      assert.ok(!says().hidden && note().getAttribute('data-role') === 'sql-server' && o.d.querySelectorAll('[data-role]').filter((x) => x.getAttribute('data-role') === 'sql-server').length === 1, 'at the field, once');
+      assert.strictEqual(o.offered(), '', 'and its services are not offered a second time');
+      o.first.removeAttribute('open'); await o.radio('disconnect');
+      assert.ok(!o.open() && note(), 'a person can close it');
+      note().querySelector('[data-stop-them]').click();
+      assert.ok(o.field() === 'SQLSERVERAGENT, MSSQLSERVER' && note().textContent === T('role.db.willStop', { what: 'SQL Server (default instance)' }) && o.offered() === '', 'one click, and it says so there');
+      await o.close();
+      // A file server: what is lost without the stop stands with the choice of the source, and the field for it is open.
+      const files = [{ kind: 'file-server', name: 'LanmanServer', evidence: '12 shared folders', stop: ['LanmanServer'] }];
+      o = await open('erp-db01', (j, m) => { j.guest_roles = { at: new Date().toISOString(), from: 'source', roles: files }; m.roles = files; m.stop_candidates = ['LanmanServer']; });
+      assert.ok(o.q('[data-cut-roles]').querySelector('[data-role]') && says().hidden && o.open() && o.offered() === '', 'the note is with the choice');
+      await o.close();
+      // Nothing is found on it: the line says no names.
+      o = await open('erp-db01', (j, m) => { delete j.guest_roles; delete m.roles; delete m.stop_candidates; });
+      assert.ok(!o.open() && o.line === T('cut.first.stop') && o.offered() === '', 'one line: ' + o.line);
+      await o.close();
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+
+  await test('a dialog that is longer than the window opens at its head, not at the field at its end; a short one has the focus in its field', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en'), doc = win.document, T = win.HC.t;
+    let P = Object.getPrototypeOf(doc.createElement('p')); while (!Object.prototype.hasOwnProperty.call(P, 'querySelectorAll')) P = Object.getPrototypeOf(P);
+    const ask = (bottom) => {
+      P.getBoundingClientRect = function () { return { top: 0, bottom: this.tagName === 'DIALOG' ? 700 : bottom }; };
+      const said = win.HC.ui.dialog({ title: 'Cut over a1?', lines: ['one'], confirm: 'Do it', typed: 'a1' }), at = doc.activeElement, d = doc.body.querySelectorAll('dialog').slice(-1)[0];
+      delete P.getBoundingClientRect;
+      return { said: said, at: at, d: d, field: d.querySelectorAll('input')[0] };
+    };
+    const short = ask(600);
+    assert.ok(short.at === short.field, 'in the field');
+    short.d.querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await short.said;
+    const long = ask(900);
+    assert.ok(long.at.tagName === 'H2' && long.at.textContent === 'Cut over a1?' && long.at.getAttribute('tabindex') === '-1', 'at the head: ' + long.at.tagName);
+    long.field.value = 'A1'; long.field.dispatchEvent(mkEvent('input'));
+    long.d.querySelectorAll('button').filter((b) => b.textContent === 'Do it')[0].click();
+    assert.strictEqual(await long.said, true, 'and works as before');
+  });
+
   // The dialog is read at a glance: a picture of what happens whose source
   // state follows the choice, the choices as cards (real radio buttons),
   // every step folded but in the page, and nothing changed by a choice
   // until the name is typed.
+  await test('cutover dialog: earlier versions of files that stay on the source are said where a Windows keeps some (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, T = win.HC.t;
+      const j = Object.values(w.jobs).filter((x) => x.versions)[0];
+      assert.ok(j && j.state === 'synced' && j.versions.states === 41, 'the file server of the demo');
+      const line = async (v) => {
+        j.versions = v; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        const it = A.M.byId(j.id);
+        win.HC.appInternals.perform(it, it.actions.filter((a) => a.id === 'cutover')[0]); await win.timers.advance(600);
+        const d = win.document.body.querySelectorAll('dialog').slice(-1)[0], p = d.querySelectorAll('p').filter((x) => x.getAttribute('data-cut-versions'))[0];
+        d.querySelectorAll('button').filter((x) => x.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400);
+        return p ? p.textContent : '';
+      };
+      const day = lang === 'th' ? '3 ต.ค. 2569' : '3 Oct 2026', since = '2026-10-03T07:00:00Z';
+      assert.strictEqual(await line({ states: 41, since: since }), T('cut.versions.many', { n: 41, from: day }));
+      assert.strictEqual(await line({ states: 1, since: since }), T('cut.versions.one', { from: day }));
+      assert.strictEqual(await line(undefined), '', lang + ': nothing where there are none');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+  await test('a cutover ordered from the machine that is about to be moved: one line says that the connection ends and where to watch it (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, T = win.HC.t, C = win.HC.core;
+      const dialog = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const close = async () => { dialog().querySelectorAll('button').filter((x) => x.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); };
+      const shown = (sel) => { const n = dialog().querySelectorAll('div').filter((x) => (' ' + x.className + ' ').indexOf(' ' + sel + ' ') >= 0 && x.textContent)[0]; return n && !n.hidden ? n.textContent : ''; };
+      const it = A.M.jobs.filter((x) => C.winAgent(x.src) && x.job.state === 'synced' && x.actions.some((a) => a.id === 'cutover'))[0];
+      const n = w.nodes[it.src.id], j = w.jobs[it.id];
+      n.signed_in = { people: 1, active_at: new Date(Date.now() - 60000).toISOString() };
+      j.source_after = 'shutdown'; w.changed(); await win.timers.advance(3500);
+      const open = async (id) => { const x = A.M.byId(it.id); win.HC.appInternals.perform(x, x.actions.filter((a) => a.id === id)[0] || { id }); await win.timers.advance(600); };
+      // From another computer: nothing of it, and who is signed in is said.
+      await open('cutover');
+      assert.strictEqual(shown('cut-here'), '', lang + ': from another computer');
+      assert.ok(shown('cut-people').indexOf(T('cut.people.one', { n: 1 })) >= 0, shown('cut-people'));
+      await close();
+      w.worksOn = { job: it.id, name: it.name, group: 'shop', wave: 'w1', after: 'shutdown' };
+      for (const id of ['cutover', 'plan']) {
+        await open(id);
+        assert.strictEqual(shown('cut-here'), T('cut.here'), lang + ' ' + id);
+        assert.strictEqual(shown('cut-people'), '', lang + ' ' + id + ': the one who is signed in is the reader');
+        // Left as it is, the source stays on the network.
+        const pick = (v) => { const r = dialog().querySelectorAll('input').filter((x) => x.getAttribute('type') === 'radio' && x.value === v)[0]; r.checked = true; r.dispatchEvent(mkEvent('change')); };
+        pick('keep');
+        assert.strictEqual(shown('cut-here'), '', lang + ' ' + id + ': left as it is');
+        pick('disconnect');
+        assert.strictEqual(shown('cut-here'), T('cut.here'), lang + ' ' + id + ': off the network');
+        await close();
+      }
+      // Two are signed in: the other one still counts.
+      n.signed_in.people = 2; w.changed(); await win.timers.advance(3500);
+      await open('cutover');
+      assert.ok(shown('cut-here') && shown('cut-people').indexOf(T('cut.people.many', { n: 2 })) >= 0, shown('cut-people'));
+      await close();
+      // Another machine's dialog has no such line.
+      const other = A.M.jobs.filter((x) => x.id !== it.id && x.job.state === 'synced' && x.actions.some((a) => a.id === 'cutover'))[0];
+      win.HC.appInternals.perform(other, { id: 'cutover' }); await win.timers.advance(600);
+      assert.strictEqual(shown('cut-here'), '', lang + ': another machine');
+      await close();
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+  await test('the day on which the licence of the old platform ends: on Today, on the connection, and where a source is shut down or started again (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      for (const days of [20, -3, 45, 90]) {
+        const win = await bootDemo('?demo=1&all=1&licence=' + days, lang), A = win.HC.app, w = A.demo.world, T = win.HC.t, C = win.HC.core, at = lang + ' ' + days + ': ';
+        const main = () => win.document.getElementById('main'), end = C.day(w.conns['vcenter.lab.local'].licence_ends[0].at);
+        const dialog = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+        const close = async () => { dialog().querySelectorAll('button').filter((x) => x.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); };
+        const line = () => { const n = dialog().querySelectorAll('div').concat(dialog().querySelectorAll('p')).filter((x) => (' ' + x.className + ' ').indexOf(' cut-licence ') >= 0)[0]; return n && !n.hidden ? n.textContent : ''; };
+        await visit(win, '#/'); await win.timers.advance(3500);
+        const note = main().querySelector('[data-licence-ends]');
+        if (days > 60) assert.ok(!note, at + 'too early to say');
+        else {
+          const left = Object.values(w.jobs).filter((j) => w.licenceOf(j, 60) && j.state !== 'done').length;
+          assert.ok(left > 1 && note.textContent.indexOf(days < 0 ? T('lic.ended', { what: 'vcenter.lab.local', at: end }) : end) >= 0, at + note.textContent);
+          assert.ok(note.textContent.indexOf(T(days < 0 ? 'lic.now' : 'lic.then')) >= 0 && note.textContent.indexOf(days < 0 ? T('lic.renew') : String(left)) >= 0, at + note.textContent);
+        }
+        await visit(win, '#/add/vmware?conn=vcenter.lab.local'); await win.timers.advance(1500);
+        const card = main().querySelector('[data-conn-licence]');
+        assert.strictEqual(!!card && card.textContent.indexOf(end) >= 0, days < 60, at + 'the connection');
+        const it = A.M.jobs.filter((x) => C.winAgent(x.src) && x.job.state === 'synced' && x.actions.some((a) => a.id === 'cutover'))[0];
+        w.nodes[it.src.id].machine.platform = 'vmware'; w.jobs[it.id].source_after = 'shutdown'; w.changed(); await win.timers.advance(3500);
+        for (const id of ['cutover', 'plan']) {
+          win.HC.appInternals.perform(A.M.byId(it.id), { id: id }); await win.timers.advance(600);
+          assert.strictEqual(line(), days > 30 ? '' : T(days < 0 ? 'cut.licence.over' : 'cut.licence', { at: end }), at + id);
+          const keep = dialog().querySelectorAll('input').filter((x) => x.getAttribute('type') === 'radio' && x.value === 'keep')[0];
+          keep.checked = true; keep.dispatchEvent(mkEvent('change'));
+          assert.strictEqual(line(), '', at + id + ': a source that runs on');
+          await close();
+        }
+        // Going back: only once the licence is over, and where the source has to be started for it.
+        const j = Object.values(w.jobs).filter((x) => x.state === 'done' && w.licenceOf(x, 365) && !w.isManual(x))[0];
+        for (const after of ['shutdown', 'keep']) {
+          j.source_after = after; j.shutdown_source = after === 'shutdown'; j.source_by_cutover = after === 'shutdown' ? 'off' : ''; delete j.old_vm; w.changed(); await win.timers.advance(3500);
+          win.HC.appInternals.perform(A.M.byId(j.id), { id: 'go-back' }); await win.timers.advance(400);
+          assert.strictEqual(dialog().textContent.indexOf(T('back.ask.licence', { at: end })) >= 0, days < 0 && after === 'shutdown', at + 'going back, ' + after);
+          await close();
+        }
+        assert.deepStrictEqual(badText(win), []);
+        assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+      }
+    }
+  });
   await test('cutover dialog at a glance: the picture follows the choice, the cards are radios, the steps are folded', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app, I = win.HC.appInternals, T = (k, v) => win.HC.t(k, v);
@@ -821,6 +1213,126 @@ function stateWith(jobs, extraNodes) {
     await win.timers.advance(100); await p;
     assert.strictEqual(A.M.jobs.filter((x) => x.name === 'erp-db01')[0].job.source_after, 'keep', 'cancel keeps what was set');
   });
+
+  await test('cutover dialog of a VM that is off: nothing says that it keeps running', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, I = win.HC.appInternals, C = win.HC.core, T = (k, v) => win.HC.t(k, v);
+      const id = A.M.jobs.filter((x) => x.src && /^(vmware|hyperv|scp)$/.test((x.src.machine || {}).platform) && x.job.state === 'synced' && x.actions.some((a) => a.id === 'cutover'))[0].id;
+      const wj = A.demo.world.jobs[id]; wj.source_after = 'keep'; wj.shutdown_source = false; wj.start_destination = true;
+      A.demo.world.nodes[wj.source_node].power = 'off';
+      A.demo.world.changed(); await win.timers.advance(3000);
+      const it = A.M.byId(id);
+      assert.strictEqual(it.src.power, 'off');
+      const p = I.perform(it, it.actions.filter((x) => x.id === 'cutover')[0]);
+      await win.timers.advance(10);
+      const d = win.document.body.querySelector('dialog'), src = d.querySelector('.flow-src'), both = d.querySelectorAll('div').filter((x) => /cut-both/.test(x.className))[0];
+      const has = (k) => d.textContent.indexOf(T(k)) >= 0;
+      assert.ok(src.textContent.indexOf(T('flow.src.off')) >= 0 && src.textContent.indexOf(T('flow.src.keep')) < 0, lang + ': the picture: ' + src.textContent);
+      assert.ok(has('cut.off') && has('after.keepShortOff') && has('after.keepHintOff') && !both.hidden && both.textContent.indexOf(T('cut.bothOff')) >= 0, lang + ': ' + d.textContent.slice(0, 1500));
+      for (const k of ['cut.noFreeze', 'cut.freeze', 'cut.noShutdown', 'cut.bothOn', 'cut.outage', 'after.keepShort', 'after.keepHint']) assert.ok(!has(k), lang + ', ' + k + ': ' + d.textContent.slice(0, 1500));
+      const sd = d.querySelectorAll('label').filter((l) => l.getAttribute('data-choice') === 'shutdown')[0].querySelector('input');
+      sd.checked = true; sd.dispatchEvent(mkEvent('change'));
+      assert.ok(both.hidden && has('cut.offShutdown') && !has('cut.shutdownFirst') && src.textContent.indexOf(T('flow.src.shutdown')) >= 0, lang + ': shut down chosen');
+      d.querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click();
+      await win.timers.advance(100); await p;
+    }
+  });
+
+  // A machine that is switched off when it is added (manager/foundoff.go): its new VM is left off too, unless somebody says otherwise.
+  for (const lang of ['en', 'th']) {
+    await test('a source that is off (' + lang + '): the new VM stays off too, said where it is set up, asked where it is cut over; afterwards it is finished, and is started from its page', async () => {
+      const win = await bootDemo('?demo=1&all=1' + (lang === 'th' ? '&lean=1' : ''), lang);
+      const A = win.HC.app, w = A.demo.world, C = win.HC.core, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), text = () => main().textContent;
+      const key = (k, at) => (at || main()).querySelectorAll('[data-key]').filter((b) => b.getAttribute('data-key') === k)[0];
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const press = async (words) => { dlg().querySelectorAll('button').filter((b) => b.textContent.trim() === words)[0].click(); await win.timers.advance(1500); };
+      const tick = async (b, on) => { b.checked = on; b.dispatchEvent(mkEvent('change')); await win.timers.advance(50); };
+      const open = async (hash) => { w._rowsClean = false; w.changed(); await visit(win, '#/'); await visit(win, hash); await win.timers.advance(1500); };
+      const sent = []; const orig = A.demo.api;
+      A.demo.api = (p, o) => { if (o && o.method === 'POST' && (p === '/api/jobs' || /\/settings\?/.test(p))) sent.push(p === '/api/jobs' ? JSON.parse(JSON.stringify(o.body)) : decodeURIComponent(p.replace(/^.*arg=/, ''))); return orig(p, o); };
+      // Set up: this one is off; two others wait, one off and one on.
+      const extra = (name, power) => { const n = w.agent(name, 'Windows Server 2012', 'vmware', 'bios', 2, 4, [60]); n.power = power; return n; };
+      const off = extra('acc-2012', 'off'), off2 = extra('till-spare', 'off'), on = extra('web-spare', 'on');
+      await open('#/setup/' + off.id);
+      let box = key('setup-start');
+      assert.ok(box && !box.checked && text().indexOf(T('setup.startHint.off')) >= 0 && text().indexOf(T('setup.startHint')) < 0, 'not ticked, and why: ' + text().slice(0, 900));
+      assert.ok(text().indexOf(T('after.keepHintOff')) >= 0 && text().indexOf(T('after.keepHint')) < 0, 'the choice for the source in words that fit');
+      assert.ok(text().indexOf(T('setup.freeze')) < 0, 'it writes nothing: no pause of its writes is offered');
+      const runs = lang === 'th' ? /(เครื่อง|ต้นทาง)ยังทำงาน/ : /(source|machine) keeps running/;
+      assert.ok(!runs.test(text()) && text().indexOf(T('setup.afterAuto.off')) >= 0, 'nothing says that it runs: ' + (runs.exec(text()) || { index: 0 }).index);
+      const also = () => main().querySelector('[data-also-off]');
+      assert.ok(!also() && text().indexOf(T('setup.off')) >= 0, 'the others that are off are marked');
+      const other = (name) => main().querySelectorAll('.check').filter((x) => x.textContent.indexOf(name) === 0)[0].querySelector('input');
+      await tick(other('web-spare'), true);
+      assert.ok(!also() && text().indexOf(T('setup.afterAuto')) >= 0, 'one that runs: nothing to say');
+      await tick(other('till-spare'), true);
+      assert.ok(also() && also().textContent.indexOf(win.HC.tn('setup.alsoOff', 1, { n: 1 })) >= 0, 'one that is off: ' + (also() || {}).textContent);
+      await tick(key('setup-start'), true);
+      assert.ok(!also() && key('setup-start').checked, 'started all the same: then all of them are');
+      await tick(key('setup-start'), false);
+      key('setup-save-only').click(); await win.timers.advance(3000);
+      assert.strictEqual(sent.length, 3, JSON.stringify(sent));
+      sent.forEach((b) => assert.ok(b.start_destination === true && b.off_stays_off === true, JSON.stringify(b)));
+      const job = (n) => Object.values(w.jobs).filter((x) => x.source_node === n.id)[0];
+      assert.ok(job(off).source_found_off && !job(off).start_destination && job(off2).source_found_off && !job(on).source_found_off && job(on).start_destination, 'the manager leaves off the ones that are off');
+      sent.length = 0;
+      // Its page: the settings say why it stays off; nothing asks for a restart of a machine that is off.
+      // (Its record is set to checked: the steps of its cutover have a compare too, said without a machine that runs.)
+      const j = job(off), checked = (x) => Object.assign({}, x.params, { change_record: 'checked' });
+      Object.assign(j, { params: checked(j), state: 'synced', vm: { id: 'vm-1', name: j.name }, passes: [{ n: 1, ok: true, start: new Date(w.now - 3600000).toISOString(), seconds: 60 }], auto_start: false });
+      w.nodes[j.source_node].machine.restart_wait_since = new Date(w.now - 86400000).toISOString();
+      await open('#/machine/' + j.id);
+      assert.ok(text().indexOf(T('setup.start.off')) >= 0, 'the settings: ' + text().slice(0, 1500));
+      assert.ok(!main().querySelector('[data-restart-waits]'), 'nobody starts it for a restart');
+      assert.ok(!runs.test(text()), 'its page says that it runs: ' + text().slice(Math.max(0, text().search(runs) - 80), text().search(runs) + 60));
+      // The Cut over dialog asks it as well, unticked.
+      const cutAt = async () => { key('d-' + j.id + ':cutover').click(); await win.timers.advance(600); return dlg(); };
+      let d = await cutAt();
+      const start = () => key('cut-start', dlg()), vm = () => dlg().querySelector('.flow-vm') || dlg(), both = () => dlg().querySelectorAll('div').filter((x) => /cut-both/.test(x.className))[0];
+      assert.ok(dlg().querySelector('[data-cc-steps]') && !runs.test(d.textContent), 'the steps of its cutover: ' + d.textContent.slice(0, 600));
+      assert.ok(start() && !start().checked && vm().textContent.indexOf(T('flow.vm.off')) >= 0 && both().hidden && d.textContent.indexOf(T('cut.noStart')) >= 0, 'left off: ' + d.textContent.slice(0, 1500));
+      await tick(start(), true);
+      assert.ok(vm().textContent.indexOf(T('flow.vm.start')) >= 0 && !both().hidden && both().textContent.indexOf(T('cut.bothOff')) >= 0 && dlg().textContent.indexOf(T('cut.noStart')) < 0, 'started on a person\'s word: ' + dlg().textContent.slice(0, 1500));
+      await press(T('common.cancel'));
+      assert.ok(!sent.length && j.source_found_off, 'cancel changes nothing');
+      await cutAt(); await tick(start(), true);
+      dlg().querySelectorAll('input').filter((i) => i.getAttribute('type') === 'text').forEach((i) => { i.value = j.name; i.dispatchEvent(mkEvent('input')); }); await win.timers.advance(50);
+      await press(T('act.cutoverNow'));
+      assert.ok(sent.some((s) => /"start_destination":true/.test(s)), 'saved with the cutover: ' + JSON.stringify(sent));
+      assert.ok(j.start_destination && !j.source_found_off, 'the person\'s word');
+      // One that runs is not asked about.
+      const k = job(on); Object.assign(k, { params: checked(k), state: 'synced', vm: { id: 'vm-2', name: k.name }, passes: [{ n: 1, ok: true, start: new Date(w.now - 3600000).toISOString(), seconds: 60 }] });
+      await open('#/machine/' + k.id);
+      key('d-' + k.id + ':cutover').click(); await win.timers.advance(600);
+      assert.ok(!start() && vm().textContent.indexOf(T('flow.vm.start')) >= 0 && runs.test(dlg().textContent), 'no question for one that runs');
+      await press(T('common.cancel'));
+      // Cut over, and left off: finished, with nothing to do, and one button for the day somebody needs it.
+      const z = job(off2);
+      Object.assign(z, { state: 'synced', vm: { id: 'vm-3', name: z.name }, passes: [{ n: 1, ok: true, start: new Date(w.now - 3600000).toISOString(), seconds: 60 }] });
+      w.finishCutover(z);
+      await open('#/machine/' + z.id);
+      assert.strictEqual(C.leftOff(z), true);
+      const line = main().querySelector('[data-check]');
+      assert.ok(line && line.getAttribute('data-check') === 'off' && line.textContent.indexOf(C.managerText('hcimig did not start the new VM, because the source was switched off: there is nothing to check until somebody starts it')) >= 0, 'the check: ' + (line || {}).textContent);
+      assert.ok(text().indexOf(T('story.left.body')) >= 0 && text().indexOf(T('check.pending')) < 0, 'the story: ' + text().slice(0, 1500));
+      assert.ok(!key('d-' + z.id + ':mark-checked') && key('d-' + z.id + ':start-vm') && !main().querySelector('[data-old]'), 'no tick asked for; the button; nothing said twice of the source');
+      key('d-' + z.id + ':start-vm').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(T('vm.start.l2off')) >= 0, dlg().textContent);
+      await press(T('vm.start'));
+      await open('#/machine/' + z.id);
+      assert.ok(z.check.state === 'pending' && !key('d-' + z.id + ':start-vm') && main().querySelector('[data-old]').textContent.indexOf(T('old.wasOff')) >= 0, 'started: checked like any other, and the source was off before: ' + text().slice(0, 1200));
+      // The old one runs again while the new one is off: shutting it down leaves neither running, and that is said.
+      z.check = w.demoCheck(z, { check: 'off' }, w.now - 3600000); delete z._power; z.start_destination = false; z.source_found_off = { at: new Date(w.now).toISOString() };
+      Object.assign(w.nodes[z.source_node], { vm_ref: 'vm-77', connection: Object.values(w.conns).filter((c) => c.kind === 'vsphere')[0].name });
+      w.cameBack(z, w.now - 60000); z.check.state = 'off'; delete z.check.why;
+      await open('#/machine/' + z.id);
+      key('d-' + z.id + ':old-off').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(T('old.do.leftOff')) >= 0 && dlg().textContent.indexOf(T('old.do.unchecked')) < 0, dlg().textContent);
+      await press(T('common.cancel'));
+      assert.deepStrictEqual(badText(win), []);
+    });
+  }
 
   await test('a machine page redrawn while a copy runs stays where the person reads; a new page starts at the top', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
@@ -861,15 +1373,26 @@ function stateWith(jobs, extraNodes) {
     const d = new Date(Date.now() + 3 * 3600 * 1000), pad = (n) => (n < 10 ? '0' : '') + n;
     at.value = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes());
     at.dispatchEvent(mkEvent('input'));
-    const typed = dlg.querySelectorAll('input').filter((i) => i.getAttribute('data-key') !== 'plan-at' && i.getAttribute('data-key') !== 'cut-stop-services' && i.getAttribute('type') !== 'radio')[0];
+    const typed = dlg.querySelectorAll('input').filter((i) => i.getAttribute('data-key') !== 'plan-at' && i.getAttribute('data-key') !== 'cut-stop-services' && ['radio', 'checkbox'].indexOf(i.getAttribute('type')) < 0)[0];
     typed.value = it.name; typed.dispatchEvent(mkEvent('input'));
     dlg.querySelectorAll('button').filter((b) => /Plan it/.test(b.textContent))[0].click();
     await win.timers.advance(1500);
     const now = A.M.byId(it.id);
     assert.ok(C.planned(now.job) > Date.now() + 2 * 3600 * 1000, 'the time is kept with the machine');
     main = win.document.getElementById('main');
-    assert.ok(main.querySelector('[data-plan]') && /Cutover planned for/.test(main.querySelector('[data-plan]').textContent), 'the page says when');
+    assert.ok(main.querySelector('[data-plan]') && /^Cutover planned for (today \d\d:\d\d|\d+ \w+ 20\d\d, \d\d:\d\d)\. Starts by itself\.$/.test(main.querySelector('[data-plan]').textContent), 'the page says when, once: ' + main.querySelector('[data-plan]').textContent);
     assert.ok(now.actions.some((a) => a.id === 'unplan'), 'it can be cancelled');
+    // One of its two machines does not report in: it does not start by itself then.
+    const pj = A.demo.world.jobs[it.id], line = async (o) => { Object.assign(pj, o); A.demo.world._rowsClean = false; A.demo.world.changed(); win.dispatch('online'); await win.timers.advance(2500); return win.document.getElementById('main').querySelector('[data-plan]').textContent; };
+    for (const [side, key] of [['source', 'src'], ['new-vm', 'vm'], ['good-copy', 'good']]) {
+      const said = await line({ plan_needs: { side: side, until: new Date(C.planned(now.job) + 3600000).toISOString() } });
+      assert.ok(said.indexOf(win.HC.t('plan.needs.' + key, { at: '|', until: '|' }).split('|')[1]) > 0 && !/Starts by itself|\{/.test(said), side + ': ' + said);
+    }
+    for (const [min, key] of [[20, 'copy'], [100, 'late']]) {
+      const at = C.planned(now.job), said = await line({ plan_needs: { side: 'copy', until: new Date(at + 3600000).toISOString(), ends: new Date(at + min * 60000).toISOString() } });
+      assert.ok(said.indexOf(win.HC.t('plan.needs.' + key, { at: '|', until: '|', ends: '|' }).split('|')[1]) > 0 && !/Starts by itself|\{/.test(said), 'a copy that runs ' + min + ' min beyond it: ' + said);
+    }
+    assert.ok(/Starts by itself/.test(await line({ plan_needs: undefined })), 'and it does when it is back');
     main.querySelectorAll('button').filter((b) => /Cancel planned cutover/.test(b.textContent))[0].click();
     await win.timers.advance(1500);
     assert.strictEqual(C.planned(A.M.byId(it.id).job), 0, 'cancelled');
@@ -901,11 +1424,19 @@ function stateWith(jobs, extraNodes) {
     let main = win.document.getElementById('main');
     let cell = main.querySelector('[data-vm-power]');
     assert.ok(cell && cell.getAttribute('data-vm-power') === 'stopped', 'the page says the VM is off: ' + (cell && cell.getAttribute('data-vm-power')));
-    const start = main.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'vm-start-' + it.id)[0];
-    assert.ok(start, 'a button to start it');
-    start.click(); await win.timers.advance(50);
-    const dlg = win.document.body.querySelector('dialog');
-    assert.ok(dlg && /Shut down or unplug the source first/.test(dlg.textContent), 'the dialog reminds of the source');
+    const start = () => main.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'vm-start-' + it.id)[0];
+    assert.ok(start(), 'a button to start it');
+    // The source by how it is: off since the cutover, or left running.
+    let dlg;
+    for (const [how, says] of [['shutdown', 'vm.start.l2off'], ['keep', 'vm.start.l2']]) {
+      const j = A.demo.world.jobs[it.id]; j.source_after = how; j.shutdown_source = how === 'shutdown'; delete j.source_by_cutover;
+      A.demo.world.changed(); await win.timers.advance(3000);
+      main = win.document.getElementById('main');
+      start().click(); await win.timers.advance(50);
+      dlg = win.document.body.querySelector('dialog');
+      assert.ok(dlg && dlg.textContent.indexOf(win.HC.t(says)) >= 0, 'the dialog reminds of a source that is ' + how + ': ' + (dlg && dlg.textContent));
+      if (how === 'shutdown') { dlg.querySelectorAll('button').filter((b) => b.textContent === win.HC.t('common.cancel'))[0].click(); await win.timers.advance(100); }
+    }
     dlg.querySelectorAll('button').filter((b) => /Start the new VM/.test(b.textContent))[0].click();
     await win.timers.advance(2000);
     main = win.document.getElementById('main');
@@ -956,10 +1487,10 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(box().getAttribute('data-per-host'), 'auto');
     const lines = box().querySelector('[data-pace-all]').querySelectorAll('li').map((x) => x.textContent);
     assert.strictEqual(lines.length, 2, 'two hosts measured in the demo');
-    assert.strictEqual(box().querySelector('[data-pace-held]').querySelectorAll('li').length, 1, 'the one held back is shown first');
+    assert.strictEqual(box().querySelector('[data-pace-held]').querySelectorAll('li').length, 1, 'the one held back has a list of its own');
     assert.ok(/2 hosts measured/.test(box().querySelector('[data-pace-sum]').textContent), 'totals');
-    assert.ok(/^esx-bkk-01: 2 copies at once\. 2 together: 96 MB\/s \(was 52\), host 10% slower/.test(lines[0]), lines[0]);
-    assert.ok(/^esx-bkk-02: one copy at a time\. Tried 2 .*18 MB\/s vs 47 MB\/s, host 3\.4 times slower\. Staying at 1\. Next try /.test(lines[1]), lines[1]);
+    assert.ok(/^esx-bkk-01: 2 copies at once\. That made 96 MB\/s instead of 52, the host 10% slower \(/.test(lines[0]), lines[0]);
+    assert.ok(/^esx-bkk-02: one copy at a time\. With 2 it was 18 MB\/s instead of 47, the host 3\.4 times slower \([^)]*\)\. Next try /.test(lines[1]), lines[1]);
     assert.ok(/production would feel/.test(box().textContent) && /At most 4 at once/.test(box().textContent), 'the hint says how production is kept safe and the ceiling');
     // The waiting machine's page says who decides the number, and has the one
     // button that lets this copy start before the others.
@@ -990,6 +1521,310 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/machine/' + encodeURIComponent(it.id));
     assert.ok(mainText(win).indexOf(T('story.queued.fixed', { n: 2 })) >= 0, 'fixed: said on the waiting machine');
   });
+
+  for (const lang of ['en', 'th']) {
+    await test('Settings: a host that crawls is not said to deliver 0 MB/s (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, at = new Date(Date.now() - 600000).toISOString();
+      w.hostPace = [['a', 'kept', 0.42, 0.04], ['b', 'back', 0.31, 0.996], ['c', 'back', 0, 38.4]].map((x) => ({ host: 'esx-' + x[0], at_once: 2, running: 0, trying: false, mb_s: x[2],
+        last: { kind: x[1], n: 2, tried: 3, mb_s: x[2], before_mb_s: x[3], slower: 1, at: at } }));
+      w.changed();
+      await visit(win, '#/settings');
+      const said = win.document.getElementById('main').querySelector('[data-pace-all]').querySelectorAll('li').map((x) => x.textContent.replace(/^[^:]*: /, '')).join(' | ');
+      const rates = (said.match(/[\d.]+(?= MB\/s)|(?:instead of|เดิม) [\d.]+/g) || []).map((x) => x.replace(/^\D+/, 'before ')).join(', ');
+      assert.strictEqual(rates, '0.42, before 0.04, 0.31, before 1, 0, before 38', said);
+    });
+  }
+
+  // ---------------------------------------------------- times and speed
+  const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri'];
+  await test('times and speed in words: rules, who has set them, what holds now and when a first copy is ready', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en'), H = win.HC.times, C2 = win.HC.core, at = (h) => new Date(Date.now() + h * 3600000).toISOString(), soon = (h) => C2.soon(at(h), Date.now());
+    const says = [
+      [null, 'Automatic'], [{ rest: 'full' }, 'Full speed'], [{ rest: 'limit', mbps: 50 }, 'At most 50 Mbit/s'],
+      [{ rest: 'auto', rows: [{ days: WEEKDAYS, from: '08:00', to: '18:00', do: 'limit', mbps: 50 }] }, 'Mon–Fri 08:00–18:00 at most 50 Mbit/s; otherwise automatic'],
+      [{ rest: 'none', rows: [{ from: '20:00', to: '06:00', do: 'full' }] }, '20:00–06:00 full speed; otherwise no copies'],
+      [{ rest: 'none', rows: [{ days: ['sat', 'sun'], from: '00:00', to: '24:00', do: 'auto' }] }, 'Sat, Sun all day automatic; otherwise no copies'],
+      [{ rest: 'limit', mbps: 9, rows: [{ days: ['mon', 'wed', 'sun'], from: '07:30', to: '07:30', do: 'none' }] }, 'Mon, Wed, Sun all day no copies; otherwise at most 9 Mbit/s'],
+      [{ rest: 'auto', rows: [{ from: '00:00', to: '00:00', do: 'full' }] }, 'Every day all day full speed; otherwise automatic']
+    ];
+    says.forEach((x) => assert.strictEqual(H.say(x[0]), x[1]));
+    assert.strictEqual(H.say({ rest: 'limit', mbps: 50 }, 'wave'), 'Each copy: at most 50 Mbit/s', 'a limit of a wave is for each copy');
+    assert.strictEqual(H.say({ rest: 'full' }, 'wave'), 'Full speed');
+    // What holds now, for a page (all: also what holds nothing back) and for a row.
+    const now = [
+      [undefined, [], [], ''],
+      [{ do: 'auto', for: 'wave', name: 'w1' }, [], ['Automatic, as set for wave w1.'], ''],
+      [{ do: 'full', for: 'all', until: at(2) }, ['Full speed until ' + soon(2) + ', as set for all copies.'], ['Full speed until ' + soon(2) + ', as set for all copies.'], ''],
+      [{ do: 'limit', mbps: 50, for: 'source', name: 'vc-a', until: at(30), with: 3, part_mbps: 16.7 }, ['At most 50 Mbit/s until ' + soon(30) + ', as set for vc-a.', 'It shares this with 2 other copies; its part is 17 Mbit/s now.'], null, 'at most 50 Mbit/s until ' + soon(30)],
+      [{ do: 'limit', mbps: 5, for: 'machine', later: true }, ['This copy was started by an older program and keeps its speed. What is set holds from the next copy on.'], ['At most 5 Mbit/s, as set for this machine.'], ''],
+      [{ do: 'none', for: 'site', name: '192.0.2.0', until: at(1), stands: true }, ['No copies until ' + soon(1) + ', as set for the machines at 192.0.2.0. This one is not paused, because it would have to read too much again: it all but stands still until then.'], null, 'all but stands still until ' + soon(1)],
+      [{ do: 'none', for: 'source', name: 'vc-a', by: [{ for: 'source', name: 'vc-a' }, { for: 'destination', name: 'HCI' }, { for: 'all' }], until: at(1) }, [], ['No copies until ' + soon(1) + ', as set for vc-a, destination HCI and all copies.'], ''],
+      [{ do: 'none', for: 'all', until: at(3), ahead: at(2) }, [], ['No copies until ' + soon(3) + ', as set for all copies. The last one before the planned cutover starts at ' + soon(2) + '.'], ''],
+      [{ do: 'none', for: 'all', until: at(3), ahead: at(2), stands: true }, ['No copies until ' + soon(3) + ', as set for all copies. This one is not paused, because it would have to read too much again: it all but stands still, and goes on at ' + soon(2) + ', in time for the planned cutover.'], null, 'all but stands still until ' + soon(2)]
+    ];
+    now.forEach((x) => { assert.deepStrictEqual(plain(H.nowLines(x[0])), x[1]); assert.deepStrictEqual(plain(H.nowLines(x[0], true)), x[2] || x[1]); assert.strictEqual(H.short(x[0]), x[3]); });
+    // A time that is further away than the coming night has its day; a start that is over is none.
+    assert.ok(/^\d\d:\d\d$/.test(soon(5)) && /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d\d:\d\d$/.test(soon(30)) && /^\d+ [A-Z][a-z]+ \d\d:\d\d$/.test(soon(200)), [soon(5), soon(30), soon(200)].join(' | '));
+    assert.deepStrictEqual([{ first_copy_at: at(-1) }, { first_copy_at: at(1), passes: [{}] }, {}, { first_copy_at: at(1) }].map((j) => C2.startsAt(j) > 0), [false, false, false, true]);
+    // When it is ready.
+    const GB = 1073741824, f = (o, n, start) => H.forecast(Object.assign({ bytes: 38 * GB }, o), n, start), r = (h, mbps, o) => Object.assign({ at: at(h), mbps: mbps, spells: 1 }, o);
+    assert.strictEqual(H.forecast(null), '');
+    assert.strictEqual(f({ by: 'seen', at: [r(3, 34.4)] }), 'The first copy sends at most 38 GB. Ready about ' + soon(3) + ', at 34 Mbit/s, as fast as earlier copies from there.');
+    assert.strictEqual(f({ by: 'limit', at: [r(80, 50, { spells: 3, nights: true })] }), 'The first copy sends at most 38 GB. It takes about 3 nights: ready about ' + soon(80) + ', at 50 Mbit/s, held by the limit.');
+    assert.strictEqual(f({ by: 'usual', at: [r(9, 20), r(2, 100)] }), 'The first copy sends at most 38 GB. Ready about ' + soon(9) + ' at 20 Mbit/s, or about ' + soon(2) + ' at 100 Mbit/s.');
+    assert.strictEqual(f({ start_at: at(5) }), 'The first copy sends at most 38 GB. Start: ' + soon(5) + '.');
+    assert.strictEqual(f({ start_at: at(5) }, 0, at(5)), 'The first copy sends at most 38 GB.', 'the start that a person has just asked for is not said again');
+    assert.strictEqual(f({ never: true }), 'What is set leaves no time for copies. Change one of the settings.');
+    assert.strictEqual(f({ by: 'limit', at: [r(30, 8, { least_mbps: 2.5, spells: 2 })] }, 12), 'The first copies of 12 machines send at most 38 GB together. It goes in about 2 parts: ready about ' + soon(30) + ', at 2.5 to 8 Mbit/s, held by the limit.');
+    assert.strictEqual(f({}, 12), '', 'of many machines the size alone says nothing');
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    // The same in Thai: every part is there, and nothing in English but what is one word for both.
+    win.HC.setLang('th');
+    assert.strictEqual(H.say(says[3][0]), 'จันทร์–ศุกร์ 08:00–18:00 ไม่เกิน 50 Mbit/s; เวลาอื่นอัตโนมัติ');
+    assert.strictEqual(H.nowLines(now[6][0], true)[0], 'งดคัดลอกถึง ' + soon(1) + ' ตามที่ตั้งไว้กับ vc-a, ปลายทาง HCI และการคัดลอกทั้งหมด');
+    now.slice(1).forEach((x) => H.nowLines(x[0], true).forEach((l) => assert.ok(!/[a-z]{3,}/.test(l.replace(/Mbit\/s|vc-a|HCI|agent|wave|w1|Cutover/g, '')), l)));
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('times and speed, what a form makes of a setting: nothing gets lost, one choice fills in its rows, what is missing or does not go together is said', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en'), H = win.HC.times;
+    const all = [null, { rest: 'auto' }, { rest: 'full' }, { rest: 'limit', mbps: 200 }, { rest: 'none', rows: [{ from: '20:00', to: '06:00', do: 'auto' }], zone: 'Asia/Bangkok' },
+      { rest: 'auto', rows: [{ days: WEEKDAYS, from: '08:00', to: '12:00', do: 'none' }, { days: ['mon'], from: '12:00', to: '18:00', do: 'limit', mbps: 20 }], zone: '+07:00' }];
+    all.forEach((v) => {
+      const D = H.draft(v), back = plain(H.value(D));
+      assert.deepStrictEqual(back, { times: v }, JSON.stringify(back)); assert.ok(!H.changed(D, v));
+    });
+    const mode = (v) => H.draft(v).mode;
+    assert.deepStrictEqual(all.map(mode), ['', 'auto', 'full', 'limit', 'night', 'rows']);
+    assert.strictEqual(mode({ rest: 'auto', rows: [{ days: WEEKDAYS, from: '08:00', to: '18:00', do: 'limit', mbps: 7 }] }), 'office', 'whatever its limit is');
+    assert.strictEqual(mode({ rest: 'none', rows: [{ days: ['sun', 'sat'], from: '00:00', to: '24:00', do: 'auto' }] }), 'weekend');
+    const desk = { days: WEEKDAYS, from: '08:00', to: '18:00', do: 'limit', mbps: 7 };
+    assert.deepStrictEqual([{ rest: 'auto', rows: [desk, { days: ['sat'], from: '08:00', to: '18:00', do: 'none' }] }, { rest: 'full', rows: [desk] }].map(mode), ['rows', 'rows'], 'a row more, or another speed the rest of the time');
+    const err = (v, how) => { const D = H.draft(v); if (how) how(D); return H.value(D); };
+    const rows = (...r) => ({ rest: 'auto', rows: r });
+    assert.ok(/whole number of Mbit/.test(err({ rest: 'limit', mbps: 5 }, (D) => { D.mbps = 'fast'; }).err) && /whole number/.test(err({ rest: 'limit', mbps: 5 }, (D) => { D.mbps = '0'; }).err) && /whole number/.test(err({ rest: 'limit', mbps: 5 }, (D) => { D.mbps = '100001'; }).err));
+    assert.ok(/beginning, an end and at least one day/.test(err(rows({ from: '08:00', to: '', do: 'none' })).err));
+    assert.ok(/at least one day/.test(err(rows({ from: '08:00', to: '09:00', do: 'none' }), (D) => { WEEKDAYS.concat('sat', 'sun').forEach((d) => { D.rows[0].on[d] = false; }); }).err));
+    assert.deepStrictEqual(plain(err(rows({ from: '22:00', to: '06:00', do: 'none' }, { days: ['tue'], from: '05:00', to: '07:00', do: 'full' }))), { err: 'Times 1 and 2 both hold on Tuesday at 05:00. End one where the other begins.', wrong: true });
+    assert.ok(/no time for copies/.test(err({ rest: 'none', rows: [{ from: '08:00', to: '09:00', do: 'none' }] }).err));
+    assert.ok(!err(rows({ from: '22:00', to: '05:00', do: 'none' }, { days: ['tue'], from: '05:00', to: '07:00', do: 'full' })).err, 'one ends where the other begins');
+    assert.ok(!err(rows({ days: ['sun'], from: '22:00', to: '05:00', do: 'none' }, { days: ['tue'], from: '03:00', to: '07:00', do: 'full' })).err, 'on another day');
+  });
+
+  await test('times and speed, the dialog: a proposal goes in beside what is set, a choice fills in its rows, what the manager says of it is said there, and a save that failed is tried again', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en'), A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelector('dialog');
+    const key = (tag, k, where) => (where || dlg()).querySelectorAll(tag).filter((x) => x.getAttribute('data-key') === k)[0], vc = 'vcenter.lab.local', api = A.demo.api, mine = () => plain(w.conns[vc].times || null);
+    const press = async (b) => { b.click(); await win.timers.advance(1500); }, say = (l) => press(dlg().querySelectorAll('button').filter((b) => b.textContent === l)[0]), no = (msg, status) => Promise.reject(Object.assign(new Error(msg), { status: status }));
+    const put = async (tag, k, v) => { const x = key(tag, k); x.value = v; x.dispatchEvent(mkEvent(tag === 'input' ? 'input' : 'change')); await win.timers.advance(500); };
+    const rows = () => dlg().querySelectorAll('[data-times-row]').map((r, i) => key('input', 'tm-' + i + '-from').value + '-' + key('input', 'tm-' + i + '-to').value).join(' '), error = () => dlg().querySelector('[data-times-error]').textContent;
+    const settings = async (own, all) => {
+      w.setTimes({ for: 'source', name: vc, times: own }); w.setTimes({ for: 'all', times: all });
+      A.times = null; A.folds = {};
+      await visit(win, '#/'); await visit(win, '#/settings?g=copy'); await win.timers.advance(1500);
+    };
+    const take = () => key('button', 'times-take-' + vc, main()), change = () => press(key('button', 'times-change-source-' + vc, main()));
+    // Something is set already: hours are proposed, and nothing opens by itself.
+    await settings(null, { rest: 'limit', mbps: 500 });
+    assert.ok(take() && !main().querySelectorAll('details').filter((d) => d.getAttribute('data-fold') === 'times')[0].hasAttribute('open'));
+    // Rows by the clock of another place: the dialog shows both, and nothing is saved before a person says so.
+    await settings({ rest: 'full', rows: [{ from: '12:00', to: '13:00', do: 'limit', mbps: 5 }], zone: 'Pacific/Chatham' }, null);
+    await press(take());
+    assert.ok(rows() === '12:00-13:00 22:00-02:30' && !error() && mine().rows.length === 1 && dlg().textContent.indexOf(T('tm.zone', { zone: 'Pacific/Chatham' })) > 0, dlg().textContent);
+    // A choice fills in its rows, by the clock of whoever makes it. They can be changed: it is that choice no more.
+    await put('select', 'tm', 'full');
+    assert.ok(dlg().textContent.indexOf(T('tm.h.none')) < 0, 'no word on a time without copies where there is none');
+    await put('select', 'tm', 'night');
+    assert.ok(rows() === '20:00-06:00' && dlg().textContent.indexOf('Pacific/Chatham') < 0 && dlg().textContent.indexOf(T('tm.h.none')) > 0, dlg().textContent);
+    assert.ok(dlg().textContent.indexOf(T('tm.h.rowsOne')) > 0 && dlg().textContent.indexOf(T('tm.h.rows')) < 0, 'no word on a shared limit where there is none');
+    await put('select', 'tm', 'rows');
+    assert.strictEqual(rows(), '20:00-06:00', 'what is there stays');
+    await put('select', 'tm', 'office'); await press(key('button', 'tm-add'));
+    assert.ok(dlg().textContent.indexOf(T('tm.h.rows')) > 0 && dlg().textContent.indexOf(T('tm.h.none')) > 0, 'also while a row is not complete');
+    await put('select', 'tm', 'night');
+    await put('select', 'tm', 'night'); await put('input', 'tm-0-from', '21:00');
+    assert.ok(key('select', 'tm').value === 'rows' && dlg().querySelector('[data-times="rows"]'), key('select', 'tm').value);
+    await put('input', 'tm-0-from', '20:00');
+    assert.strictEqual(key('select', 'tm').value, 'night');
+    // It could not be saved: the dialog is there again with what was put in and why, and Save tries again.
+    A.demo.api = (p, o) => (p === '/api/times' && o && o.method === 'POST' ? no('the disk of the manager is full') : api(p, o));
+    await say(T('act.save'));
+    assert.ok(dlg() && error() === 'The disk of the manager is full' && rows() === '20:00-06:00' && mine().rest === 'full', (dlg() || main()).textContent.slice(0, 300));
+    A.demo.api = api;
+    await say(T('act.save'));
+    assert.ok(!dlg() && mine().rest === 'none' && mine().rows.length === 1 && mine().zone !== 'Pacific/Chatham', JSON.stringify(mine()));
+    // Hours that are taken already: the dialog says so at once.
+    await settings({ rest: 'auto', rows: [{ from: '23:00', to: '05:00', do: 'limit', mbps: 5 }] }, null);
+    await press(take());
+    assert.ok(rows() === '23:00-05:00 22:00-02:30' && /^Times 1 and 2 both hold on /.test(error()) && mine().rows.length === 1, error());
+    await say(T('common.cancel'));
+    // What the manager refuses of it while it is put in is said, and is not saved.
+    A.demo.api = (p, o) => (p === '/api/times/ask' && o.body.times && o.body.times.rest === 'full' ? no('this leaves no time for copies. To keep copies back until you want them, pause the machines', 400) : api(p, o));
+    await change(); await put('select', 'tm', 'full');
+    assert.ok(/^This leaves no time for copies/.test(error()), error());
+    await say(T('act.save'));
+    assert.ok(dlg() && mine().rest === 'auto', 'not saved');
+    await put('select', 'tm', 'limit'); await put('input', 'tm-mbps', '70');
+    assert.ok(!error(), 'something else was put in: ' + error());
+    await say(T('act.save'));
+    assert.ok(!dlg() && mine().mbps === 70);
+    // An answer that comes late does not take the place of a newer one.
+    const late = [];
+    A.demo.api = (p, o) => (p === '/api/times/ask' ? new Promise((ok) => late.push((name) => ok({ holds: [{ for: 'source', name: name, times: { rest: 'limit', mbps: 7 } }], first_copy: null }))) : api(p, o));
+    await change(); await put('select', 'tm', 'full');
+    assert.strictEqual(late.length, 2);
+    late[1]('vc-new'); await win.timers.advance(50); late[0]('vc-old'); await win.timers.advance(50);
+    assert.strictEqual(dlg().querySelectorAll('[data-times-over]').map((x) => x.textContent).join(), T('tm.over', { who: 'vc-new', what: 'At most 7 Mbit/s' }));
+    await say(T('common.cancel'));
+    A.demo.api = api;
+    // A wave that is over is not offered.
+    ['w-next', 'w-over'].forEach((n) => w.handle('/api/waves', { method: 'POST', body: { name: n } }));
+    Object.values(w.jobs).filter((j) => j.state === 'done')[0].wave = 'w-over'; w._rowsClean = false; w._rowsAt = 0; w.changed();
+    await press(key('button', 'times-new', main()));
+    const of = key('select', 'tm-for').querySelectorAll('option').map((x) => x.value).filter((v) => /^wave:/.test(v));
+    assert.deepStrictEqual(of, ['wave:w-next']);
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) {
+    await test('times and speed: hours without copies are proposed where copies met another program, set, changed and removed in Settings, and said on every machine that waits for their end (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, H = win.HC.times, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelector('dialog');
+      const byKey = (tag, k, where) => (where || main()).querySelectorAll(tag).filter((x) => x.getAttribute('data-key') === k)[0], toasts = () => win.document.getElementById('toasts').textContent;
+      const fold = () => main().querySelectorAll('details').filter((d) => d.getAttribute('data-fold') === 'times')[0], head = () => fold().querySelector('summary').textContent;
+      const put = (k, v, ev) => { const i = byKey(ev ? 'select' : 'input', k, dlg()); i.value = v; i.dispatchEvent(mkEvent(ev || 'input')); };
+      const press = async (b) => { b.click(); await win.timers.advance(1500); }, save = () => press(dlg().querySelectorAll('button').filter((b) => b.textContent === T('act.save'))[0]);
+      const byName = (n) => A.M.items.filter((x) => x.name === n)[0], open = (n) => visit(win, '#/machine/' + encodeURIComponent(byName(n).id));
+      const button = (text) => main().querySelectorAll('button').filter((b) => b.textContent === text)[0], set = (v) => { const x = Object.assign({}, v); delete x.set; delete x.zone; return plain(x); };
+      const vc = 'vcenter.lab.local', who = T('tm.who.source', { name: vc });
+      // None are set. What the copies met says which would do: one click takes them.
+      await visit(win, '#/settings?g=copy');
+      assert.ok(fold().hasAttribute('open') && head() === T('tm.title') && fold().textContent.indexOf(win.HC.tn('tm.seen', 3, { n: 3, days: 2, from: '22:00', to: '02:30' })) >= 0 && fold().textContent.indexOf(vc) >= 0, 'the proposal is in sight: ' + fold().textContent);
+      await press(byKey('button', 'times-take-' + vc));
+      const night = { rest: 'auto', rows: [{ from: '22:00', to: '02:30', do: 'none' }] };
+      assert.deepStrictEqual(set(w.conns[vc].times), night);
+      assert.ok(head() === T('tm.of', { who: who, what: H.say(night) }) && !byKey('button', 'times-take-' + vc) && toasts().indexOf(T('tm.of', { who: who, what: H.say(night) })) >= 0, 'taken: ' + head());
+      // Changed: the dialog opens on what is set, and one more row goes in.
+      await press(byKey('button', 'times-change-source-' + vc));
+      assert.ok(dlg() && !byKey('select', 'tm-for', dlg()) && byKey('select', 'tm', dlg()).value === 'rows' && byKey('input', 'tm-0-from', dlg()).value === '22:00', 'its own dialog: ' + (dlg() || main()).textContent.slice(0, 300));
+      byKey('button', 'tm-add', dlg()).click(); put('tm-1-from', '23:00'); put('tm-1-to', '05:00'); put('tm-1-do', 'full', 'change');
+      await save();
+      assert.ok(dlg() && dlg().querySelector('[data-times-error]').textContent === H.value(H.draft({ rest: 'auto', rows: night.rows.concat({ from: '23:00', to: '05:00', do: 'full' }) })).err && set(w.conns[vc].times).rows.length === 1, 'two rows for the same hour: said there, nothing is saved');
+      put('tm-1-from', '02:30'); await save();
+      assert.deepStrictEqual(set(w.conns[vc].times).rows[1], { from: '02:30', to: '05:00', do: 'full' }); assert.ok(!dlg());
+      await press(byKey('button', 'times-remove-source-' + vc));
+      assert.ok(!w.conns[vc].times && head() === T('tm.title') && toasts().indexOf(T('tm.removed', { who: who })) >= 0, 'removed again');
+      // A machine that met one is told of them, where nothing keeps its copies out of the way.
+      const held = w.jobs[byName('branch-pos').id];
+      w.nodes[held.source_node].connection = vc;
+      held.failed_step = 'source.held'; held.retry_why = 'held'; held.detail = 'waits: another program is at work on the source \u2014 trying again at 02:15 (2 of 9). vmware: x';
+      w._rowsClean = false; w.changed(); await win.timers.advance(1000);
+      await open('branch-pos');
+      const link = () => main().querySelectorAll('a').filter((x) => x.getAttribute('data-key') === 'held-hours')[0];
+      assert.ok(link() && link().getAttribute('href') === '#/settings?g=copy' && main().querySelector('[data-story-quiet]').textContent === T('story.retryHeld.hours', { link: T('story.retryHeld.hoursLink') }), 'the way to them');
+      w.setTimes({ for: 'source', name: vc, times: night }); await win.timers.advance(1500);
+      assert.ok(!link(), 'set for its own source: nothing to tell');
+      w.setTimes({ for: 'source', name: vc, times: null }); await win.timers.advance(1500);
+      assert.ok(link());
+      // By hand, for everything: a time that is not complete is said; then around the present hour, every day.
+      const clock = (h) => { const d = new Date(Date.now() + h * 3600000); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); };
+      const from = clock(-1), to = clock(3);
+      w.handle('/api/waves', { method: 'POST', body: { name: 'w-night' } });
+      await visit(win, '#/settings?g=copy'); await press(byKey('button', 'times-new'));
+      const forWhom = byKey('select', 'tm-for', dlg()).querySelectorAll('option').map((o) => o.value);
+      assert.ok(forWhom[0] === 'all:' && forWhom.indexOf('source:' + vc) > 0 && forWhom.some((x) => /^destination:/.test(x)) && forWhom.some((x) => /^wave:/.test(x)) && forWhom.indexOf('site:198.51.100.0') > 0, 'for all, a source, a site, a destination, a wave: ' + forWhom.join(' '));
+      assert.ok(byKey('select', 'tm', dlg()).value === '' && !byKey('input', 'tm-0-from', dlg()), 'automatic, and no field more');
+      put('tm', 'rows', 'change'); put('tm-0-to', '');
+      await save();
+      assert.ok(dlg() && dlg().querySelector('[data-times-error]').textContent === T('tm.e.time') && !w.options.times, 'not complete');
+      ['sat', 'sun'].forEach((d) => { const b = byKey('button', 'tm-0-' + d, dlg()); assert.strictEqual(b.getAttribute('aria-pressed'), 'false'); b.click(); assert.strictEqual(b.getAttribute('aria-pressed'), 'true'); });
+      put('tm-0-from', from); put('tm-0-to', to);
+      assert.ok(!dlg().querySelector('[data-times-error]').textContent, 'complete: nothing is missing any more');
+      await save();
+      const rows = [{ from: from, to: to, do: 'none' }], mine = { who: T('tm.who.all') };
+      assert.deepStrictEqual(set(w.options.times), { rest: 'auto', rows: rows });
+      assert.ok(head() === T('tm.of', { who: mine.who, what: H.say(w.options.times) }) && fold().querySelector('[data-times-of="all:"]').textContent.indexOf(T('tm.set.nowTill', { time: to, what: T('tm.w.none') })) > 0, 'set: ' + fold().textContent);
+      // The first copy that ran is paused, and says when it goes on and who says so.
+      await open('web01');
+      const text = () => main().textContent, nth = (x) => text().split(x).length - 1;
+      const others = main().querySelector('[data-times-is]').textContent;
+      assert.strictEqual(others, T('tm.auto') + T('tm.now.noneTill', { time: to, who: mine.who }), 'its settings: nothing of its own, and what holds for it');
+      assert.ok(nth(T('story.hours.title', { time: to })) === 2 && nth(T('story.hours.paused', mine)) === 1 && nth(T('copies.paused')) >= 1, 'paused: ' + text().slice(0, 900));
+      assert.ok(!main().querySelector('[data-calm]') && !main().querySelector('[data-queued]') && text().indexOf(T('story.queued.paused', { name: '' }).slice(0, 20)) < 0, 'said once, and not that its host slowed down');
+      const cut = main().querySelectorAll('[data-pass]').filter((p) => p.getAttribute('data-pass') === '1')[0];
+      assert.ok(cut && cut.textContent.indexOf(T('trail.res.fail')) < 0 && cut.querySelector('.tl-pass-head').textContent.indexOf(T('trail.res.stopped')) >= 0, 'its record calls that neither a failure nor a success: ' + (cut || main()).textContent.slice(0, 600));
+      assert.ok(button(T('act.startNow')) && !button(T('act.aheadOfLine')), 'there is no line to go ahead of');
+      assert.ok(w.jobs[byName('web01').id].state === 'ready' && !button(T('act.startAt')), 'its first copy has begun: no start time for it any more');
+      // A cutover soon after these hours: the last copy before it does not wait for their end, and that is said.
+      const planned = async (name, body) => {
+        const j = w.jobs[byName(name).id], end = Date.parse(j.queue_until), was = text();
+        j.cutover_plan = new Date(end + 900000).toISOString(); w.tick(); await win.timers.advance(1500);
+        const at = win.HC.core.soon(j.queue_until, Date.now()), who = mine.who;
+        assert.ok(Date.parse(j.queue_until) < end && at !== to && text().indexOf(T(body, { who: who, at: at, time: at })) >= 0, name + ' starts at ' + at + ': ' + text().slice(0, 900));
+        assert.ok(main().querySelector('[data-times-is]').textContent.indexOf(T('tm.now.noneAhead', { time: to, who: who, at: at })) >= 0, main().querySelector('[data-times-is]').textContent);
+        delete j.cutover_plan; w.tick(); await win.timers.advance(1500);
+        assert.ok(Date.parse(j.queue_until) === end && text() === was, 'taken back: ' + text().slice(0, 900));
+      };
+      await planned('web01', 'story.hours.pausedAhead');
+      await press(button(T('act.startNow')));
+      assert.ok(w.jobs[byName('web01').id].state === 'syncing' && text().indexOf(T('story.hours.title', { time: to })) < 0, 'a person starts it at once');
+      // A machine in sync: its next copy waits when it is asked for, and its cutover does not.
+      await open('erp-db01');
+      await press(button(T('act.syncNow')));
+      assert.ok(toasts().indexOf(T('done.afterHours', { name: 'erp-db01', time: to })) >= 0, toasts());
+      assert.ok(main().querySelector('[data-queued]').textContent === T('story.hours.next', { time: to }) && !main().querySelector('[data-calm]') && button(T('act.startNow')), 'its page: ' + text().slice(0, 900));
+      await planned('erp-db01', 'story.hours.next');
+      // One that would still run at the time of its cutover waits for that, and no time is said for it.
+      const late = w.jobs[byName('erp-db01').id], was = [late.detail, late.queue_until], tick = w.timesTick;
+      w.timesTick = () => {};
+      late.detail = 'waits: its cutover is planned for 18:30 UTC+07:00, and this copy would not be over by then; the cutover copies what is missing'; delete late.queue_until;
+      w._rowsClean = false; w.changed(); await win.timers.advance(1500);
+      const calm = (main().querySelector('[data-calm]') || main()).textContent, by = (x) => x.replace(/18:30 [^ ,]+/, '18:30');
+      assert.strictEqual(by(calm), by(lang === 'en' ? late.detail : T('ms.wtFor', { why: T('ms.tmPlan', { at: '18:30 UTC+07:00' }), then: T('ms.tmPlanThen') })));
+      assert.ok(nth(calm) === 1 && !main().querySelector('[data-queued]'), 'said once, and no time for it: ' + text().slice(0, 900));
+      [late.detail, late.queue_until] = was; w.timesTick = tick; w._rowsClean = false; w.changed(); await win.timers.advance(1500);
+      // The one that is held by another program is kept out of its way now.
+      await open('branch-pos');
+      assert.ok(text().indexOf(T('story.retryHeld.title')) >= 0 && !link(), 'nothing more to set');
+      // The list says it in a line, and its state in a word.
+      await visit(win, '#/machines'); await win.timers.advance(1500);
+      const said = main().querySelectorAll('[data-row-hours]');
+      assert.ok(said.length >= 1 && said.some((r) => r.textContent.trim() === T('fl.hours', { time: to })) && said.every((r) => [T('fl.hours', { time: to }), T('fl.hoursThen')].indexOf(r.textContent.trim()) >= 0), 'the list: ' + said.map((r) => r.textContent).join(' | '));
+      // They are over (here: removed): what waited begins by itself.
+      const waits = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((j) => j.queue_until);
+      assert.ok(waits.length >= 2);
+      w.setTimes({ for: 'all', times: null }); await win.timers.advance(1500);
+      assert.ok(waits.every((j) => !j.queue_until && (j.state === 'syncing' || j.state === 'synced')), waits.map((j) => j.name + ' ' + j.state + ' ' + j.detail).join(' | '));
+      // The manager's line, in the reader's language.
+      const line = 'waits: no copies until 04:00 UTC+07:00 (Times and speed of vcenter.lab.local and all copies); this copy goes on by itself then, and what it copied is kept';
+      assert.strictEqual(win.HC.core.managerText(line), lang === 'en' ? line : T('ms.wtFor', { why: T('ms.tmNone', { at: '04:00 UTC+07:00', whom: win.HC.core.listWho([who, mine.who]) }), then: T('ms.tmThenOn') }));
+      [['this copy starts by itself at 03:40 UTC+07:00, in time for its planned cutover', 'ms.tmAhead'], ['this copy goes on by itself at 03:40 UTC+07:00, in time for its planned cutover, and what it copied is kept', 'ms.tmAheadOn']].forEach((x) => {
+        const l = 'waits: no copies until 04:00 UTC+07:00 (Times and speed of all copies); ' + x[0];
+        assert.strictEqual(win.HC.core.managerText(l), lang === 'en' ? l : T('ms.wtFor', { why: T('ms.tmNone', { at: '04:00 UTC+07:00', whom: mine.who }), then: T(x[1], { at: '03:40 UTC+07:00' }) }));
+      });
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    for (const lean of ['', '&lean=1']) await test('times and speed: Today and the list say until when a copy waits, and what limit one keeps to' + (lean ? ' (lean console)' : '') + ' (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1' + lean, lang), A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const clock = (h) => { const d = new Date(Date.now() + h * 3600000); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); }, to = clock(3), mine = { who: T('tm.who.all') };
+      const row = (n) => main().querySelectorAll('.moving-row').filter((r) => r.querySelector('.moving-name').textContent === n).map((r) => r.textContent).join(' | ');
+      const look = async (v) => { w.setTimes({ for: 'all', times: v }); await visit(win, '#/machines'); await visit(win, '#/'); for (let i = 0; i < 12; i++) await win.timers.advance(1000); };
+      // A limit until some time, and one without an end: said where a copy runs, in a few words.
+      await look({ rest: 'auto', rows: [{ from: clock(-1), to: to, do: 'limit', mbps: 80 }] });
+      assert.ok(row('web01').indexOf(T('tm.short.limitTill', { n: 80, time: to })) >= 0, 'Today: ' + row('web01'));
+      await visit(win, '#/machines?view=table'); await win.timers.advance(1500);
+      const said = main().querySelectorAll('[data-row-speed]');
+      assert.ok(said.length >= 1 && said.every((x) => x.getAttribute('data-row-speed') === 'limit' && x.textContent.trim() === T('tm.short.limitTill', { n: 80, time: to })), 'the list: ' + said.map((x) => x.textContent).join(' | '));
+      const page = async () => { await visit(win, '#/machine/' + Object.values(w.jobs).filter((j) => j.name === 'web01')[0].id); await win.timers.advance(1500); return main().querySelector('[data-speed-now]'); };
+      const now = await page();
+      assert.ok(now && now.getAttribute('data-speed-now') === 'limit' && now.textContent.indexOf(T('tm.now.limitTill', { n: 80, time: to, who: mine.who })) === 0, 'its page: ' + (now && now.textContent));
+      await look({ rest: 'full' });
+      assert.ok(row('web01') && row('web01').indexOf(T('tm.short.limitTill', { n: 80, time: to })) < 0 && row('web01').indexOf(T('tm.w.full')) < 0, 'nothing of one that nothing holds back: ' + row('web01'));
+      assert.strictEqual((await page()).textContent, T('tm.now.full', mine), 'its page says who wants it');
+      await look({ rest: 'auto', rows: [{ from: clock(-1), to: to, do: 'none' }] });
+      assert.ok(row('web01').indexOf(T('status.hours', { time: to })) >= 0 && row('web01').indexOf(lean ? T('fl.hoursThen') : T('story.hours.paused', mine)) >= 0, 'the copy that ran: ' + row('web01'));
+      assert.ok(row('queue-db').indexOf(T('status.hours', { time: to })) >= 0 && row('queue-db').indexOf(lean ? T('fl.hoursThen') : T('story.hours.body', mine)) >= 0, 'the one that waited its turn: ' + row('queue-db'));
+    });
+  }
 
   await test('A VM added again after it was forgotten opens the machine that reads it, not an older entry of the same name', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
@@ -1083,14 +1918,64 @@ function stateWith(jobs, extraNodes) {
       assert.strictEqual(it.tone, 'warn', 'its tone is a warning, not ok');
       await visit(win, '#/machine/' + encodeURIComponent(it.id));
       const text = mainText(win);
-      assert.ok(text.indexOf(T('story.unadapted.title')) >= 0 && text.indexOf(T('story.unadapted.encrypted')) >= 0 && text.indexOf(T('story.unadapted.encryptedTodo')) >= 0, 'the page says what happened and what to do');
+      assert.ok(text.indexOf(T('story.unadapted.title')) >= 0 && text.indexOf(T('story.unadapted.encrypted')) >= 0 && text.indexOf(T('story.unadapted.encryptedTodo')) < 0, 'the page says what happened, and asks for no guest tools beside "the platform reports its guest tools"');
+      const w = A.demo.world, wj = w.jobs[it.job.id], ck = wj.check; wj.check = Object.assign({}, ck, { state: 'pending', rows: [] }); w.changed(); await win.timers.advance(6000);
+      assert.ok(mainText(win).indexOf(T('story.unadapted.encryptedTodo')) >= 0, 'before anything is known of the new system: what to do'); wj.check = ck; w.changed(); await win.timers.advance(6000);
       assert.ok(text.indexOf(T('story.done.title')) < 0, 'not "Migration finished"');
+      assert.ok(!/HCI/.test(['story.unadapted.title', 'story.unadapted.encrypted', 'story.unadapted.unknown', 'story.cutting.body'].map((k) => T(k)).join(' ')), 'true of every new VM, also of one that a person made elsewhere');
       assert.ok(text.indexOf(T('status.done-unadapted')) >= 0, 'the badge says not adapted');
       assert.deepStrictEqual(badText(win), []);
       // An adapted one still reads as finished.
       const ok = A.M.items.filter((x) => x.name === 'intranet')[0];
       await visit(win, '#/machine/' + encodeURIComponent(ok.id));
       assert.ok(mainText(win).indexOf(T('story.done.title')) >= 0 && ok.tone === 'ok');
+      // The list calls each of them as its page does.
+      const badge = async (name) => {
+        await visit(win, '#/machines?q=' + name); await win.timers.advance(1500);
+        return win.document.getElementById('main').querySelectorAll('[data-row]')[0].querySelector('.badge');
+      };
+      const no = await badge('fin-secure'), yes = await badge('intranet');
+      assert.ok(no.textContent.indexOf(T('status.done-unadapted')) >= 0 && no.classList.contains('tone-warn'), 'not adapted, in the list too: ' + no.textContent);
+      assert.ok(yes.textContent === T('check.status', { status: T('status.done'), check: T('check.short.checked') }) && yes.classList.contains('tone-ok'), 'and the adapted one as before: ' + yes.textContent);
+    }
+  });
+
+  await test('what a machine is called is true for it: a VM that a person made is not "on HCI", a new VM that is not there yet is not "created", and a row says its state once (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const by = (name) => A.M.jobs.filter((x) => x.name === name)[0], open = async (name) => { await visit(win, '#/machine/' + encodeURIComponent(by(name).id)); await win.timers.advance(1500); return main().textContent; };
+      const row = async (name) => { await visit(win, '#/machines?q=' + name); await win.timers.advance(1500); return main().querySelectorAll('[data-row]')[0]; };
+      // Its new VM was made by hand, on whatever platform.
+      assert.ok(by('legacy-2008').manual, 'the demo has one');
+      let text = await open('legacy-2008');
+      assert.ok(text.indexOf(T('status.done.own')) >= 0 && text.indexOf(T('step.done.own')) >= 0 && text.indexOf(T('detail.removeDoneHint.own')) >= 0, lang + ': ' + text.slice(0, 500));
+      assert.ok(text.indexOf(T('step.done')) < 0 && text.indexOf(T('detail.removeDoneHint')) < 0, 'nothing of HCI');
+      assert.ok((await row('legacy-2008')).querySelector('.badge').textContent.indexOf(T('status.done.own')) === 0, 'nor in the list');
+      text = await open('intranet');
+      assert.ok(text.indexOf(T('status.done')) >= 0 && text.indexOf(T('step.done')) >= 0 && text.indexOf(T('detail.removeDoneHint')) >= 0, 'one that hcimig made there is on HCI');
+      // The question before a cutover, too.
+      const j = Object.values(w.jobs).filter((x) => x.state === 'synced' && !x.cutover_plan && !x.source_hold && (w.nodes[x.source_node] || {}).online)[0];
+      const ask = async () => { main().querySelector('[data-key="d-' + j.id + ':cutover"]').click(); await win.timers.advance(100); const d = win.document.body.querySelectorAll('dialog').slice(-1)[0], s = d.querySelector('h2').textContent; d.querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); return s; };
+      await open(j.name);
+      assert.strictEqual(await ask(), T('cut.title', { name: j.name }));
+      j.destination = by('legacy-2008').job.destination; w._rowsClean = false; w.changed();
+      await visit(win, '#/'); await win.timers.advance(16000); win.dispatch('online'); await win.timers.advance(1000);
+      await open(j.name);
+      assert.strictEqual(await ask(), T('cut.title.own', { name: j.name }));
+      // The step is named for what it is about, not as if it were done.
+      assert.ok(!/created|แล้ว/.test(T('step.vm')), T('step.vm'));
+      // The badge says "needs a look": the line below it does not say it again.
+      const r = await row('old-crm');
+      assert.ok(r.querySelector('.badge').textContent.indexOf(T('check.short.look')) >= 0 && r.textContent.indexOf(T('fl.cause.check-look')) < 0, 'once: ' + r.textContent);
+      // What was found, and that one runs outside its tenant, in the reader's words.
+      const lj = w.jobs[r.getAttribute('data-row')], note = () => { const x = main().querySelectorAll('tr').filter((y) => y.getAttribute('data-row') === lj.id)[0]; return x.querySelector('[data-note]').textContent; };
+      assert.strictEqual(note(), win.HC.core.managerText(lj.check.why.slice(0, 200)));
+      const rows = w.machines;
+      w.machines = function (q) { const x = rows.call(this, q); return Object.assign({}, x, { machines: x.machines.map((y) => (y.id === lj.id ? Object.assign({}, y, { note: 'started without the hand-over to SCP: not yet in tenant finance' }) : y)) }); };
+      w._rowsClean = false; w.changed(); await win.timers.advance(8000);
+      assert.strictEqual(note(), T('ho.anywayNote'));
+      w.machines = rows;
     }
   });
 
@@ -1237,8 +2122,8 @@ function stateWith(jobs, extraNodes) {
     dlg.querySelectorAll('button').filter((b) => /Plan 3/.test(b.textContent))[0].click();
     await win.timers.advance(600);
     const res = main.querySelector('[data-act-result="plan-cutover"]');
-    assert.ok(res && /done, .* refused, of 3/.test(res.textContent), 'done and refused said: ' + (res && res.textContent));
     const refused = res.querySelector('[data-refused]');
+    assert.ok((refused ? /: \d done, \d refused\./ : /: Done for 3 machines\./).test(res.textContent), 'done and refused said: ' + res.textContent);
     if (refused) assert.ok(refused.querySelectorAll('li').every((li) => /: \S/.test(li.textContent)), 'each refusal with its reason');
     assert.ok(!main.querySelector('[data-bulk]'), 'the choice is cleared');
     // Source after: no default; "leave it" is never set unless chosen.
@@ -1250,25 +2135,172 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(badText(win), []);
   });
 
-  await test('the migration report can be downloaded for all machines and for one, in the page language', async () => {
-    const win = await bootDemo('?demo=1&all=1', 'th');
-    const A = win.HC.app;
-    await visit(win, '#/machines');
-    let main = win.document.getElementById('main');
-    const all = main.querySelectorAll('a').filter((a) => a.getAttribute('data-report') === 'all')[0];
-    const csv = main.querySelectorAll('a').filter((a) => a.getAttribute('data-report') === 'csv')[0];
-    assert.ok(all && csv, 'the list offers the report and the CSV');
-    // The report's times are the reader's: the link carries this browser's offset from UTC.
-    const tz = '&tz=' + (-new Date().getTimezoneOffset());
-    assert.strictEqual(all.getAttribute('href'), '/api/migration-report?lang=th' + tz);
-    assert.strictEqual(csv.getAttribute('href'), '/api/migration-report?format=csv');
-    assert.ok(/รายงาน/.test(all.textContent), 'Thai label');
-    const it = A.M.items.filter((x) => x.job)[0];
-    await visit(win, '#/machine/' + encodeURIComponent(it.id));
-    main = win.document.getElementById('main');
-    const one = main.querySelectorAll('a').filter((a) => a.getAttribute('data-report') === 'machine')[0];
-    assert.ok(one, 'the machine page offers its own report');
-    assert.strictEqual(one.getAttribute('href'), '/api/migration-report?job=' + encodeURIComponent(it.job.id) + '&lang=th' + tz);
+  // The migration report (report.js; owner, 2026-12-26): one button, one page, and nothing on it that has to be filled in.
+  await test('the report: one button on the list, a machine, a wave and a group; its page gives the report and one Excel file, in the page language', async () => {
+    for (const lang of ['th', 'en']) {
+      const win = await bootDemo('?demo=1&scale=300', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const key = (k) => main().querySelectorAll('a').filter((a) => a.getAttribute('data-key') === k);
+      const j = Object.values(A.demo.world.jobs).filter((x) => x.state === 'done')[0];
+      for (const [at, to] of [['#/machines', '#/report'], ['#/machine/' + encodeURIComponent(j.id), '#/report?job=' + encodeURIComponent(j.id)], ['#/waves/w-pilot', '#/report?wave=w-pilot'], ['#/groups/erp-shop', '#/report?app_group=erp-shop']]) {
+        await visit(win, at); await win.timers.advance(1500);
+        assert.deepStrictEqual(key('report').map((a) => a.getAttribute('href')), [to], lang + ', ' + at);
+        assert.ok(key('report')[0].textContent.indexOf(T('report.all')) >= 0 && !/csv/i.test(main().querySelector('.page-actions, .detail-report').textContent), at + ': one button, and no CSV');
+        await visit(win, to); await win.timers.advance(1000);
+        // The report's times are the reader's: the links carry this browser's offset from UTC.
+        const tz = '&tz=' + (-new Date().getTimezoneOffset()), q = to.split('?')[1] ? to.split('?')[1] + '&' : '';
+        const links = main().querySelectorAll('a').filter((a) => a.getAttribute('data-report'));
+        const d = A.demo.world.reportOpen('/api/migration-report/open?' + (to.split('?')[1] || '')), plan = 'plan /api/migration-report?' + q + 'format=plan&lang=' + lang + tz;
+        // The plan is for what is still to be cut over: last beside a report of something, first where nothing is cut over.
+        assert.deepStrictEqual(links.map((a) => a.getAttribute('data-report') + ' ' + a.getAttribute('href')), [].concat(d.not_finished && !d.cut_over ? plan : [], 'page /api/migration-report?' + q + 'lang=' + lang + tz,
+          'xlsx /api/migration-report?' + q + 'format=xlsx&lang=' + lang + tz, d.not_finished && d.cut_over ? plan : []), at + ' ' + JSON.stringify([d.cut_over, d.not_finished]));
+        const back = main().querySelector('.back');
+        assert.strictEqual(back.getAttribute('href'), at, 'the way back');
+        if (/job=/.test(to)) assert.ok(main().querySelector('h1').textContent.indexOf(j.name) >= 0 && back.textContent.indexOf(j.name) >= 0, 'whose report it is: ' + main().querySelector('h1').textContent);
+      }
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  await test('the plan: before anything is cut over it is the first way out of the report\'s page, and a machine that is cut over has none', async () => {
+    for (const lang of ['th', 'en']) {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), W = A.demo.world;
+      const files = () => main().querySelectorAll('[data-report]').map((a) => a.getAttribute('data-report') + (/btn-primary/.test(a.className) ? '*' : '')).join(' ');
+      const of = (state) => Object.values(W.jobs).filter((j) => state(j.state))[0];
+      await visit(win, '#/report?job=' + encodeURIComponent(of((s) => s === 'synced').id)); await win.timers.advance(1000);
+      assert.strictEqual(files(), 'plan* page xlsx', lang);
+      const plan = main().querySelector('[data-report="plan"]');
+      assert.ok(plan.textContent.indexOf(T('rp.plan')) >= 0 && plan.getAttribute('title') === T('rp.planHint') && main().querySelector('[data-rp-state="none"]').textContent.indexOf(T('rp.noneText')) >= 0, 'what it is for is said');
+      A.demo.world.notReal = A.demo; A.demo = null;
+      win.HC.appInternals.render(); await win.timers.advance(50);
+      const own = main().querySelector('[data-report="plan"]');
+      assert.ok(own.getAttribute('target') === '_blank' && /[?&]format=plan&view=1&/.test(own.getAttribute('href')), 'opens beside the console: ' + own.getAttribute('href'));
+      A.demo = W.notReal; delete W.notReal;
+      await visit(win, '#/report?job=' + encodeURIComponent(of((s) => s === 'done').id)); await win.timers.advance(1000);
+      assert.strictEqual(files(), 'page* xlsx', lang);
+      await visit(win, '#/report?done=1'); await win.timers.advance(1000);
+      assert.strictEqual(files(), 'page* xlsx', 'without the machines that are not cut over there is nothing to plan');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  await test('the report: with the browser\'s own sign-in it opens beside the console; a token\'s report is fetched', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, main = () => win.document.getElementById('main'), page = () => main().querySelector('[data-report="page"]'), xlsx = () => main().querySelector('[data-report="xlsx"]');
+    await visit(win, '#/report'); await win.timers.advance(1000);
+    assert.ok(!page().getAttribute('target') && !/view=1/.test(page().getAttribute('href')), 'fetched');
+    // As on a real manager (the demo has no file to open): the same page for a person signed in by the browser.
+    A.demo.world.notReal = A.demo; A.demo = null;
+    win.HC.appInternals.render(); await win.timers.advance(50);
+    assert.ok(page().getAttribute('target') === '_blank' && page().getAttribute('rel') === 'noopener' && /[?&]view=1&/.test(page().getAttribute('href')), page().getAttribute('href'));
+    assert.ok(xlsx().getAttribute('download') === '' && !xlsx().getAttribute('target') && !/view=/.test(xlsx().getAttribute('href')), 'the Excel file is saved');
+  });
+
+  await test('the report: what is open is marked one by one or all at once, with a note, and taken back; then it is ready to hand over', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), TN = (k, n, v) => win.HC.tn(k, n, v), main = () => win.document.getElementById('main');
+      const btn = (k) => main().querySelectorAll('button').filter((x) => x.getAttribute('data-key') === k)[0];
+      const state = () => main().querySelector('[data-rp-state]').getAttribute('data-rp-state');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const go = () => dlg().querySelectorAll('button').filter((b) => b.textContent.indexOf(T('rp.mark')) >= 0)[0];
+      const done = Object.values(w.jobs).filter((x) => x.state === 'done');
+      const looks = done.filter((x) => x.check && x.check.state === 'look' && !x.source_unsure), look = looks[0], wait = done.filter((x) => x.check && x.check.state === 'pending'), back = done.filter((x) => x.source_unsure)[0];
+      assert.ok(looks.length === 2 && wait.length === 2 && back, 'the demo has two machines to look at, two nothing has confirmed, and one whose source runs again');
+      await visit(win, '#/report'); await win.timers.advance(1000);
+      assert.ok(state() === 'open' && main().querySelector('[data-rp-state]').getAttribute('data-rp-open') === '10' && main().textContent.indexOf(TN('rp.left', 10, { n: 10 })) >= 0, lang + ': ten points');
+      assert.deepStrictEqual(main().querySelectorAll('[data-rp-point]').map((x) => x.getAttribute('data-rp-point')).sort(), ['look.answers', 'look.calls', 'look.clock', 'look.disks', 'look.own-services', 'look.serves', 'look.source.on-again', 'look.websites', 'up'], 'what is open');
+      assert.ok(main().querySelector('[data-rp-point="look.clock"]').textContent.indexOf(lang === 'th' ? 'ตั้งเวลาบน VM ใหม่' : 'Set the time on the new VM') >= 0, 'a clock that nobody sets right is somebody\'s to do');
+      assert.ok(main().querySelector('[data-rp-point="look.serves"]').textContent.indexOf('514/udp (rsyslogd)') >= 0, 'the service that nobody outside would miss at once');
+      assert.strictEqual(main().querySelectorAll('[data-rp-point]').slice(-1)[0].getAttribute('data-rp-point'), 'up', 'what needs a look first');
+      // Its source is shut down: hcimig sees that, and the point is gone without a press.
+      w.action(back.id, 'old-off'); back._oldAt = Date.now() - 1; w.tick(); w.changed(); await win.timers.advance(15000);
+      assert.ok(back.check.state === 'checked' && main().querySelector('[data-rp-state]').getAttribute('data-rp-open') === '9' && !main().querySelector('[data-rp-point="look.source.on-again"]'), lang + ': closed by itself');
+      const p = main().querySelector('[data-rp-point="look.answers"]');
+      assert.ok(p.querySelector('summary').textContent.indexOf(look.name) >= 0 && !p.querySelector('details').hasAttribute('open'), 'one line each, with the names');
+      assert.ok(p.querySelectorAll('a').some((a) => a.getAttribute('href') === '#/machine/' + look.id), 'the way to the machine');
+      // One of them.
+      btn('rp-look.answers-' + look.id).click(); await win.timers.advance(1500);
+      assert.ok(w.jobs[look.id].check.state === 'checked' && !dlg(), lang + ': one press, no question: the machine is checked');
+      assert.strictEqual(main().querySelector('[data-rp-state]').getAttribute('data-rp-open'), '8');
+      // All the rest, with a note. In the meantime another person did one: nothing is marked that was not on the page.
+      btn('rp-all').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(TN('rp.ask.all', 8, { n: 8 })) >= 0 && dlg().textContent.indexOf(T('form.optional')) >= 0, lang + ': how many, and the note is optional: ' + dlg().textContent);
+      w.reportMarks('/api/migration-report/marks', { points: ['up'], ids: [wait[0].id] });
+      go().click(); await win.timers.advance(2500);
+      assert.ok(w.jobs[wait[1].id].check.state === 'pending' && win.document.getElementById('toasts').textContent.indexOf(T('ms.mpCount', { n: 7, was: 8 })) >= 0, lang + ': refused, and said: ' + win.document.getElementById('toasts').textContent);
+      assert.strictEqual(main().querySelector('[data-rp-state]').getAttribute('data-rp-open'), '7', 'the page shows what is so now');
+      btn('rp-all').click(); await win.timers.advance(100);
+      const note = dlg().querySelectorAll('input')[0];
+      note.value = 'x'.repeat(501); note.dispatchEvent(mkEvent('input')); go().click(); await win.timers.advance(200);
+      assert.ok(dlg() && dlg().textContent.indexOf(T('mark.tooLong')) >= 0, 'a note that is too long');
+      note.value = '  opened its console  '; note.dispatchEvent(mkEvent('input')); go().click(); await win.timers.advance(2500);
+      assert.ok(state() === 'ready' && main().textContent.indexOf(T('rp.ready')) >= 0 && !btn('rp-all'), lang + ': ready to hand over');
+      // Who, when, the note; and the way back.
+      const over = main().querySelector('[data-rp-marked="up"]');
+      assert.ok(/admin/.test(over.textContent) && over.textContent.indexOf('opened its console') >= 0 && main().textContent.indexOf(T('rp.marked', { n: 9 })) >= 0, lang + ': ' + over.textContent);
+      btn('rp-undo-up-' + wait[1].id).click(); await win.timers.advance(1500);
+      assert.ok(w.jobs[wait[1].id].check.state === 'pending' && state() === 'open', lang + ': open again');
+      btn('rp-undo-look.answers-' + look.id).click(); await win.timers.advance(1500);
+      assert.ok(w.jobs[look.id].check.state === 'look' && main().querySelector('[data-rp-state]').getAttribute('data-rp-open') === '2', lang + ': and the finding counts again');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  await test('the report: a point that hcimig sees done closes by itself while the page is open; nothing is asked again when nothing changed', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const w = win.HC.app.demo.world, main = () => win.document.getElementById('main'), open = () => main().querySelector('[data-rp-state]').getAttribute('data-rp-open');
+    let asked = 0; const was = w.reportOpen;
+    w.reportOpen = function (p) { asked++; return was.call(this, p); };
+    await visit(win, '#/report'); await win.timers.advance(1000);
+    assert.ok(open() === '10' && asked === 1, 'read once: ' + asked);
+    const j = Object.values(w.jobs).filter((x) => x.state === 'done' && x.check && x.check.state === 'pending')[0];
+    w.tick = () => {}; // nothing else goes on
+    j.tools = 'running'; j.check = w.demoCheck(j, { check: 'checked' }, w.now); w.changed();
+    await win.timers.advance(15000);
+    assert.ok(open() === '9' && asked >= 2 && asked <= 4, 'one point less, without a press; asked ' + asked + ' times');
+    const n = asked;
+    await visit(win, '#/machines'); await visit(win, '#/report'); await win.timers.advance(500);
+    assert.ok(asked - n <= 1, 'opened again: what was read is right');
+  });
+
+  await test('the report of a filtered list is of just these machines; leaving out what is not cut over is a tick; the way back keeps the filter', async () => {
+    const win = await bootDemo('?demo=1&scale=300', 'en');
+    const w = win.HC.app.demo.world, main = () => win.document.getElementById('main'), asked = [];
+    const was = w.reportOpen; w.reportOpen = function (p) { asked.push(p.split('?')[1].replace(/&?(lang|tz)=[^&]*/g, '')); return was.call(this, p); };
+    const link = () => main().querySelectorAll('a').filter((a) => a.getAttribute('data-key') === 'report')[0];
+    await visit(win, '#/machines?view=table'); await win.timers.advance(2500);
+    assert.strictEqual(link().getAttribute('href'), '#/report', 'all of them');
+    // The list changes its filter without a new page: the button follows when it is pressed.
+    const chip = main().querySelectorAll('button').filter((b) => /Finished/.test(b.textContent))[0];
+    chip.click(); await win.timers.advance(1500);
+    link().dispatchEvent(mkEvent('mousedown', { bubbles: true })); link().dispatchEvent(mkEvent('mouseup', { bubbles: true }));
+    assert.strictEqual(link().getAttribute('href'), '#/report?group=done&list=1', 'the filter goes along');
+    await visit(win, '#/report?wave=~&group=done%2Cmoving&list=1'); await win.timers.advance(2500);
+    assert.deepStrictEqual(asked, ['wave=&group=done&group=moving&list=1'], 'an empty wave and two groups, as the manager is asked for them');
+    assert.strictEqual(main().querySelector('.back').getAttribute('href'), '#/machines?view=table&wave=~&group=done%2Cmoving', 'the way back');
+    const sum = () => main().querySelector('[data-rp-sum]').getAttribute('data-rp-sum').split('/').map(Number), tick = () => main().querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'rp-only')[0];
+    const [all, cut] = sum();
+    assert.ok(all > cut && cut > 0 && tick() && !tick().checked, 'some are not cut over: ' + all + '/' + cut);
+    assert.ok(main().querySelector('[data-rp-sum]').textContent.indexOf(all + ' machines set up') >= 0, 'All machines counts those not set up too');
+    tick().checked = true; tick().dispatchEvent(mkEvent('change')); await win.timers.advance(2500);
+    assert.deepStrictEqual(sum(), [cut, cut], 'left out');
+    assert.ok(/[?&]done=1\b/.test(main().querySelector('[data-report="page"]').getAttribute('href')) && /[?&]done=1\b/.test(main().querySelector('[data-report="xlsx"]').getAttribute('href')) && tick().checked, 'in both files, and it can be taken back');
+    assert.deepStrictEqual(badText(win), []);
+  });
+
+  await test('the report: a read-only account sees what is open and takes the report, and marks nothing', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main');
+    A.me = { name: 'lek', role: 'read-only', abilities: ['view', 'password.own'], scope: { waves: ['w-retail'] } };
+    await visit(win, '#/report'); await win.timers.advance(1000);
+    assert.ok(main().querySelectorAll('[data-rp-point]').length && main().querySelector('[data-report="page"]'), 'the points and the report');
+    assert.deepStrictEqual(main().querySelectorAll('button').map((b) => b.getAttribute('data-key')), [], 'no button that the manager would refuse');
+    assert.ok(!main().querySelector('[data-key="rp-look"]'), 'and no link to settings it may not open');
+    assert.throws(() => { w.session = { name: 'lek', role: 'read-only', scope: { connections: [], destinations: [], tenants: [], waves: [] } }; w.handle('/api/migration-report/marks', { method: 'POST', body: { points: ['*'], expect: 0 } }); }, /read-only/);
   });
 
   await test('a new VM that is starting: the page says how long new VMs took here, and when this one takes much longer', async () => {
@@ -1352,6 +2384,13 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(A.demo.world.reportSettings.logo, 'data:image/png;base64,iVBORw0KGgo=', 'a small PNG is saved');
     assert.ok(card().querySelector('[data-report-logo="set"]'), 'the card says a logo is set');
     assert.ok(!card().querySelector('img'), 'the picture is not loaded into the console');
+    // What nobody has to fill in is folded away, saved together, and no report asks for it.
+    const more = card().querySelector('[data-report-more]').parentNode.parentNode;
+    assert.ok(more.tagName.toLowerCase() === 'details' && !more.hasAttribute('open'), 'folded');
+    const put = (sel, k, v) => { const i = byKey(sel, k); i.value = v; i.dispatchEvent(mkEvent('input')); };
+    put('input', 'set-report-project', ' Contract 12/2569 '); put('input', 'set-report-by', 'Example Integrator'); put('textarea', 'set-report-remark', 'Phase 1'); put('textarea', 'set-report-sign', 'Chair\n\nMember\n');
+    byKey('button', 'set-report-more-save').click(); await win.timers.advance(1500);
+    assert.deepStrictEqual(plain(A.demo.world.reportSettings), { customer: 'Example Co., Ltd.', logo: 'data:image/png;base64,iVBORw0KGgo=', project: 'Contract 12/2569', prepared_by: 'Example Integrator', remark: 'Phase 1', sign: ['Chair', 'Member'], tests: false }, 'saved, and the name and the logo stay');
     byKey('button', 'set-report-logo-remove').click();
     await win.timers.advance(1500);
     assert.strictEqual(A.demo.world.reportSettings.logo, '', 'removed');
@@ -1365,17 +2404,15 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/setup/' + src.id);
     const main = win.document.getElementById('main');
     assert.ok(/Set up mail-gw/.test(main.textContent));
-    const limit = main.querySelectorAll('input').filter((i) => i.getAttribute('data-key') === 'setup-limit')[0];
     const adv = main.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-adv-btn')[0];
     adv.click(); await win.timers.advance(10);
-    const limit2 = main.querySelectorAll('input').filter((i) => i.getAttribute('data-key') === 'setup-limit')[0];
-    limit2.value = 'fast'; limit2.dispatchEvent(mkEvent('input'));
-    main.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-submit')[0].click();
+    const key = (tag, k) => main.querySelectorAll(tag).filter((i) => i.getAttribute('data-key') === k)[0], put = (tag, k, v) => { const x = key(tag, k); x.value = v; x.dispatchEvent(mkEvent(tag === 'input' ? 'input' : 'change')); };
+    assert.ok(key('select', 'setup-times').value === '' && !key('input', 'setup-times-mbps'), 'automatic, and no field for a limit nobody wants');
+    put('select', 'setup-times', 'limit'); put('input', 'setup-times-mbps', 'fast');
+    key('button', 'setup-submit').click();
     await win.timers.advance(100);
-    assert.ok(/Enter a whole number/.test(main.textContent), 'inline validation');
-    void limit;
-    const l3 = main.querySelectorAll('input').filter((i) => i.getAttribute('data-key') === 'setup-limit')[0];
-    l3.value = '200'; l3.dispatchEvent(mkEvent('input'));
+    assert.ok(/whole number of Mbit/.test(main.querySelector('[data-times-error]').textContent), 'inline validation');
+    put('input', 'setup-times-mbps', '200');
     // Per machine: the new VM can be kept on an IDE disk. On by default.
     const vio = main.querySelectorAll('input').filter((i) => i.getAttribute('data-key') === 'setup-virtio')[0];
     assert.ok(vio && vio.checked, 'VirtIO after the cutover is the default');
@@ -1389,7 +2426,7 @@ function stateWith(jobs, extraNodes) {
     await win.timers.advance(2000);
     assert.ok(/^#\/machine\//.test(win.location.hash), 'moved to the machine page: ' + win.location.hash);
     const it = A.M.byId(decodeURIComponent(win.location.hash.split('/')[2]));
-    assert.strictEqual(it.job.limit_mbps, 200);
+    assert.deepStrictEqual([it.job.times.rest, it.job.times.mbps], ['limit', 200]);
     assert.strictEqual((it.job.params || {}).virtio, 'off', 'the choice travels with the job');
     assert.strictEqual(it.status, 'create-vm');
     const create = main.querySelectorAll('button').filter((b) => /Create the new VM/.test(b.textContent))[0];
@@ -1478,6 +2515,276 @@ function stateWith(jobs, extraNodes) {
     assert.ok(/เปลี่ยน software RAID เป็นดิสก์ธรรมดา \(1 ชุด: จาก 3 ดิสก์เป็น 2 ดิสก์\)/.test(win.document.getElementById('main').textContent), 'the Thai line');
   });
 
+  // A copy from another site goes over a link that others pay for and work over: how much
+  // it sends and when it is ready is said where the machine is set up, with the times and limits that
+  // hold; nothing of one in this building that nothing holds back.
+  await test('the set-up form says what a first copy sends and when it is ready, with the times and limits that hold for it', async () => {
+    const GB = 1073741824;
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, H = win.HC.times, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const id = A.M.sources.filter((x) => x.name === 'mail-gw')[0].id, node = w.nodes[id], bytes = node.machine.disks.reduce((a, d) => a + d.size - (d.free || 0), 0);
+      const at = async () => { A.forms.setup = null; await visit(win, '#/'); await visit(win, '#/setup/' + id); await win.timers.advance(700); };
+      const key = (tag, k) => main().querySelectorAll(tag).filter((i) => i.getAttribute('data-key') === k)[0], put = async (tag, k, v) => { const x = key(tag, k); x.value = v; x.dispatchEvent(mkEvent(tag === 'input' ? 'input' : 'change')); await win.timers.advance(1500); };
+      const short = () => main().querySelector('[data-times-now]'), ready = () => (main().querySelector('[data-times-ready]') || {}).textContent, size = (x) => T('tm.fc.size', { size: x }) + ' ';
+      const rate = (n, how) => (how ? T('tm.fc.' + how, { rate: n + ' Mbit/s' }) : n + ' Mbit/s'), more = () => key('button', 'setup-adv-btn').click();
+      // is: got says that the copy is ready so long from now at that speed. The page's clock is some seconds ahead of
+      // this one (its timers are moved on), so its minute may be the next one.
+      const is = (got, mbps, shown, how, what) => {
+        const say = (min) => size('38 GB') + T('tm.fc.ready', { time: win.HC.core.soon(new Date(Date.now() + bytes * 8 / mbps / 1000 + min * 60000).toISOString(), Date.now()), rate: rate(shown, how) });
+        assert.ok([0, 1, -1].some((min) => got === say(min)), what + ': ' + got + ' | ' + say(0));
+      };
+      // The options are closed: a line in sight says it.
+      await at();
+      is(short().textContent, 34.4, 34, 'seen', 'in sight');
+      assert.ok(!short().hidden);
+      // Open: the control says it, once. A limit counts at once when it is what holds the copy, and only then.
+      more(); await win.timers.advance(700);
+      assert.ok(short().hidden, 'once');
+      is(ready(), 34.4, 34, 'seen', 'under the control');
+      await put('select', 'setup-times', 'limit');
+      assert.ok(!ready(), 'a limit without its number: nothing is promised');
+      await put('input', 'setup-times-mbps', '10');
+      is(ready(), 9.5, 10, 'limit', 'the limit holds it');
+      await put('input', 'setup-times-mbps', '100');
+      is(ready(), 34.4, 34, 'seen', 'faster than the link');
+      // The options are closed again, and something is missing there: Save opens them on it.
+      await put('input', 'setup-times-mbps', ''); more(); await win.timers.advance(50);
+      assert.ok(!short().hidden && !short().textContent, 'nothing is promised');
+      key('button', 'setup-submit').click(); await win.timers.advance(1500);
+      assert.ok(key('button', 'setup-adv-btn').getAttribute('aria-expanded') === 'true' && main().querySelector('[data-times-error]').textContent === T('tm.e.mbps') && !w.nodes[id].job_id, 'opened, and nothing is sent');
+      // What others have set holds beside it: said, and reckoned with.
+      w.setTimes({ for: 'all', times: { rest: 'limit', mbps: 10 } });
+      await at(); more(); await win.timers.advance(700);
+      assert.ok(main().querySelector('[data-times-over]').textContent === T('tm.over', { who: T('tm.who.all'), what: H.say({ rest: 'limit', mbps: 10 }) }) && ready().indexOf(rate(3.3, 'limit')) > 0, 'two others run and share it: ' + main().querySelector('[data-times]').textContent);
+      w.setTimes({ for: 'all', times: null });
+      // Nothing was copied from there yet; a second disk, and that one left out.
+      node.far = {}; node.machine.disks.push({ index: 1, name: 'sdb', size: 1000 * GB });
+      w.changed(); await win.timers.advance(1500);
+      await at(); more(); await win.timers.advance(700);
+      assert.ok(ready().indexOf(size('1 TB')) === 0 && ready().indexOf(rate(20)) > 0 && ready().indexOf(rate(100)) > 0, 'two usual speeds: ' + ready());
+      const sdb = key('input', 'setup-disk-sdb');
+      sdb.checked = false; sdb.dispatchEvent(mkEvent('change')); await win.timers.advance(1000);
+      assert.ok(ready().indexOf(size('38 GB')) === 0, 'the disk is left out: ' + ready());
+      delete node.far; node.round_ms = 0.4;
+      w.changed(); await win.timers.advance(1500);
+      await at();
+      assert.ok(!short().textContent && !ready(), 'nothing of a machine in this building: ' + short().textContent);
+      assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  await test('the set-up form asks anew when its first copy is to be ready as soon as it goes to another place', async () => {
+    const win = await bootDemo('?demo=1&scale=300', 'en'), A = win.HC.app, main = () => win.document.getElementById('main'), api = A.demo.api, asked = [];
+    const free = Promise.resolve(api('/api/nodes?free=1&kind=agent')); await win.timers.advance(500);
+    A.demo.api = (p, o) => { if (p === '/api/times/ask') asked.push(plain(o.body)); return api(p, o); };
+    await visit(win, '#/setup/' + encodeURIComponent((await free).nodes.filter((n) => n.online)[0].id)); await win.timers.advance(800);
+    main().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-tg-where-x')[0].click(); await win.timers.advance(50);
+    const to = main().querySelectorAll('[data-where-opt]').map((b) => b.getAttribute('data-where-opt')).filter((v) => /^pool:/.test(v)).slice(0, 2);
+    for (const v of to) {
+      await pickWhere(win, main, 'setup-tg', v); await win.timers.advance(1000);
+      assert.strictEqual((asked[asked.length - 1].target || {}).pool, v.split('|')[1], 'asked for ' + v + ': ' + JSON.stringify(asked[asked.length - 1]));
+    }
+    assert.strictEqual(to.length, 2);
+  });
+
+  await test('when a first copy is ready counts no disk that the new VM gets new and empty, as soon as that is ticked', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en'), A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main'), api = A.demo.api, asked = [];
+    A.demo.api = (p, o) => { if (p === '/api/times/ask') asked.push(plain(o.body)); return api(p, o); };
+    const key = (k) => main().querySelectorAll('button,input').filter((x) => x.getAttribute('data-key') === k)[0], tick = async (k, on) => { key(k).checked = on; key(k).dispatchEvent(mkEvent('change')); await win.timers.advance(1000); };
+    const ready = () => /[\d.]+ [GT]B/.exec(main().querySelector('[data-times-ready]').textContent)[0], last = () => asked[asked.length - 1];
+    w.setTimes({ for: 'all', times: { rest: 'limit', mbps: 100 } });
+    await visit(win, '#/setup/' + A.M.sources.filter((x) => x.name === 'cctv-rec')[0].id); await win.timers.advance(700);
+    if (key('setup-adv-btn').getAttribute('aria-expanded') !== 'true') key('setup-adv-btn').click();
+    await win.timers.advance(700);
+    const all = ready();
+    await tick('setup-empty-PhysicalDrive1', true);
+    assert.ok(/TB/.test(all) && /GB/.test(ready()), 'without the disk of recordings: ' + all + ' | ' + ready());
+    assert.deepStrictEqual([last().disks.join(), last().empty_disks.join()], ['PhysicalDrive0,PhysicalDrive1,PhysicalDrive2', 'PhysicalDrive1']);
+    await tick('setup-empty-PhysicalDrive1', false);
+    assert.strictEqual(ready(), all, 'and back');
+    // In the settings of a machine that is set up.
+    const nvr = Object.values(w.jobs).filter((x) => x.name.indexOf('gate-nvr') >= 0)[0];
+    await visit(win, '#/machine/' + nvr.id); await win.timers.advance(1000); key('d-jset').click(); await win.timers.advance(1000);
+    await tick('js-empty-sdb', true);
+    assert.deepStrictEqual([last().job, last().empty_disks.join()], [nvr.id, 'sdb']);
+  });
+
+  // A first copy that is not to begin at once: the new VM is made while the person is there, and
+  // only the copy waits.
+  for (const lang of ['en', 'th']) await test('a first copy with a start time: set on the set-up page or on a new VM that is ready, its VM is made at once, the page says when, and it starts by itself (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelector('dialog');
+    const key = (tag, k, where) => (where || main()).querySelectorAll(tag).filter((i) => i.getAttribute('data-key') === k)[0], press = async (b) => { b.click(); await win.timers.advance(1000); };
+    const local = (t) => win.HC.core.localInput(t), soon = (t) => win.HC.core.soon(new Date(t).toISOString(), Date.now()), toasts = () => win.document.getElementById('toasts').textContent;
+    const minute = 60000, start = Math.ceil(Date.now() / minute) * minute + 26 * 3600000, put = (v) => { const x = key('input', 'first-at', dlg()); x.value = v; x.dispatchEvent(mkEvent('input')); };
+    const src = A.M.sources.filter((x) => x.name === 'mail-gw')[0], calls = [], api = A.demo.api;
+    A.demo.api = (p2, o) => { if (o && o.method === 'POST' && !/\/ask$/.test(p2)) calls.push([p2, o.body]); return api(p2, o); };
+    await visit(win, '#/setup/' + src.id); await win.timers.advance(700);
+    assert.ok(!main().querySelectorAll('input').some((x) => x.getAttribute('type') === 'datetime-local'), 'no field for what few people want: a button');
+    await press(key('button', 'setup-start-at'));
+    const say = (b) => dlg().querySelectorAll('button').filter((x) => x.textContent === b)[0];
+    assert.ok(dlg().textContent.indexOf(T('fcopy.intro')) > 0 && new Date(key('input', 'first-at', dlg()).value).getHours() === 20 && dlg().querySelector('[data-start-ready]').textContent.indexOf('38 GB') > 0, 'the coming evening, and when it is ready then: ' + dlg().textContent);
+    put(local(Date.now() - 3600000)); await press(say(T('common.ok')));
+    assert.ok(dlg() && dlg().textContent.indexOf(T('plan.past')) > 0, 'a time that is over is refused');
+    put(local(start)); await press(say(T('common.ok')));
+    assert.ok(!dlg() && main().querySelector('[data-first-at]').textContent.indexOf(T('fcopy.set', { time: soon(start) })) === 0 && main().textContent.indexOf(T('fcopy.after', { time: soon(start) })) > 0, 'said on the page: ' + main().querySelector('[data-first-at]').textContent);
+    // Taken back, and set again: the time is as it was.
+    await press(key('button', 'setup-start-now'));
+    assert.ok(!key('button', 'setup-start-now') && main().textContent.indexOf(T('fcopy.after', { time: soon(start) })) < 0, 'at once again');
+    await press(key('button', 'setup-start-at')); put(local(start)); await press(say(T('common.ok')));
+    await press(key('button', 'setup-submit'));
+    const made = calls.filter((c) => c[0] === '/api/jobs')[0][1];
+    assert.ok(Date.parse(made.first_copy_at) === start && made.auto_start === true && !('times' in made), 'sent: ' + JSON.stringify(made));
+    assert.ok(toasts().indexOf(T('fcopy.doneNew', { name: made.name, time: soon(start) })) >= 0, toasts());
+    // Its VM is made now. Then it waits, and the page and the list say until when.
+    for (let i = 0; i < 12; i++) { w.tick(); await win.timers.advance(1000); }
+    const j = w.jobs[src.node ? w.nodes[src.id].job_id : ''], text = () => main().textContent;
+    assert.ok(j && j.vm && j.state === 'ready' && !j.passes.length && Date.parse(j.queue_until) === start, 'the VM is there, the copy waits: ' + JSON.stringify([j && j.state, j && j.detail]));
+    await visit(win, '#/machine/' + j.id); await win.timers.advance(1500);
+    assert.ok(text().indexOf(T('story.start.title')) > 0 && text().indexOf(T('story.start.body', { time: soon(start) })) > 0 && text().indexOf(T('status.hours', { time: soon(start) })) > 0, text().slice(0, 700));
+    // Changed there; one that lies in a time without copies waits for the end of that one, and says who wants it.
+    const btn = (l) => main().querySelectorAll('button').filter((b) => b.textContent.trim() === l)[0];
+    const later = start + 3600000;
+    await press(btn(T('act.startAtNew')));
+    assert.ok(dlg() && key('input', 'first-at', dlg()).value === local(start) && dlg().textContent.indexOf(T('fcopy.introMade')) > 0, 'opens on the time that is set');
+    put(local(later)); await press(say(T('act.save')));
+    assert.ok(Date.parse(j.first_copy_at) === later && toasts().indexOf(T('fcopy.done', { name: j.name, time: soon(later) })) >= 0, toasts());
+    const clock = (t) => { const d = new Date(t); return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2); };
+    w.setTimes({ for: 'all', times: { rest: 'auto', rows: [{ from: clock(later - minute), to: clock(later + 7200000), do: 'none' }] } }); w.tick(); await win.timers.advance(1500);
+    assert.ok(Date.parse(j.queue_until) === later + 7200000 && text().indexOf(T('story.hours.title', { time: soon(later + 7200000) })) > 0 && text().indexOf(T('story.hours.body', { who: T('tm.who.all') })) > 0, text().slice(0, 600));
+    w.setTimes({ for: 'all', times: null });
+    // Start now, and it is one like any other.
+    await win.timers.advance(1500); await press(btn(T('act.startNow')));
+    assert.ok(j.state === 'syncing' && !j.first_copy_at && !btn(T('act.startAtNew')) && !btn(T('act.startAt')), 'it runs');
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('the start time of a first copy: the coming evening, which after eight is the next one; a machine that waited for a person waits for that time instead; none is sent where a person starts the copy', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en'), A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelector('dialog');
+    const key = (tag, k, where) => (where || main()).querySelectorAll(tag).filter((i) => i.getAttribute('data-key') === k)[0], press = async (b) => { b.click(); await win.timers.advance(1000); };
+    const say = (l) => press(dlg().querySelectorAll('button').filter((x) => x.textContent === l)[0]), field = () => key('input', 'first-at', dlg()), put = (t) => { field().value = win.HC.core.localInput(t); field().dispatchEvent(mkEvent('input')); };
+    const calls = [], late = [], api = A.demo.api;
+    A.demo.api = (p, o) => { if (o && o.method === 'POST' && !/\/ask$/.test(p)) calls.push([p.replace(/\?.*/, ''), o.body]); return api(p, o); };
+    // A machine whose first copy a person would start: rarely wanted, so it is under More. The time
+    // orders its copy (startsThen); once it waits, another time is only another time.
+    const j = Object.values(w.jobs).filter((x) => x.state === 'ready' && !x.passes.length && !x.queued_at && !x.interval_min)[0];
+    const button = (l) => main().querySelectorAll('button').filter((b) => b.textContent.trim() === l)[0], under = (b) => { for (let n = b; n; n = n.parentNode) if (n.getAttribute && n.getAttribute('data-more')) return true; return false; };
+    await visit(win, '#/machine/' + j.id); await win.timers.advance(1500);
+    assert.ok(under(button(T('act.startAt'))) && !under(button(T('act.firstCopy'))), 'under More');
+    const at = Math.ceil(Date.now() / 60000) * 60000 + 30 * 3600000;
+    await press(button(T('act.startAt'))); put(at); await say(T('act.save'));
+    assert.deepStrictEqual(calls.splice(0).map((c) => c[0]), ['/api/jobs/' + j.id + '/settings']);
+    assert.ok(j.state === 'ready' && Date.parse(j.queue_until) === at && !under(button(T('act.startAtNew'))), 'it waits, and the way to another time is in sight');
+    await press(button(T('act.startAtNew'))); put(at + 3600000); await say(T('act.save')); w.tick();
+    assert.deepStrictEqual(calls.splice(0).map((c) => c[0]), ['/api/jobs/' + j.id + '/settings']);
+    assert.strictEqual(Date.parse(j.queue_until), at + 3600000);
+    // To a machine that a person starts by hand: its first copy begins when that person says so.
+    const id = A.M.sources.filter((x) => x.name === 'mail-gw')[0].id;
+    await visit(win, '#/setup/' + id); await win.timers.advance(700);
+    await press(key('button', 'setup-start-at')); put(at); await say(T('common.ok'));
+    assert.ok(main().querySelector('[data-first-at]').getAttribute('data-first-at'));
+    await pickWhere(win, main, 'setup-tg', 'dest:manual'); await win.timers.advance(700);
+    assert.ok(!main().querySelector('[data-first-at]'), 'no start is asked for');
+    await press(key('button', 'setup-submit') || key('button', 'setup-save-only')); await win.timers.advance(1000);
+    const made = calls.filter((c) => c[0] === '/api/jobs')[0];
+    assert.ok(made && !('first_copy_at' in made[1]), JSON.stringify(made));
+    // What is proposed: the coming evening, before eight and after it.
+    w.agent('new-linux-77', 'Debian GNU/Linux 12', 'linux', 'bios', 2, 4, [40]); w.changed(); await win.timers.advance(1500);
+    const src = A.M.sources.filter((x) => x.name === 'new-linux-77')[0], clock = () => new Date(win.Date.now());
+    for (const hour of [19, 21]) {
+      const n = clock();
+      await win.timers.advance(((hour * 60 - n.getHours() * 60 - n.getMinutes() + 1440) % 1440) * 60000);
+      A.forms.setup = null; await visit(win, '#/'); await visit(win, '#/setup/' + src.id); await win.timers.advance(700);
+      await press(key('button', 'setup-start-at'));
+      const t = new Date(field().value);
+      assert.ok(t.getHours() === 20 && t > clock() && t - clock() < 86400000, 'at ' + clock() + ': ' + t);
+      if (hour === 19) await say(T('common.cancel'));
+    }
+    // An answer that comes late does not take the place of a newer one.
+    A.demo.api = (p, o) => (/\/ask$/.test(p) ? new Promise((ok) => late.push((gb) => ok({ first_copy: { bytes: gb * 1073741824, by: 'seen', at: [] }, holds: [] }))) : api(p, o));
+    put(win.Date.now() + 40 * 3600000); await win.timers.advance(1000);
+    put(win.Date.now() + 50 * 3600000); await win.timers.advance(1000);
+    assert.strictEqual(late.length, 2);
+    late[1](22); await win.timers.advance(50); late[0](11); await win.timers.advance(50);
+    assert.strictEqual(dlg().querySelector('[data-start-ready]').textContent, T('tm.fc.size', { size: '22 GB' }));
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  // Disks on USB hold somebody's backup, or are carried about: listed and named as
+  // such, not ticked, and what is shared from one is said where people choose.
+  await test('a disk on USB is listed and not ticked: a machine is set up without it unless somebody ticks it, and what is shared from it is named', async () => {
+    const GB = 1073741824;
+    const start = async (lang) => {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app;
+      const src = A.M.sources.filter((s) => s.name === 'mail-gw')[0], mc = A.demo.world.nodes[src.id].machine;
+      mc.disks.push({ index: 1, name: 'sdc', size: 200 * GB });
+      mc.usb_disks = [{ index: 1, name: 'sdb', size: 3726 * GB, bus: 'usb', shares: ['Scan'] }, { index: 2, name: 'sdd', size: 64 * GB, bus: 'usb' }];
+      A.demo.world.changed(); await win.timers.advance(1500);
+      await visit(win, '#/setup/' + src.id);
+      win.document.getElementById('main').querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-adv-btn')[0].click(); await win.timers.advance(10);
+      return win;
+    };
+    const main = (win) => win.document.getElementById('main'), box = (win, name) => main(win).querySelectorAll('input').filter((i) => i.getAttribute('data-key') === 'setup-disk-' + name)[0];
+    const save = async (win) => {
+      main(win).querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-save-only')[0].click(); await win.timers.advance(2000);
+      assert.ok(/^#\/machine\//.test(win.location.hash), 'saved: ' + win.location.hash);
+      return win.HC.app.M.byId(decodeURIComponent(win.location.hash.split('/')[2])).job;
+    };
+    const says = (win) => main(win).querySelector('[data-disks-left]').textContent, checks = (j) => j.log.filter((l) => /preflight: .*on USB/.test(l));
+    let win = await start('en');
+    assert.deepStrictEqual(['sda', 'sdb', 'sdc', 'sdd'].map((n) => !!box(win, n).checked), [true, false, true, false], 'only the machine\'s own disks are ticked');
+    assert.ok(/sdb · 3\.6 TB · on USB, not copied/.test(main(win).querySelector('.source-summary').textContent), 'the form\'s head says so without "More options": ' + main(win).querySelector('.source-summary').textContent);
+    const adv = win.document.getElementById('setup-adv').textContent;
+    assert.ok(/sdb · 3\.6 TB · on USBThe shared folder Scan is on it\. If the disk is not ticked, the new VM does not have this folder\./.test(adv), 'what is shared from it: ' + adv.slice(0, 600));
+    assert.ok(adv.indexOf('sdd · 64 GB · on USB') > 0 && !/only when it is ticked/.test(adv), 'one without a shared folder: on USB, and its box says the rest');
+    let j = await save(win);
+    assert.ok(!(j.disks || []).length && plain(j.spec.disk_mb).join() === [60 * 1024, 200 * 1024].join(), 'the new VM gets the machine\'s own disks: ' + JSON.stringify(j.spec.disk_mb));
+    assert.strictEqual(says(win), 'All disks except those on USB · not copied: sdb (3.6 TB, on USB), sdd (64 GB, on USB)');
+    assert.ok(checks(j).length === 1 && /disk sdb \(.*, on USB\) is not copied, and the shared folder "Scan" is on it/.test(checks(j)[0]), 'the check names the folder: ' + checks(j).join('\n'));
+    const listed = () => main(win).querySelectorAll('li').map((l) => l.textContent).filter((s) => /^sd[bd] · /.test(s)).join(), out = 'sdb · 3.6 TB · on USB, not copied,sdd · 64 GB · on USB, not copied';
+    assert.strictEqual(listed(), out, 'the source\'s own list of its disks');
+    let w = win.HC.app.demo.world, mc = w.nodes[w.jobs[j.id].source_node].machine;
+    mc.plain = { disks: mc.disks, usb_disks: mc.usb_disks.map((d) => Object.assign({}, d)), changes: [] }; w.jobs[j.id].plain_disks = true;
+    const page = win.location.hash;
+    await visit(win, '#/'); w.changed(); await win.timers.advance(1500); await visit(win, page);
+    assert.strictEqual(listed(), out, 'also where its software RAID becomes plain disks');
+    // Ticked: one of the machine's disks, and the others stay as they were.
+    win = await start('en');
+    box(win, 'sdb').checked = true; box(win, 'sdb').dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+    assert.ok(/sdb · 3\.6 TB · on USBsdd · 64 GB · on USB, not copied/.test(main(win).querySelector('.source-summary').textContent), 'the head follows: ' + main(win).querySelector('.source-summary').textContent);
+    j = await save(win);
+    assert.deepStrictEqual([plain(j.disks).slice().sort().join(), plain(j.spec.disk_mb).join()], ['sda,sdb,sdc', [60 * 1024, 3726 * 1024, 200 * 1024].join()], 'the disk is copied, at its place among the others');
+    assert.ok(/ · not copied: sdd \(64 GB, on USB\)$/.test(says(win)) && !checks(j).length, says(win) + checks(j).join('\n'));
+    // After a restart the names are others: the disks are known by their places.
+    w = win.HC.app.demo.world; mc = w.nodes[w.jobs[j.id].source_node].machine;
+    w.jobs[j.id].disk_places = { sda: 'own1', sdb: 'usb1', sdc: 'own2' };
+    mc.disks.forEach((d, i) => { d.place = 'own' + (i + 1); d.name = ['sda', 'sdb'][i]; });
+    mc.usb_disks.forEach((d, i) => { d.place = 'usb' + (i + 1); d.name = ['sdd', 'sdc'][i]; });
+    w.changed(); await win.timers.advance(1500);
+    assert.ok(/ · not copied: sdc \(64 GB, on USB\)$/.test(says(win)), 'after a restart: ' + says(win));
+    // One of the machine's own disks is left out as well: one list, and each disk in it once,
+    // also when the set-up was made with an agent that did not say where a disk is.
+    win = await start('en');
+    box(win, 'sdc').checked = false; box(win, 'sdc').dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+    j = await save(win);
+    w = win.HC.app.demo.world; w.jobs[j.id].disks_left = [{ name: 'sdc', size: 200 * GB }, { name: 'sdd', size: 64 * GB }]; w.changed(); await win.timers.advance(1500);
+    assert.strictEqual(says(win), 'sda · not copied: sdc (200 GB), sdb (3.6 TB, on USB), sdd (64 GB, on USB)');
+    // Thai, with the sample's own machine: the check, and the way out.
+    win = await start('th');
+    assert.ok(/sdb · 3\.6 TB · ต่อผ่าน USB ไม่คัดลอก/.test(main(win).querySelector('.source-summary').textContent), 'the head in Thai');
+    await visit(win, '#/machine/' + encodeURIComponent(win.HC.app.M.items.filter((y) => y.name === 'print-srv')[0].id));
+    assert.ok(/ไม่คัดลอกดิสก์ PhysicalDrive1 \(3\.6 TB ต่อผ่าน USB\) แต่มีโฟลเดอร์ที่แชร์ "Scan" อยู่บนดิสก์นี้ ให้ย้ายโฟลเดอร์ไปไว้บนดิสก์ที่คัดลอก หรือต่อดิสก์นี้เข้ากับ VM ใหม่/.test(main(win).textContent), 'the check in Thai');
+    // Cut over: the new VM does not have the folder, and the report has that open.
+    w = win.HC.app.demo.world; j = w.jobs[Object.keys(w.jobs).filter((id) => w.jobs[id].name === 'print-srv')[0]];
+    j.state = 'done'; w._rowsClean = false; w.changed(); await win.timers.advance(1500);
+    await visit(win, '#/report?job=' + encodeURIComponent(j.id));
+    assert.ok(/PhysicalDrive1: Scan/.test((main(win).querySelector('[data-rp-point="usb"]') || {}).textContent), 'open in the report: ' + main(win).textContent.slice(0, 600));
+    // A physical machine that waits for its copy: its disk on USB is not written to.
+    win = await bootDemo('?demo=1&all=1', 'en');
+    await visit(win, '#/machine/' + encodeURIComponent(win.HC.app.M.items.filter((y) => y.name === 'dev-box')[0].id));
+    const usb = main(win).querySelectorAll('[data-bind-usb]');
+    assert.ok(usb.length === 1 && usb[0].textContent === 'Nothing is written to its disks on USB: sdb (3.6 TB). To use one of them for the copy, press 7 on the screen of the new machine.', 'the picker: ' + usb.map((x) => x.textContent).join());
+  });
+
   // A destination that is a physical server, or a system that may be
   // migrated back: the form can leave the copied system as it is.
   await test('any destination can be left as it is (off by default): the form offers it, RAID is then copied as it is, and the finished machine is no fault', async () => {
@@ -1497,6 +2804,12 @@ function stateWith(jobs, extraNodes) {
       assert.ok(input('setup-asis') && !input('setup-asis').checked, 'offered for a VM the platform creates, off by default');
       const vmWrap = win.document.getElementById('main').querySelector('[data-as-is]');
       assert.ok(vmWrap.textContent.indexOf(T('setup.asIsHintVm')) >= 0 && vmWrap.textContent.indexOf(T('setup.asIsHint')) < 0, 'with the hint for a VM');
+      // Left as it is, it starts from the kind of disk it knows: no box for a VirtIO disk beside "keeps an IDE disk"; for one that is on VirtIO already it is the other way round.
+      const asIsNow = async (on, bus) => { A.M.sourceById(src.id).src.machine.disks.forEach((d) => { d.bus = bus; }); const b = input('setup-asis'); b.checked = on; b.dispatchEvent(mkEvent('change')); await win.timers.advance(50); return win.document.getElementById('main').querySelector('[data-as-is]').textContent.indexOf(T('setup.asIsIde')) >= 0; };
+      assert.ok(await asIsNow(false, 'scsi') && input('setup-virtio'), 'adapted: from a VirtIO disk when possible');
+      assert.ok(await asIsNow(true, 'scsi') && !input('setup-virtio'), 'left as it is: from an IDE disk');
+      assert.ok(!(await asIsNow(true, 'virtio')) && input('setup-virtio'), 'left as it is, and on VirtIO already');
+      await asIsNow(false, 'scsi');
       // To a machine started by hand from the image.
       const f = A.forms.setup; f.destination = 'manual'; f.tgt = null; f.tgtTouched = true;
       win.HC.appInternals.render(); await win.timers.advance(50);
@@ -1582,6 +2895,31 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(badText(win), []);
   });
 
+  await test('set-up: an agent\'s source with cards in different networks: a network of the new VM for each', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main');
+    const src = A.M.sources.filter((s) => s.name === 'mail-gw')[0], node = w.nodes[src.id];
+    const labels = () => main().querySelectorAll('[data-hci-nets]').map((f) => f.querySelectorAll('select').map((s) => main().querySelectorAll('label').filter((l) => l.getAttribute('for') === s.getAttribute('id'))[0].textContent))[0];
+    const show = async (nics) => {
+      node.machine.nics = nics; node.origin = { site: 'local', platform: 'agent', networks: nics.map((x) => (x.addrs || [])[0] || x.name) };
+      delete A.forms.setup; w.changed(); await win.timers.advance(1500);
+      await visit(win, '#/'); await visit(win, '#/setup/' + src.id); await win.timers.advance(800);
+    };
+    const lan = { name: 'eno1', mac: '02:00:00:00:00:01', addrs: ['192.0.2.0/24'] }, dev = { name: 'eno2', mac: '02:00:00:00:00:02', addrs: ['198.51.100.0/24'] };
+    const vpn = { name: 'tun0', mac: '02:00:00:00:00:03', addrs: ['203.0.113.0/24'], left_out: 'not a card of the machine' };
+    await show([lan, vpn]);
+    assert.deepStrictEqual(plain(labels()), ['All cards'], 'one network: one choice, whatever its address');
+    await show([lan, dev, vpn]);
+    assert.deepStrictEqual(plain(labels()), ['Cards on 192.0.2.0/24', 'Cards on 198.51.100.0/24'], 'a choice for each network, none for a card the new VM has not');
+    const sel = main().querySelectorAll('[data-hci-nets]')[0].querySelectorAll('select')[1];
+    const pick = sel.querySelectorAll('option').map((o) => o.value).filter(Boolean)[0];
+    sel.value = pick; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+    main().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-save-only')[0].click(); await win.timers.advance(2000);
+    const it = A.M.byId(decodeURIComponent(win.location.hash.split('/')[2]));
+    assert.deepStrictEqual(plain(it.job.target.networks), { '198.51.100.0/24': pick }, 'the choice travels under the name of the network');
+    assert.deepStrictEqual(badText(win), []);
+  });
+
   await test('no redraw while a field is focused; redraw after it loses focus', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app;
@@ -1656,6 +2994,7 @@ function stateWith(jobs, extraNodes) {
       const box = main.querySelector('[data-is-scp]');
       assert.ok(box, 'said as an SCP, not as a failed sign-in');
       assert.ok(box.textContent.indexOf(win.HC.t('signin.isScp.title')) >= 0, 'the plain title');
+      assert.ok(box.textContent.split('access key').length === 2 && box.textContent.indexOf('CN=SCP') > 0, 'once, and what tells it: ' + box.textContent);
       assert.ok(!main.querySelectorAll('[data-signin-fail]').some((x) => !x.getAttribute('data-is-scp')), 'no generic failure as well');
       assert.ok(!win.document.getElementById('toasts').textContent.trim(), 'no toast');
       const go = byKey('signin-as-scp');
@@ -1824,7 +3163,7 @@ function stateWith(jobs, extraNodes) {
       assert.ok(typeof en['stepname.' + s] === 'string' && en['stepname.' + s] !== s, 'English label for ' + s);
       assert.ok(typeof th['stepname.' + s] === 'string', 'Thai label for ' + s);
     });
-    const w = makeWindow('https://x/'); load(w, ['i18n.js', 'core.js', 'demo.js', 'demoapi.js', 'demoscp.js']);
+    const w = makeWindow('https://x/'); load(w, ['i18n.js', 'core.js', 'demo.js', 'demoapi.js', 'demoscp.js', 'demotimes.js']);
     const world = w.HC.demo.create({}).world;
     const used = new Set();
     Object.keys(world.jobs).forEach((id) => world.trail(id, { level: 'debug' }).events.forEach((e) => {
@@ -1836,7 +3175,7 @@ function stateWith(jobs, extraNodes) {
   });
 
   await test('demo at scale (?scale=N): the same every time, every state, places and HCI options of its own', () => {
-    const mk = (n) => { const w = makeWindow('https://x/'); load(w, ['i18n.js', 'core.js', 'demo.js', 'demoapi.js', 'demoscp.js']); const d = w.HC.demo.create({ scale: n }); d.stop(); return { w, d, s: d.world.state() }; };
+    const mk = (n) => { const w = makeWindow('https://x/'); load(w, ['i18n.js', 'core.js', 'demo.js', 'demoapi.js', 'demoscp.js', 'demotimes.js']); const d = w.HC.demo.create({ scale: n }); d.stop(); return { w, d, s: d.world.state() }; };
     const a = mk(500), b = mk(500);
     assert.strictEqual(JSON.stringify(a.s.jobs.map((j) => [j.name, j.state, j.destination])), JSON.stringify(b.s.jobs.map((j) => [j.name, j.state, j.destination])), 'deterministic');
     const M = a.w.HC.core.model(a.s);
@@ -1917,7 +3256,8 @@ function stateWith(jobs, extraNodes) {
     assert.ok(sent[0].filter && sent[0].filter.q[0] === 'c03' && !sent[0].ids, 'a filter with expect');
     assert.strictEqual(sent[1].expect, want, 'asked again with the new count');
     const res = main.querySelector('[data-act-result="pause"]');
-    assert.ok(res && new RegExp('of ' + want).test(res.textContent), 'result: ' + (res && res.textContent));
+    const nums = /: (\d+) done, (\d+) refused\./.exec(res.textContent);
+    assert.ok(nums && +nums[1] + +nums[2] === want, 'result: ' + res.textContent.slice(0, 200));
     assert.deepStrictEqual(badText(win), []);
   });
 
@@ -1946,7 +3286,8 @@ function stateWith(jobs, extraNodes) {
     assert.ok(main.querySelector('.signin-banner').querySelectorAll('[data-signin-conn]').length >= 4, 'listing them');
     const causeRows = main.querySelector('.queue-rows').querySelectorAll('[data-cause-row]');
     assert.ok(causeRows.length >= 2 && causeRows.length <= 8, 'a few causes, the rest folded: ' + causeRows.length);
-    assert.strictEqual(causeRows[0].querySelector('.count').textContent, String(S.problems[0].count), 'counted by the manager');
+    const most = String(S.problems.filter((p) => !/^retrying:/.test(p.cause))[0].count);
+    assert.strictEqual(/^(\d+) machines: /.exec(causeRows[0].querySelector('strong').textContent)[1], most, 'counted by the manager');
     assert.ok(main.querySelector('[data-group-link="ready"]'), 'ready ones in reach');
     assert.ok(main.querySelectorAll('a.moving-row').length <= 12, 'the first copies, the rest in the list');
     if (S.capacity && S.capacity.length) assert.ok(main.textContent.indexOf(S.capacity[0].destination + ': room for') >= 0, 'capacity said');
@@ -1955,9 +3296,50 @@ function stateWith(jobs, extraNodes) {
     const href = causeRows[0].querySelector('a.needs-link').getAttribute('href');
     await visit(win, href);
     assert.ok(main.querySelector('[data-filter-on="cause"]'), 'the cause is the filter');
-    assert.strictEqual(main.querySelector('.table-wrap').getAttribute('data-rows'), causeRows[0].querySelector('.count').textContent, 'the same machines');
+    assert.strictEqual(main.querySelector('.table-wrap').getAttribute('data-rows'), most, 'the same machines');
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('the start page and the list of machines say each thing once, and offer an account only what is open to it (' + lang + ')', async () => {
+    const mainOf = (win) => win.document.getElementById('main');
+    // Lost sign-ins, by kind of account: an admin gets the way to each, the others are told who has to.
+    for (const [query, admin] of [['?demo=1&scale=300', true], ['?demo=1&scale=300&as=noi', false], ['?demo=1&scale=300&as=lek', false]]) {
+      const win = await bootDemo(query, lang), w = win.HC.app.demo.world, T = win.HC.t, main = mainOf(win);
+      Object.values(w.conns).filter((c) => c.kind === 'vsphere').slice(0, 3).forEach((c) => { c.unlocked = false; });
+      w.changed(); await win.timers.advance(3000);
+      const b = main.querySelector('.signin-banner'), links = b.querySelectorAll('a').length, n = w.summary().connections_signin.count;
+      assert.strictEqual(b.querySelector('.callout-title').textContent, win.HC.tn(admin ? 'locked.many.title' : 'locked.ask.many', n, { n: n }));
+      assert.ok(admin ? links >= 3 : links === 0, query + ': ' + links + ' ways to a sign-in');
+      if (!admin) assert.deepStrictEqual(main.querySelectorAll('a').map((a) => a.getAttribute('href') || '').filter((h) => /^#\/(destinations|add)/.test(h)), [], query + ': no way to a page that is closed to this account');
+      // The number of machines stands above the list, what they are at in the filters.
+      await visit(win, '#/machines');
+      assert.strictEqual(main.querySelector('[data-sum-total]').textContent, win.HC.tn('common.machines', w.summary().total, { n: w.summary().total }));
+      // A search without a hit: the way back to all of them.
+      await visit(win, '#/machines?view=table&q=nothing-is-called-so'); await win.timers.advance(1500);
+      const all = main.querySelector('.table-wrap').querySelectorAll('a').filter((a) => a.textContent === T('fl.showAll'))[0];
+      assert.ok(all, 'a way to all of them');
+      await visit(win, all.getAttribute('href')); await win.timers.advance(1500);
+      assert.strictEqual(main.querySelector('.table-wrap').getAttribute('data-rows'), String(w.summary().total));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+    // A machine that is tried again by itself is not called stopped, and is no problem that waits for somebody.
+    const win = await bootDemo('?demo=1&all=1', lang), T = win.HC.t, main = mainOf(win), again = win.HC.app.demo.world.machines({}).machines.filter((r) => /^retrying:/.test(r.cause))[0];
+    assert.ok(!main.querySelector('[data-cause-row="' + again.cause + '"]'));
+    await visit(win, '#/machines?view=table'); await win.timers.advance(1500);
+    assert.ok(main.querySelector('[data-row="' + again.id + '"]').textContent.indexOf(T('status.retrying')) >= 0, main.querySelector('[data-row="' + again.id + '"]').textContent);
+    // A machine that goes to a VM a person makes: said in words, not with the manager's name for it.
+    assert.ok(!main.querySelectorAll('td').some((x) => x.textContent === 'manual'));
+    // Nothing there yet: the list has the way to the first machine, not a search.
+    const none = await bootDemo('?demo=1&n=0', lang);
+    await visit(none, '#/machines?view=table'); await none.timers.advance(1500);
+    assert.ok(!mainOf(none).querySelector('.table-wrap') && mainOf(none).querySelectorAll('a').some((a) => a.getAttribute('href') === '#/add' && a.textContent.indexOf(none.HC.t('act.addFirst')) >= 0), mainOf(none).textContent);
+    // The first steps: one way to the first destination, not the same button twice.
+    const dests = none.HC.app.demo.world.dests;
+    Object.keys(dests).forEach((k) => { if (dests[k].driver !== 'manual') delete dests[k]; });
+    none.HC.app.demo.world.changed(); await visit(none, '#/'); await none.timers.advance(3000);
+    assert.strictEqual(mainOf(none).querySelector('[data-first-run]').querySelectorAll('a').filter((a) => a.getAttribute('href') === '#/destinations/new').length, 1);
   });
 
   await test('enterprise size: add a whole cluster: the tree with counts and the list age, one set-up, a destination to choose, progress, refused ones filtered and tried again', async () => {
@@ -1989,6 +3371,7 @@ function stateWith(jobs, extraNodes) {
     const chosen = () => main.querySelector('[data-form="inv-setup"]').querySelector('[data-where]');
     assert.ok(chosen() && chosen().getAttribute('data-where') === 'rules', 'the mapping rules, by default');
     assert.ok(setup.querySelector('[data-dry]'), 'the dry run before the button: ' + setup.querySelector('[data-dry-run]').textContent.slice(0, 200));
+    assert.ok(!main.querySelector('[data-vm-pick]'), 'they are chosen: nothing says any more to choose');
     // Change it: a searchable list, the rules first, then pools and destinations.
     setup.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'inv-where-x')[0].click(); await win.timers.advance(50);
     setup = main.querySelector('[data-form="inv-setup"]');
@@ -2006,6 +3389,7 @@ function stateWith(jobs, extraNodes) {
       if (!/^\/api\/jobs\/batch/.test(p)) return r;
       return r && r.then ? r.then(asScp) : asScp(r);
     };
+    let of = 0; // the VMs that are really to be added
     if (dests.length > 1) {
       await pickWhere(win, () => main.querySelector('[data-form="inv-setup"]'), 'inv', 'dest:' + dests[0].name);
       setup = main.querySelector('[data-form="inv-setup"]');
@@ -2013,31 +3397,47 @@ function stateWith(jobs, extraNodes) {
       await win.timers.advance(1200);
       const dr = setup.querySelector('[data-dry]');
       assert.ok(dr && setup.querySelectorAll('[data-dry-dest]').some((x) => x.getAttribute('data-dry-dest') === dests[0].name), 'the check names the destination with its totals');
+      of = +dr.getAttribute('data-dry').split('/')[1];
+      assert.strictEqual(dr.textContent, 'All ' + of + ' machines can be added.', 'one sentence, and no count of those that cannot');
+      const names = setup.querySelectorAll('details').filter((d) => d.getAttribute('data-fold') === 'dry-all')[0];
+      assert.ok(names.textContent.indexOf('The ' + of + ' machines') === 0 && !/given|rule/.test(names.textContent), 'no rule where a person chose the place: ' + names.textContent.slice(0, 200));
     }
     setup.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'inv-go')[0].click();
     await win.timers.advance(1100);
     assert.ok(sent && sent.select && sent.select.cluster && !sent.refs, 'sent as a selection: ' + JSON.stringify(sent && sent.select));
     const prog = main.querySelector('[data-batch]');
     assert.ok(prog, 'progress');
+    // One of them cannot be read after all, and one more was there before, with a reader that does not report in.
+    const wb = w.batches[0], no = w.allVMs(w.conns[vc]).filter((v) => wb.items.some((i) => i.ref === v.ref && i.state !== 'skipped'))[0];
+    no.blocked = 'rdm'; of = of || wb.total - wb.skipped;
+    wb.items.push({ ref: 'vm-before', name: 'was-there', state: 'skipped', job: Object.keys(w.jobs)[0], reason: 'already added; the reader of this VM runs on the collector "c1", which is not reporting in: check that it is on and that hcimig runs there' });
+    wb.total++; wb.skipped++;
     for (let i = 0; i < 120 && main.querySelector('[data-batch="running"]'); i++) await win.timers.advance(1000, true);
     const done = main.querySelector('[data-batch]');
     assert.strictEqual(done.getAttribute('data-batch'), 'done');
     const refusedChip = done.querySelector('[data-batch-filter="refused"]');
     const nRef = +refusedChip.querySelector('.chip-n').textContent;
-    refusedChip.click(); await win.timers.advance(20);
+    assert.strictEqual(nRef, 1);
+    assert.strictEqual(done.querySelector('[data-batch-progress]').textContent, (of - 1) + ' of ' + of + ' added', 'of those that were to be added, not of all that were chosen');
+    const all = done.querySelectorAll('li').map((x) => x.getAttribute('data-item-state'));
+    assert.ok(all[0] === 'refused' && all.lastIndexOf('refused') === 0, 'once it is over, what was not added comes first: ' + all.slice(0, 5));
+    done.querySelector('[data-batch-filter="skipped"]').click(); await win.timers.advance(20);
+    assert.ok(/which is not reporting in: check that it is on/.test(main.querySelector('[data-items]').textContent), 'one that was there before: what is to be done about it');
+    main.querySelector('[data-batch-filter="refused"]').click(); await win.timers.advance(20);
     const items = main.querySelector('[data-items]');
     assert.strictEqual(items.getAttribute('data-items'), String(nRef), 'only the refused ones');
     assert.ok(items.querySelectorAll('[data-item-state]').every((x) => x.getAttribute('data-item-state') === 'refused'));
-    if (nRef) {
+    {
       assert.ok(items.querySelectorAll('li').every((li) => li.querySelector('.bad-text').textContent.length > 5), 'each with the manager\'s reason');
       const todo = main.querySelector('[data-batch-todo]');
       assert.ok(todo && todo.getAttribute('data-batch-todo') === 'link' && /What to do:/.test(todo.textContent) && /1 machine: Link the tenant to the resource pool in SCP/.test(todo.textContent), 'what to do about the SCP refusal: ' + (todo && todo.textContent));
-      sent = null;
+      sent = null; no.blocked = '';
       main.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'inv-retry')[0].click();
       await win.timers.advance(1100);
       assert.ok(sent && sent.refs && sent.refs.length === nRef, 'the refused ones tried again');
     }
     for (let i = 0; i < 60 && main.querySelector('[data-batch="running"]'); i++) await win.timers.advance(1000, true);
+    assert.ok(main.querySelector('[data-batch="done"]') && !main.querySelector('[data-batch-filter]'), 'all of them added: nothing to choose between');
     assert.ok(main.querySelectorAll('a').some((x) => /connection=/.test(x.getAttribute('href') || '')), 'a way to them in the list');
     assert.deepStrictEqual(badText(win), []);
   });
@@ -2216,7 +3616,7 @@ function stateWith(jobs, extraNodes) {
           if (lbl.indexOf(win.HC.t('stepname.' + step)) !== 0) errors.push(j.name + ': row ' + step + ' labelled ' + lbl);
           if (!r.querySelector('.tl-result').textContent) errors.push(j.name + ': row ' + step + ' without a result');
         });
-        if (j.job.state === 'failed' && j.job.failed_step && !tl.querySelector('.tl-stopped')) errors.push(j.name + ': no "stopped at" summary');
+        if (j.job.state === 'failed' && j.job.failed_step && !tl.querySelector('.tl-stopped') === !j.retrying) errors.push(j.name + ': "stopped at" where it stopped, not where hcimig tries again by itself');
         const bad = badText(win);
         if (bad.length) errors.push(j.name + ': ' + bad.slice(0, 3).join(' | '));
       }
@@ -2226,7 +3626,24 @@ function stateWith(jobs, extraNodes) {
     });
   }
 
-  await test('a failed step is expanded by default with its error and what happened just before', async () => {
+  await test('a copy that was given up while its source was silent, and ran on, stopped where it ended after that', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang), HC = win.HC, w = HC.app.demo.world, it = pickJob(win, 'pos-db');
+      const silent = 'the source stopped reporting during the copy: check that it is on and that hcimig still runs on it (what was copied is kept)', then = 'disk0 could not be read: input/output error';
+      const ev = (sec, step, ph, o) => { const at = new Date(Date.now() - 3600000 + sec * 1000).toISOString(); return Object.assign({ t: at, rt: at, seq: sec, node: 'manager', role: 'manager', pass: 7, step: step, ph: ph, level: ph === 'fail' ? 'error' : 'info', msg: step }, o); };
+      const l = [ev(1, 'pass.start', 'ok'), ev(2, 'pass.done', 'fail', { err: silent }), ev(3, 'pass.resumed', 'ok')];
+      const running = HC.trail.build(l, true)[0];
+      assert.deepStrictEqual([running.status, running.rows.filter((r) => r.step === 'pass.done')[0].status], ['ok', 'note'], 'it runs on: nothing of it has failed');
+      l.push(ev(9, 'pass.done', 'fail', { err: then }));
+      w.trailEvents = () => l;
+      Object.assign(w.jobs[it.id], { failed_step: 'pass.done', detail: 'see the log' }); w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+      await visit(win, '#/machine/' + encodeURIComponent(it.id)); await win.timers.advance(1500);
+      const stopped = win.document.querySelectorAll('.tl-stopped')[0];
+      assert.ok(stopped && stopped.textContent.indexOf(then) >= 0 && stopped.textContent.indexOf('stopped reporting') < 0, lang + ': ' + (stopped && stopped.textContent));
+    }
+  });
+
+  await test('the step where it stopped is open with its error, the one that failed because of it is not; what happened just before is one click away', async () => {
     for (const lang of ['en', 'th']) {
       const win = await bootDemo('?demo=1&all=1', lang);
       const it = pickJob(win, 'pos-db');
@@ -2253,7 +3670,16 @@ function stateWith(jobs, extraNodes) {
       assert.ok(row && row.classList.contains('is-fail'), 'failed row');
       assert.strictEqual(row.querySelector('.tl-row-head').getAttribute('aria-expanded'), 'true', 'expanded by default');
       assert.ok(/Failed to find module 'virtio_blk'/.test(row.querySelector('.tl-error').textContent), 'error text in the row');
-      assert.ok(/finalize\.mount/.test(row.querySelector('.tl-before').textContent), 'the events just before are shown');
+      assert.ok(!/finalize\.mount/.test(row.textContent) && !row.querySelector('.tl-raw') && row.textContent.split('Failed to find module').length === 2, 'the error once, without its raw line and without the steps above it a second time: ' + row.textContent);
+      const rowOf = (s) => main.querySelector('.timeline').querySelectorAll('li.tl-row').filter((r) => r.getAttribute('data-step') === s)[0];
+      row.querySelector('.tl-before').querySelector('button').click(); await win.timers.advance(20);
+      assert.ok(/finalize\.mount/.test(rowOf('finalize.initramfs').querySelector('.tl-before').textContent), 'the events just before');
+      // The copy failed because of that step: said, and to be opened by who wants to know.
+      const end = rowOf('pass.done');
+      assert.ok(end.classList.contains('is-fail') && end.querySelector('.tl-row-head').getAttribute('aria-expanded') === 'false' && !end.querySelector('.tl-error'), 'one failure is open, not each that it caused');
+      end.querySelector('.tl-row-head').click(); await win.timers.advance(20);
+      assert.ok(/finalize reported a failed step/.test(rowOf('pass.done').querySelector('.tl-error').textContent));
+      tl = main.querySelector('.timeline');
       const okRow = tl.querySelectorAll('li.tl-row').filter((r) => r.getAttribute('data-step') === 'finalize.fstab')[0];
       assert.strictEqual(okRow.querySelector('.tl-row-head').getAttribute('aria-expanded'), 'false', 'a step that worked stays closed');
       // the sub-steps of the guest adaptation are rows of their own
@@ -2311,7 +3737,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(running.length >= 1, 'the step in progress is shown as running');
   });
 
-  await test('download diagnostics: on the failed Today cards, in the action panel and on the timeline', async () => {
+  await test('download diagnostics: on the failed Today cards, and once on the page of a machine: with the actions while something is wrong, else with its activity', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const main = win.document.getElementById('main');
     // Every failed machine waiting for you: the featured card or the card
@@ -2332,12 +3758,23 @@ function stateWith(jobs, extraNodes) {
     const href = '/api/jobs/' + encodeURIComponent(it.id) + '/bundle';
     const panel = main.querySelector('.card-actions-panel').querySelector('a.diag-link');
     assert.ok(panel && panel.getAttribute('href') === href && panel.hasAttribute('download'), 'link in the action panel');
-    const inTl = main.querySelector('.sec-trail').querySelector('a.diag-link');
-    assert.ok(inTl && inTl.getAttribute('href') === href && inTl.hasAttribute('download'), 'link on the timeline');
+    assert.ok(!main.querySelector('.sec-trail').querySelector('a.diag-link'), 'not once more on the timeline');
     const before = win.location.hash;
     panel.click(); await win.timers.advance(10);
     assert.strictEqual(win.location.hash, before);
     assert.ok(/No downloads in the demo/.test(win.document.getElementById('toasts').textContent), 'demo explains it cannot download');
+    // Nothing is wrong: with the activity, not among the actions either.
+    const well = win.HC.app.M.items.filter((x) => x.status === 'synced' && x.job && x.src && x.src.online)[0];
+    await visit(win, '#/machine/' + encodeURIComponent(well.id));
+    const inTl = main.querySelector('.sec-trail').querySelector('a.diag-link');
+    assert.ok(inTl && inTl.getAttribute('href') === '/api/jobs/' + encodeURIComponent(well.id) + '/bundle' && inTl.hasAttribute('download'), 'link on the timeline');
+    assert.ok(!main.querySelector('.card-actions-panel').querySelector('a.diag-link'), 'and not in the action panel');
+    // A person who only looks has no actions: the file is with the activity in both cases.
+    const look = await bootDemo('?demo=1&scale=300&as=lek', 'en'), lw = look.HC.app.demo.world, bad = Object.values(lw.jobs).filter((j) => j.state === 'failed')[0];
+    bad.wave = 'w-retail'; lw._rowsClean = false; lw.changed(); // one of those that this account may see
+    await visit(look, '#/machine/' + encodeURIComponent(bad.id)); await look.timers.advance(1000);
+    const panel2 = look.document.getElementById('main').querySelector('.card-actions-panel');
+    assert.ok(panel2.getAttribute('data-look-only') === '1' && !panel2.querySelector('a.diag-link') && look.document.getElementById('main').querySelector('.sec-trail').querySelector('a.diag-link'), 'for a viewer too');
     // a job that is not failed has no "Stopped at" line on Today
     await visit(win, '#/');
     main.querySelectorAll('article.turn-card').filter((c) => { const x = win.HC.app.M.byId(c.getAttribute('data-item')); return x && (!x.job || x.job.state !== 'failed'); })
@@ -2454,12 +3891,13 @@ function stateWith(jobs, extraNodes) {
       const F = A.forms.col;
       assert.ok(main.querySelector('[data-form="collector"]'), 'form shown');
       assert.deepStrictEqual([F.place, F.datastore, F.network], ['esxi-cnx.lab.local', 'datastore1', 'VM Network'], 'recommended defaults preselected');
-      assert.ok(main.textContent.indexOf(T('coll.what', { cpus: 4, mem: 4 })) >= 0, 'says what is created');
+      assert.ok(main.textContent.indexOf(T('coll.what')) >= 0, 'says what is created');
+      assert.ok(F.cpus === '4' && F.mem === '4' && byKey('col-cpus') && byKey('col-mem') && !/4 CPU/.test(main.querySelector('[data-form="collector"]').textContent), 'and how big, in the fields only');
+      assert.ok(main.querySelector('[data-remote="collector"]').textContent.indexOf(T('remote.collector')) >= 0 && main.textContent.indexOf(T('remote.choice')) < 0, 'the other site is asked of the collector, not of "this machine"');
       byKey('col-cpus').value = '2'; byKey('col-cpus').dispatchEvent(mkEvent('change'));
       await win.timers.advance(50);
       byKey('col-mem').value = '8'; byKey('col-mem').dispatchEvent(mkEvent('change'));
       await win.timers.advance(50);
-      assert.ok(main.textContent.indexOf(T('coll.what', { cpus: 2, mem: 8 })) >= 0, 'and the size that was chosen');
       assert.ok(win.document.getElementById('col-static').hidden, 'static address closed');
       byKey('col-go-esxi-cnx.lab.local').click();
       await win.timers.advance(1300);
@@ -2512,7 +3950,7 @@ function stateWith(jobs, extraNodes) {
       await visit(win, '#/add/vmware');
       await tab(win, CN);
       let main = win.document.getElementById('main');
-      assert.strictEqual(attr(main, 'data-collector-version', '2026.11.30').length, 1, 'older build named');
+      assert.strictEqual(attr(main, 'data-collector-version').length, 0, 'the line about its update names both builds, once');
       const wait = attr(main, 'data-collector-update', 'waiting-copy')[0];
       assert.ok(wait && wait.textContent.indexOf(T(win, 'coll.up.available', vars)) >= 0 && wait.textContent.indexOf(T(win, 'coll.up.waitCopy', vars)) >= 0, 'waits for the copy: ' + (wait && wait.textContent));
       // Round 7: asked with wait; the card names the copy it waits for and
@@ -2521,6 +3959,7 @@ function stateWith(jobs, extraNodes) {
       await win.timers.advance(1500);
       const pend = attr(main, 'data-collector-pending', 'update')[0];
       assert.ok(pend && pend.textContent.indexOf(win.HC.tn('coll.wait.copies.update', 1, { n: 1, names: 'web01' })) >= 0, 'waits for the copy, named: ' + (pend && pend.textContent));
+      assert.strictEqual(attr(main, 'data-collector-version', '2026.11.30').length, 1, 'the older build is named, as the line that waits does not say it');
       byKey(main, 'col-force-' + CN).click();
       await win.timers.advance(10);
       const d = win.document.body.querySelector('dialog');
@@ -2629,6 +4068,47 @@ function stateWith(jobs, extraNodes) {
   }
 
   for (const lang of ['en', 'th']) {
+    await test('machine page: a copy that is all read says what the new VM still does, not that it stands still (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, C = win.HC.core, T = (k, v) => win.HC.t(k, v);
+      const it = A.M.jobs.filter((x) => x.job && x.job.progress && x.job.progress.total_size > 0 && (x.job.state === 'syncing' || x.job.state === 'cutover') && x.rcv)[0];
+      A.jobOpened = it.id;
+      await visit(win, '#/machine/' + encodeURIComponent(it.id));
+      const p = it.job.progress, line = () => { win.HC.appInternals.render(); return win.document.getElementById('main').querySelector('.progress-live').textContent; };
+      const tail = (k, v) => T(k, Object.assign({ kind: '' }, v)).replace(/^ · /, '');
+      p.phase = 'syncing'; p.total_done = p.total_size - 1; delete it.job.heard;
+      assert.ok(line().indexOf(tail('prog.last')) < 0, 'not before: ' + line());
+      p.total_done = p.total_size; delete it.job.left_s;
+      assert.ok(line().indexOf(tail('prog.last')) >= 0, 'all is read: ' + line());
+      it.rcv.status = { phase: 'syncing', blank: { left: 200 * 1073741824, total: 1099511627776 } };
+      assert.ok(line().indexOf(tail('prog.newDisks', { left: C.size(200 * 1073741824) })) >= 0, 'it reads its new disks: ' + line());
+      it.job.heard = { source_at: new win.Date(win.Date.now() - 120000).toISOString(), text: '', session_over: false };
+      assert.ok(line().indexOf(tail('prog.newDisks', { left: C.size(200 * 1073741824) })) < 0, 'one that does stand still says so: ' + line());
+      assert.deepStrictEqual(badText(win), []);
+    });
+  }
+
+  for (const lang of ['en', 'th']) {
+    await test('machine page: the copy of a source that is silent is shown as it was last known, not as one that stands still (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, C = win.HC.core, T = (k, v) => win.HC.t(k, v);
+      const it = A.M.jobs.filter((x) => x.job && x.job.progress && x.job.progress.total_size > 0 && x.job.state === 'syncing' && x.src && x.rcv)[0];
+      A.jobOpened = it.id;
+      await visit(win, '#/machine/' + encodeURIComponent(it.id));
+      const heard = new win.Date(win.Date.now() - 180000).toISOString(), p = it.job.progress;
+      const line = () => { win.HC.appInternals.render(); return win.document.getElementById('main').querySelector('.progress-live').textContent; };
+      const has = (k, v) => line().indexOf(T(k, Object.assign({ line: '' }, v)).replace(/^ · /, '')) >= 0;
+      p.phase = 'syncing'; p.total_done = p.total_size / 2; delete it.job.left_s;
+      it.job.heard = { source_at: heard, text: '', session_over: false };
+      it.src.last_seen = heard;
+      assert.ok(has('prog.stalled', { for: C.duration(180) }), 'it reports, and nothing moves: ' + line());
+      it.src.online = false;
+      assert.ok(has('prog.lastKnown', { time: C.clock(heard) }) && !has('prog.stalled', { for: C.duration(180) }), 'silent: ' + line());
+      assert.deepStrictEqual(badText(win), []);
+    });
+  }
+
+  for (const lang of ['en', 'th']) {
     await test('machine page: how the copy travels (route, encryption, compression, slowest part) (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
@@ -2654,6 +4134,25 @@ function stateWith(jobs, extraNodes) {
       assert.ok(box.textContent.indexOf(T('travel.harder')) >= 0, 'harder compression is said');
       assert.strictEqual(box.getAttribute('data-travel'), 'send');
       assert.ok(box.textContent.indexOf(T('travel.limit.send', { pct: 80 })) >= 0 && box.textContent.indexOf(T('travel.direct')) >= 0, 'send side named, direct route');
+      const says = () => win.document.getElementById('main').querySelector('[data-link]');
+      const travels = () => win.document.getElementById('main').querySelector('[data-travel]');
+      assert.ok(!says(), 'nothing said of a link that nobody else needs');
+      // It waits for its turn because of a limit: nobody is given way to.
+      it.job.progress.link = { held_ms: 12000 };
+      win.HC.appInternals.render();
+      assert.ok(!says() && travels().getAttribute('data-travel') === 'send', 'held back by a limit alone');
+      // The link is busy: said where the speed is, and how much it takes meanwhile.
+      it.job.progress.link = { held_ms: 12000, gives: true, rate: 310000, best: 2400000 };
+      win.HC.appInternals.render();
+      assert.ok(says() && says().textContent === T('prog.link'), 'the copy gives way, and that is said');
+      const rate = (n) => T('machines.rate', { size: win.HC.core.size(n) });
+      assert.strictEqual(travels().getAttribute('data-travel'), 'link');
+      assert.ok(travels().textContent.indexOf(T('travel.limit.link', { now: rate(310000), best: rate(2400000) })) >= 0, 'how much: ' + travels().textContent);
+      // The source's disk is slower still: that is the slowest part.
+      Object.assign(it.job.progress, { read_ms: 90000 });
+      win.HC.appInternals.render();
+      assert.ok(says() && travels().getAttribute('data-travel') === 'read', 'it gives way, and the reading takes longer');
+      delete it.job.progress.link;
       // Too little measured: no verdict; nothing stands out: said so.
       Object.assign(it.job.progress, { read_ms: 100, wait_ms: 100, pack_ms: 100, send_ms: 100 });
       win.HC.appInternals.render();
@@ -2754,6 +4253,16 @@ function stateWith(jobs, extraNodes) {
     const big = run().querySelectorAll('a').filter((a) => /btn-primary/.test(a.getAttribute('class') || ''))[0];
     assert.ok(big && big.getAttribute('href') === '#/destinations/new' && big.textContent.indexOf(T('empty.s1.link')) >= 0, 'the primary button connects HCI');
     assert.ok(main.textContent.indexOf(T('empty.textHci')) >= 0 && main.textContent.indexOf(T('empty.without')) >= 0, 'says why, and leaves the other way open');
+    // A machine is set up without an HCI: that a person makes the new VM stands there once, without the manager's name for it.
+    const all = await bootDemo('?demo=1&all=1', 'en'), aw = all.HC.app.demo.world, am = () => all.document.getElementById('main');
+    Object.keys(aw.dests).forEach((k) => { if (aw.dests[k].driver !== 'manual') delete aw.dests[k]; });
+    aw.changed(); await all.timers.advance(7000);
+    await visit(all, '#/setup/' + encodeURIComponent(Object.values(aw.nodes).filter((x) => x.name === 'mail-gw')[0].id)); await all.timers.advance(1500);
+    for (const again of [false, true]) {
+      if (again) { all.HC.appInternals.render(); await all.timers.advance(500); }
+      const where = am().querySelector('fieldset').textContent;
+      assert.ok(where.split(T('setup.destManualHint')).length === 2 && where.indexOf(T('setup.noHci.title')) > 0 && !/ manual\b|you create each/.test(where), where);
+    }
     await visit(win, '#/add');
     main = win.document.getElementById('main');
     if (links) assert.ok(main.querySelector('[data-conn-links]'), 'Add shows the platforms already signed in');
@@ -2772,6 +4281,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(bp.retrying && bp.turn === 'auto' && bp.tone === 'warn', 'a copy that is tried again by itself is not a problem for the person');
     assert.ok(main.textContent.indexOf(T('status.retrying')) >= 0, 'and says so');
     assert.ok(main.querySelector('[data-left]') && Number(main.querySelector('[data-left]').getAttribute('data-left')) >= 1, 'finished machines with something left are named');
+    assert.ok(!/need you/.test(main.querySelector('[data-left]').textContent), 'they are not among those that the headline counts');
     // A planned cutover: out of "your turn", with its time.
     const db = by('erp-db01');
     assert.strictEqual(db.turn, 'you');
@@ -2790,7 +4300,7 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/machine/' + encodeURIComponent(by('pos-db').id));
     let card = win.document.getElementById('main').querySelector('.card-actions-panel');
     const txt = card.textContent;
-    assert.ok(txt.indexOf(T('act.cutoverAgain')) >= 0 && txt.indexOf(T('act.cutoverAgain')) < txt.indexOf(T('cut.listTitle')), 'button first, then what it does');
+    assert.ok(txt.indexOf(T('act.cutoverAgain')) >= 0 && txt.indexOf(T('act.cutoverAgain')) < txt.indexOf(T('cut.allSteps')), 'button first, then what it does');
     assert.ok(win.document.getElementById('main').textContent.indexOf(T('todo.srcOn', { src: by('pos-db').src.name })) >= 0, 'a failed cutover says the source still runs');
     // The button works: the dialog does not say "not now", and the typed name starts the cutover.
     const again = by('pos-db').job, ordered = []; const act0 = A.demo.world.action;
@@ -2810,8 +4320,57 @@ function stateWith(jobs, extraNodes) {
     const off = card.querySelector('[data-cut-not-now]');
     assert.ok(off && off.getAttribute('data-cut-not-now') === 'src-offline' && off.querySelector('button').disabled, 'cut over is not offered while the source is silent');
     assert.ok(off.textContent.indexOf(T('cut.notNow.src')) >= 0, 'and says when it is possible again');
+    // A copy is: it waits for the machine, and starts by itself when that is back.
+    const offKeys = () => card.querySelectorAll('button').filter((b) => b.disabled).map((b) => b.getAttribute('data-key').replace(/^.*:/, '')).sort();
+    const see = async (it) => { await visit(win, '#/machine/' + encodeURIComponent(it.id)); card = win.document.getElementById('main').querySelector('.card-actions-panel'); };
+    assert.deepStrictEqual(offKeys(), ['cutover-off'], 'an agent that is silent');
+    assert.strictEqual(card.textContent.split(T('cut.notNow.src')).length, 2, 'the reason once');
+    await see(by('reports'));
+    assert.deepStrictEqual(offKeys(), ['cutover-off'], 'a new VM that is silent');
+    const keys = card.querySelectorAll('button').map((b) => b.getAttribute('data-key') || '');
+    assert.ok(keys.findIndex((k) => /:reimage$/.test(k)) >= 0 && keys.findIndex((k) => /:reimage$/.test(k)) < keys.findIndex((k) => /:cutover-off$/.test(k)), 'what helps stands first: ' + keys.join(' '));
+    // The same for a VM that a collector reads: the order starts its reader again, too.
+    const read = A.M.items.filter((x) => x.status === 'synced' && x.src && x.src.via && x.rcv && x.rcv.online)[0];
+    assert.ok(read, 'a VM in sync that a collector reads');
+    A.demo.world.nodes[read.job.source_node].online = false; A.demo.world.changed(); await win.timers.advance(3000);
+    await see(read);
+    assert.deepStrictEqual(offKeys(), ['cutover-off'], 'only the cutover is off');
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), [], 'missing translations');
   });
+
+  for (const lang of ['en', 'th']) {
+    await test('a dialog of a machine says only what is so for it (' + lang + '): removed before anything was copied, started from its own disk, cut over with parts that could not be read', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], lines = () => dlg().querySelectorAll('.dialog-list li').map((l) => l.textContent);
+      const press = async (words) => { dlg().querySelectorAll('button').filter((b) => b.textContent.trim() === words)[0].click(); await win.timers.advance(1000); };
+      const ask = async (name, act) => {
+        const j = Object.values(w.jobs).filter((x) => x.name === name)[0];
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1000);
+        main().querySelector('[data-key="d-' + j.id + ':' + act + '"]').click(); await win.timers.advance(600);
+        return j;
+      };
+      await ask('wiki', 'delete');
+      assert.deepStrictEqual(lines(), [T('confirm.remove.none')], 'no new VM and no copy are named that are not there');
+      await press(T('common.cancel'));
+      assert.ok(main().textContent.indexOf(T('detail.removeHint.none')) >= 0 && main().textContent.indexOf(T('detail.removeHint')) < 0, 'nor under the button');
+      const tk = await ask('ticketing', 'boot');
+      assert.deepStrictEqual(lines(), [T('confirm.boot.l1'), T('cut.start')], 'its start once');
+      await press(T('common.cancel'));
+      tk.start_destination = false; w.changed(); await ask('ticketing', 'boot');
+      assert.deepStrictEqual(lines(), [T('confirm.boot.l1'), T('cut.noStart')], 'left off: nothing says that it starts');
+      await press(T('common.cancel'));
+      // The manager's final copy refuses what could not be read: that is decided before the order.
+      const ordered = [], act = w.action;
+      w.action = function (id, action) { ordered.push(action); return act.apply(this, arguments); };
+      const hv = await ask('fin-hv', 'cutover'), typed = dlg().querySelectorAll('input').filter((i) => i.type !== 'checkbox' && i.type !== 'radio').slice(-1)[0];
+      typed.value = hv.name; typed.dispatchEvent(mkEvent('input')); await press(T('act.cutoverNow'));
+      assert.ok(dlg() && dlg().textContent.indexOf(T('unr.first')) >= 0 && !ordered.length, 'not ordered: ' + (dlg() || {}).textContent);
+      const zeros = dlg().querySelector('[data-unreadable-zeros]');
+      zeros.checked = true; zeros.dispatchEvent(mkEvent('change')); await press(T('act.cutoverNow')); await win.timers.advance(2000);
+      assert.ok(!dlg() && hv.unreadable.accepted && ordered.indexOf('cutover') > ordered.indexOf('accept-unreadable'), 'ordered with the choice: ' + ordered.join(' '));
+      assert.deepStrictEqual(badText(win), []);
+    });
+  }
 
   await test('Hyper-V: waiting line until a host reports in', async () => {
     const win = await bootDemo('?demo=1&n=0', 'en');
@@ -2899,6 +4458,25 @@ function stateWith(jobs, extraNodes) {
   }
 
   for (const lang of ['en', 'th']) {
+    await test('a connection says who is signed in only while somebody is, and the VMs of the demo\'s own SCP are listed (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1&scp=1', lang), T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const conns = win.HC.app.S.connections, gone = conns.filter((c) => c.kind === 'hci' && !c.unlocked)[0], there = conns.filter((c) => c.kind === 'hci' && c.unlocked)[0];
+      const said = (c) => main().querySelectorAll('[data-conn]').filter((x) => x.getAttribute('data-conn') === c.name)[0].textContent.split(T('login.as', { user: c.user })).length - 1;
+      await visit(win, '#/add/hci?conn=' + encodeURIComponent(there.name)); await win.timers.advance(1500);
+      assert.strictEqual(said(there), 1);
+      await visit(win, '#/add/hci?conn=' + encodeURIComponent(gone.name)); await win.timers.advance(1500);
+      assert.ok(said(gone) === 0 && main().textContent.indexOf(T('login.locked')) >= 0, main().textContent.slice(0, 900));
+      // Its destination says the same.
+      await visit(win, '#/destinations'); await win.timers.advance(1500);
+      const dest = win.HC.app.S.destinations.filter((d) => d.params && d.params.connection === gone.name)[0];
+      const find = () => main().querySelectorAll('[data-dest]').filter((x) => x.getAttribute('data-dest') === dest.name)[0];
+      if (!find()) { main().querySelectorAll('button').filter((b) => b.getAttribute('data-dest-open') && b.textContent.indexOf(dest.name) >= 0)[0].click(); await win.timers.advance(300); }
+      const card = find();
+      assert.ok(card && card.textContent.indexOf(T('login.as', { user: gone.user })) < 0, card && card.textContent.slice(0, 400));
+      await visit(win, '#/add/scp?conn=scp-demo'); await win.timers.advance(2500);
+      assert.strictEqual(main().querySelector('.inv-table').querySelector('tbody').querySelectorAll('tr').length, 6, 'its VMs, and no error: ' + main().textContent.slice(-900));
+      assert.deepStrictEqual(badText(win), []);
+    });
     await test('SCP: the optional collector goes on the source platform, in SCP words, marked untested (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
@@ -2983,13 +4561,15 @@ function stateWith(jobs, extraNodes) {
       let rec = card().querySelector('[data-hci-source="hs-failed"]');
       assert.ok(rec && rec.getAttribute('data-state') === 'failed', 'failed record shown');
       assert.ok(rec.textContent.indexOf(T('hs.what.failed', { name: 'hr-legacy' })) >= 0);
+      assert.strictEqual(rec.textContent.split('locked by another task').length, 2, 'why, once: ' + rec.textContent);
       assert.deepStrictEqual(rec.querySelectorAll('[data-change]').map((x) => x.getAttribute('data-change') + '=' + x.getAttribute('data-state')), ['cd=failed', 'boot=failed', 'power=restored']);
       assert.ok(rec.textContent.indexOf(T('hs.notes.title')) >= 0 && /keyboard: en-us -> global/.test(rec.textContent), 'other settings HCI changed');
       // The list: a running VM says to shut it down first, with the note.
       byKey('vs-browse-hci-bkk.lab.local').click(); await win.timers.advance(500);
       const blocked = main.querySelectorAll('[data-vm-blocked]').map((x) => x.getAttribute('data-vm-blocked')).sort();
       assert.deepStrictEqual(blocked, ['hs.blk.nocd', 'hs.blk.running']);
-      assert.ok(main.textContent.indexOf(T('hs.running.title')) >= 0 && main.textContent.indexOf(T('hs.running.text')) >= 0);
+      // That it runs is said in its row; the other ways once, above the list.
+      assert.ok(main.querySelector('[data-hs-running]').textContent === T('hs.running.text') && !main.querySelector('.vm-list').querySelector('.callout'));
       assert.ok(!byKey('vs-add-4384902195702'), 'no Add on a running VM');
       assert.ok(main.textContent.indexOf(T('hs.listNote')) >= 0, 'says what it was tested on');
       // Add a powered-off VM: prepared, started, reported in; changes listed.
@@ -3024,6 +4604,29 @@ function stateWith(jobs, extraNodes) {
       d.querySelectorAll('button').filter((b) => b.textContent === T('hs.putBackAgain'))[0].click();
       await win.timers.advance(1500);
       assert.strictEqual(A.S.hci_sources.filter((x) => x.id === 'hs-failed')[0].state, 'restored');
+      // What it is at, once and in the reader's language: the manager's sentence only where it says something else.
+      {
+        const world = A.demo.world, rows = JSON.parse(JSON.stringify(world.hciSources)), one = async (more) => {
+          world.hciSources = [Object.assign({}, rows.filter((x) => x.id === r.id)[0], { job: '', disks: '', disk_word: null, notes: [], error: '', busy: false, late: false }, more)];
+          world.changed(); await win.timers.advance(6500);
+          return card().querySelector('[data-hci-source="' + r.id + '"]');
+        };
+        const N = { name: 'erp-app', conn: 'hci-bkk.lab.local', pct: '40%' }, line = (x) => (x.querySelector('.hs-status') || x.querySelector('.collector-line') || { textContent: '' }).textContent;
+        const big = (s) => { s = win.HC.core.managerText(s); return s.charAt(0).toUpperCase() + s.slice(1) + (lang === 'th' ? '' : '.'); };
+        let x = await one({ state: 'preparing', detail: "uploading hcimig's boot image to the VM's datastore: 40%" });
+        assert.ok(line(x) === T('hs.what.uploading', N) && x.textContent.split('40%').length === 2, 'uploading: ' + x.textContent);
+        x = await one({ state: 'starting', detail: 'started from the boot image; it reports in as a source by itself (about a minute on HCI)' });
+        assert.ok(line(x) === T('hs.what.starting', N) && x.textContent.indexOf('about a minute') < 0, 'starting: ' + x.textContent);
+        x = await one({ state: 'starting', late: true, detail: 'started from the boot image 15 min ago and has not reported in. Open the VM\'s console in HCI: its first lines say what is missing' });
+        assert.ok(!line(x) && x.querySelector('.callout').textContent.indexOf(T('hs.late.text', N)) > 0 && x.textContent.indexOf('15 min') < 0, 'late: not also "it reports in by itself": ' + x.textContent);
+        x = await one({ state: 'reported', detail: 'waiting for the sign-in to https://192.0.2.11 to put the VM back (its migration erp-app is finished)' });
+        assert.ok(line(x) === T('clean.hcisrc.changed', N) && x.textContent.indexOf(T('hs.state.reported')) < 0 && !x.querySelector('a'), 'waits for the sign-in: ' + x.textContent);
+        for (const [state, d] of [['restored', 'the VM was deleted in HCI: nothing to put back'], ['reported', 'reports in as the source of the migration erp-app again; its disks are only read. The next copy compares everything']]) {
+          x = await one({ state: state, detail: d });
+          assert.ok(line(x) === big(d) && x.textContent.indexOf(T('hs.what.' + state, N)) < 0, 'its own words: ' + x.textContent);
+        }
+        world.hciSources = rows; world.changed(); await win.timers.advance(6500);
+      }
       // Each state of a change has its words, also the one of a VM a person took back.
       for (const st of ['asked', 'done', 'restored', 'failed', 'left']) assert.ok(T('hs.chs.' + st) !== 'hs.chs.' + st, 'words for ' + st);
       // After it was put back the line stays, and nobody says that the VM is as it was.
@@ -3033,6 +4636,35 @@ function stateWith(jobs, extraNodes) {
       for (const d of ['virtio', 'ide', 'maybe', 'maybe.title']) assert.ok(T('hs.disks.' + d) !== 'hs.disks.' + d, 'words for ' + d);
       rec = card().querySelector('[data-hci-source="hs-failed"]');
       assert.ok(rec && rec.getAttribute('data-state') === 'restored' && !rec.querySelector('button'), 'put back, nothing to press');
+      // The VM of a migration that is not finished: refused while a copy runs;
+      // between two copies the migration stands, and goes on with the VM that is added again.
+      const again = async () => { byKey('vs-add-4384902195701').click(); await win.timers.advance(600); press('hs.ask.go'); await win.timers.advance(4000); return A.S.hci_sources.filter((x) => x.name === 'erp-app')[0]; };
+      if (!byKey('vs-add-4384902195701')) { byKey('vs-browse-hci-bkk.lab.local').click(); await win.timers.advance(500); }
+      const r2 = await again(), W = A.demo.world;
+      W.jobs['j-erp'] = Object.assign({}, W.jobs[A.M.jobs.filter((x) => x.status === 'synced')[0].id], { id: 'j-erp', name: 'erp-app', source_node: r2.node_id, state: 'syncing', cutover_plan: undefined, app_group: undefined, wave: undefined });
+      W.nodes[r2.node_id].job_id = 'j-erp'; W._rowsClean = false; W.changed(); await win.timers.advance(100);
+      const backNow = async (r) => { byKey('hs-back-' + r.id).click(); await win.timers.advance(50); assert.ok(ask().textContent.indexOf(T('hs.putBack.l2')) >= 0); press('hs.putBack'); await win.timers.advance(1500); };
+      await backNow(r2);
+      assert.ok(win.document.getElementById('toasts').textContent.indexOf(T('ms.hcNeedCopy', { job: 'erp-app' })) >= 0 && A.S.hci_sources.filter((x) => x.id === r2.id)[0].state === 'reported', 'refused while a copy runs: ' + win.document.getElementById('toasts').textContent);
+      W.jobs['j-erp'].state = 'synced'; W._rowsClean = false; W.changed(); await win.timers.advance(100);
+      await backNow(r2);
+      assert.strictEqual(A.M.byId('j-erp').status, 'src-put-back');
+      await visit(win, '#/machine/j-erp'); await win.timers.advance(1500);
+      for (const k of ['story.putBack.title', 'story.putBack.todo', 'cut.notNow.putBack', 'src.putBackSay']) assert.ok(main.textContent.indexOf(T(k)) >= 0, k + ' on the machine\'s page');
+      const cutOff = main.querySelector('[data-cut-not-now="src-put-back"]');
+      assert.ok(cutOff && cutOff.querySelector('button').disabled && !main.querySelector('.tone-bad'), 'no cutover, and nothing is wrong');
+      await visit(win, '#/machines?view=table'); await win.timers.advance(1500);
+      const line = main.querySelectorAll('tr').filter((x) => x.querySelectorAll('a').some((l) => l.textContent === 'erp-app'))[0];
+      assert.ok(line && line.textContent.indexOf(T('status.src-put-back')) >= 0 && line.textContent.indexOf(T('fl.cause.source-put-back').replace(/^[^:]*: (.)/, (m, a) => a.toUpperCase())) >= 0 && line.textContent.indexOf(T('fl.cause.source-put-back')) < 0, 'its line in the list: ' + (line && line.textContent));
+      await visit(win, '#/add/hci'); await tab(win, 'hci-bkk.lab.local');
+      if (!byKey('vs-add-4384902195701')) { byKey('vs-browse-hci-bkk.lab.local').click(); await win.timers.advance(500); }
+      const r3 = await again();
+      assert.ok(r3.id !== r2.id && W.jobs['j-erp'].source_node === r3.node_id && A.M.byId('j-erp').status === 'synced', 'the migration goes on with it');
+      // Deleted while its VM is put back: no source stays in the list that nothing reads.
+      await backNow(r3);
+      assert.ok(W.nodes[r3.node_id].reader_ended, 'its VM was put back');
+      W.action('j-erp', 'delete', '');
+      assert.ok(!W.jobs['j-erp'] && !W.nodes[r3.node_id]);
       assert.deepStrictEqual(badText(win), []);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
@@ -3104,6 +4736,39 @@ function stateWith(jobs, extraNodes) {
       tick(checks()[1]);
       byKey('wan-save').click(); await win.timers.advance(1500);
       assert.ok(A.demo.world.wan.new_vms === true && A.demo.world.wan.enabled && A.demo.world.wan.allow[0] === '203.0.113.0/24', 'saved with the other settings kept');
+      // Between two networks of one's own no firewall changes addresses: the public address is this manager's own.
+      const say = async (addr) => { byKey('wan-addr').value = addr; byKey('wan-addr').dispatchEvent(mkEvent('input')); byKey('wan-save').click(); await win.timers.advance(1500); };
+      assert.ok(main.textContent.indexOf(T('wan.addressOwn', { own: '10.0.0.5:8444' })) >= 0, 'its own address stands there');
+      await say('10.0.0.5:8444');
+      assert.strictEqual(main.querySelector('[data-wan-rule]').textContent, T('wan.ruleOwn', { iport: 8444, ihost: '10.0.0.5' }), 'let through, not forwarded');
+      await say('10.0.0.5:443');
+      assert.ok(!main.querySelector('[data-wan-rule]') && main.querySelector('[data-wan-port]').textContent === T('wan.rulePort', { host: '10.0.0.5', iport: 8444, eport: 443 }), 'a port on which nothing listens');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('settings: of many machines at other sites the silent ones are in sight, the others behind their count; what is rarely needed is folded (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&scale=2000', lang), A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+      const main = win.document.getElementById('main'), away = Object.values(w.nodes).filter((n) => n.wan);
+      assert.ok(away.length > 7, 'machines at other sites: ' + away.length);
+      away.forEach((n, i) => { n.online = i !== 3; });
+      A.wan = null;
+      await visit(win, '#/settings?g=sites'); await win.timers.advance(1500);
+      const lists = main.querySelectorAll('[data-wan-nodes]'), silent = lists.filter((l) => l.getAttribute('data-wan-nodes') === 'silent')[0], up = lists.filter((l) => l.getAttribute('data-wan-nodes') === 'online')[0];
+      assert.ok(silent && silent.querySelectorAll('li').length === 1 && silent.textContent.indexOf(away[3].name) >= 0 && silent.textContent.indexOf(T('common.offline')) >= 0, 'the silent one: ' + (silent && silent.textContent));
+      const fold = main.querySelectorAll('details').filter((d) => d.getAttribute('data-fold') === 'wan-online')[0];
+      assert.ok(fold && fold.getAttribute('open') == null && fold.contains(up) && !fold.contains(silent), 'the others are folded');
+      assert.strictEqual(fold.querySelector('summary').textContent, win.HC.tn('wan.onlineN', away.length - 1, { n: away.length - 1 }));
+      assert.strictEqual(up.querySelectorAll('li').length, away.length - 1, 'and all there');
+      // A few machines need no fold.
+      away.slice(4).forEach((n) => { n.wan = false; });
+      A.wan = null; await visit(win, '#/settings?g=copy'); await visit(win, '#/settings?g=sites'); await win.timers.advance(1500);
+      assert.ok(!main.querySelectorAll('details').some((d) => d.getAttribute('data-fold') === 'wan-online') && main.querySelectorAll('[data-wan-nodes]').length === 2, 'three online stand open');
+      // The key of the new VMs is for the day a boot image was copied; a text names no word of the program.
+      await visit(win, '#/settings?g=manager'); await win.timers.advance(1500);
+      const key = main.querySelectorAll('details').filter((d) => d.getAttribute('data-fold') === 'mgr-key')[0];
+      assert.ok(key && key.getAttribute('open') == null && key.querySelector('summary').textContent === T('mgr.key.title') && key.querySelectorAll('button').some((b) => b.getAttribute('data-key') === 'key-renew'), 'the key');
+      assert.ok(!/answer_look/.test(main.textContent), 'answer_look');
       assert.deepStrictEqual(badText(win), []);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
@@ -3115,6 +4780,8 @@ function stateWith(jobs, extraNodes) {
       const main = win.document.getElementById('main');
       assert.strictEqual(main.querySelector('[data-wan-connected]').getAttribute('data-wan-connected'), 'yes');
       assert.ok(main.querySelector('[data-wan-nodes]') && /branch-pos/.test(main.querySelector('[data-wan-nodes]').textContent), 'remote machine listed');
+      const title = () => main.querySelector('[data-wan-step="rule"]').querySelector('.wan-step-title').textContent;
+      assert.strictEqual(title(), T('wan.ruleIs'), 'a machine came through it: the rule is there, and nothing says to add it');
       const rows = main.querySelectorAll('[data-code]');
       assert.strictEqual(rows.length, 3);
       const usedId = A.demo.world.codes.filter((c) => c.state === 'used')[0].id;
@@ -3213,13 +4880,73 @@ function stateWith(jobs, extraNodes) {
       assert.ok(it.actions[0].primary && it.actions[1].id === 'stop-retry', 'Stop retrying next to the primary action');
       await visit(win, '#/machine/' + encodeURIComponent(it.id));
       assert.ok(main.textContent.indexOf(text) >= 0 && main.textContent.indexOf(T('story.retry.title')) >= 0, 'machine page');
+      // It has not stopped: its error stands where it happened, once, and the button only does at once what comes anyway.
+      await win.timers.advance(1500);
+      const errs = () => main.querySelector('.timeline').textContent.split('connection reset by peer').length - 1, has = (k) => main.querySelectorAll('button').some((b) => b.textContent === T(k));
+      assert.deepStrictEqual([!!main.querySelector('.tl-stopped'), errs(), has('act.retryNow'), has('act.retry')], [false, 1, true, false]);
       const stop = main.querySelectorAll('button').filter((b) => b.textContent === T('act.stopRetry'))[0];
       assert.ok(stop, 'Stop retrying button');
       stop.click(); await win.timers.advance(1500);
+      assert.deepStrictEqual([!!main.querySelector('.tl-stopped'), has('act.retryNow'), has('act.retry')], [true, false, true]);
       const j = A.S.jobs.filter((x) => x.id === it.id)[0];
       assert.ok(!j.retry_at && j.state === 'failed', 'not tried again by itself any more');
       assert.ok(main.textContent.indexOf(text) < 0 && main.textContent.indexOf(T('story.failed.title')) >= 0, 'back to the ordinary failed story');
+      assert.ok(main.textContent.indexOf(T('ms.dEnded')) >= 0, 'and says so in its language');
       assert.ok(!A.M.byId(it.id).actions.some((a) => a.id === 'stop-retry'));
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a copy that breaks off in every try is tried every hour, and stands with the problems until data gets through (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = win.document.getElementById('main'), has = (x) => main.textContent.indexOf(x) >= 0;
+      const id = A.M.jobs.filter((x) => x.name === 'branch-pos')[0].id, j = w.jobs[id];
+      const show = async (hash, o) => { Object.assign(j, o); w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000); await visit(win, hash); await win.timers.advance(1500); };
+      const page = '#/machine/' + encodeURIComponent(id), stands = () => { const m = A.M.byId(id); return [m.status, m.turn, m.tone, win.HC.core.causeOf(m)].join(' '); };
+      delete j.retry_max;
+      await show(page, { retry_no: 6, detail: 'connection lost \u2014 trying again at 02:15 (try 6; it is not given up). the source stopped reporting during the copy: check that it is on and that hcimig still runs on it (what was copied is kept)' });
+      assert.strictEqual(stands(), 'failed auto bad not-through');
+      assert.ok(has(T('story.notThrough.title')) && has(T('story.notThrough.body', { time: win.HC.core.clock(j.retry_at) })) && has(T('story.notThrough.todoSaid')) && !has(T('story.notThrough.todo')) && has(T('ms.dSrcOff')), 'when it is tried again, what stopped it and what to do about that: ' + main.textContent.slice(0, 900));
+      assert.ok(!has(T('story.retry.title')) && !has(T('story.failed.title')) && !has('it is not given up'), 'and that once');
+      const buttons = main.querySelectorAll('button').map((b) => b.textContent);
+      assert.ok(buttons.indexOf(T('act.retryNow')) >= 0 && buttons.indexOf(T('act.stopRetry')) >= 0, 'at once, or not any more');
+      for (const list of ['#/machines', '#/']) { await show(list); assert.ok(has(T('fl.cause.not-through')), list + ' names it'); }
+      await show(page, { detail: 'connection lost \u2014 trying again at 02:15 (try 6; it is not given up). read tcp 192.0.2.5:8444->192.0.2.23:51522: connection reset by peer (what was copied is kept)' });
+      assert.ok(has(T('story.notThrough.todo')) && !has(T('story.notThrough.todoSaid')), 'without an instruction in what stopped it: where to look');
+      await show(page, { detail: 'connection lost \u2014 trying again at 02:15 (try 6; it is not given up). cannot reach the destination VM at 192.0.2.7:7443 and no relay is allowed for this job: open that port from the source to the new VM, or set its data path to auto (then the copy may go through the manager) (what was copied is kept)' });
+      assert.ok(has(T('net.direct', { addr: '192.0.2.7:7443' })) && has(T('story.notThrough.todoSaid')) && !has('no relay'), 'a direct line that is down, in its language, and what to do about it: ' + main.textContent.slice(0, 900));
+      // The same in its first tries: what does not answer, with the port, not only "check the network".
+      const no = j.retry_no, kept = j.passes;
+      j.retry_max = 5; j.passes = [{ start: new Date().toISOString(), ok: false, seconds: 4, error: 'cannot reach the destination VM at 192.0.2.7:7443 and no relay is allowed for this job: open that port from the source to the new VM, or set its data path to auto (then the copy may go through the manager)' }];
+      await show(page, { retry_no: 1, detail: 'connection lost \u2014 trying again at 02:15 (1 of 5)' });
+      assert.ok(has(T('story.retry.title')) && has(T('net.direct', { addr: '192.0.2.7:7443' })) && has(T('story.retry.todoShut')) && !has(T('story.retry.todo')), 'a port that may never have been open: ' + main.textContent.slice(0, 900));
+      j.passes[0].error = 'read tcp 192.0.2.5:8444->192.0.2.23:51522: connection reset by peer';
+      await show(page);
+      assert.ok(has(T('story.retry.todo')) && !has(T('story.retry.todoShut')), 'any other line: nothing to do');
+      delete j.retry_max; j.retry_no = no; j.passes = kept;
+      // Its next try waits its turn, then runs: the same trouble until data gets through.
+      delete j.retry_at;
+      await show(page, { queued_at: new Date().toISOString(), queue_for: 'host esx01', detail: '' });
+      assert.ok(stands() === 'queued auto bad not-through' && has(T('story.queued.title')) && has(T('story.notThrough.before')), stands());
+      delete j.queued_at; delete j.queue_for; delete j.retry_no;
+      await show(page);
+      assert.ok(!/not-through/.test(stands()) && !has(T('story.notThrough.before')), 'data got through: ' + stands());
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a copy asked for while its machine is away waits for it, and says so (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = win.document.getElementById('main'), has = (x) => main.textContent.indexOf(x) >= 0;
+      const it = A.M.jobs.filter((x) => x.status === 'synced' && x.src && x.src.online && x.actions.some((a) => a.id === 'sync') && !x.planAt)[0], j = w.jobs[it.id], src = w.nodes[j.source_node], copies = j.passes.length;
+      const away = async (is) => { src.online = !is; w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(2500); };
+      await away(true);
+      await visit(win, '#/machine/' + encodeURIComponent(it.id)); await win.timers.advance(1000);
+      main.querySelectorAll('button').filter((b) => b.textContent === T('act.syncNow'))[0].click(); await win.timers.advance(1500);
+      assert.ok(toastText(win).indexOf(T('done.copyWaits', { name: it.name, why: T('ms.srcOff') })) >= 0, toastText(win));
+      assert.ok(has(win.HC.core.managerText('waits: the source is not reporting in; this copy starts by itself when it is back')) && has(T('act.stopWait')) && j.passes.length === copies, 'it waits, and can be taken back');
+      w.tick();
+      assert.strictEqual(j.passes.length, copies, 'and waits on');
+      await away(false); w.tick();
+      assert.ok(j.state === 'syncing' && j.passes.length === copies + 1 && !j.source_wait, 'it starts when that is back: ' + j.state + ' ' + j.detail);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
 
@@ -3236,6 +4963,58 @@ function stateWith(jobs, extraNodes) {
       ['room.title.disk', 'room.status', 'room.worst', 'room.todo.disk'].forEach((k) => assert.ok(has(T(k)), k));
       assert.ok(has('DS-ONE') && has(T('room.reserved', { n: 2, size: win.HC.core.size(16.8 * 1099511627776) })), 'the figures');
       assert.ok(!has('said in English') && !has(T('story.creating.title')), 'not the English sentence, and not "being created"');
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a new VM that waits for the upload of the boot image says so, and how far it is; it is not offered to be created again (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+      const j = w.jobs[A.M.jobs.filter((x) => x.name === 'branch-pos')[0].id], dest = j.destination;
+      const main = win.document.getElementById('main'), has = (x) => main.textContent.indexOf(x) >= 0;
+      const offers = () => A.M.byId(j.id).actions.some((a) => a.id === 'provision');
+      const show = async (up) => {
+        Object.assign(j, { state: 'new', vm: null, receiver: '', passes: [], failed_step: '', retry_at: null, image_up: up, creating: up ? up.since : null,
+          detail: up ? 'hcimig\'s boot image is being uploaded to ' + dest + ' first; the new VM is made after that, and the next ones there do not wait for it' : '' });
+        delete j.auto_start;
+        w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+      };
+      await show(null);
+      await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1000);
+      assert.ok(has(T('story.create.title')) && offers(), 'before the order: a person has it created');
+      const since = new Date().toISOString();
+      for (const [up, key] of [[{ since: since }, 'story.image.up'], [{ since: since, percent: 45 }, 'story.image.sent'], [{ since: since, percent: 100 }, 'story.image.ready']]) {
+        await show(up);
+        assert.ok(has(T('story.creating.title')) && has(T(key, { dest: dest, n: up.percent || 0 })), key + ': ' + main.textContent.slice(0, 600));
+        assert.ok(!offers(), 'nothing for the person to press');
+      }
+      assert.ok(lang === 'en' || /[ก-๙]/.test(win.HC.core.managerText(j.detail)), 'the short text has its Thai: ' + win.HC.core.managerText(j.detail));
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a new VM that a person ordered and that is not there yet: the page says what it waits for, in the reader\'s words, and offers no second order (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+      const j = w.jobs[A.M.jobs.filter((x) => x.name === 'branch-pos')[0].id];
+      const main = win.document.getElementById('main');
+      Object.assign(j, { state: 'new', vm: null, receiver: '', passes: [], failed_step: '', retry_at: null, creating: new Date().toISOString() });
+      delete j.auto_start;
+      await visit(win, '#/machine/' + encodeURIComponent(j.id));
+      const made = { p: 'HCI', at: win.HC.core.localTimes('14:05 UTC+07:00') }; // in the reader's zone, as every time on the page
+      for (const [detail, key, v] of [
+        ['waits until HCI has finished the new VM it was asked for at 14:05 UTC+07:00 (id 4711, its task is at 40 %). Nothing has failed: it is used when it is complete', 'ms.crMade', Object.assign({ how: T('ms.crHow', { id: '4711', n: 40 }) }, made)],
+        ['waits until SCP shows the new VM it was asked for at 14:05 UTC+07:00. It may need until 14:15 UTC+07:00, and only then is another one asked for. Nothing has failed: this goes on by itself', 'ms.crShow', Object.assign({}, made, { p: 'SCP', until: win.HC.core.localTimes('14:15 UTC+07:00') })],
+        ['waits until HCI answers (hci-a): no answer to the order. Nothing has failed: the new VM is created by itself once it does', 'ms.crSilent', { p: 'HCI', dest: 'hci-a', why: 'no answer to the order' }]]) {
+        j.detail = detail;
+        w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+        const said = lang === 'en' ? T(key, v).charAt(0).toUpperCase() + T(key, v).slice(1) + '.' : T(key, v);
+        assert.ok(main.textContent.indexOf(T('story.creating.title')) >= 0 && main.textContent.indexOf(said) >= 0, key + ': ' + main.textContent.slice(0, 700));
+        assert.strictEqual(main.querySelector('.next').textContent.toLowerCase().split(T(key, v).toLowerCase()).length, 2, 'once: ' + main.querySelector('.next').textContent);
+        assert.ok(!A.M.byId(j.id).actions.some((a) => a.id === 'provision'), 'no second order is offered');
+        if (key !== 'ms.crSilent') continue;
+        j.auto_start = true; // Save and start: a second sentence follows, and the two do not run into one
+        w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+        assert.ok(main.textContent.indexOf(said + ' ' + T('story.autoFirst')) >= 0, main.textContent.slice(0, 700));
+      }
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
 
@@ -3299,6 +5078,17 @@ function stateWith(jobs, extraNodes) {
       assert.ok(has('"BACKUP"') && has(T('story.retryHeld.todo')), 'the snapshot by its name, and what to do if nobody removes it');
       await visit(win, '#/machines'); await win.timers.advance(1500);
       assert.ok(main.textContent.indexOf(T('fl.cause.retrying', { v: T('stepname.source.held') })) < 0, 'the list does not say that it failed');
+      assert.ok(main.textContent.indexOf(T('cw.wait.held')) >= 0, 'but for what it waits');
+      // What is at work is Hyper-V itself: nobody is sent to look for a backup, or for something to remove.
+      const merging = 'Hyper-V is still merging a checkpoint of this VM';
+      j.detail = 'waits: ' + merging + ' \u2014 trying again at 02:15 (2 of 9). hyperv: another program is at work on this machine: VM "branch-pos": Hyper-V is merging the files of a removed checkpoint (waited for 5m0s). No checkpoint was taken and nothing was read';
+      w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+      await visit(win, '#/machine/' + encodeURIComponent(it.id)); await win.timers.advance(1000);
+      assert.ok(A.M.byId(it0.id).turn === 'auto' && has(T('story.retryMerge.title')) && has(T('story.retryMerge.todo')) && has(T('story.retry.body', { time: win.HC.core.clock(j.retry_at), n: 2, max: 9 })), 'the merge is what it waits for: ' + main.textContent.slice(0, 600));
+      assert.ok(!has(T('story.retryHeld.title')) && !has(T('story.retryHeld.todo')) && !has('another program') && !has(T('story.failed.title')), 'and no other program');
+      await visit(win, '#/machines'); await win.timers.advance(1500);
+      assert.ok(main.textContent.indexOf(win.HC.core.managerText(merging)) >= 0 && main.textContent.indexOf(T('cw.wait.held')) < 0, 'nor in the list');
+      assert.ok(lang === 'en' || win.HC.core.managerText(merging) !== merging, 'in the reader\'s language');
       // The snapshot or shadow copy it was read from went away: the same, in its own words.
       j.failed_step = 'source.gone'; j.retry_why = 'gone'; j.retry_no = 1; j.retry_max = 8;
       j.detail = 'waits: the source is opened anew \u2014 trying again at 02:15 (1 of 8). the source disk stopped answering during the copy (disk 0, at offset 7: the shadow copy of D: can no longer be read)';
@@ -3342,18 +5132,35 @@ function stateWith(jobs, extraNodes) {
       assert.ok(!has(T('story.retry.body', { time: win.HC.core.clock(j.retry_at), n: 1, max: 1 })), 'and names no time for it');
       await visit(win, '#/machines'); await win.timers.advance(1500);
       assert.ok(main.textContent.indexOf(T('cw.wait.away')) >= 0, 'and in the list');
+      // It reports in again, and half a minute later the copy goes on: "does not answer" beside "last heard from just now" until then.
+      await visit(win, '#/machine/' + encodeURIComponent(it.id)); await win.timers.advance(1000);
+      pc.online = true;
+      w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1500);
+      assert.ok(has(T('story.retryBack.title')) && has(T('story.retryBack.body')) && !has(T('story.retryAway.title')) && !has(T('story.retryAway.todo')), 'the PC is back: ' + main.textContent.slice(0, 400));
+      pc.online = false;
       delete j.retry_why; delete j.retry_at; j.failed_step = ''; j.state = 'synced';
       w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
       await visit(win, '#/machine/' + encodeURIComponent(it.id)); await win.timers.advance(1000);
       assert.ok(has(T('story.srcOff.title')) && has(T('story.srcOff.pc', { src: pc.name })), 'a silent PC between copies: asleep, or its agent');
       // A copy whose source is being opened says what that waits for, until it is open.
-      const what = 'waiting for SCP to take the snapshot (1m30s so far)';
-      pc.online = true; j.state = 'syncing'; j.detail = ''; j.progress = { phase: 'opening', opening: what, total_size: 0, total_done: 0 };
-      w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
-      assert.ok(has(T('prog.opening', { what: what })) && !has(T('prog.starting')), 'the line of an opening that takes long');
+      const says = { 'SCP to take the snapshot': 'SCP สร้าง snapshot', 'Hyper-V to merge the files of a removed checkpoint': 'Hyper-V merge ไฟล์ของ checkpoint ที่ลบแล้ว' };
+      let what;
+      for (const one of Object.keys(says)) {
+        what = 'waiting for ' + one + ' (1m30s so far)';
+        pc.online = true; j.state = 'syncing'; j.detail = ''; j.progress = { phase: 'opening', opening: what, total_size: 0, total_done: 0 };
+        w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+        assert.ok(has(T('prog.opening', { what: lang === 'en' ? what : 'รอ ' + says[one] + ' (รอมาแล้ว 1m30s)' })) && !has(T('prog.starting')), 'the line of an opening that takes long: ' + main.textContent.slice(0, 400));
+      }
       j.progress = { phase: 'opening', total_size: 0, total_done: 0 };
       w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
       assert.ok(has(T('prog.starting')) && !has(what), 'nothing of it stays');
+      // Which of its disks: the fourth of five is no measure of how far it is when the largest came first.
+      for (const x of [[{ disk: 1 }, 'prog.disk', { n: 2, of: 5 }], [{ disk: 3, at_once: 1, disks_done: 1 }, 'prog.disk', { n: 2, of: 5 }], [{ disk: 3, at_once: 1 }, 'prog.disk', { n: 1, of: 5 }],
+        [{ disk: 0, at_once: 3, disks_done: 1 }, 'prog.disks', { n: 3, done: 1, of: 5 }], [{ disk: 4, at_once: 1, disks_done: 5 }, 'prog.disk', { n: 5, of: 5 }]]) {
+        j.progress = Object.assign({ phase: 'syncing', disks: 5, total_size: 5e12, total_done: 2e12 }, x[0]); j._speed = 0;
+        w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+        assert.ok(has(T(x[1], x[2])), JSON.stringify(x) + ': ' + main.textContent.slice(0, 600));
+      }
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
   }
@@ -3428,7 +5235,7 @@ function stateWith(jobs, extraNodes) {
       byKey('hci-pw').value = 'S3cret-pass'; byKey('hci-pw').dispatchEvent(mkEvent('input'));
       byKey('hci-go').click(); await win.timers.advance(2500);
       assert.ok(main.querySelector('[data-form="hciopt"]'), 'step 2');
-      assert.ok(main.textContent.indexOf(T('hci.isoAuto')) >= 0, 'the quiet sentence');
+      assert.ok(main.querySelector('.hci-how').textContent.indexOf(T('hci.how.3')) >= 0, 'what happens says who brings the boot image');
       const adv = main.querySelector('[data-hci-adv]');
       assert.ok(adv && adv.hidden, 'escape hatch closed by default');
       assert.ok(!byKey('hci-iso'), 'no boot-image field by default');
@@ -3441,6 +5248,21 @@ function stateWith(jobs, extraNodes) {
       assert.ok(opts.length > 0 && opts.every((v) => /db-1/.test(v)), 'filtered: ' + opts.join(','));
       const sel = byKey('hci-net');
       sel.value = opts[0]; sel.dispatchEvent(mkEvent('change'));
+      // The network while copying has the same list, with a filter of its own. The chosen one stays in sight.
+      const shown = (k) => byKey(k).querySelectorAll('option').map((o) => o.value).filter(Boolean);
+      const find = (k, v) => { byKey(k).value = v; byKey(k).dispatchEvent(mkEvent('input')); };
+      assert.ok(shown('hci-copy-net').some((v) => !/db-1/.test(v)), 'the filter of one list is not that of the other');
+      const other = shown('hci-copy-net').filter((v) => !/db-1/.test(v))[0];
+      byKey('hci-copy-net').value = other; byKey('hci-copy-net').dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+      assert.ok(shown('hci-net').length === opts.length && shown('hci-copy-net').length > opts.length + 1, 'nor after the form is drawn anew');
+      find('hci-copy-net-q', 'db-1');
+      assert.deepStrictEqual(shown('hci-copy-net').slice().sort(), opts.concat(other).sort(), 'what the filter names, and what is chosen');
+      find('hci-net-q', 'nothing-has-this-name');
+      assert.deepStrictEqual(shown('hci-net'), [opts[0]], 'the same for the network of the system');
+      assert.strictEqual(shown('hci-copy-net').length, opts.length + 1, 'without the other list');
+      assert.deepStrictEqual(['hci-net', 'hci-copy-net'].map((k) => byKey(k).getAttribute('aria-label')), [T('vm.network'), T('scp.route.net')], 'each list says what it is for');
+      find('hci-net-q', ''); find('hci-copy-net-q', '');
+      byKey('hci-copy-net').value = ''; byKey('hci-copy-net').dispatchEvent(mkEvent('change')); await win.timers.advance(50);
       // Storage policy (how many copies HCI keeps): automatic by default,
       // which is 2 copies where the datastore has them; the choices follow
       // the datastore.
@@ -3469,10 +5291,21 @@ function stateWith(jobs, extraNodes) {
       assert.strictEqual(posted.params.storage_policy, '3_replica', 'the chosen policy is sent');
       assert.strictEqual(posted.params.storage, 'datastore-a');
       assert.ok(!('iso' in posted.params), 'no iso sent: ' + JSON.stringify(posted.params));
-      // the card says the image is uploaded automatically
+      assert.deepStrictEqual(Object.keys(posted.params).filter((k) => /^copy_/.test(k)), [], 'nor a network while copying that nobody chose');
+      // The card names a boot image only where a person chose one: "uploaded automatically" stood above the refusal of the upload.
       await visit(win, '#/destinations');
       openAllDest(win);
-      assert.ok(mainText(win).indexOf(T('vm.isoAuto')) >= 0, 'card: uploaded automatically');
+      const box = () => win.document.getElementById('main').querySelectorAll('[data-dest]').filter((x) => x.getAttribute('data-dest') === posted.name)[0].querySelector('.dest-facts'), facts = () => box().textContent;
+      assert.ok(facts().indexOf(T('vm.iso')) < 0, facts());
+      // What the row above says stands in the card for a phone only, where the row has no room for it (app.css, in-row).
+      assert.ok(box().classList.contains('in-row') && box().querySelectorAll('.dest-fact').every((x) => x.classList.contains('in-row')) && facts().indexOf('datastore-a') >= 0 && facts().indexOf(T('dest.machines')) >= 0, facts());
+      const own = win.HC.app.demo.world.dests[posted.name];
+      own.params.iso = 'my-image.iso'; win.HC.app.demo.world.changed(); await win.timers.advance(3000); openAllDest(win);
+      assert.ok(facts().indexOf('my-image.iso') >= 0 && !box().classList.contains('in-row'), facts());
+      // One that is there is changed, not added: no steps of a sign-in that is done, nothing that "happens".
+      await visit(win, '#/destinations/edit/' + encodeURIComponent(own.name)); await win.timers.advance(1000);
+      const page = win.document.getElementById('main');
+      assert.ok(page.querySelector('[data-form="hciopt"]') && !page.querySelector('.hci-steps') && !page.querySelector('.hci-how'));
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
   }
@@ -3520,6 +5353,128 @@ function stateWith(jobs, extraNodes) {
     assert.ok(posted, 'saved');
     assert.strictEqual(posted.params.storage, 'FC_Array_Servers', JSON.stringify(posted.params));
   });
+
+  await test('HCI destination: saving its form keeps the settings that were made with the API and have no field there', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const w = win.HC.app.demo.world, realHandle = w.handle;
+    const d = Object.keys(w.dests).map((k) => w.dests[k]).filter((x) => x.driver === 'hci' && (w.conns[x.params.connection] || {}).unlocked)[0];
+    Object.assign(d.params, { cpu: 'host', networks: 'Edge-Prod/vlan-120' });
+    const before = Object.assign({}, d.params);
+    w.changed(); await win.timers.advance(3000);
+    let posted = null;
+    w.handle = function (path, o) { if (path === '/api/destinations' && o && o.method === 'POST') posted = typeof o.body === 'string' ? JSON.parse(o.body) : o.body; return realHandle.call(this, path, o); };
+    await visit(win, '#/destinations/edit/' + encodeURIComponent(d.name)); await win.timers.advance(2500);
+    win.document.getElementById('main').querySelectorAll('button').filter((x) => x.getAttribute('data-key') === 'hci-save')[0].click(); await win.timers.advance(1500);
+    assert.deepStrictEqual(Object.assign({}, posted && posted.params), before);
+  });
+
+  // A closed production network has no DHCP and no way to the manager: new VMs copy over
+  // another one then, and their systems never see it (internal/dest/copynet.go).
+  for (const lang of ['en', 'th']) {
+    await test('HCI destination (' + lang + '), the network while copying: one line says what new VMs need; another network and the addresses there are folded away; a refusal stands at its field', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const T = (k, v) => win.HC.t(k, v);
+      const w = win.HC.app.demo.world, realHandle = w.handle;
+      const d = Object.keys(w.dests).map((k) => w.dests[k]).filter((x) => x.driver === 'hci' && (w.conns[x.params.connection] || {}).unlocked && !x.params.copy_network)[0];
+      const before = Object.assign({}, d.params);
+      let posted = null;
+      w.handle = function (path, o) { if (path === '/api/destinations' && o && o.method === 'POST') posted = typeof o.body === 'string' ? JSON.parse(o.body) : o.body; return realHandle.call(this, path, o); };
+      const main = () => win.document.getElementById('main');
+      const byKey = (k) => main().querySelectorAll('input,button,select').filter((x) => x.getAttribute('data-key') === k)[0];
+      const says = (k, v) => main().textContent.indexOf(T(k, v)) >= 0;
+      const type = async (k, v, ev) => { const i = byKey(k); i.value = v; i.dispatchEvent(mkEvent(ev || 'input')); await win.timers.advance(50); };
+      const save = async () => { posted = null; byKey('hci-save').click(); await win.timers.advance(1500); };
+      const open = async () => { await visit(win, '#/destinations'); await visit(win, '#/destinations/edit/' + encodeURIComponent(d.name)); await win.timers.advance(2500); };
+      const part = () => main().querySelector('[data-hci-copy]');
+      const chosen = () => { const o = byKey('hci-copy-net').querySelectorAll('option').filter((x) => x.selected); return o.length === 1 ? o[0].value : null; };
+      await open();
+      assert.ok(says('hci.networkHint') && part() && part().hidden, 'what new VMs need there, and the other way folded');
+      byKey('hci-copy-btn').click(); await win.timers.advance(50);
+      assert.ok(!part().hidden && chosen() === '', 'the same network unless another is chosen');
+      assert.deepStrictEqual(byKey('hci-copy-net').querySelectorAll('optgroup').map((g) => g.getAttribute('label')), [T('hci.edges'), T('hci.switches')], 'the same networks to choose from');
+      assert.ok(!byKey('hci-copy-range') && !says('hci.networkHintCopy'), 'no addresses are asked for before that');
+      const other = byKey('hci-copy-net').querySelectorAll('option').map((o) => o.value).filter((v) => v && v !== d.params.network)[0];
+      await type('hci-copy-net', other, 'change');
+      assert.ok(byKey('hci-copy-range') && says('hci.networkHintCopy') && !says('hci.networkHint'), 'the line about DHCP is gone from the network that no longer needs it');
+      // What is wrong is said at the field, and nothing is saved.
+      await type('hci-copy-range', '198.51.100.200');
+      await save();
+      const err = part().querySelectorAll('.field-error')[0];
+      assert.ok(err && err.textContent.indexOf(T('ms.cpRange', {}).slice(1)) >= 0, 'refused at its field, in the language of the page: ' + (err && err.textContent));
+      assert.ok(!w.dests[d.name].params.copy_network, 'and not saved');
+      await type('hci-copy-net', byKey('hci-copy-net').querySelectorAll('option').map((o) => o.value).filter((v) => v && v !== other)[0], 'change');
+      assert.strictEqual(part().querySelectorAll('.field-error').length, 0, 'gone with another choice');
+      await type('hci-copy-net', other, 'change');
+      await type('hci-copy-range', '198.51.100.200-198.51.100.220/24'); await type('hci-copy-gw', '198.51.100.1');
+      await save();
+      assert.deepStrictEqual(Object.assign({}, posted.params), Object.assign({}, before, { copy_network: other, copy_range: '198.51.100.200-198.51.100.220/24', copy_gateway: '198.51.100.1' }), 'saved');
+      // The destination's card names it, and the form opens with it.
+      await visit(win, '#/destinations'); openAllDest(win); await win.timers.advance(50);
+      const card = main().querySelectorAll('[data-dest]').filter((x) => x.getAttribute('data-dest') === d.name)[0];
+      assert.ok(card.textContent.indexOf(T('scp.route.net')) >= 0 && card.textContent.indexOf(other) >= 0, 'on its card');
+      await open();
+      assert.ok(!part().hidden && chosen() === other && byKey('hci-copy-range').value === '198.51.100.200-198.51.100.220/24' && byKey('hci-copy-gw').value === '198.51.100.1', 'open where it is set, and filled');
+      // A network that is no longer on the HCI is still what is set: it is not dropped in silence.
+      w.dests[d.name].params.copy_network = 'gone-net';
+      win.HC.app.forms.hci = null; w.changed(); await win.timers.advance(3000);
+      await open();
+      assert.ok(chosen() === 'gone-net', 'one that is not there any more stays chosen until another is');
+      // Back to the network of their system: nothing is left of it.
+      await type('hci-copy-net', '', 'change');
+      assert.ok(!byKey('hci-copy-range') && says('hci.networkHint'));
+      await save();
+      assert.deepStrictEqual(Object.assign({}, posted.params), before, 'taken back');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+
+  await test('a new VM that stays silent: where its destination has no network while copying, the page says where to choose one', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en');
+    const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+    const d = Object.keys(w.dests).map((k) => w.dests[k]).filter((x) => x.driver === 'hci')[0];
+    const j = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.state === 'ready')[0];
+    Object.assign(j, { state: 'provisioned', receiver: '', destination: d.name, provisioned_at: new Date(Date.now() - 3600e3).toISOString() });
+    const page = async () => { w.changed(); await visit(win, '#/machines'); await visit(win, '#/machine/' + j.id); await win.timers.advance(1500); return win.document.getElementById('main').textContent; };
+    const line = T('story.starting.net', { dest: d.name });
+    assert.ok((await page()).indexOf(line) >= 0, 'said, with the destination and the place');
+    d.params.copy_network = 'migration';
+    assert.ok((await page()).indexOf(line) < 0, 'not where one is chosen');
+    delete d.params.copy_network; d.driver = 'scp';
+    assert.ok((await page()).indexOf(line) < 0, 'nor through SCP, where one is always chosen');
+    d.driver = 'hci'; j.provisioned_at = new Date().toISOString();
+    assert.ok((await page()).indexOf(line) < 0, 'nor while it may still be starting');
+    assert.deepStrictEqual(badText(win), []);
+  });
+
+  for (const lang of ['en', 'th']) {
+    await test('[' + lang + '] a new VM that a cutover handed to a tenant of SCP copies again and stays silent: the page says where it is and what to do', async () => {
+      const win = await bootDemo('?demo=1&all=1&scp=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
+      const j = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.state === 'synced' && x.target && x.target.tenant_name === 'finance')[0];
+      const page = async () => { w.changed(); await win.timers.advance(3500); return win.document.getElementById('main').textContent; };
+      await visit(win, '#/machine/' + j.id);
+      const nets = j.target.cards.map((c) => c.label || c.network).filter((n, i, all) => all.indexOf(n) === i).join(', ');
+      const on = T('story.tenant.on', { tenant: j.target.tenant_name, nets: nets }), none = T('story.tenant.noNet', { tenant: j.target.tenant_name });
+      Object.assign(j, { state: 'synced', busy: '', scp: { connection: j.target.scp, state: 'done', server_id: 's', allocated: true, placed: true } });
+      Object.assign(w.nodes[j.source_node], { last_seen: new Date().toISOString(), online: true });
+      Object.assign(w.nodes[j.receiver], { last_seen: new Date(Date.now() - 3600e3).toISOString(), online: false });
+      let text = await page();
+      assert.ok(nets && text.indexOf(T('story.rcvOff.title')) >= 0 && text.indexOf(on) >= 0 && text.indexOf(T('story.rcvOff.restart')) < 0, 'it had reported in before: ' + text.slice(0, 700));
+      Object.assign(j, { state: 'provisioned', receiver: '', provisioned_at: new Date(Date.now() - 3600e3).toISOString() });
+      const d = w.dests[j.destination]; d.driver = 'scp';
+      text = await page();
+      assert.ok(text.indexOf(on) >= 0 && text.indexOf(T('story.starting.restart')) < 0, 'it never did: ' + text.slice(0, 700));
+      j.scp.placed = false;
+      text = await page();
+      assert.ok(text.indexOf(none) >= 0 && text.indexOf(on) < 0, 'the hand-over had not come to its network: ' + text.slice(0, 700));
+      j.scp.allocated = false;
+      text = await page();
+      assert.ok(text.indexOf(none) < 0 && text.indexOf(on) < 0 && text.indexOf(T('story.starting.restart')) >= 0, 'one in SCP\'s own project is on the network for the copies: ' + text.slice(0, 700));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
 
   // ------------------------------------------- the system first, then its command
   for (const lang of ['en', 'th']) {
@@ -3620,7 +5575,10 @@ function stateWith(jobs, extraNodes) {
     assert.ok(C.cutoverSteps(job('a', 'synced'), false, false).every((k) => !/Agent/.test(k)), 'agentless: no agent step');
     // Keeping the MAC addresses: at the switch where hcimig operates the destination, from creation where a person does.
     assert.ok(C.cutoverSteps(job('a', 'synced', { keep_mac: true }), false, false).indexOf('cut.keepMacSwitch') >= 0 && C.cutoverSteps(job('a', 'synced', { keep_mac: true }), true, false).indexOf('cut.keepMac') >= 0);
-    assert.ok(C.cutoverSteps(job('a', 'synced'), false, false).every((k) => !/keepMac/.test(k)), 'no MAC step without the option');
+    assert.ok(C.cutoverSteps(job('a', 'synced'), false, false).every((k) => !/keepMac|keepUuid/.test(k)), 'no MAC step without the option');
+    // The source's hardware id: a step only where the source goes off. Left on, the dialog says that first.
+    const id = job('a', 'synced', { gets_uuid: { shown: 'x', has: false, needs_off: true } });
+    assert.ok(C.cutoverSteps(id, false, false, 'shutdown').indexOf('cut.keepUuid') >= 0 && ['keep', 'disconnect'].every((a) => C.cutoverSteps(id, false, false, a).indexOf('cut.keepUuid') < 0), 'the hardware id');
     // A VMware VM read through its platform, with "shut down" chosen: shut down first, then the final copy.
     const vmw = { machine: { platform: 'vmware' } };
     assert.strictEqual(C.cutoverSteps(job('a', 'synced', { start_destination: true }), false, false, 'shutdown', vmw).slice(0, 3).join(' '), 'cut.shutdownFirst cut.final cut.start');
@@ -3638,6 +5596,15 @@ function stateWith(jobs, extraNodes) {
     }
     assert.ok(C.cutoverSteps(job('a', 'synced'), false, true, 'disconnect', { machine: { platform: 'windows' }, agent_files: { program: 'x' } }).indexOf('cut.disconnect') >= 0, 'an agent disables its own cards after the final copy');
     assert.ok(C.cutoverSteps(job('a', 'synced'), false, false, 'keep', hvs).every((k) => !/First/.test(k)), 'nothing first when the source is kept');
+    // A VM that was off when its reader last looked: nothing runs on it that could be paused or keep running.
+    for (const s of [vmw, hvs, scps]) {
+      const steps = (after, params) => C.cutoverSteps(job('a', 'synced', { start_destination: true, freeze: true, params: params }), false, false, after, Object.assign({ power: 'off' }, s)).join(' ');
+      assert.strictEqual(steps('keep'), 'cut.off cut.final cut.start cut.offOutage');
+      assert.strictEqual(steps('shutdown'), 'cut.offShutdown cut.final cut.start cut.offOutage');
+      assert.strictEqual(steps('disconnect'), 'cut.offDisconnect cut.final cut.start cut.offOutage');
+      assert.ok(/cut\.shutdown /.test(steps('shutdown', { shutdown_order: 'after' })), 'the old order by the job setting: its own words');
+      assert.strictEqual(C.cutoverSteps(job('a', 'synced', { start_destination: true }), false, false, 'keep', Object.assign({ power: 'on' }, s))[0], 'cut.noFreeze', 'one that was on');
+    }
     // The cutover forecast: what the final copy reads, a time when one is
     // known, and a warning only above the target with a known time.
     assert.strictEqual(C.forecastKeys(null), null);
@@ -3665,10 +5632,18 @@ function stateWith(jobs, extraNodes) {
         if (it.job.state !== 'done') { assert.ok(!sec, it.name + ': only finished machines have the block'); continue; }
         assert.ok(sec, it.name + ': Clean up block');
         sec.querySelectorAll('[data-cleanup]').forEach((r) => seen[r.getAttribute('data-cleanup')].add(r.getAttribute('data-state')));
+        // What asks something of a person is counted and stands open; what does not is behind one line.
+        const fold = sec.querySelector('details'), open = sec.querySelectorAll('[data-cleanup]').filter((r) => !fold || !fold.contains(r)).map((r) => r.getAttribute('data-state'));
+        const shut = fold ? fold.querySelectorAll('[data-cleanup]').map((r) => r.getAttribute('data-state')) : [];
+        assert.strictEqual(Number(sec.getAttribute('data-clean-left')), open.length, it.name + ': ' + open.join(' '));
+        assert.ok(!open.some((s) => ['kept', 'removed', 'detached', 'agentless'].includes(s)) && !shut.some((s) => ['unknown', 'there', 'manual', 'refused', 'partial', 'unreachable'].includes(s)), it.name + ': open ' + open.join(' ') + ', behind the line ' + shut.join(' '));
+        // Cut over: nothing about the boot image, and nothing to read before the cutover.
+        const vm = main.querySelector('[data-panel="machines"]').textContent;
+        for (const k of ['vm.iso', 'vm.receiver', 'pre.read']) assert.ok(vm.indexOf(T(k)) < 0, it.name + ': ' + k);
         assert.deepStrictEqual(badText(win), [], it.name);
       }
       const want = { agent: ['agentless', 'unknown', 'kept', 'there', 'removing', 'removed', 'partial', 'refused', 'unreachable'],
-        guest: ['agentless', 'unknown', 'kept', 'removed', 'nothing', 'partial', 'not-run'], snapshots: ['agentless', 'vss', 'none'], iso: ['detached', 'manual'], via: ['collector', 'host'] };
+        guest: ['unknown', 'kept', 'removed', 'nothing', 'partial', 'not-run'], snapshots: ['agentless', 'vss', 'none'], iso: ['detached', 'manual'], via: ['collector', 'host'] };
       Object.keys(want).forEach((k) => want[k].forEach((st) => assert.ok(seen[k].has(st), 'demo lacks ' + k + '=' + st + ' (has ' + [...seen[k]].join(',') + ')')));
       // An unreachable source: the one command to run there, with Copy.
       const legacy = A.M.jobs.filter((x) => x.name === 'legacy-2008')[0];
@@ -3705,6 +5680,151 @@ function stateWith(jobs, extraNodes) {
     });
   }
 
+  for (const lang of ['en', 'th']) {
+    await test('a machine that went back (' + lang + '): how its new VM is, what became of its source, and what is left, each once', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, T = win.HC.t, C = win.HC.core;
+      const main = () => win.document.getElementById('main'), many = (s) => main().textContent.split(s).length - 1;
+      const j = Object.values(w.jobs).filter((x) => x.state === 'done' && !x.app_group && !w.isManual(x) && ((w.nodes[x.source_node] || {}).machine || {}).platform === 'vmware')[0];
+      assert.ok(j && j.vm, 'a finished VMware VM in the demo');
+      const kept = 'Nothing was done to the source at the cutover: it is as it was. Check that its application answers and that nothing else took its IP address';
+      const asked = 'The source VM is started again through its platform (the log says whether that worked)';
+      const inside = 'The source is still off: it was shut down from inside, and hcimig cannot start a machine that is off. Start it yourself';
+      const leftOff = 'the source was off before the cutover and was left off: hcimig did not shut it down, so it does not start it. Start it on its own platform if it is wanted';
+      const trust = 'The new VM may have changed the password of the computer account it shares with the source in the domain EXAMPLE: if Windows on the source says that the trust relationship with the domain failed, sign in as a local administrator and run Test-ComputerSecureChannel -Repair -Credential EXAMPLE\\administrator in PowerShell';
+      const off = 'the new VM "' + j.vm.name + '" was powered off through its platform (not deleted; its disks are as they were at that moment)';
+      const hand = 'hcimig does not operate the destination manual and did not power the new VM off: whoever went back was told to shut it down first';
+      for (const [name, vm, source, more, state, check] of [
+        ['kept', off, kept, {}, 'off', null], ['asked', off, asked, {}, 'off', 'todo'], ['inside', off, inside, { by_hand: true }, 'off', 'todoHand'],
+        ['left off', off, leftOff, { left_off: true }, 'off', null], ['by hand', hand, kept, {}, 'look', null], ['restarted', off, asked, { reimaged: new Date(Date.now()).toISOString() }, 'image', 'todo'], ['account', off, asked, { trust: trust }, 'off', 'todo']]) {
+        const extra = Object.assign({}, more), acct = extra.trust; delete extra.trust;
+        Object.assign(j, { state: 'failed', failed_step: 'cutover.go-back', back: Object.assign({ at: new Date(Date.now()).toISOString(), by: 'admin', vm: vm, source: source }, extra),
+          detail: 'went back after the cutover: ' + vm + '. ' + source + '. To cut over again later: start the new VM from the boot image again (on this page), then copy and cut over; the next copy compares everything and sends only what differs. Until then, what was written on the new VM since the cutover is on its disks only. The next copy overwrites it: save what is still needed of it first' + (acct ? '. ' + acct : '') });
+        delete j.check; w._rowsClean = false; w.changed(); await win.timers.advance(6500);
+        await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id));
+        const at = name + ': ' + main().textContent.slice(0, 1500);
+        assert.strictEqual(many(T('back.done.body') + ' ' + T('back.done.vm.' + state)), 1, at);
+        const says = main().querySelector('.server-says').textContent;
+        assert.ok(says.indexOf(T('back.done.source')) === 0 && says.indexOf(C.managerText(source).slice(1, 40)) > 0, at);
+        assert.strictEqual(says.indexOf('Test-ComputerSecureChannel') > 0, !!acct, at);
+        assert.ok(!main().querySelector('[data-calm]'), at);
+        // Of the rest of the manager's message nothing stands a second time: how to cut over again, and what the next copy overwrites.
+        for (const s of ['went back after the cutover: ', off, C.managerText('The next copy overwrites it: save what is still needed of it first')]) assert.strictEqual(says.indexOf(s), -1, at);
+        assert.strictEqual(many(T(more.reimaged ? 'back.done.againNow' : 'back.done.again')), 1, at);
+        assert.deepStrictEqual(['todo', 'todoHand'].filter((k) => many(T('common.whatToDo') + ' ' + T('back.done.' + k))), check ? [check] : [], at);
+      }
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('after a cutover (' + lang + '): going back says what hcimig does and what is left for you, by who took the source off; what is left behind says what to look for; what is done is one quiet line', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, T = win.HC.t, C = win.HC.core;
+      const main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const close = async () => { const b = dlg().querySelectorAll('button'); b.filter((x) => x.textContent === T('common.cancel') || x.textContent === T('common.close'))[0].click(); await win.timers.advance(400); };
+      const load = async () => { w._rowsClean = false; w.changed(); await win.timers.advance(6500); };
+      const job = (p) => Object.values(w.jobs).filter((x) => x.state === 'done' && !x.app_group && !w.isManual(x) && (w.nodes[x.source_node] || {}).machine && w.nodes[x.source_node].machine.platform === p && !(x.target || {}).pool)[0];
+      const step2 = () => main().querySelector('[data-go-back-source]').textContent;
+      for (const [p, after, image, key] of [['vmware', 'shutdown', false, 'shutdown'], ['vmware', 'disconnect', false, 'disconnect'], ['linux', 'shutdown', false, 'shutdown.hand'], ['linux', 'disconnect', false, 'disconnect.hand'], ['linux', 'keep', false, 'keep'], ['linux', 'keep', true, 'image'], ['linux', 'shutdown', true, 'image']]) {
+        const j = job(p), n = w.nodes[j.source_node], at = p + ' ' + after + (image ? ' from the boot image: ' : ': ');
+        Object.assign(j, { source_after: after, shutdown_source: after === 'shutdown', source_by_cutover: after === 'keep' ? '' : after }); delete j.old_vm; delete j.source_unsure; delete n.machine.boot_image;
+        if (image) n.machine.boot_image = true;
+        await load(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id));
+        assert.ok(step2().indexOf(T('back.was.' + (image ? 'image' : after))) >= 0 && (image || step2().indexOf(T('back.was.image')) < 0), at + step2());
+        if (after === 'keep') assert.deepStrictEqual(['old.on', 'old.image'].map((k) => main().textContent.indexOf(T(k)) >= 0), [!image, image], at + 'what became of the source');
+        win.HC.appInternals.perform(A.M.byId(j.id), { id: 'go-back' }); await win.timers.advance(400);
+        const said = dlg().querySelectorAll('li').map((x) => x.textContent);
+        assert.ok(said.indexOf(T('back.ask.l2.' + key)) >= 0, at + said.join(' | '));
+        assert.strictEqual(['keep', 'shutdown', 'shutdown.hand', 'disconnect', 'disconnect.hand', 'image'].filter((k) => said.indexOf(T('back.ask.l2.' + k)) >= 0).length, 1, at + 'one of them');
+        await close();
+        // Nothing was installed: no row for a copy of it in the new VM, and a snapshot is not "installed".
+        const guest = main().querySelector('[data-cleanup="guest"]'), snap = main().querySelector('[data-cleanup="snapshots"]').textContent;
+        assert.strictEqual(!guest, p === 'vmware' || image, at + 'the agent\'s copy');
+        if (!guest) assert.ok(snap.indexOf(T('clean.state.agentless')) < 0 && snap.indexOf(T(image ? 'clean.state.none' : 'clean.state.vss')) >= 0, at + snap);
+        delete n.machine.boot_image;
+      }
+      // What hcimig did not look for in the new VM is named; an agent too old to be removed from here is not "not known".
+      const j = job('linux'), n = w.nodes[j.source_node], id = '#/machine/' + encodeURIComponent(j.id), files = n.agent_files;
+      const row = (k) => main().querySelector('[data-cleanup="' + k + '"]'), fold = (k) => !!row(k).closest('.fold-quiet'), left = () => Number(main().querySelector('.sec-cleanup').getAttribute('data-clean-left'));
+      Object.assign(j, { guest_cleanup: { state: 'not-run' }, source_after: 'keep', source_by_cutover: '' }); delete n.removal;
+      n.agent_files = Object.assign({}, files, { units: ['/etc/systemd/system/hcimig-agent.service'], rc_local: '/etc/rc.local' });
+      await load(); await visit(win, '#/'); await visit(win, id);
+      const look = row('guest').textContent;
+      assert.ok([T('clean.guest.look'), files.program, 'hcimig-agent.service', T('clean.look.rc', { file: '/etc/rc.local' })].every((x) => look.indexOf(x) >= 0) && !fold('guest'), look);
+      n.agent_files = null; await load(); await visit(win, '#/'); await visit(win, id);
+      assert.ok(row('guest').textContent.indexOf(T('clean.guest.unknown')) >= 0 && row('agent').textContent.indexOf(T('clean.state.manual')) >= 0 && row('agent').textContent.indexOf(T('clean.state.unknown')) < 0, row('agent').textContent);
+      n.agent_files = files; j.guest_cleanup = { state: 'nothing' };
+      // A silent source: whose command it is, once.
+      n.removal = { state: 'unreachable', command: 'sudo /root/hcimig agent --uninstall' }; n.online = false; await load(); await visit(win, '#/'); await visit(win, id);
+      assert.ok(row('agent').textContent.indexOf(T('clean.command', { src: n.name })) < 0 && row('agent').querySelector('pre'), row('agent').textContent);
+      // The program file goes later: then it is not said that the files are gone. An agent that goes once the network is off is not told so "after that".
+      n.removal = { state: 'after-off', result: { program: 'at-restart', shutdown: 'requested', then: 'disconnect' } }; await load(); await visit(win, '#/'); await visit(win, id);
+      assert.ok(row('agent').textContent.indexOf(T('clean.agent.after-off', { src: n.name })) >= 0 && row('agent').textContent.indexOf(T('clean.netoff')) < 0, row('agent').textContent);
+      n.removal = { state: 'removed', result: { program: 'removed' } }; await load(); await visit(win, '#/'); await visit(win, id);
+      assert.strictEqual(left(), 0);
+      // The VM on HCI it was read from: back as it was is a record; waiting for the sign-in, or failed, it is left for you.
+      const hs = { id: 'hs-x', connection: 'hci-old', url: 'https://hci-old.example.com', vmid: '1', name: 'old-vm', macs: [], changes: [], state: 'reported', node_id: j.source_node, job: j.id }, was = w.hciSources;
+      for (const st of ['reported', 'failed', 'restored']) {
+        hs.state = st; w.hciSources = [hs]; await load(); await visit(win, '#/'); await visit(win, id);
+        assert.strictEqual(fold('hcisrc') ? 0 : 1, st === 'restored' ? 0 : 1, st); assert.strictEqual(left(), st === 'restored' ? 0 : 1, st);
+        assert.strictEqual(main().textContent.indexOf(T('clean.hcisrc.changed', { name: 'old-vm', conn: 'hci-old' })) >= 0, st === 'reported', 'finished: not "when it ends"');
+      }
+      w.hciSources = was; await load();
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('before something is given up or removed (' + lang + '): the source is said as it is; what else uses the sign-in is looked up, not asked', async () => {
+      const win = await bootDemo('?demo=1&all=1&scp=1', lang), A = win.HC.app, w = A.demo.world, T = win.HC.t;
+      const main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], said = () => dlg().querySelectorAll('li').map((x) => x.textContent);
+      const close = async () => { dlg().querySelectorAll('button').filter((x) => x.textContent === T('common.cancel') || x.textContent === T('common.close'))[0].click(); await win.timers.advance(400); };
+      const key = (re) => main().querySelectorAll('button').filter((b) => re.test(b.getAttribute('data-key') || ''))[0];
+      const load = async () => { w._rowsClean = false; w.changed(); await win.timers.advance(6500); };
+      const j = Object.values(w.jobs).filter((x) => x.state === 'synced' && !w.isManual(x) && x.vm && !x.app_group)[0], now = new Date().toISOString();
+      for (const [set, line] of [[{ source_was_off: true }, 'confirm.stop.l2.off'], [{ source_services_again: 'they were started on it' }, 'confirm.stop.l2'], [{ source_off_first: true }, 'confirm.giveUpHeld.off'], [{}, 'confirm.giveUpHeld.back']]) {
+        ['source_was_off', 'source_services_again', 'source_off_first'].forEach((k) => { delete j[k]; });
+        Object.assign(j, { state: 'failed', failed_step: 'cutover.source-off', detail: 'the source is not confirmed off', source_hold: { at: now, after: 'shutdown', why: 'its platform does not answer', final: now } }, set);
+        await load();
+        win.HC.appInternals.perform(A.M.byId(j.id), { id: 'stop' }); await win.timers.advance(400);
+        assert.deepStrictEqual(said().slice(1), [T(line)], line);
+        await close();
+      }
+      // Known to be off (or off the network) by this cutover: said with who brings it back, hcimig or, for one its own agent took off, a person.
+      const C = win.HC.core, held = (hand) => Object.values(w.jobs).filter((x) => x.state === 'synced' && !w.isManual(x) && x.vm && !x.app_group && C.backByHand(w.nodes[x.source_node]) === hand)[0];
+      for (const hand of [false, true]) {
+        const h = held(hand), H = hand ? 'Hand' : '', late = { at: now, after: 'shutdown', why: 'silent', final: now, too_late: { off: now, seconds: 900 } };
+        for (const [set, line, src] of [[{ source_hold: late, source_by_cutover: 'off' }, 'confirm.giveUpHeld.off' + H], [{ start_refused: 'not enough memory', source_by_cutover: 'off' }, 'confirm.giveUpHeld.off' + H, 'off'],
+          [{ start_refused: 'not enough memory', source_by_cutover: 'net-off' }, 'confirm.giveUpHeld.net' + H, 'net-off'], [{ hook_hold: { at: now, point: 'before-start', why: 'refused', status: 503, where: 'hooks.example.com', from: 'global', source: 'net-off' } }, 'confirm.giveUpHeld.net' + H, 'net-off'],
+          [{ start_refused: 'not enough memory' }, 'confirm.stop.l2', 'none']]) {
+          ['source_hold', 'hook_hold', 'start_refused', 'source_by_cutover'].forEach((k) => { delete h[k]; });
+          Object.assign(h, { state: 'failed', failed_step: 'power.dest-on', detail: 'the new VM was not started' }, set);
+          await load();
+          win.HC.appInternals.perform(A.M.byId(h.id), { id: 'stop' }); await win.timers.advance(400);
+          assert.deepStrictEqual(said().slice(1), [T(line)], hand + ' ' + line);
+          await close();
+          if (!src) continue;
+          await visit(win, '#/machine/' + encodeURIComponent(h.id)); await win.timers.advance(1500);
+          assert.ok(main().textContent.indexOf(T('story.hookhold.src.' + src + (hand && src !== 'none' ? '.hand' : ''))) >= 0, hand + ' ' + src + ': ' + main().textContent.slice(0, 700));
+          await visit(win, '#/');
+        }
+      }
+      // The new VM stays unless the box is ticked, and deleting it says nothing of the source as a whole: that is started again.
+      j.source_off_first = true; await load();
+      win.HC.appInternals.perform(A.M.byId(j.id), { id: 'delete' }); await win.timers.advance(400);
+      assert.ok(T('confirm.remove.vmStays', { vm: j.vm.name, dest: '@' }).split('@').every((x) => said().slice(-1)[0].indexOf(x) >= 0), said().join(' | '));
+      await close();
+      await visit(win, '#/destinations'); await win.timers.advance(2500);
+      const ds = A.S.destinations.filter((d) => d.driver === 'hci'), free = ds.filter((d) => key(new RegExp('^dest-remove-' + d.name + '$')))[0];
+      const conn = free.params.connection, too = ds.filter((d) => d.params.connection === conn && d.name !== free.name).map((d) => d.name);
+      Object.values(w.jobs).forEach((x) => { if (x.destination === free.name && x.state !== 'done') x.destination = 'none'; }); await load();
+      key(new RegExp('^dest-remove-' + free.name + '$')).click(); await win.timers.advance(400);
+      assert.strictEqual(said().slice(-1)[0], too.length ? T('confirm.dest.connFor', { conn, dests: too.join(', ') }) : T('confirm.dest.conn'));
+      await close();
+      const scp = A.S.destinations.filter((d) => d.driver === 'scp')[0].params.connection;
+      key(new RegExp('^conn-remove-' + scp + '$')).click(); await win.timers.advance(400);
+      assert.ok(said().length === 1 && said()[0].indexOf(A.S.destinations.filter((d) => d.driver === 'scp')[0].name) >= 0 && dlg().querySelectorAll('button').map((b) => b.textContent).join() === T('common.close'), said().join(' | '));
+      await close();
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+
   await test('what a copy left on the source is named, tried again, and goes away by itself', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
@@ -3717,10 +5837,10 @@ function stateWith(jobs, extraNodes) {
     dj.source_left = left(); await show(done.id);
     const row = () => main.querySelector('[data-cleanup="snapshots"]');
     assert.ok(row() && row().getAttribute('data-state') === 'there' && !row().closest('.fold-quiet'), 'it is with what is left for you');
-    assert.ok(row().textContent.indexOf(snap) >= 0 && row().textContent.indexOf('another task is in progress') >= 0, row().textContent);
+    assert.ok(row().textContent.indexOf(snap) >= 0 && row().textContent.indexOf('Another task is in progress.') >= 0, row().textContent);
     assert.ok(!main.querySelector('[data-source-left]'), 'said once');
     const buttons = row().querySelectorAll('button');
-    assert.deepStrictEqual(buttons.map((b) => b.textContent), [T('act.tidySource')], 'its reader is there: it looks');
+    assert.deepStrictEqual(buttons.map((b) => b.textContent), [T('act.retryNow')], 'its reader is there: it looks');
     buttons[0].click(); await win.timers.advance(1500);
     assert.ok(!dj.source_left && row().getAttribute('data-state') === 'agentless', 'gone');
     // One that is still copied: a quiet line with the copies.
@@ -3898,6 +6018,40 @@ function stateWith(jobs, extraNodes) {
   }
   const keyed = (win, k) => win.document.getElementById('main').querySelectorAll('input,button,textarea').filter((b) => b.getAttribute('data-key') === k)[0];
   const typeIn = (inp, v) => { inp.value = v; inp.dispatchEvent(mkEvent('input')); };
+
+  await test('times and speed: read and set in the time zone of the browser', async () => {
+    const w = authWorld({ set: true }), rest = w.fetch, asked = [];
+    w.authed = true;
+    w.fetch = (url, init) => {
+      if (!/^\/api\/(times|waves|notifications)/.test(url)) return rest(url, init);
+      asked.push([init.method, url, init.headers['X-Hcimig-TZ'], init.body || '']);
+      return Promise.resolve({ status: 200, ok: true, statusText: '', json: () => Promise.resolve(url === '/api/notifications' ? { destinations: [], settings: { defaults: {} }, categories: ['problem'] } : url === '/api/times/ask' ? { first_copy: null, holds: [] } : url === '/api/waves' ? { waves: [] } : { times: [], places: [], zone: 'Asia/Bangkok', seen: [{ machines: 2, days: 2, from: '22:00', to: '04:00' }] }) });
+    };
+    const win = await bootAuth(w, 'en');
+    win.Intl = { DateTimeFormat: () => ({ resolvedOptions: () => ({ timeZone: 'Asia/Bangkok' }) }) };
+    await visit(win, '#/settings?g=copy'); await win.timers.advance(500);
+    keyed(win, 'times-take-all').click(); await win.timers.advance(500);
+    keyed(win, 'times-new').click(); await win.timers.advance(500);
+    assert.deepStrictEqual(asked.filter((x) => x[1] !== '/api/waves'), [['GET', '/api/times', 'Asia/Bangkok', ''], ['POST', '/api/times', 'Asia/Bangkok', '{"for":"all","name":"","times":{"rest":"auto","rows":[{"from":"22:00","to":"04:00","do":"none"}]}}'],
+      ['GET', '/api/times', 'Asia/Bangkok', ''], ['POST', '/api/times/ask', 'Asia/Bangkok', '{"for":"all","name":"","times":null}']]);
+    // The rows of a wave are given without a zone as well.
+    asked.length = 0;
+    await visit(win, '#/waves/new'); await win.timers.advance(500);
+    typeIn(keyed(win, 'wv-f-name'), 'w-1'); typeIn(keyed(win, 'wv-f-start'), '2030-01-05T20:00'); typeIn(keyed(win, 'wv-f-end'), '2030-01-06T06:00');
+    const sel = win.document.getElementById('main').querySelectorAll('select').filter((x) => x.getAttribute('data-key') === 'wv-f-times')[0];
+    sel.value = 'night'; sel.dispatchEvent(mkEvent('change'));
+    keyed(win, 'wv-f-save').click(); await win.timers.advance(500);
+    const put = asked.filter((x) => x[0] !== 'GET' && /^\/api\/waves/.test(x[1]))[0];
+    // A destination of notifications keeps it, for the times in its messages.
+    win.HC.app.caps = { list: ['notifications'], missing: [] };
+    await visit(win, '#/settings');
+    win.document.getElementById('main').querySelectorAll('[data-set-tab]').filter((b) => b.getAttribute('data-set-tab') === 'tell')[0].click(); await win.timers.advance(500);
+    keyed(win, 'ntf-add-webhook').click(); await win.timers.advance(100);
+    win.document.querySelectorAll('dialog').slice(-1)[0].querySelectorAll('button').filter((b) => b.textContent === win.HC.t('hk.save'))[0].click(); await win.timers.advance(500);
+    const add = asked.filter((x) => x[0] === 'POST' && x[1] === '/api/notifications')[0];
+    assert.ok(add && add[2] === 'Asia/Bangkok', JSON.stringify(add));
+    assert.ok(put && put[2] === 'Asia/Bangkok' && JSON.stringify(JSON.parse(put[3]).times) === '{"rest":"none","rows":[{"from":"20:00","to":"06:00","do":"auto"}]}', JSON.stringify(put));
+  });
 
   for (const lang of ['en', 'th']) {
     await test('sign in with the password; show/hide; wrong and locked; forgot line; token folded; sign out (' + lang + ')', async () => {
@@ -4086,7 +6240,7 @@ function stateWith(jobs, extraNodes) {
       for (const x of [win, w2, w3]) { assert.deepStrictEqual(badText(x), []); assert.deepStrictEqual(Object.keys(x.HC.i18n.missing), []); }
     });
 
-    await test('community-supported, not a Sangfor product: on the sign-in page, in the footer of every page, once in the first run; help only when the manager names it (' + lang + ')', async () => {
+    await test('community-supported, not a Sangfor product: on the sign-in page, in the footer of every page; help only when the manager names it (' + lang + ')', async () => {
       const line = (x) => x.HC.t('notice.community');
       const has = (node, x) => node && node.querySelector('[data-community]') && node.querySelector('[data-community]').textContent.indexOf(line(x)) === 0;
       const w1 = await bootDemo('?demo=1&signin=1', lang);
@@ -4104,7 +6258,7 @@ function stateWith(jobs, extraNodes) {
       A.S.help = 'help.example.invalid'; A.drawn = null; await visit(win, '#/settings');
       assert.ok(A.footEl.querySelector('[data-community-help]').textContent.indexOf('help.example.invalid') >= 0, 'the place the manager names');
       const w3 = await bootDemo('?demo=1&n=0', lang);
-      assert.strictEqual(w3.document.getElementById('main').querySelectorAll('[data-community]').length, 1, 'once in the first-run steps');
+      assert.ok(!w3.document.getElementById('main').querySelector('[data-community]') && has(w3.HC.app.footEl, w3), 'an empty manager: in the footer, once');
       if (lang === 'th') assert.ok(/Sangfor/.test(line(win)) && line(win) !== win.HC.i18n.dicts.en['notice.community'], 'Thai is its own sentence');
       for (const x of [w1, w2, win, w3]) { assert.deepStrictEqual(badText(x), []); assert.deepStrictEqual(Object.keys(x.HC.i18n.missing), []); }
     });
@@ -4219,7 +6373,7 @@ function stateWith(jobs, extraNodes) {
     const box = (k) => main.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === k)[0];
     assert.ok(box('set-track') && box('set-track').checked === true, 'tracking on by default');
     assert.ok(box('set-skip') && box('set-skip').checked === false, 'skipping off by default');
-    assert.ok(main.textContent.indexOf(T('set.skip.hint')) >= 0 && /in our lab \(vSphere 6\.7\)/.test(T('set.skip.hint')) && /is empty on the new VM/.test(T('set.skip.hint')), 'the risk is said, and where it was seen');
+    assert.ok(main.textContent.indexOf(T('set.skip.hint')) >= 0 && /VMware's list can miss areas with data/.test(T('set.skip.hint')) && /is empty on the new VM/.test(T('set.skip.hint')), 'the risk is said');
     box('set-skip').checked = true; box('set-skip').dispatchEvent(mkEvent('change'));
     await win.timers.advance(1500);
     assert.strictEqual(A.S.options.skip_unused, true, 'switched on when asked');
@@ -4296,7 +6450,7 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/add/sangfor');
     const ways = main.querySelector('.way-cards');
     assert.strictEqual(ways.getAttribute('data-ways'), 'hci,scp', 'no SCP yet: HCI only first');
-    assert.ok(main.textContent.indexOf(T('add.way.note')) >= 0, 'without SCP, what that means');
+    assert.ok(/has to be shut down first/.test(ways.querySelector('[data-way="hci"]').textContent) && (main.textContent.match(/shut down/g) || []).length === 1, 'without SCP, what that means: on its card, once');
     assert.strictEqual(main.querySelector('[data-add-stage]').getAttribute('data-add-stage'), '1', 'still choosing the kind');
     assert.ok(ways.querySelectorAll('a.way-card').every((a) => !a.getAttribute('aria-current')), 'neither chosen for the person');
     await visit(win, '#/add/scp');
@@ -4440,7 +6594,11 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(main.querySelectorAll('[aria-current="step"]').length, 1, 'one step is current');
     assert.deepStrictEqual(main.querySelectorAll('.route-group').map((g) => g.querySelectorAll('a.route-card').map((a) => a.getAttribute('data-route')).join(',')),
       ['vmware,hyperv,nutanix,sangfor', 'linux,windows', 'iso'], 'platforms, agents, powered-off');
+    // A platform without a card of its own: one line under the platforms says what to choose.
+    assert.match(main.querySelector('.g-platform').querySelector('[data-add="other"]').textContent, /Proxmox, KVM or another platform: choose Linux or Windows/);
+    assert.strictEqual(main.querySelectorAll('[data-add="other"]').length, 1);
     await visit(win, '#/add/linux');
+    assert.strictEqual(main.querySelectorAll('[data-add="other"]').length, 0, 'gone once a kind is chosen');
     await system(win, 'linux', 'now');
     assert.strictEqual(stage(), '2', 'a command to run: connect');
     assert.ok(main.querySelector('.is-main').querySelector('[data-command="linux"]'), 'the command is the step to act on');
@@ -4502,7 +6660,7 @@ function stateWith(jobs, extraNodes) {
     // A pool with no HCI sign-in: linked by hand to an HCI connection.
     const si = rowsNow().filter((r) => r.getAttribute('data-pool-state') === 'needs-sign-in')[0];
     const pid = si.getAttribute('data-pool');
-    assert.ok(/No HCI connection is linked to this pool/.test(linkOf(si).textContent), 'no link is said');
+    assert.strictEqual(linkOf(si).textContent.trim(), win.HC.t('scp.link.open'), 'without one: the button alone');
     byk(si, 'button', 'pool-link-' + pid).click(); await win.timers.advance(200);
     const row = () => rowsNow().filter((r) => r.getAttribute('data-pool') === pid)[0];
     const sel = byk(row(), 'select', 'pool-link-sel-' + pid);
@@ -4535,6 +6693,40 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(rowsNow().map((r) => r.querySelector('strong').textContent), ['Pool-X03'], 'the search narrows the list');
   });
 
+  for (const lang of ['en', 'th']) await test('destinations (' + lang + '): a form shows the check of the destination it changes; a pool says in the page\'s language what it is or needs, once', async () => {
+    let win = await bootDemo('?demo=1&all=1', lang);
+    const T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+    // Its connection is well and its datastore is not: the form where the datastore is chosen says so.
+    const w = win.HC.app.demo.world, stateOf = (r) => win.HC.check.stateOf(r), bad = Object.values(w.dests).filter((d) => d.check && stateOf(d.check) === 'blocked')[0], conn = w.conns[bad.params.connection];
+    assert.strictEqual(stateOf(conn.check), 'ok');
+    await visit(win, '#/destinations/edit/' + encodeURIComponent(bad.name)); await win.timers.advance(1500);
+    const chk = () => main().querySelector('[data-form="hciopt"]').querySelector('[data-check-panel]');
+    assert.strictEqual(chk().getAttribute('data-check-state'), 'blocked');
+    assert.ok(chk().textContent.indexOf(bad.check.checks.filter((c) => c.status === 'fail')[0].name) >= 0 || chk().querySelector('.chk-problems').children.length === 1, chk().textContent);
+    // A new one has only its connection's check yet, and one outline of its two steps.
+    await visit(win, '#/destinations/new');
+    assert.ok(main().querySelector('.hci-steps') && !main().querySelector('.detail-head').querySelector('.page-sub'));
+    win = await bootDemo('?demo=1&scale=300', lang);
+    await visit(win, '#/destinations'); await win.timers.advance(1500);
+    const pool = (n) => main().querySelector('[data-scp="scp-demo"]').querySelectorAll('[data-pool]').filter((r) => r.querySelector('strong').textContent === n)[0];
+    const says = (n) => pool(n).querySelector('[data-pool-text]').textContent, times = (n, s) => pool(n).textContent.split(s).length - 1;
+    const v = win.HC.app.scpInfo['scp-demo'].data.pools, of = (n) => v.filter((p) => p.name === n)[0];
+    const a = of('Pool-A');
+    assert.strictEqual(says('Pool-A'), T('scp.says.hci', { address: a.hci.address, conn: a.hci.connection, dest: a.hci.destinations.join(', ') }));
+    assert.strictEqual(says('vCenter pool'), T('scp.says.other', { type: 'VMware' }));
+    // Its next step is said by its text and its button; why SCP alone cannot make its VMs is there to open.
+    const d = pool('Pool-D');
+    assert.ok(d.getAttribute('data-pool-state') === 'needs-destination' && says('Pool-D') === T('scp.says.dest') && !d.querySelector('.callout'), d.textContent);
+    const why = d.querySelectorAll('details').filter((x) => /^pool-nonet-/.test(x.getAttribute('data-fold')))[0];
+    assert.ok(!why.hasAttribute('open') && why.textContent.indexOf(T('scp.route.noNetText')) >= 0);
+    // Several networks: its state asks for one, the field says what it must do.
+    assert.ok(times('Pool-E', T('scp.state.chooseNet')) === 1 && pool('Pool-E').textContent.indexOf(T('scp.route.netReach')) > 0 && says('Pool-E') === T('scp.route.inline'), pool('Pool-E').textContent);
+    // A pool that no tenant may use takes VMs without one.
+    assert.ok(of('Pool-F').tenants === 0 && pool('Pool-F').textContent.indexOf(T('scp.poolNoTenant')) > 0, pool('Pool-F').textContent);
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
   await test('SCP: the pools and what each needs next in one sentence with the button that does it; adding an SCP shows its refusal as said', async () => {
     const win = await bootDemo('?demo=1&scale=300', 'en');
     const A = win.HC.app;
@@ -4546,6 +6738,9 @@ function stateWith(jobs, extraNodes) {
     const rows = card.querySelectorAll('[data-pool]');
     const states = rows.map((r) => r.getAttribute('data-pool-state'));
     ['ready', 'locked', 'needs-destination', 'needs-sign-in', 'not-a-target'].forEach((s) => assert.ok(states.indexOf(s) >= 0, s + ' shown: ' + states.join(',')));
+    // Counted against those that are to be used, not with the ones a person took out.
+    const inUse = card.querySelector('[data-scp-ready]');
+    assert.strictEqual(inUse.textContent, win.HC.tn('scp.readyN', +inUse.getAttribute('data-scp-ready'), { n: inUse.getAttribute('data-scp-ready'), all: states.filter((s) => s !== 'not-a-target').length }));
     // A pool with no network to copy on says so in its callout instead.
     assert.ok(rows.filter((r) => r.getAttribute('data-pool-shape') !== 'no-net').every((r) => r.querySelector('[data-pool-text]').textContent.length > 10), 'one sentence each');
     const si = rows.filter((r) => r.getAttribute('data-pool-state') === 'needs-sign-in')[0];
@@ -4560,6 +6755,9 @@ function stateWith(jobs, extraNodes) {
     // Adding an SCP: a wrong key is refused in the SCP's words.
     await visit(win, '#/destinations/scp');
     const set = (k, v) => { const i = main.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === k)[0]; i.value = v; i.dispatchEvent(mkEvent('input')); };
+    // Where the sign-in is kept, as it is set now: the same words as on every other sign-in.
+    const kept = win.HC.t(A.S.options.signins_kept ? 'login.kept' : 'login.memoryOnly');
+    assert.ok(main.textContent.indexOf(kept) >= 0, main.textContent);
     set('scp-url', 'scp-two.example.invalid'); set('scp-ak', 'AKTEST'); set('scp-sk', 'wrong');
     byk(main, 'button', 'scp-go').click(); await win.timers.advance(600);
     assert.ok(/Signature does not match/.test(main.textContent), 'refusal verbatim');
@@ -4602,7 +6800,7 @@ function stateWith(jobs, extraNodes) {
       await win.timers.advance(1500);
       const r1 = main.querySelector('[data-pool="' + id + '"]');
       assert.strictEqual(r1.getAttribute('data-pool-state'), 'ready', 'ready through SCP');
-      assert.ok(/made through SCP \(destination scp-pool-e\)/.test(r1.textContent), 'the manager\'s sentence: ' + r1.textContent);
+      assert.ok(r1.textContent.indexOf(win.HC.t('scp.says.scp', { dest: 'scp-pool-e' })) >= 0, 'made through SCP: ' + r1.textContent);
       assert.ok(!main.querySelector('[data-route-form]'), 'the form closes');
       assert.ok(win.HC.app.demo.world.dests['scp-pool-e'], 'the SCP destination exists');
       // Its settings can be changed afterwards, from the pool's row: the
@@ -4625,6 +6823,17 @@ function stateWith(jobs, extraNodes) {
       assert.ok(!main.querySelector('[data-dest-row="scp-pool-e"]'), 'no row among the HCI clusters');
       const now = main.querySelector('[data-pool="' + id + '"]').querySelector('[data-pool-dest="scp-pool-e"]');
       assert.ok(now && /management/.test(now.textContent) && /SAN-LUN01/.test(now.textContent) && !/dvs-mgmt/.test(now.textContent), 'names on the pool\'s line: ' + (now && now.textContent));
+      // How fast its copies go is set there too, and said on the pool's row once it is.
+      const line = () => main.querySelector('[data-pool="' + id + '"]').querySelectorAll('[data-times-is]').map((x) => x.textContent);
+      assert.deepStrictEqual(line(), []);
+      byk(main.querySelector('[data-pool="' + id + '"]'), 'button', 'pool-route-' + id).click(); await win.timers.advance(600);
+      byk(main.querySelector('[data-route-form="' + id + '"]'), 'button', 'times-destination-scp-pool-e').click(); await win.timers.advance(1000);
+      const dlg = win.document.body.querySelector('dialog'), tm = byk(dlg, 'select', 'tm');
+      assert.ok(dlg.textContent.indexOf(win.HC.t('tm.titleOf', { who: win.HC.t('tm.who.destination', { name: 'scp-pool-e' }) })) >= 0, dlg.textContent);
+      tm.value = 'weekend'; tm.dispatchEvent(mkEvent('change')); await win.timers.advance(600);
+      dlg.querySelectorAll('button').filter((b) => b.textContent === win.HC.t('act.save'))[0].click(); await win.timers.advance(1500);
+      assert.deepStrictEqual(line(), [win.HC.t('tm.is', { what: win.HC.times.say(win.HC.app.demo.world.dests['scp-pool-e'].times) })]);
+      assert.strictEqual(win.HC.app.demo.world.dests['scp-pool-e'].times.rest, 'none');
       assert.deepStrictEqual(badText(win), []);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     }
@@ -4675,7 +6884,7 @@ function stateWith(jobs, extraNodes) {
       // Use this pool, from the row.
       byk(e(), 'button', 'route-use-' + eid).click(); await win.timers.advance(1500);
       assert.ok(w.dests['scp-pool-e'] && w.dests['scp-pool-e'].params.network === 'dvs-mgmt' && !w.dests['scp-pool-e'].params.auto && e().getAttribute('data-pool-state') === 'ready', 'saved with the network chosen in the row');
-      assert.ok(/made through SCP/.test(e().textContent) && e().querySelector('[data-pool-dest="scp-pool-e"]'), 'a person\'s destination shows its settings');
+      assert.ok(e().textContent.indexOf(T('scp.says.scp', { dest: 'scp-pool-e' })) >= 0 && e().querySelector('[data-pool-dest="scp-pool-e"]'), 'a person\'s destination shows its settings');
       // The one made by itself, removed by a person: the pool is not set up by itself again; the HCI sign-in comes first there.
       w.handle('/api/destinations/scp-pool-f', { method: 'DELETE' });
       byk(main, 'button', 'scp-refresh-scp-demo').click(); await win.timers.advance(1500); w.changed(); await win.timers.advance(1500);
@@ -4702,6 +6911,15 @@ function stateWith(jobs, extraNodes) {
     const main = win.document.getElementById('main');
     const part = () => main.querySelector('[data-target-part="setup-tg"]');
     assert.ok(part().querySelector('[data-where]'), 'one line says where it goes');
+    // By the rules: the place and the rule in one line; or that it does not work, not that the machine "cannot be added".
+    const dry = () => main.querySelector('[data-dry-run="single"]'), T = (k, v) => win.HC.t(k, v), f = A.forms.setup;
+    const rules = w.mappings.rules, asksRules = async (l) => { w.mappings.rules = l; f.tgt.mode = 'rules'; f.dryKey = null; win.HC.appInternals.render(); await win.timers.advance(800); return dry(); };
+    const real = rules.filter((x) => (x.target || {}).destination)[0].target;
+    let d = await asksRules([{ name: 'all of them', note: '', match: { name: '*' }, target: real }]);
+    assert.ok(d.querySelector('h4').textContent === T('dry.here') && !d.querySelector('[data-dry-item]') && /all of them/.test(d.querySelector('[data-dry-dest]').querySelector('[data-dry-rule]').textContent), 'where, by which rule: ' + d.textContent);
+    d = await asksRules([]);
+    assert.ok(d.querySelector('h4').textContent === T('dry.notHere') && d.querySelector('[data-dry-bad]'), 'no place: ' + d.textContent);
+    await asksRules(rules);
     byk(part(), 'button', 'setup-tg-where-x').click(); await win.timers.advance(50);
     const places = part().querySelectorAll('[data-where-opt]').map((b) => b.getAttribute('data-where-opt'));
     assert.strictEqual(places[0], 'rules', 'the mapping rules first');
@@ -4743,7 +6961,7 @@ function stateWith(jobs, extraNodes) {
     // "No tenant": nothing handed over, accepted.
     part().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'setup-tg-tenant-x')[0].click(); await win.timers.advance(600);
     part().querySelectorAll('[data-tenant-opt]')[0].click(); await win.timers.advance(800);
-    assert.ok(/No tenant: no quota applies/.test(part().textContent));
+    assert.ok(/Nothing is handed over: the VM stays with the SCP admin/.test(part().textContent) && !part().querySelector('[data-quota]'), 'no tenant, so nothing of a quota');
     save().click(); await win.timers.advance(1500);
     const j = Object.values(w.jobs).filter((x) => x.source_node === src.id)[0];
     assert.ok(j && j.target && j.target.pool && !j.target.tenant, 'made with the pool and no tenant');
@@ -4795,6 +7013,7 @@ function stateWith(jobs, extraNodes) {
     // Nothing to save: no bar with a greyed-out button, one quiet line; and no advice about applying rules again yet.
     assert.ok(!byk(main, 'button', 'rules-save') && main.querySelector('[data-rules-bar]').getAttribute('data-rules-bar') === 'saved' && /Saved \(version 2\)/.test(main.querySelector('[data-rules-bar]').textContent), 'no save bar with nothing to save');
     assert.ok(!main.querySelector('[data-rules-again]'), 'the advice comes when it is needed');
+    assert.ok(main.querySelector('[data-rules-order]') && (main.textContent.match(/the first that matches|first rule that matches|no rule matches/gi) || []).length === 1, 'their order, once');
     byk(main, 'button', 'rule-down-0').click(); await win.timers.advance(50);
     assert.deepStrictEqual(names(), ['test machines', 'finance'], 'moved');
     assert.ok(byk(main, 'button', 'rules-save') && !byk(main, 'button', 'rules-save').disabled && byk(main, 'button', 'rules-discard'), 'save offered');
@@ -4806,7 +7025,8 @@ function stateWith(jobs, extraNodes) {
     byk(main, 'button', 'rule-down-0').click(); await win.timers.advance(50);
     w.mappings.version = 9;
     byk(main, 'button', 'rules-save').click(); await win.timers.advance(800);
-    assert.ok(/Someone else changed the rules/.test(main.textContent) && /version 9/.test(main.textContent), 'said, with the manager\'s words');
+    assert.ok((main.textContent.match(/omeone else/g) || []).length === 1 && main.textContent.indexOf(win.HC.t('rules.conflictText')) > 0, 'said once, with what to do');
+    assert.ok(main.querySelector('[data-rules-bar]').hidden, 'nothing to save or to discard: one way out');
     byk(main, 'button', 'rules-reload').click(); await win.timers.advance(800);
     assert.strictEqual(main.querySelector('[data-rules-version]').getAttribute('data-rules-version'), '9');
     // A rule is added with a pool target.
@@ -4820,9 +7040,87 @@ function stateWith(jobs, extraNodes) {
     const fb = dr.querySelectorAll('button,summary').filter((b) => /machines and their rules/.test(b.textContent))[0];
     if (fb) { fb.click(); await win.timers.advance(50); }
     assert.ok(/rule (test machines|finance|payroll) \(\d of 3\)/.test(main.querySelector('[data-dry-run="rules"]').textContent), 'and by which rule: ' + main.querySelector('[data-dry-run="rules"]').textContent.slice(0, 300));
+    // Something changes on the manager, and the page is drawn again: the answer stays. The rules change: it was one to other rules.
+    w.changed(); win.HC.app.forms.x = 1; await visit(win, '#/destinations'); await visit(win, '#/rules'); await win.timers.advance(1500);
+    assert.ok(main.querySelector('[data-dry-run="rules"]').querySelector('[data-dry]'), 'still there');
+    byk(main, 'button', 'rule-down-0').click(); await win.timers.advance(50);
+    assert.ok(!main.querySelector('[data-dry-run="rules"]').querySelector('[data-dry]'), 'not one to these rules');
     assert.deepStrictEqual(badText(win), []);
   });
+  for (const lang of ['en', 'th']) await test('mapping rules (' + lang + '): a closed rule says what its form has, by name, saved or not; what a rule is refused for is in the reader\'s language', async () => {
+    const win = await bootDemo('?demo=1&scale=300', lang), A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+    await visit(win, '#/rules'); await win.timers.advance(800);
+    const rule = (n) => main().querySelectorAll('[data-rule]').filter((r) => r.getAttribute('data-rule') === n)[0], head = (n) => rule(n).querySelector('.rule-head').textContent;
+    assert.ok(head('finance').indexOf('Pool-A / finance / finance') > 0 && head('finance').indexOf(T('tg.everyCard') + ' → finance-vpc / app') > 0, head('finance'));
+    // Open: its form says it all, the line above it only which rule it is.
+    byk(main(), 'button', 'rule-edit-1').click(); await win.timers.advance(50);
+    assert.ok(head('test machines').indexOf('→') < 0, head('test machines'));
+    const form1 = main().querySelector('[data-form="rule-1"]');
+    assert.ok(form1.querySelector('.rule-match').textContent.indexOf(T('form.optional')) < 0, 'that an empty field matches anything stands above them all');
+    assert.ok(form1.querySelectorAll('.field-titled').length === 1, 'where it goes: one title, not two');
+    const was = w.mappings.rules[1].target.destination, to = w.realDests().filter((d) => d !== was)[0];
+    await pickWhere(win, () => main().querySelector('[data-form="rule-1"]'), 'rule-1', 'dest:' + to);
+    byk(main(), 'button', 'rule-edit-1').click(); await win.timers.advance(50);
+    assert.ok(head('test machines').indexOf('→ ' + to) > 0 && head('test machines').indexOf(was) < 0 && main().textContent.indexOf(T('rules.unsaved')) > 0, 'changed, not saved yet: ' + head('test machines'));
+    // Refused: in the reader's words, whatever is missing.
+    const err = async () => { byk(main(), 'button', 'rules-save').click(); await win.timers.advance(800); return main().textContent; };
+    byk(main(), 'button', 'rules-add').click(); await win.timers.advance(50);
+    let x = await err(); assert.ok(x.indexOf(T('rules.no.name', { n: 3 })) > 0, x.slice(0, 400));
+    const nm = byk(main(), 'input', 'rule-name-2'); nm.value = 'payroll'; nm.dispatchEvent(mkEvent('input'));
+    x = await err(); assert.ok(x.indexOf(T('rules.no.where', { name: 'payroll' })) > 0, x.slice(0, 400));
+    const C = win.HC.core;
+    [['there are two rules called "a"', 'two', { name: 'a' }], ['rule a: the name pattern "[x" is not valid', 'pattern', { name: 'a', v: '[x' }], ['rule a: the tag "env=" has an empty side: write it as name=value (* for any)', 'side', { name: 'a', v: 'env=' }],
+      ['rule a: an application group needs a name of letters, digits, . _ - (at most 64, no spaces) and a tier from 1 to 9', 'group', { name: 'a', n: 9 }]].forEach(([m, k, v]) => assert.strictEqual(C.managerText(m), T('rules.no.' + k, v)));
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
 
+  await test('what to do about a refusal of an SCP tenant fits it: a storage class without quota, too little storage, the rest', async () => {
+    const win = await bootDemo('?demo=1&all=1&scp=1'), SC = win.HC.app.scp || win.HC.scp.make({ A: win.HC.app, api: () => Promise.resolve({}), render() {}, load() {}, times: win.HC.times });
+    [['tenant retail has no quota for storage class "gold" in pool Pool-A: choose one of silver', 'storage'], ['tenant retail has quota for 2 storage classes in pool Pool-A: say which one the disks go on (storage_class): gold; silver', 'storage'],
+      ['tenant retail has 500 MB of storage gold left in pool Pool-A: needs 2048 MB', 'quota'], ['tenant retail has 0 cores left in pool Pool-A: needs 2', 'quota'], ['Resource pool Pool-A: insufficient quota for memory', 'quota'],
+      ['tenant retail is not linked to resource pool Pool-A', 'link'], ['tenant retail has no network in pool Pool-A: create one in SCP first', 'network']]
+      .forEach((x) => assert.ok(SC.todoKind(x[0]) === x[1] && SC.scpTodo(x[0]) === win.HC.t('scp.todo.' + x[1]), x[0] + ': ' + SC.todoKind(x[0])));
+  });
+  await test('a target that SCP or its tenant does not take is refused in Thai on a Thai page: the quota and who else waits for it, the link, the group, the networks, the storage class, the pool', async () => {
+    const win = await bootDemo('?demo=1&scale=300', 'th'), HC = win.HC, s = (m) => HC.core.managerText(m), w = HC.app.demo.world;
+    const has = (n, of) => 'tenant retail has ' + n + (of ? ' MB of ' + of : ' cores') + ' left in pool Pool-A: needs ', others = ' and 2 others waiting for this tenant and pool)';
+    const nets = 'retail-vpc / app (198.51.100.0/25); sw-1 (classic)', or = ', or add an SCP destination for this pool: VMs are then made through SCP';
+    const classes = 'Fast storage (1f0c, 204800 MB left); Slow storage (2a7e, unlimited)';
+    // As the manager writes them (scpjob.go, scpconn.go, mapping.go, scp/quota.go, scp/create.go).
+    const all = {
+      [has(1) + '6 (this machine)']: 'tenant retail เหลือ 1 core ใน pool Pool-A แต่ต้องใช้ 6 core (เครื่องนี้)',
+      [has(1) + '6 (this machine and 1 other waiting for this tenant and pool)']: 'tenant retail เหลือ 1 core ใน pool Pool-A แต่ต้องใช้ 6 core (เครื่องนี้และอีก 1 เครื่องที่รอเข้า tenant และ pool นี้)',
+      // Several at once are several sentences, and who waits is said once, at the end.
+      ['SCP would not take the new VM: ' + has(1) + '6; ' + has(2048, 'memory') + '16384 MB; ' + has(100, 'storage Fast storage') + '10240 MB (5 machines here' + others]:
+        'SCP จะไม่รับ VM ใหม่: tenant retail เหลือ 1 core ใน pool Pool-A แต่ต้องใช้ 6 core · tenant retail เหลือหน่วยความจำ 2048 MB ใน pool Pool-A แต่ต้องใช้ 16384 MB · ' +
+        'tenant retail เหลือพื้นที่ 100 MB ใน storage class Fast storage ของ pool Pool-A แต่ต้องใช้ 10240 MB (5 เครื่องในรายการนี้และอีก 2 เครื่องที่รอเข้า tenant และ pool นี้)',
+      'tenant retail is not linked to resource pool Pool-A: link it in SCP (Tenants, resource pools) or choose another tenant': 'tenant retail ยังไม่ได้ผูกกับ resource pool Pool-A ให้ผูกใน SCP (Tenants, Resource pools) หรือเลือก tenant อื่น',
+      'tenant retail has no group "web" in resource pool Pool-A: choose one of its groups, or let hcimig create it (create_group)': 'tenant retail ไม่มี group "web" ใน resource pool Pool-A ให้เลือก group ที่มีอยู่ หรือให้ hcimig สร้างให้',
+      ['tenant retail has no quota for storage class "gold" in pool Pool-A: choose one of ' + classes]:
+        'tenant retail ไม่มี quota ของ storage class "gold" ใน pool Pool-A ให้เลือกจาก Fast storage (1f0c เหลือ 204800 MB) · Slow storage (2a7e ไม่จำกัด)',
+      ['rule shop servers: card 1 needs one of tenant retail\'s networks in pool Pool-A: SCP detaches the cards when it hands a VM to a tenant (' + nets + ')']:
+        'กฎ shop servers: การ์ด 1 ต้องใช้เครือข่ายของ tenant retail ใน pool Pool-A เพราะ SCP จะถอดการ์ดออกตอนโอน VM ให้ tenant (เครือข่ายที่มี: ' + nets + ')'
+    };
+    Object.keys(all).forEach((m) => assert.strictEqual(s(m), all[m]));
+    const more = ['tenant retail has quota for 2 storage classes in pool Pool-A: say which one the disks go on (storage_class): ' + classes, 'card 2: "vpc:sub-9" is not one of tenant retail\'s networks in pool Pool-A (' + nets + ')',
+      'card 1: a fixed address is given for a VPC subnet only, sw-1 (classic) is a classic switch', 'resource pool Pool-A is reached through HCI 192.0.2.11, which has 2 destinations for it (hci-a, hci-b): say which one (destination)',
+      'destination hci-z does not make VMs in resource pool Pool-A (its destinations: hci-a, hci-b)', 'resource pool Pool-A: sign in to HCI 192.0.2.11 to migrate into this pool' + or, 'SCP scp-one has no tenant "retail"', 'SCP scp-one has no resource pool "az-9"',
+      'resource pool Pool-A: sign in to HCI 192.0.2.11 again (connection hci-a): this manager does not have its password any more' + or, 'resource pool Pool-V: a vmware pool: not a target', 'SCP scp-one: reading tenant retail in pool Pool-A: HTTP 502',
+      'SCP scp-one has 2 tenants named "retail" (ids 1f, 2a): name the tenant by its id', 'the default for bkk1: SCP scp-one has no tenant named exactly "RETAIL" (tenant names are matched with their letter case; SCP has "retail"): write the name as SCP shows it, or the tenant\'s id'];
+    // The demo refuses in the same words.
+    const S = w.scp['scp-demo'], pool = (n) => S.pools.filter((x) => x.name === n)[0].id, big = Object.values(w.nodes).filter((n) => n.machine && n.machine.cpus > 2)[0].id;
+    const why = (tg) => w.resolve({ nodes: [big, big], target: tg }).items.map((x) => x.problems[0]).concat(w.resolve({ nodes: [big, big], target: tg }).totals.map((x) => (x.quota || {}).text)).filter(Boolean);
+    const small = { pool: pool('Pool-A'), tenant: 'proj-small', networks: { '*': 'vpc:sub-all-1' } };
+    const demo = [small, Object.assign({}, small, { networks: {} }), Object.assign({}, small, { networks: { '*': 'vpc:sub-9' } }), Object.assign({}, small, { group: 'web' }), { pool: pool('Pool-A'), tenant: 'proj-nonet' }, { pool: 'az-99' },
+      { pool: pool('Pool-A'), tenant: S.tenants.filter((x) => !x.pools.length)[0].id }].concat(['Pool-C', 'Pool-D', 'Pool-E', 'vCenter pool'].map((n) => ({ pool: pool(n) }))).map(why);
+    assert.deepStrictEqual(demo.map((x) => x.length > 0), demo.map(() => true), 'each is refused');
+    const lines = more.concat(...demo);
+    assert.deepStrictEqual(lines.filter((m) => !/[\u0e00-\u0e7f]/.test(s(m)) || leftEnglish(s(m)).length), []);
+    // In English they stay the manager's, without the names that only the API has for what the page has a field for.
+    HC.setLang('en');
+    lines.concat(Object.keys(all)).filter((m) => !/^the default for/.test(m)).forEach((m) => assert.strictEqual(s(m), m.replace(/ \((?:create_group|storage_class|destination)\)/, '')));
+  });
   await test('saving the rules or a wave keeps what its form does not show: a datastore, a network per card, a storage class, "create the group"', async () => {
     const win = await bootDemo('?demo=1&scale=300', 'en');
     const A = win.HC.app, w = A.demo.world;
@@ -4886,6 +7184,166 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(badText(win), []);
   });
 
+  const chosenOf = (sel) => (sel.querySelectorAll('option').filter((o) => o.selected).slice(-1)[0] || {}).value;
+  // What the networks let through: the one with the same VLAN stands first, a button takes it for the whole list, and a
+  // network that lets less through than the old one is named before starting until another one is chosen.
+  for (const lang of ['en', 'th']) {
+    await test('networks by their VLAN (' + lang + '): a batch fills them in, the machine\'s page names what they carry, and a network that lets less through is said until it is changed', async () => {
+      const win = await bootDemo('?demo=1&scale=300', lang), T = (k, v) => win.HC.t(k, v);
+      const A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main');
+      const vc = A.S.connections.filter((c) => /^vc-bkk1/.test(c.name))[0].name;
+      const k8s = w.vmsOf(w.conns[vc], { added: 'no' }).vms.filter((v) => v.origin.networks.indexOf('DC-Trunk') > 0 && v.power === 'poweredOn')[0], first = k8s.origin.networks[0], vlan = k8s.origin.carries[0].vlan;
+      assert.ok(vlan >= 100 && first === 'DPG-Servers-' + vlan, 'the demo\'s networks say their VLAN: ' + JSON.stringify(k8s.origin));
+      await visit(win, '#/add/vmware');
+      await tab(win, vc); await win.timers.advance(1500);
+      const inv = () => main().querySelector('[data-inv="' + vc + '"]');
+      const q = byk(inv(), 'input', 'inv-q-' + vc);
+      q.value = k8s.name; q.dispatchEvent(mkEvent('input')); await win.timers.advance(1500);
+      const cb = inv().querySelectorAll('input[data-vm-ref]').filter((c) => c.getAttribute('data-vm-ref') === k8s.ref)[0];
+      cb.checked = true; cb.dispatchEvent(mkEvent('change'));
+      byk(inv(), 'button', 'inv-setup').click(); await win.timers.advance(1500);
+      const setup = () => main().querySelector('[data-form="inv-setup"]');
+      await pickWhere(win, setup, 'inv', 'pool:*');
+      setup().querySelectorAll('[data-tenant-opt]')[0].click(); await win.timers.advance(1200);
+      assert.ok((lang === 'th' ? /ปลายทาง / : /destination /).test(setup().querySelector('[data-pool-text]').textContent), 'what the pool is, in the language of the page');
+      const every = () => ['tg.everyCard', 'tg.everyOther'].filter((k) => setup().querySelector('[data-tg-nets]').querySelectorAll('label').some((l) => l.textContent.indexOf(T(k)) === 0));
+      assert.deepStrictEqual(every(), ['tg.everyCard'], 'one choice for every network');
+      const fold = setup().querySelectorAll('details').filter((d) => d.getAttribute('data-fold') === 'inv-net-each')[0];
+      assert.ok(!setup().querySelectorAll('select').some((x) => x.getAttribute('data-key') === 'inv-net-' + first), 'the networks one by one only when asked');
+      fold.open = true; fold.dispatchEvent(mkEvent('toggle')); await win.timers.advance(1200);
+      const sel = (n) => fold.querySelectorAll('select').filter((x) => x.getAttribute('data-key') === 'inv-net-' + n)[0];
+      assert.ok(sel(first) && sel('DC-Trunk') && fold.querySelectorAll('select').length === 2, 'those of the chosen VM, and no other: ' + fold.textContent.slice(0, 300));
+      // The one that fits stands first and is marked.
+      const groups = (x) => x.querySelectorAll('optgroup').map((g) => g.getAttribute('label') + ': ' + g.querySelectorAll('option').map((o) => o.textContent).join('|'));
+      assert.strictEqual(groups(sel(first))[0], T('tg.sameVlan', { vlan }) + ': Edge-DC / Servers-' + vlan + ' (edge, VLAN ' + vlan + ')');
+      assert.strictEqual(groups(sel('DC-Trunk'))[0], T('tg.sameTags') + ': Edge-DC / All-VLANs (edge, trunk)');
+      assert.ok(groups(sel(first))[1].indexOf(T('tg.otherNets') + ': ') === 0 && !chosenOf(sel(first)), 'the others after it, and nothing is chosen by itself');
+      byk(fold, 'button', 'inv-net-fill').click(); await win.timers.advance(1500);
+      assert.deepStrictEqual([sel(first), sel('DC-Trunk')].map(chosenOf), ['edge:pg-' + vlan, 'edge:pg-all'], 'filled in by their VLAN');
+      assert.ok(!byk(fold, 'button', 'inv-net-fill'), 'nothing left to fill in');
+      assert.deepStrictEqual(every(), ['tg.everyOther'], 'and the first choice is for the others now');
+      byk(setup(), 'button', 'inv-go').click(); await win.timers.advance(1500);
+      for (let i = 0; i < 4; i++) w.tickBatches();
+      const j = Object.values(w.jobs).filter((x) => x.source_ref === k8s.ref)[0];
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(j.target.networks)), { [first]: 'edge:pg-' + vlan, 'DC-Trunk': 'edge:pg-all' });
+      // The page of the machine: what its networks carry, and nothing to say while the new ones carry it too.
+      const show = async () => { await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(3000); };
+      const said = () => { const p = main().querySelector('[data-preflight]'); return p ? p.textContent : ''; }, tags = win.HC.i18n.dicts[lang]['ms.pfTags'].split('{')[0];
+      await show();
+      const from = main().querySelector('[data-origin-section]').textContent;
+      assert.ok(from.indexOf(first + ', DC-Trunk (' + T('carry.all') + '; ' + T('carry.macs') + ')') > 0, 'each with what its name does not say: ' + from);
+      assert.ok(said().indexOf(tags) < 0, 'nothing to say: ' + said());
+      // One VLAN for the card that had all of them.
+      const change = async (to) => {
+        byk(main(), 'button', 'd-retarget').click(); await win.timers.advance(2500);
+        const x = byk(main(), 'select', 'rt-net-DC-Trunk');
+        assert.ok(x.parentNode.parentNode.textContent.indexOf('DC-Trunk (' + T('carry.all') + ')') > 0, 'the row says what the card gets now');
+        x.value = to; x.dispatchEvent(mkEvent('change')); await win.timers.advance(100);
+        byk(main(), 'button', 'rt-save').click(); await win.timers.advance(3000);
+        assert.strictEqual(w.jobs[j.id].target.networks['DC-Trunk'], to);
+      };
+      await change('edge:pg-20');
+      const list = 'Network adapter 2 (all)', nets = 'Network adapter 2 ("Edge-DC / Production-VLAN20 (edge, VLAN 20)")';
+      assert.ok([T('ms.pfTags', { list }), T('ms.pfTagsNo', { nets }), T('ms.pfTagsIf')].every((x) => said().indexOf(x) >= 0), 'said, with the network and the way out: ' + said());
+      await change('edge:pg-all');
+      assert.ok(w.jobs[j.id].log.some((l) => l.indexOf('get tagged VLANs') > 0), 'the log keeps it');
+      assert.ok(said().indexOf(tags) < 0, 'and the page says only what holds now: ' + said());
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+  await test('networks by their VLAN: an HCI signed in to directly says what its port groups carry, and its networks are proposed in the same way', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'en'), A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main');
+    const said = () => (main().querySelector('[data-preflight]') || {}).textContent || '';
+    const j = Object.values(w.jobs).filter((x) => !x.vm && (w.dests[x.destination] || {}).driver === 'hci' && !x.target && x.state !== 'done')[0], node = w.nodes[j.source_node];
+    node.machine.nics = [1, 2].map((i) => ({ name: 'Network adapter ' + i, mac: '02:00:00:00:00:0' + i, addrs: [] }));
+    j.origin = node.origin = w.onNets(Object.assign({ site: 'local', platform: 'vsphere' }, node.origin), ['DMZ-VLAN40', 'DC-Trunk']);
+    w.sayNets(j); w.changed(); await win.timers.advance(1500);
+    await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(2500);
+    assert.ok(/get tagged VLANs: Network adapter 2 \(all\)\. The network chosen for the new VM does not let all of them through/.test(said()), said());
+    byk(main(), 'button', 'd-retarget').click(); await win.timers.advance(2500);
+    const sel = byk(main(), 'select', 'rt-hn-DC-Trunk'), groups = sel.querySelectorAll('optgroup').map((g) => g.getAttribute('label') + ': ' + g.querySelectorAll('option').map((o) => o.value).slice(0, 2).join('|'));
+    assert.deepStrictEqual(plain(groups), [win.HC.t('tg.sameTags') + ': Edge-Branch', win.HC.t('tg.otherNets') + ': Production-VLAN20|DMZ-VLAN40'], 'the trunk stands first');
+    sel.value = 'Edge-Branch'; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(100);
+    byk(main(), 'button', 'rt-save').click(); await win.timers.advance(3000);
+    assert.ok(w.jobs[j.id].target.networks['DC-Trunk'] === 'Edge-Branch' && !/tagged VLANs/.test(said()), said());
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+  await test('networks by their VLAN: a Linux with VLANs on its one card says so on the card; a network that lets them through is proposed first, and then the line is gone; after the start the row says what an answer does not cover', async () => {
+    const win = await bootDemo('?demo=1&day=1', 'en'), A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main');
+    const said = () => (main().querySelector('[data-preflight]') || {}).textContent || '';
+    const j = Object.values(w.jobs).filter((x) => x.name === 'kiosk-api')[0], c = w.nodes[j.source_node].machine.nics[0];
+    await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(2500);
+    const own = c.addrs[0];
+    assert.ok(main().textContent.indexOf('ens192 · ' + c.mac + ' · ' + own + ', 10.20.10.1/24 (VLAN 10), 10.20.30.1/24 (VLAN 30), 10.20.70.1/24 (VLAN 70) · VLANs 10, 30, 70, tagged') >= 0, 'each address with its VLAN');
+    assert.ok(/uses tagged VLANs on these network cards: ens192 \(10, 30, 70\)\. The network chosen for the new VM does not let all of them through: ens192 \(".+"\)\. Choose one that does under "Change where it goes"/.test(said()), said());
+    assert.ok(!/no problems found/.test(said()), 'and not that no problem was found: ' + said());
+    j.vm = null; j.state = 'new'; w.changed(); await win.timers.advance(16000); // before its new VM is made
+    byk(main(), 'button', 'd-retarget').click(); await win.timers.advance(2500);
+    const sel = byk(main(), 'select', 'rt-hn-*'), first = sel.querySelectorAll('optgroup')[0];
+    assert.ok(first.getAttribute('label') === win.HC.t('tg.sameTags') && first.querySelectorAll('option').map((o) => o.value).join() === 'Edge-Branch', 'the trunk stands first');
+    sel.value = 'Edge-Branch'; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(100);
+    byk(main(), 'button', 'rt-save').click(); await win.timers.advance(3000);
+    assert.ok(w.jobs[j.id].target.networks['*'] === 'Edge-Branch' && !/tagged VLANs/.test(said()) && /no problems found/.test(said()), said());
+    // The same of a machine whose log holds nothing but that line, and of one whose log is not here.
+    const pf = win.HC.core.preflight, line = '12:00:00 preflight: the system uses tagged VLANs on these network cards: eth0 (10). x';
+    assert.strictEqual(JSON.stringify([pf({ log: [line], net_said: [] }), pf({ log: [], net_said: ['x'] })]), '[["no problems found"],[]]');
+    // Hundreds of them: the addresses in them are left to their VLANs.
+    const many = { name: 'eth0', addrs: [own], within: { tagged: '10,100-319', on: {} } };
+    for (let i = 0; i < 220; i++) { many.addrs.push('10.' + i + '.0.1/24'); many.within.on['10.' + i + '.0.1'] = i + 100; }
+    assert.strictEqual(win.HC.core.cardText(many), 'eth0 · ' + own + ' · VLANs 10, 100-319, tagged');
+    const all = await bootDemo('?demo=1&all=1', 'th'), docs = Object.values(all.HC.app.demo.world.jobs).filter((x) => x.name === 'docs-srv')[0];
+    await visit(all, '#/machine/' + encodeURIComponent(docs.id)); await all.timers.advance(2500);
+    const row = all.HC.i18n.dicts.th['ms.ckVlans'].replace('{list}', 'ens192 (40, 41)') + ' ' + all.HC.t('ms.ckVlans2');
+    assert.ok(all.document.getElementById('main').textContent.indexOf(row) >= 0, 'what the answer does not cover');
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+  await test('networks by their VLAN: a rule and a site\'s default list the networks of their machines; of a long list the chosen ones are a line each; a connection that waits for a sign-in is named', async () => {
+    const win = await bootDemo('?demo=1&scale=300', 'en'), A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main');
+    const asked = []; const mn = w.mappedNets;
+    w.mappedNets = function (b) { asked.push(JSON.parse(JSON.stringify(b))); return mn.call(this, b); };
+    const names = Object.keys(w.conns).filter((k) => w.conns[k].kind === 'vsphere'), asleep = names[names.length - 1];
+    names.forEach((k) => { w.conns[k].unlocked = k !== asleep; });
+    await visit(win, '#/rules'); await win.timers.advance(800);
+    byk(main(), 'button', 'rules-add').click(); await win.timers.advance(50);
+    const i = main().querySelectorAll('[data-rule]').length - 1, form = () => main().querySelector('[data-form="rule-' + i + '"]');
+    await pickWhere(win, form, 'rule-' + i, 'pool:*');
+    form().querySelectorAll('[data-tenant-opt]')[0].click(); await win.timers.advance(1200);
+    const fold = () => form().querySelectorAll('details').filter((d) => d.getAttribute('data-fold') === 'rule-' + i + '-net-each')[0];
+    fold().open = true; fold().dispatchEvent(mkEvent('toggle')); await win.timers.advance(1200);
+    assert.ok(asked.length === 1 && Object.values(asked[0].match).every((x) => !x), 'the machines of this rule: ' + JSON.stringify(asked));
+    assert.ok(fold().textContent.indexOf('Not read: ' + asleep + '. Sign in there first.') > 0, fold().textContent.slice(0, 300));
+    const sels = () => fold().querySelectorAll('select').map((x) => x.getAttribute('data-key').replace('rule-' + i + '-net-', ''));
+    const all = sels();
+    assert.ok(all.length > 12 && all.indexOf('vlan10') >= 0 && all.indexOf('DPG-Backup-200') >= 0, 'every network once: ' + all.join(', '));
+    assert.ok(/DPG-Backup-200 · \d+ machines/.test(fold().textContent), 'with how many machines it has');
+    const fill = byk(fold(), 'button', 'rule-' + i + '-net-fill'), n = +/\((\d+)\)/.exec(fill.textContent)[1];
+    fill.click(); await win.timers.advance(50);
+    assert.strictEqual(sels().length, all.length - n, 'what is left to choose stays');
+    const lines = () => fold().querySelector('[data-each-set]').querySelectorAll('li');
+    assert.ok(lines().length === n && lines().some((l) => /^DPG-Backup-200 · \d+ machines → Edge-DC \/ Backup \(edge, VLAN 200\)/.test(l.textContent)), 'the chosen ones, a line each: ' + lines().map((l) => l.textContent).join(' / '));
+    byk(fold(), 'button', 'rule-' + i + '-net-edit-DPG-Backup-200').click(); await win.timers.advance(50);
+    assert.ok(sels().indexOf('DPG-Backup-200') >= 0 && lines().length === n - 1, 'and changed again');
+    const nm = main().querySelectorAll('input').filter((x) => /^rule-name-/.test(x.getAttribute('data-key') || '')).slice(-1)[0];
+    nm.value = 'the rest'; nm.dispatchEvent(mkEvent('input'));
+    byk(main(), 'button', 'rules-save').click(); await win.timers.advance(800);
+    assert.ok(new RegExp('DC-Trunk → Edge-DC / All-VLANs .edge, trunk., DPG-Backup-200 → Edge-DC / Backup .edge, VLAN 200., DPG-Servers-100 → Edge-DC / Servers-100 .edge, VLAN 100. \\+' + (n - 3)).test(main().querySelectorAll('[data-rule]')[i].textContent), 'the rule\'s line stays a line: ' + main().querySelectorAll('[data-rule]')[i].textContent.slice(0, 400));
+    const kept = w.mappings.rules[i].target.networks;
+    assert.ok(Object.keys(kept).length === n && kept['DPG-Backup-200'] === 'edge:pg-200', 'saved by the source\'s network: ' + JSON.stringify(kept));
+    // The cards of a VM on Hyper-V: the list of the host names no networks, its cards do.
+    const free = Promise.resolve(A.demo.api('/api/nodes?free=1&kind=agent')); await win.timers.advance(500);
+    const hv = w.nodes[(await free).nodes.filter((x) => x.online)[0].id];
+    hv.machine.platform = 'hyperv'; hv.origin = { site: 'local', platform: 'hyperv', connection: 'hv1' };
+    hv.machine.nics = [{ name: 'Network Adapter', mac: '02:00:00:00:00:01', network: 'vSwitch', carries: { vlan: 104 } }, { name: 'Backup', mac: '02:00:00:00:00:02', network: 'vSwitch-Backup', carries: { vlan: 200 } }];
+    await visit(win, '#/setup/' + encodeURIComponent(hv.id)); await win.timers.advance(1500);
+    const part = () => main().querySelector('[data-target-part="setup-tg"]');
+    await pickWhere(win, part, 'setup-tg', 'pool:*');
+    part().querySelectorAll('[data-tenant-opt]')[0].click(); await win.timers.advance(1200);
+    byk(part(), 'button', 'setup-tg-net-fill').click(); await win.timers.advance(50);
+    assert.deepStrictEqual(['vSwitch', 'vSwitch-Backup'].map((x) => chosenOf(byk(part(), 'select', 'setup-tg-net-' + x))), ['edge:pg-104', 'edge:pg-200'], 'one for each of its cards');
+    assert.deepStrictEqual(badText(win), []);
+  });
+
   await test('a batch into a tenant: the dry run before "Add N" refuses what does not fit, with the quota sentence; only the others are sent', async () => {
     const win = await bootDemo('?demo=1&scale=300', 'en');
     const A = win.HC.app;
@@ -4906,6 +7364,8 @@ function stateWith(jobs, extraNodes) {
     const bad = setup().querySelector('[data-dry-bad]');
     assert.ok(bad && +bad.getAttribute('data-dry-bad') >= 1, 'some would be refused');
     assert.ok(/tenant tenant-small has \d+ cores left in pool Pool-A/.test(bad.textContent), 'with the quota sentence');
+    const whys = bad.querySelectorAll('[data-dry-why]'), said = whys.map((x) => x.querySelector('.bad-text').textContent);
+    assert.ok(said.every((x, i) => said.indexOf(x) === i) && whys.reduce((n, x) => n + +x.getAttribute('data-dry-why'), 0) === +bad.getAttribute('data-dry-bad'), 'a reason stands once, with the machines it holds for: ' + bad.textContent);
     assert.ok(setup().querySelector('[data-dry-quota="no"]'), 'the total against the quota');
     const go = byk(setup(), 'button', 'inv-go');
     const ok = 4 - +bad.getAttribute('data-dry-bad');
@@ -4925,16 +7385,16 @@ function stateWith(jobs, extraNodes) {
     const part = main.querySelector('[data-scp-part="failed"]');
     assert.ok(part, 'the SCP part on the page');
     assert.ok(/Not yet in tenant retail/.test(part.textContent), 'the state said plainly');
-    assert.ok(part.querySelector('[data-scp-error]').textContent === j.scp.error, 'SCP\'s words as they are');
-    assert.ok(part.querySelector('[data-scp-todo]') && part.querySelector('[data-scp-todo]').textContent.length > 20, 'a refusal is never left bare');
+    // SCP's words and what to do are in the card at the top, the buttons among the actions: on the page once.
+    const act = (id, a) => main.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'd-' + id + ':' + a);
+    assert.ok(main.textContent.indexOf(j.scp.error) > 0 && part.textContent.indexOf(j.scp.error) < 0 && !part.querySelectorAll('button').length, 'SCP\'s words as they are, and not here once more');
+    assert.ok(act(j.id, 'handover').length === 1 && act(j.id, 'start-anyway').length === 1 && act(j.id, 'stop').length === 1, 'every way on, once');
     // The rail does not read "all done" under a red badge: it stops at step 6, and SCP's words are labelled as SCP's.
     const rail = main.querySelectorAll('ol').filter((x) => /path/.test(x.getAttribute('class') || ''))[0].querySelectorAll('li');
     assert.ok(/is-err/.test(rail[5].getAttribute('class')) && /is-done/.test(rail[4].getAttribute('class')), 'step 6 is where it stopped: ' + rail[5].getAttribute('class'));
     assert.ok(main.querySelectorAll('.server-label').some((x) => x.textContent === 'SCP says'), 'the refusal is labelled as SCP\'s');
-    if (/quota|left/.test(j.scp.error)) assert.ok(part.querySelector('[data-scp-todo]') && /Raise the tenant's quota/.test(part.querySelector('[data-scp-todo]').textContent), 'what to do about it: ' + j.scp.error);
-    assert.strictEqual(part.querySelector('[data-started]').getAttribute('data-started'), 'false');
-    assert.ok(/was not started/.test(part.textContent));
-    assert.ok(/asks SCP once more\. What was done already is not done again/.test(part.textContent), 'what Hand over again does');
+    assert.ok(/quota/.test(j.scp.error) && main.textContent.split('Raise the tenant\'s quota').length === 2, 'what to do about it, once: ' + j.scp.error);
+    assert.ok(/was not started/.test(main.textContent) && !/started|do not know|does not know/.test(part.textContent), part.textContent);
     // Its cause in the list, and the bulk action there.
     const rows = w.machineRows().filter((r) => r.id === j.id)[0];
     assert.strictEqual(rows.cause, 'handover:retail');
@@ -4942,10 +7402,13 @@ function stateWith(jobs, extraNodes) {
     const tr = w.trail(j.id, {}).events.map((e) => e.step);
     assert.ok(tr.indexOf('scp.find') >= 0 && tr.indexOf('scp.allocate') >= 0, 'scp steps in the trail');
     assert.ok(['scp.find', 'scp.allocate', 'scp.place', 'scp.verify'].every((s) => win.HC.t('stepname.' + s) !== 'stepname.' + s), 'each with a name');
-    part.querySelectorAll('button').filter((b) => /Hand over again/.test(b.textContent))[0].click();
+    act(j.id, 'handover')[0].click();
     await win.timers.advance(3500);
     assert.strictEqual(w.jobs[j.id].scp.state, 'done');
     assert.ok(main.querySelector('[data-scp-part="done"]') && /The new VM was started/.test(main.querySelector('[data-scp-part="done"]').textContent), 'done, started');
+    // By what it goes there: said of a rule, not of a place that a person chose for this machine.
+    const by = async (rule) => { w.jobs[j.id].target.rule = rule; w._rowsClean = false; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(2500); return /Chosen by/.test(main.querySelector('[data-scp-part]').textContent); };
+    assert.deepStrictEqual([await by('rule finance (1 of 2)'), await by('given')], [true, false]);
     // Many at once from the list filtered on the cause.
     const other = Object.values(w.jobs).filter((x) => x.scp && x.scp.state === 'done')[0];
     other.scp.state = 'failed'; other.scp.pending = true; w._rowsClean = false; w.changed();
@@ -4966,42 +7429,185 @@ function stateWith(jobs, extraNodes) {
     await win.timers.advance(50);
     win.document.body.querySelector('dialog').querySelectorAll('button').filter((b) => /Hand it over/.test(b.textContent))[0].click();
     await win.timers.advance(600);
-    assert.ok(main.querySelector('[data-op-progress="running"]'), 'progress while it runs');
+    const res = () => main.querySelector('[data-act-result]').textContent.replace(/\s+/g, ' ');
+    assert.ok(main.querySelector('[data-op-progress="running"]') && /^Hand over again: 0 of 1 done\. One is under way\./.test(res()), 'progress while it runs: ' + res());
     await win.timers.advance(6000);
-    assert.ok(!main.querySelector('[data-op-progress]'), 'done');
+    assert.ok(!main.querySelector('[data-op-progress]') && /^Hand over again: Done for one machine\./.test(res()), 'done: ' + res());
     assert.strictEqual(w.jobs[other.id].scp.state, 'done');
     // Start outside the tenant on a machine's page: the note, Hand over again stays.
     other.scp = Object.assign(other.scp, { state: 'failed', pending: true, started: false }); w._rowsClean = false; w.changed();
     await visit(win, '#/machine/' + encodeURIComponent(other.id));
     await win.timers.advance(1500);
-    assert.ok(main.querySelector('[data-key="handover-anyway-' + other.id + '"]'), 'Start outside the tenant offered');
     // The main card tells it and carries both answers (it said 'State "done". Unknown state').
-    assert.ok(!/Unknown state/.test(main.textContent) && !/Nothing to do here now/.test(main.textContent), 'no unknown state, no "nothing to do"');
+    assert.ok(!/Unknown state/.test(main.textContent), 'no unknown state');
     assert.ok(/The new VM waits: it is not yet in tenant/.test(main.textContent) && /nothing was done to the source/.test(main.textContent), 'the story of a refused hand-over');
     other.source_services_stopped = ['app.service']; w._rowsClean = false; w.changed(); await win.timers.advance(1500);
-    assert.ok(/app\.service\) stay stopped: nobody is served/.test(main.textContent) && !/nothing was done to the source/i.test(main.textContent) && main.querySelector('[data-key="handover-giveup-' + other.id + '"]'), 'its services stay stopped, and can be given back');
+    assert.ok(/app\.service\) stay stopped: nobody is served/.test(main.textContent) && !/nothing was done to the source/i.test(main.textContent) && act(other.id, 'stop').length === 1, 'its services stay stopped, and can be given back');
+    act(other.id, 'stop')[0].click(); await win.timers.advance(50);
+    const up = win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    assert.ok(/The services stopped on the source for the final copy are started again/.test(up.textContent), up.textContent);
+    up.querySelectorAll('button').filter((b) => b.textContent === 'Cancel')[0].click(); await win.timers.advance(200);
     delete other.source_services_stopped; w._rowsClean = false; w.changed(); await win.timers.advance(1500);
     assert.ok(main.querySelector('[data-key="d-' + other.id + ':handover"]') && main.querySelector('[data-key="d-' + other.id + ':start-anyway"]'), 'Hand over again and Start outside the tenant among the actions');
     assert.ok(/What was written on the source since the final copy is not on the new VM/.test(main.textContent) && main.querySelector('[data-key="d-' + other.id + ':stop"]'), 'said before a person goes on from that copy, with the way that loses nothing');
-    main.querySelector('[data-key="handover-anyway-' + other.id + '"]').click();
+    act(other.id, 'start-anyway')[0].click();
     await win.timers.advance(50);
     win.document.body.querySelector('dialog').querySelectorAll('button').filter((b) => b.textContent === 'Start it')[0].click();
     await win.timers.advance(1500);
     assert.strictEqual(w.jobs[other.id].scp.pending, false);
-    assert.ok(main.querySelector('[data-note="anyway"]'), 'started without the hand-over, said');
-    assert.ok(!main.querySelector('[data-key="handover-anyway-' + other.id + '"]'), 'no second Start outside the tenant');
+    const ran = main.querySelector('[data-scp-part="failed"]');
+    assert.ok(ran.querySelector('[data-note="anyway"]') && ran.querySelector('[data-scp-error]').textContent === other.scp.error && ran.querySelector('[data-scp-todo]').textContent.length > 20, 'started without the hand-over, said, with SCP\'s words and what to do');
+    assert.ok(!/was not started|goes on by itself/.test(ran.textContent) && /asks SCP once more\. What was done already is not done again/.test(ran.textContent), 'nothing of a new VM that waits: ' + ran.textContent);
+    assert.ok(!act(other.id, 'start-anyway').length && !act(other.id, 'stop').length, 'no second Start outside the tenant');
+    const last = main.querySelectorAll('ol').filter((x) => /path/.test(x.getAttribute('class') || ''))[0].querySelectorAll('li').slice(-1)[0];
+    assert.ok(last.textContent.indexOf(win.HC.t('step.done')) >= 0, 'it runs on HCI: ' + last.textContent);
     assert.strictEqual(w.machineRows().filter((r) => r.id === other.id)[0].note.indexOf('started without'), 0);
     // Hand over again from the actions of the page.
     main.querySelector('[data-key="d-' + other.id + ':handover"]').click();
     await win.timers.advance(8000);
     assert.strictEqual(w.jobs[other.id].scp.state, 'done', 'handed over from the main card');
     assert.ok(!main.querySelector('[data-key="d-' + other.id + ':handover"]'), 'and no longer offered');
+    // Given up after SCP had refused it: the next cutover hands it over; nothing says that it was started, or can be handed over now.
+    other.scp = Object.assign(other.scp, { state: 'failed', pending: true, started: false }); w._rowsClean = false; w.changed(); await win.timers.advance(1500);
+    act(other.id, 'stop')[0].click(); await win.timers.advance(50);
+    win.document.body.querySelectorAll('dialog').slice(-1)[0].querySelectorAll('button').filter((b) => /Give up this cutover/.test(b.textContent))[0].click(); await win.timers.advance(2500);
+    const back = main.querySelector('[data-scp-part="failed"]');
+    assert.ok(w.jobs[other.id].state === 'failed' && back.querySelector('[data-handover="waiting"]') && !/started|asks SCP/.test(back.textContent) && !back.querySelectorAll('button').length && !act(other.id, 'handover').length, back.textContent);
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
   // ------------------------------------------------- connection checks
   const panelOf = (root, key) => root.querySelectorAll('[data-check-panel]').filter((x) => x.getAttribute('data-check-panel') === key)[0];
+  for (const lang of ['en', 'th']) {
+    await test('limits and guarantees of the old platform: named among the facts of a machine that has some, and nowhere else (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
+      const main = win.document.getElementById('main');
+      const id = (n) => A.M.jobs.filter((x) => x.name === n)[0].id;
+      await visit(win, '#/machine/' + id('web01'));
+      const line = main.querySelector('[data-src-limits]');
+      assert.ok(line, 'the line is there');
+      assert.strictEqual(line.textContent, [T('lim.max', { of: 'CPU', n: '2,000', unit: 'MHz' }), T('lim.max', { of: 'Hard disk 1', n: '500', unit: 'IOPS' }), T('src.limitsNot')].join(' · '));
+      assert.strictEqual(main.querySelector('[data-src-owner]').textContent, 'Web team', 'whose machine it is, from the list');
+      await visit(win, '#/machine/' + id('erp-db01'));
+      assert.ok(!main.querySelector('[data-src-limits]') && !main.querySelector('[data-src-owner]'), 'a machine without any');
+      const asked = A.demo.api('/api/machines?q=web%20team');
+      await win.timers.advance(1000);
+      const found = await asked;
+      assert.deepStrictEqual(plain(found.machines.map((x) => x.name)), ['web01'], 'and its owner finds it');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+
+  for (const lang of ['en', 'th']) {
+    await test('read disks encrypted only: the choice is in the folded details of a Nutanix and an SCP connection, says what it costs, and the machine\'s settings say it too (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v);
+      const main = win.document.getElementById('main');
+      const card = (n) => main.querySelectorAll('[data-conn]').filter((x) => x.getAttribute('data-conn') === n)[0];
+      const box = (n) => card(n).querySelector('[data-encrypted-only]');
+      await visit(win, '#/add/nutanix'); await tab(win, 'prism.lab.local');
+      assert.strictEqual(box('prism.lab.local').getAttribute('data-encrypted-only'), 'off', 'off unless somebody chose it');
+      let up = box('prism.lab.local');
+      while (up && up.tagName !== 'DETAILS') up = up.parentNode;
+      assert.ok(up && !up.open, 'folded away');
+      assert.ok(box('prism.lab.local').textContent.indexOf(T('conn.enc.hint.nutanix')) >= 0, 'what it costs');
+      const tick = box('prism.lab.local').querySelector('input');
+      tick.checked = true; tick.dispatchEvent(mkEvent('change')); await win.timers.advance(1500);
+      assert.strictEqual(A.S.connections.filter((c) => c.name === 'prism.lab.local')[0].encrypted_only, true);
+      assert.strictEqual(box('prism.lab.local').getAttribute('data-encrypted-only'), 'on');
+      assert.ok(win.document.getElementById('toasts').textContent.indexOf(T('conn.enc.on', { name: 'prism.lab.local' })) >= 0);
+      // A machine of it: its change tracking is not to be had, and its setting says why.
+      const ref = A.demo.world.nxVMs()[1].ref;
+      main.querySelectorAll('button').filter((x) => x.getAttribute('data-key') === 'vs-add-' + ref)[0].click(); await win.timers.advance(4000);
+      const pd = main.querySelector('[data-nutanix-pd-field]');
+      assert.ok(pd && pd.textContent.indexOf(T('nxpd.hint.enc')) >= 0, 'the setting says that it has no effect now: ' + (pd && pd.textContent));
+      A.demo.world.conns['scp.lab.local'] = { name: 'scp.lab.local', kind: 'scp', url: 'https://scp.lab.local', user: 'ak', about: 'Sangfor SCP 6.12.0', unlocked: true, encrypted_only: false, sources: [] };
+      A.demo.world.changed(); await win.timers.advance(3000);
+      await visit(win, '#/add/scp'); await win.timers.advance(1500);
+      assert.ok(card('scp.lab.local') && box('scp.lab.local').textContent.indexOf(T('conn.enc.hint.scp')) >= 0, 'an SCP has its own words');
+      await visit(win, '#/add/vmware');
+      assert.ok(!main.querySelector('[data-encrypted-only]'), 'nothing to choose where it is always encrypted');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+
+  for (const lang of ['en', 'th']) await test('page of a machine (' + lang + '): a rare action that is alone stands there itself, not behind "More"; after a cutover that stopped, no word that something can change until the cutover starts', async () => {
+    const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = win.HC.t, main = () => win.document.getElementById('main');
+    const page = async (name) => {
+      const j = Object.values(w.jobs).filter((x) => x.name === name)[0];
+      await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1000);
+      return { j: j, acts: main().querySelector('.card-actions-panel'), set: main().querySelector('.card-settings').textContent };
+    };
+    const own = await page('dev-box'), all = await page('erp-db01'), stopped = await page('pos-db'), two = await page('ticketing');
+    assert.ok(byk(own.acts, 'button', 'd-' + own.j.id + ':interval') && !own.acts.querySelector('.more'), 'one: ' + own.acts.textContent);
+    // The second of two ways is held back on purpose: one way in sight.
+    assert.ok(two.acts.querySelector('.more').contains(byk(two.acts, 'button', 'd-' + two.j.id + ':cutover')), 'the second way: ' + two.acts.textContent);
+    assert.ok(all.acts.querySelector('.more'), 'several are behind one button: ' + all.acts.textContent);
+    assert.ok(all.set.indexOf(T('rt.change')) >= 0 && all.set.indexOf(T('rt.after')) >= 0, all.set);
+    assert.ok(stopped.j.state === 'failed' && stopped.set.indexOf(T('rt.change')) >= 0 && stopped.set.indexOf(T('rt.after')) < 0, stopped.set);
+    assert.deepStrictEqual(badText(win), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('page of a migrated machine (' + lang + '): what it was set to is a record behind one line; its wave and its group stay in sight', async () => {
+    const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, T = win.HC.t, main = () => win.document.getElementById('main');
+    const card = () => main().querySelector('.card-settings'), fold = (k) => card().querySelectorAll('details').filter((d) => (d.getAttribute('data-fold') || '').indexOf(k) === 0)[0];
+    const j = Object.values(w.jobs).filter((x) => x.state === 'done' && !x.wave && !x.app_group && !(x.addresses || []).length)[0];
+    await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1000);
+    const was = fold('was-');
+    assert.ok(card().getAttribute('data-settings') === 'was' && was && was.getAttribute('open') == null && was.querySelector('summary').textContent === T('detail.settingsWere'), 'one line: ' + card().textContent);
+    ['setup.name', 'setup.dest', 'setup.schedule', 'setup.after', 'detail.setUp', 'detail.freeze', 'setup.start', 'setup.keepMac', 'setup.disks', 'rec.field'].forEach((k) => assert.ok(was.textContent.indexOf(T(k)) >= 0, k + ' is in it: ' + was.textContent));
+    assert.ok(!card().querySelector('[data-wave-now]') && card().querySelectorAll('details').length === 1, 'nothing else: no wave, no word of one');
+    assert.strictEqual(card().querySelectorAll('h2').length, 1, 'the card has its heading');
+    j.wave = 'W1'; j.app_group = 'ERP'; w._rowsClean = false; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1000);
+    const wave = card().querySelector('[data-wave-now]'), group = card().querySelector('[data-group-now]');
+    assert.ok(wave && wave.getAttribute('href') === '#/waves/W1' && group && group.getAttribute('href') === '#/groups/ERP' && !fold('was-').contains(wave) && !fold('was-').contains(group), 'both lead somewhere: ' + card().textContent);
+    // One that is not migrated has its settings in sight, as before.
+    const s = Object.values(w.jobs).filter((x) => x.state === 'synced')[0];
+    await visit(win, '#/machine/' + encodeURIComponent(s.id)); await win.timers.advance(1000);
+    assert.ok(card().getAttribute('data-settings') === 'read' && !fold('was-') && fold('set-') && card().querySelector('[data-wave-now]'), card().textContent);
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('add pages (' + lang + '): a version that nobody tested is one line, one host makes no tree, the list to plan from has its example', async () => {
+    const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+    const count = (s) => main().textContent.split(s).length - 1;
+    for (const [route, kind] of [['hyperv', 'hyperv'], ['nutanix', 'nutanix']]) {
+      const c = Object.values(w.conns).filter((x) => x.kind === kind && x.check && !x.check.tested)[0];
+      assert.ok(c, kind + ': the sample has a version that nobody tested');
+      await visit(win, '#/add/' + route); await win.timers.advance(1500);
+      const box = () => main().querySelector('[data-conn="' + c.name + '"]').querySelector('[data-check-panel]');
+      assert.ok(box().getAttribute('data-check-state') === 'untested' && !box().querySelector('.chk-problems') && !box().querySelector('.todo'), box().textContent);
+      assert.strictEqual(count(T('common.whatToDo')), 0);
+      // What was tested and what to do about it is behind the line.
+      box().querySelector('.chk-toggle').click(); await win.timers.advance(200);
+      assert.ok(box().querySelector('[data-check="version"]').querySelector('.todo'), box().textContent);
+      // The VMs of one host: no tree beside them, and all of them at once all the same.
+      const inv = main().querySelector('[data-inv="' + c.name + '"]'), tree = inv.querySelector('.inv-tree');
+      assert.ok(tree.hidden && inv.querySelectorAll('[data-node]').length === 0 && byk(inv, 'button', 'inv-pick-all'), 'one host: ' + inv.textContent);
+    }
+    // The list to plan from: its example is a file of this manager.
+    await visit(win, '#/add/list'); await win.timers.advance(500);
+    const a = main().querySelector('[data-list-example]');
+    assert.ok(a.getAttribute('href') === '/ui/example-list.csv' && a.getAttribute('download') && !/docs\//.test(main().textContent), main().textContent);
+    const text = (...p) => fs.readFileSync(path.join(__dirname, '..', ...p), 'utf8');
+    assert.strictEqual(text('web', 'example-list.csv'), text('..', '..', 'docs', 'example-list.csv'), 'the example of the manuals and the one of the console are one');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    // Clusters and hosts to choose from: the tree is there, and one of them is chosen in it.
+    const big = await bootDemo('?demo=1&scale=300', lang), inv = () => big.document.getElementById('main').querySelector('[data-inv]');
+    const vc = Object.values(big.HC.app.demo.world.conns).filter((c) => c.kind === 'vsphere' && c.unlocked && ((c.scale || {}).clusters || []).length > 1)[0].name;
+    await visit(big, '#/add/vmware'); await tab(big, vc); await big.timers.advance(2000);
+    const nodes = () => inv().querySelectorAll('[data-node]');
+    assert.ok(!inv().querySelector('.inv-tree').hidden && nodes().length > 2, inv().textContent.slice(0, 600));
+    nodes()[2].querySelector('.inv-name').click(); await big.timers.advance(800);
+    assert.ok(nodes()[2].classList.contains('is-on') && inv().querySelector('.inv-scope'), inv().textContent.slice(0, 600));
+  });
+
   await test('connection check: green is one quiet line, limited opens what fails, untested says so', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const T = (k, v) => win.HC.t(k, v);
@@ -5043,6 +7649,61 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), [], 'missing translations');
     assert.strictEqual(win.document.querySelectorAll('[style]').length, 0, 'no inline style attributes');
   });
+
+  for (const lang of ['en', 'th']) {
+    await test('a second user on one vCenter: it asks before the first sign-in is replaced, and adds a connection of its own (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = win.document.getElementById('main');
+      await visit(win, '#/add/vmware');
+      const first = A.S.connections.filter((c) => c.kind === 'vsphere')[0], was = first.user;
+      assert.ok(was, 'the first one has a user');
+      const dlg = () => win.document.body.querySelector('dialog');
+      const signIn = async (user) => {
+        await tab(win, '+');
+        A.forms.vs.url = 'https://' + first.name; A.forms.vs.user = user; A.secret.vsNew = 'pw';
+        main.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'vs-go')[0].click();
+        await win.timers.advance(1500);
+      };
+      const press = async (words) => { dlg().querySelectorAll('button').filter((b) => b.textContent.trim() === words)[0].click(); await win.timers.advance(3000); };
+      const now = () => A.S.connections.filter((c) => c.url === first.url || c.url === 'https://' + first.name).map((c) => c.name + ' = ' + c.user).sort();
+      const before = now();
+      await signIn('acme-reader@example.local');
+      assert.ok(dlg(), 'it asks');
+      const said = dlg().textContent;
+      assert.ok(said.indexOf(T('second.title', { name: first.name })) >= 0 && said.indexOf(T('second.l1', { was: was, user: 'acme-reader@example.local' })) >= 0, said);
+      assert.ok(said.indexOf(T('login.change')) >= 0, 'and says where the first one is changed');
+      await press(T('common.cancel'));
+      assert.deepStrictEqual(now(), before, 'cancelled: nothing was signed in');
+      await signIn('acme-reader@example.local');
+      assert.strictEqual(dlg().querySelector('input').value, first.name + ' (acme-reader)', 'a name is there');
+      await press(T('second.do'));
+      assert.deepStrictEqual(now(), before.concat([first.name + ' (acme-reader) = acme-reader@example.local']).sort(), 'two, each with its user');
+      // The same user again is a sign-in for the one that is there: nothing to ask.
+      await signIn(was);
+      assert.ok(!dlg(), 'the same user: no question');
+      // The name belongs to a connection that this account does not see: a refusal alone
+      // would leave no way on, the form has no name.
+      const orig = A.demo.api, tried = [];
+      A.demo.api = (p, o) => {
+        if (p !== '/api/connections' || !o || o.method !== 'POST') return orig(p, o);
+        const b = typeof o.body === 'string' ? JSON.parse(o.body) : o.body;
+        tried.push(b.name || '');
+        if (b.name) return orig(p, o);
+        const e = new Error('there is already a connection called "vc-7.example"'); e.status = 409;
+        return Promise.reject(e);
+      };
+      await tab(win, '+');
+      A.forms.vs.url = 'vc-7.example'; A.forms.vs.user = 'EX\\ops'; A.secret.vsNew = 'pw';
+      main.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'vs-go')[0].click();
+      await win.timers.advance(1500);
+      assert.ok(dlg() && dlg().textContent.indexOf(T('second.taken', { user: 'EX\\ops' })) >= 0, 'taken: it asks for another name');
+      await press(T('second.do'));
+      assert.deepStrictEqual(tried, ['', 'vc-7.example (ops)']);
+      assert.ok(A.S.connections.some((c) => c.name === 'vc-7.example (ops)'), 'and adds it under that');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
 
   await test('connection check: runs by itself after signing in, and Check again', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
@@ -5264,13 +7925,7 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/waves/w-pilot');
     await win.timers.advance(500);
     assert.ok(main().querySelector('[data-wave-target]') && main().querySelector('[data-wave-limits]'), 'its target default and its limits');
-    assert.ok(main().querySelector('[data-report="wave"]'), 'its report');
-    {
-      // The wave's hand-off files: one menu, the machines CSV and the CSV per network card, of this wave only.
-      const exp = main().querySelector('[data-more="wv-export"]');
-      const hrefs = exp.querySelectorAll('a').map((a) => a.getAttribute('href'));
-      assert.deepStrictEqual(hrefs, ['/api/migration-report?wave=w-pilot&format=csv', '/api/migration-report?wave=w-pilot&format=csv&rows=cards'], 'the wave\'s two CSVs');
-    }
+    assert.deepStrictEqual(main().querySelector('.page-actions').querySelectorAll('a').map((a) => a.getAttribute('href')), ['#/report?wave=w-pilot', '#/waves/w-pilot/edit'], 'its report (one button) and its settings');
     const tbl = main().querySelector('[data-fleet]');
     assert.ok(tbl, 'its machines through the table of All machines');
     const total = +main().querySelector('[data-total]').getAttribute('data-total');
@@ -5326,7 +7981,7 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
     w.cutoverCheck = function (x) { return Object.assign(check.call(this, x), { can: false, not_now: 'a copy is running' }); };
     r3k(main(), 'button', 'd-' + j.id + ':cutover').click(); await win.timers.advance(100);
-    assert.ok(/Not now: a copy is running/.test(dlg().textContent), 'why: ' + dlg().textContent);
+    assert.ok(/cannot be cut over now/.test(dlg().textContent) && /A copy is running\. Wait until it ends\./.test(dlg().textContent), 'why: ' + dlg().textContent);
     assert.deepStrictEqual(dlg().querySelectorAll('button').map((b) => b.textContent), ['Close'], 'one button');
     assert.strictEqual(dlg().querySelectorAll('input').length, 0, 'no name to type, nothing to choose');
     assert.deepStrictEqual(badText(win), []);
@@ -5343,12 +7998,13 @@ function stateWith(jobs, extraNodes) {
     const planOnce = async (only) => {
       await visit(win, '#/waves/w-pilot'); await win.timers.advance(6000);
       const over = w.machineRows().filter((r) => r.wave === 'w-pilot' && (r.state === 'done' || r.state === 'cutover' || r.status === 'handover-failed')).map((r) => r.id);
-      const all = of((j) => over.indexOf(j.id) < 0), ready = of((j) => j.state === 'synced');
+      const silent = w.machineRows().filter((r) => /-offline$/.test(r.status)).map((r) => r.id);
+      const all = of((j) => over.indexOf(j.id) < 0), ready = of((j) => j.state === 'synced' && silent.indexOf(j.id) < 0);
       assert.ok(ready > 0 && ready < all, 'a mixed wave: ' + ready + ' of ' + all);
       r3k(main(), 'button', 'wv-plan').click(); await win.timers.advance(50);
       const txt = dlg().textContent;
-      assert.ok(txt.indexOf('All ' + all) >= 0 && txt.indexOf('Only the ' + ready + ' in sync now') >= 0, 'both numbers: ' + txt);
-      assert.ok(txt.indexOf('Also the ' + (all - ready) + ' not in sync yet') >= 0 && !/refused/.test(txt), 'what happens to the rest: ' + txt);
+      assert.ok(txt.indexOf('All ' + all) >= 0 && txt.indexOf('Only the ' + ready + ' that are ready now') >= 0, 'both numbers: ' + txt);
+      assert.ok(txt.indexOf('Also the ' + (all - ready) + ' that are not ready yet') >= 0 && !/refused/.test(txt), 'what happens to the rest: ' + txt);
       const r = dlg().querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio');
       assert.ok(r.length === 2 && r[0].checked && !r[1].checked, 'all of them unless a person says otherwise');
       if (only) { r[0].checked = false; r[1].checked = true; r[1].dispatchEvent(mkEvent('change')); }
@@ -5369,6 +8025,37 @@ function stateWith(jobs, extraNodes) {
     const acted = A.waveResult.done.concat(A.waveResult.refused.map((x) => x.id));
     assert.ok(n > 1 && acted.length === n, 'asked for ' + n + ', acted on ' + acted.length);
     assert.deepStrictEqual(idle.filter((id) => acted.indexOf(id) >= 0), [], 'none that is in sync or copying');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('a wave counts its machines as the list below does, and says why no cutover can be planned only while that is so (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&scale=300', lang), A = win.HC.app, w = A.demo.world, T = win.HC.t, main = () => win.document.getElementById('main');
+    const chip = (g) => +main().querySelector('[data-group-chip="' + g + '"]').querySelector('.chip-n').textContent;
+    const card = (k) => { const x = main().querySelector('[data-wv-count="' + k + '"]'); return x ? +/(\d+)$/.exec(x.textContent)[1] : 0; };
+    const why = () => { const x = main().querySelector('[data-wave-no-plan]'); return x ? x.textContent : ''; };
+    const open = async (name) => { w._rowsClean = false; w.changed(); A.wave = null; await visit(win, '#/waves'); await visit(win, '#/waves/' + name); await win.timers.advance(3000); };
+    // The source of one in sync goes silent: a problem in the list, and in the card above it.
+    const calm = w.machineRows().filter((r) => r.wave === 'w-pilot' && r.status === 'synced' && !r.cutover_plan)[0];
+    w.nodes[w.jobs[calm.id].source_node].online = false;
+    await open('w-pilot');
+    assert.ok(card('ready') > 0 && card('problems') > 0 && w.machineRows().filter((r) => r.id === calm.id)[0].status === 'src-offline');
+    assert.deepStrictEqual([card('ready'), card('problems')], [chip('ready'), chip('problem')]);
+    assert.strictEqual(why(), '', 'it can be planned: the button says so');
+    // Nothing copied yet, the window over, no window, all through.
+    await open('w-retail');
+    assert.strictEqual(why(), T('wv.planWhen'));
+    const v = w.waves['w-retail'], was = [v.window_start, v.window_end];
+    v.window_start = new Date(Date.now() - 7200000).toISOString(); v.window_end = new Date(Date.now() - 3600000).toISOString();
+    await open('w-retail');
+    assert.strictEqual(why(), T('wv.planOver'));
+    v.window_start = v.window_end = undefined;
+    await open('w-retail');
+    assert.strictEqual(why(), T('wv.planNoWindow'));
+    Object.values(w.jobs).filter((j) => j.wave === 'w-retail').forEach((j) => { j.state = 'done'; j.cutover_plan = null; });
+    await open('w-retail');
+    assert.ok(why() === '' && chip('done') === card('done') && card('done') > 0, 'nothing is left to plan');
+    v.window_start = was[0]; v.window_end = was[1];
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
@@ -5441,6 +8128,8 @@ function stateWith(jobs, extraNodes) {
     assert.ok(d.textContent.indexOf(T('fl.askIntro.stop')) >= 0, 'what it does: ' + d.textContent);
     lastBtn(win).click(); await win.timers.advance(600);
     assert.strictEqual(main().querySelector('[data-stop-said]').textContent, win.HC.tn('fl.stopRes.cut', 1, { n: 1 }) + ' ' + win.HC.tn('fl.stopRes.same', 1, { n: 1 }), 'what was taken back');
+    const answer = () => main().querySelector('[data-act-result]').textContent, done = (n) => answer().indexOf(win.HC.tn('bulk.done', n, { n: n })) >= 0;
+    assert.ok(done(1) && !done(2), 'one that had nothing to stop is not counted as done: ' + answer());
     assert.ok(!j.cutover_ordered && !j.cutover_plan, 'taken back');
 
     // One that is tried again by itself: Stop is offered, and ends that.
@@ -5670,7 +8359,7 @@ function stateWith(jobs, extraNodes) {
     ES.prototype = { addEventListener(t, f) { (this.ls[t] = this.ls[t] || []).push(f); }, emit(t) { (this.ls[t] || []).forEach((f) => f({})); }, close() { this.readyState = 2; } };
     const say = {
       '/api/auth': { password_set: true, setup: false, persistent: true, signed_in: true }, '/api/capabilities': { features: ['machines', 'summary', 'waves', 'state.lean'] },
-      '/api/summary': { groups: { ready: 1 }, turns: { you: 1 }, problems: [], all: 1 }, '/api/state?jobs=0': S,
+      '/api/summary': { total: 1, groups: { ready: 1 }, turns: { you: 1 }, problems: [], all: 1 }, '/api/state?jobs=0': S,
       '/api/machines': { total: 1, all: 1, page: 1, page_size: 100, machines: [{ id: 'j1', kind: 'job', name: 'web01', status: 'synced', group: 'ready', turn: 'you', source_online: true }], facets: {}, cause_text: {}, cause_words: {} }
     };
     const fetch = (url) => {
@@ -5712,15 +8401,16 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(js.map((j) => cell(j, 'data-why').getAttribute('title').split('\n')[1].replace(/\.$/, '')), ['read sda at 4096: input/output error. Tried 3 times', 'the new VM went silent']);
     const why = w.shortCutover(js[0]).why;
     assert.ok(why && cell(js[0], 'data-short').getAttribute('title') === win.HC.core.managerText(why) && !cell(js[1], 'data-short'), 'why the whole disk is copied, on the row it is true for');
-    // The page of a machine reads its row whole: both cases are said there, with the copies.
-    const ok = Object.values(w.jobs).filter((j) => j.state === 'synced' && j.passes.some((p) => p.ok) && !j.record_wrong).slice(0, 2);
-    ok[0].params = Object.assign({}, ok[0].params, { change_record: 'off' }); w.changed();
+    // The page of a machine reads its row whole: that the whole disk is copied or compared is said there, with the copies; the usual case is not.
+    const ok = Object.values(w.jobs).filter((j) => j.state === 'synced' && j.passes.some((p) => p.ok) && !j.record_wrong).slice(0, 3);
+    ok.forEach((j, i) => { j.params = Object.assign({}, j.params, { change_record: ['off', 'checked', 'trusted'][i] }); }); w.changed();
     const line = () => main().querySelector('[data-short-cutover]');
     await visit(win, '#/machine/' + ok[0].id); await win.timers.advance(1500);
     assert.ok(line().getAttribute('data-short-cutover') === 'no' && line().textContent.indexOf(win.HC.core.managerText(why)) >= 0, 'why the whole disk is copied: ' + line().textContent);
     await visit(win, '#/machine/' + ok[1].id); await win.timers.advance(1500);
-    const s = w.shortCutover(ok[1]);
-    assert.ok(line().getAttribute('data-short-cutover') === s.record && line().textContent === win.HC.t(s.record === 'checked' ? 'sc.shortChecked' : 'sc.short'), 'that it is short: ' + line().textContent);
+    assert.ok(line().getAttribute('data-short-cutover') === 'checked' && line().textContent === win.HC.t('sc.shortChecked'), 'compared before it: ' + line().textContent);
+    await visit(win, '#/machine/' + ok[2].id); await win.timers.advance(1500);
+    assert.ok(w.shortCutover(ok[2]).short && !line() && main().querySelector('.chart'), 'only what changed: ' + (line() && line().textContent));
   });
 
   await test('a copy that waits its turn: the message says so with its place, and the page names what it waits for', async () => {
@@ -5736,14 +8426,24 @@ function stateWith(jobs, extraNodes) {
         return Promise.resolve({ ok: true, queued: true, queue_for: j.queue_for, queue_pos: 2, queue_len: 5 });
       };
       await visit(win, '#/machine/' + it.id); await win.timers.advance(300);
+      const next = () => /next at|รอบถัดไป (\d|—)/.test(main().textContent);
+      assert.ok(j.interval_min > 0 && next(), 'the time of its next copy');
       main().querySelectorAll('button').filter((b) => b.textContent.indexOf(T('act.syncNow')) >= 0)[0].click(); await win.timers.advance(1500);
+      assert.ok(!next(), 'not beside what that one waits for: ' + main().textContent.slice(0, 600));
       const site = T('qw.site', { name: 'hcimig-col-east' }), said = win.document.getElementById('toasts').textContent;
       assert.ok(said.indexOf(T('done.inLine', { name: it.name, pos: 2, len: 5, what: site })) >= 0 && said.indexOf(T('done.sync', { name: it.name })) < 0, 'the message');
       assert.strictEqual(main().querySelector('[data-queued]').textContent.trim(), T('story.queuedNote', { name: 'db02', what: site }), 'the line on the page');
+      // It waits no more: a time that is over, or none, is no time to give.
+      const at = j.next_sync;
+      ['queued_at', 'queued_behind', 'queue_for', 'queue_pos', 'queue_len'].forEach((x) => { delete j[x]; });
+      for (const x of [new Date(win.Date.now() - 3600000).toISOString(), undefined, at]) {
+        j.next_sync = x; w.tick = () => {}; w.changed(); await win.timers.advance(6500);
+        assert.strictEqual(next(), x === at, 'next copy at ' + x + ': ' + main().textContent.slice(0, 500));
+      }
       // Each kind of gate has its words; a wait for a cutover names no machine twice.
       const k = win.HC.appInternals.waitsFor;
-      assert.deepStrictEqual(['host esx-1', 'datastore DS1', 'this manager (all copies together)', 'the creation of new VMs on hci-a', 'the cutover of web01'].map((s) => { const q = k({ queue_for: s, queued_behind: 'web01' }); return [q.what, q.of]; }),
-        [[T('qw.host', { name: 'esx-1' }), 'web01'], [T('qw.store', { name: 'DS1' }), 'web01'], [T('qw.all'), 'web01'], [T('qw.create', { name: 'hci-a' }), ''], [T('qw.cut', { name: 'web01' }), '']]);
+      assert.deepStrictEqual(['host esx-1', 'datastore DS1', 'this manager (all copies together)', 'the creation of new VMs on hci-a', 'the cutover of web01', 'the limit of 50 Mbit/s for all copies'].map((s) => { const q = k({ queue_for: s, queued_behind: 'web01' }); return [q.what, q.of]; }),
+        [[T('qw.host', { name: 'esx-1' }), 'web01'], [T('qw.store', { name: 'DS1' }), 'web01'], [T('qw.all'), 'web01'], [T('qw.create', { name: 'hci-a' }), ''], [T('qw.cut', { name: 'web01' }), ''], [T('qw.limit', { n: 50, who: T('tm.who.all') }), 'web01']]);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     }
   });
@@ -5763,6 +8463,46 @@ function stateWith(jobs, extraNodes) {
     width = 1440; told.forEach((f) => f()); await win.timers.advance(50);
     assert.ok(!order().some((c) => /card-actions-panel/.test(c)) && /card-actions-panel/.test(cls(aside().children[0])), 'beside the page');
     assert.strictEqual(main().querySelectorAll('.card-actions-panel').length, 1);
+  });
+
+  // Owner, 2026-12-26: the bar at the bottom of a phone had grown to six entries in four
+  // columns, two uneven rows, of which the page left room for one: the end of a long page and
+  // every bar that floats at the bottom stood behind it.
+  await test('the bar at the bottom of a phone is one row, and nothing that floats there stands behind it', async () => {
+    const css = fs.readFileSync(path.join(WEB, 'app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.ok(/\.tabbar-inner \{[^}]*grid-auto-flow: column;[^}]*\}/.test(css) && !/\.tabbar-inner \{[^}]*grid-template-columns/.test(css), 'one row, however many');
+    assert.ok(/:root \{ --dock: 0px; \}/.test(css) && /:root \{ --dock: calc\(\d+px \+ env\(safe-area-inset-bottom\)\); \}/.test(css), 'how much of the window it takes');
+    const behind = (css.match(/[^{}]+\{[^{}]*\}/g) || []).filter((r) => /position: (sticky|fixed)/.test(r) && /[^-]bottom:/.test(r) && !/(^|\s)\.tabbar \{/.test(r) && !/top: 0;[^}]*border-bottom:/.test(r) && !/[^-]bottom: [^;}]*var\(--dock\)/.test(r));
+    // The toasts get theirs in the rules for a phone.
+    assert.deepStrictEqual(behind.map((r) => r.trim().slice(0, 60)).filter((r) => !/^\.(toasts|table th)\b/.test(r)), [], 'what floats at the bottom stands above the bar');
+    assert.ok(/\.toasts \{ bottom: calc\([^}]*var\(--dock\)\); \}/.test(css), 'and so do the toasts');
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang), T = win.HC.t, doc = win.document;
+      const tabs = () => doc.querySelectorAll('a.tab'), on = () => tabs().filter((a) => a.getAttribute('aria-current') === 'page').map((a) => a.getAttribute('href'));
+      assert.deepStrictEqual(tabs().map((a) => a.getAttribute('href')), ['#/', '#/machines', '#/add', '#/waves', '#/destinations'], 'five, with Add in the middle');
+      assert.deepStrictEqual(tabs().map((a) => a.textContent.trim()), ['today', 'machines', 'add', 'waves', 'destinations'].map((k) => T('nav.' + k)), 'each with its name');
+      const gear = doc.querySelector('[data-key="hdr-settings"]');
+      assert.ok(gear && gear.getAttribute('href') === '#/settings' && gear.getAttribute('aria-label') === T('nav.settings') && /\bonly-sm\b/.test(gear.getAttribute('class')), 'Settings is in the bar at the top there');
+      assert.deepStrictEqual(on(), ['#/']);
+      await visit(win, '#/settings');
+      assert.ok(doc.querySelector('[data-key="hdr-settings"]').getAttribute('aria-current') === 'page' && !on().length, 'the gear says where one is');
+      await visit(win, '#/add'); assert.deepStrictEqual(on(), ['#/add']);
+    }
+  });
+
+  // "Checked before starting" is where dialogs, lines and both guides send people, and the page
+  // hid that name: a section alone in its tab leaves it to the tab, and this one was taken for such.
+  await test('the check before starting shows its name on the page of a machine', async () => {
+    const css = fs.readFileSync(path.join(WEB, 'app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang), j = Object.values(win.HC.app.demo.world.jobs).filter((x) => x.name === 'pos-db')[0];
+      await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000);
+      const sec = win.document.getElementById('main').querySelector('[data-preflight]');
+      assert.ok(sec && sec.querySelector('.section-title').textContent === win.HC.t('pre.title') && /\bsec-pre\b/.test(sec.getAttribute('class')), 'its name, and that it is this section');
+    }
+    const heads = (css.match(/[^{}]+\{[^{}]*\}/g) || []).filter((r) => /\.tab-panel > \.section\S* > \.section-head/.test(r));
+    assert.deepStrictEqual(heads.filter((r) => /display: none|flex-end/.test(r) && !/\.section:not\(\.sec-pre\) > /.test(r)), [], 'what hides a name leaves this one');
+    assert.ok(heads.some((r) => /\.section\.sec-pre > \.section-head > \.section-title \{[^}]*position: static;[^}]*clip: auto;/.test(r)), 'and it is on show');
   });
 
   // The fake page lays nothing out: every width from 320 to 1440 px was
@@ -5900,6 +8640,11 @@ function stateWith(jobs, extraNodes) {
     r3k(main(), 'button', 'fl-act-set-wave').click(); await win.timers.advance(50);
     const sel = win.document.body.querySelector('dialog').querySelectorAll('select').filter((s) => s.getAttribute('data-key') === 'fl-wave-sel')[0];
     assert.ok(sel && sel.querySelectorAll('option').some((o) => o.value === 'w-night'), 'the wave can be chosen');
+    // Nothing is chosen for the person: "in no wave" would take them out of theirs.
+    const was = Object.values(w.jobs).map((j) => j.wave || '').join();
+    assert.strictEqual(sel.querySelectorAll('option')[0].value, '?');
+    lastBtn(win).click(); await win.timers.advance(1500);
+    assert.ok(win.document.body.querySelector('dialog').textContent.indexOf(win.HC.t('wv.needPick')) >= 0 && Object.values(w.jobs).map((j) => j.wave || '').join() === was, 'asked for, and nothing is done');
     sel.value = 'w-night'; sel.dispatchEvent(mkEvent('change'));
     lastBtn(win).click(); await win.timers.advance(1500);
     assert.ok(main().querySelector('[data-act-result="set-wave"]'), 'the result');
@@ -5932,6 +8677,62 @@ function stateWith(jobs, extraNodes) {
     assert.ok(sent && sent.wave === 'w-night', 'the batch names its wave');
     assert.strictEqual(sent.setup.source_after, '', 'and sends no choice of its own for the sources');
     assert.deepStrictEqual(badText(win), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('a batch set-up: the first copies at once, at a set time or when a person starts them, and times and speed on one line that opens (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&scale=300', lang), A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+    const vc = A.S.connections.filter((c) => c.kind === 'vsphere' && c.unlocked)[0].name, form = () => main().querySelector('[data-form="inv-setup"]');
+    const put = (tag, k, v) => { const x = r3k(form(), tag, k); x.value = v; x.dispatchEvent(mkEvent(tag === 'input' ? 'input' : 'change')); }, first = () => form().querySelector('[data-inv-first]').textContent;
+    let sent = null; const orig = A.demo.api;
+    A.demo.api = (p, o) => { if (/^\/api\/jobs\/batch(\?|$)/.test(p) && o && o.method === 'POST') sent = typeof o.body === 'string' ? JSON.parse(o.body) : o.body; return orig(p, o); };
+    const setup = async () => {
+      await visit(win, '#/'); await visit(win, '#/add/vmware'); await tab(win, vc); await win.timers.advance(1500);
+      const again = r3k(main(), 'button', 'inv-again'); if (again) { again.click(); await win.timers.advance(600); }
+      const inv = main().querySelector('[data-inv="' + vc + '"]'), cb = inv.querySelectorAll('input[data-vm-ref]').filter((c) => !c.disabled)[0];
+      cb.checked = true; cb.dispatchEvent(mkEvent('change'));
+      r3k(inv, 'button', 'inv-setup').click(); await win.timers.advance(1500);
+      await pickWhere(win, form, 'inv', 'dest:' + w.realDests()[0]); await win.timers.advance(1500);
+    };
+    const go = async () => { sent = null; r3k(main(), 'button', 'inv-go').click(); await win.timers.advance(1200); }, added = async () => { for (let i = 0; i < 40 && main().querySelector('[data-batch="running"]'); i++) await win.timers.advance(1000, true); };
+    // Nothing is asked: at once and automatic, and neither is sent.
+    await setup();
+    const fold = () => form().querySelectorAll('details').filter((d) => d.getAttribute('data-fold') === 'inv-times')[0], line = () => fold().querySelector('summary').textContent;
+    assert.ok(r3k(form(), 'select', 'inv-first').querySelectorAll('option').filter((o) => o.selected)[0].value === 'now' && first().indexOf(T('inv.first.nowHint')) > 0 && !r3k(form(), 'input', 'inv-first-at') && !fold().hasAttribute('open'), first());
+    assert.strictEqual(line(), T('tm.is', { what: T('tm.auto') }));
+    await go();
+    assert.ok(sent.setup.auto_start === true && !('times' in sent.setup) && !('first_copy_at' in sent.setup), JSON.stringify(sent.setup));
+    await added();
+    // What others have set for them is said there; a wrong limit opens the line it is on.
+    w.conns[vc].times = { rest: 'limit', mbps: 500 }; w.changed(); await win.timers.advance(1500);
+    await setup();
+    assert.strictEqual(fold().querySelector('[data-times-over]').textContent, T('tm.over', { who: T('tm.who.source', { name: vc }), what: win.HC.times.say({ rest: 'limit', mbps: 500 }) }));
+    put('select', 'inv-times', 'limit'); put('input', 'inv-times-mbps', '0');
+    assert.strictEqual(line(), T('tm.title'), 'nothing is said of a setting that is not complete');
+    await go();
+    assert.ok(!sent && fold().hasAttribute('open') && fold().querySelector('[data-times-error]').textContent === T('tm.e.mbps'), 'nothing is sent: ' + fold().textContent);
+    put('input', 'inv-times-mbps', '80'); await win.timers.advance(50);
+    assert.strictEqual(line(), T('tm.is', { what: win.HC.times.say({ rest: 'limit', mbps: 80 }) }));
+    // At a time that is over: said, not sent. At one to come: the new VM is made, and the copy waits.
+    put('select', 'inv-first', 'at'); await win.timers.advance(50);
+    assert.ok(first().indexOf(T('inv.first.atHint')) > 0 && new Date(r3k(form(), 'input', 'inv-first-at').value).getHours() === 20, 'the coming evening');
+    put('input', 'inv-first-at', win.HC.core.localInput(Date.now() - 3600000));
+    await go();
+    assert.ok(!sent && first().indexOf(T('plan.past')) > 0, first());
+    const at = Math.ceil(Date.now() / 60000) * 60000 + 5 * 3600000;
+    put('input', 'inv-first-at', win.HC.core.localInput(at));
+    const had = Object.keys(w.jobs);
+    await go();
+    assert.ok(Date.parse(sent.setup.first_copy_at) === at && sent.setup.auto_start === true && JSON.stringify(sent.setup.times) === '{"rest":"limit","mbps":80}' && !('limit_mbps' in sent.setup), JSON.stringify(sent.setup));
+    await added(); for (let i = 0; i < 12; i++) { w.tick(); await win.timers.advance(1000); }
+    const j = Object.values(w.jobs).filter((x) => had.indexOf(x.id) < 0)[0];
+    assert.ok(j && j.vm && !j.passes.length && Date.parse(j.queue_until) === at && j.times.mbps === 80, JSON.stringify([j && j.state, j && j.queue_until, j && j.times]));
+    // When a person starts them.
+    await setup();
+    put('select', 'inv-first', 'me'); await win.timers.advance(50);
+    assert.ok(first().indexOf(T('inv.first.meHint')) > 0);
+    await go();
+    assert.ok(sent.setup.auto_start === false && !('first_copy_at' in sent.setup), JSON.stringify(sent.setup));
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
   await test('a batch set-up sends the datastore chosen for its machines', async () => {
@@ -6158,14 +8959,14 @@ function stateWith(jobs, extraNodes) {
   });
 
   await test('a new VM that the platform did not start is started here again, or its cutover is given up', async () => {
-    for (const [button, says, choice, state] of [['boot', /asked first whether the VM runs/, /Start it/, 'done'], ['stop', /If this cutover took the source off, it is brought back/, /Give up this cutover/, 'synced']]) {
+    for (const [button, says, choice, state] of [['boot', /asked first whether the VM runs/, /Start it/, 'done'], ['stop', /which this cutover switched off/, /Give up this cutover/, 'synced']]) {
       const win = await bootDemo('?demo=1&all=1', 'en');
       const w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
       const j = Object.values(w.jobs).filter((x) => x.state === 'synced' && !x.source_hold && !x.cutover_plan && (x.passes || []).length && w.nodes[x.receiver] && (w.nodes[x.source_node] || {}).online)[0];
       assert.ok(j, 'a machine in sync');
-      j.state = 'failed'; j.failed_step = 'power.dest-on'; j.start_refused = 'not enough memory on any node';
+      j.state = 'failed'; j.failed_step = 'power.dest-on'; j.start_refused = 'not enough memory on any node'; j.source_by_cutover = 'off'; j.last_copy = { at: new Date().toISOString() };
       j.passes.push({ ok: true, final: true, finalized: true, start: new Date(Date.now() - 60000).toISOString() });
-      j.detail = 'the new VM is switched to its own disk but could not be started: not enough memory on any node.';
+      j.detail = 'the new VM is ready but could not be started: not enough memory on any node. Start it here once more; if it runs by then, hcimig finds that out. Nothing was done to the source: it stays as it is while the cutover waits';
       w.nodes[j.receiver].online = false; // it is off
       w._rowsClean = false; w.changed();
       win.dispatch('online'); await win.timers.advance(1000);
@@ -6173,6 +8974,11 @@ function stateWith(jobs, extraNodes) {
       await win.timers.advance(1500);
       const b = main().querySelector('[data-key="d-' + j.id + ':' + button + '"]');
       assert.ok(b, 'offered: ' + button);
+      // The card: what waits, the platform's reason once, the source as it is, and the button by its name.
+      const text = main().textContent, T = win.HC.t;
+      ['story.refused.title', 'story.refused.says', 'story.refused.todo'].forEach((k) => assert.ok(text.indexOf(T(k)) >= 0, k + ': ' + text.slice(0, 700)));
+      assert.strictEqual(text.split('not enough memory on any node').length, 2, 'the reason once: ' + text.slice(0, 900));
+      assert.ok(text.indexOf(T('todo.failed.boot')) < 0 && text.indexOf('Start from the last copy') < 0, 'no button that is not there: ' + text.slice(0, 700));
       b.click(); await win.timers.advance(100);
       const dg = win.document.body.querySelectorAll('dialog').slice(-1)[0];
       assert.ok(says.test(dg.textContent), button + ' asks: ' + dg.textContent);
@@ -6202,7 +9008,7 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/machine/' + encodeURIComponent(j1.id));
     await win.timers.advance(1500);
     assert.ok(/The new VM waits: the source is not confirmed off/.test(main().textContent), 'the story: ' + main().textContent.slice(0, 300));
-    assert.ok(/could not be shut down\. The new VM has the full copy but was not started/.test(main().textContent) && /starts by itself once the source is off/.test(main().textContent), 'why, and that it starts by itself');
+    assert.ok(/could not be shut down\. The new VM has the full copy but was not started/.test(main().textContent) && /starts the new VM by itself once the source is off/.test(main().textContent), 'why, and that it starts by itself');
     const start = main().querySelector('[data-key="d-' + j1.id + ':boot"]'), again = main().querySelector('[data-key="d-' + j1.id + ':source-off"]');
     assert.ok(start && /Start the new VM/.test(start.textContent) && again && /Tell the source again/.test(again.textContent), 'both ways out among the actions');
     // Starting it asks first, and says what it means.
@@ -6278,28 +9084,42 @@ function stateWith(jobs, extraNodes) {
         return j;
       };
       let j = next();
+      const off = { off: T('hold.off'), button: T('hold.start').replace(/…$/, '') };
       // It still answers: said with when and where, and that hcimig keeps looking.
       const seen = { addr: '192.0.2.10', port: 22, how: 'accepted', at: at(1) };
       await open(j, { why: 'answers', watched: true, same_network: true, answers: seen, cards_off: true });
       const it = A.M.items.filter((x) => x.job && x.job.id === j.id)[0];
       assert.strictEqual(it.turn, 'you');
-      assert.ok(has(T('story.hold.answers', { src: it.src.name || it.name })) && has(T('story.hold.seen', { time: C.clock(seen.at), addr: seen.addr, port: seen.port })) && has(T('story.hold.auto')), lang + ': ' + main().textContent.slice(0, 700));
+      assert.ok(has(T('story.hold.answers', { src: it.src.name || it.name })) && has(T('story.hold.seen', { time: C.clock(seen.at), addr: seen.addr, port: seen.port })) && has(T('story.hold.on') + ' ' + T('story.hold.auto', off) + ' ' + T('story.hold.sooner', off)) && !has(T('story.hold.look')) && !has(T('story.hold.then', off)), lang + ': ' + main().textContent.slice(0, 700));
       assert.ok(btn(j, 'boot') && btn(j, 'hold-cards-off') && btn(j, 'stop') && !btn(j, 'source-off') && !btn(j, 'connect-cards'), 'start, start without the network, give up');
+      assert.ok(!main().querySelector('[data-short-cutover]'), 'the final copy is complete: nothing more about what it will copy');
+      // The question before the start says it too, where it is decided.
+      btn(j, 'boot').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(T('hold.confirm.l1', { src: it.src.name || it.name }) + ' ' + T('story.hold.seen', { time: C.clock(seen.at), addr: seen.addr, port: seen.port })) >= 0, lang + ', the question: ' + dlg().textContent);
+      assert.ok(dlg().textContent.indexOf(T('hold.confirm.l2')) >= 0, 'one address on both: ' + dlg().textContent);
+      // The new VM has none of the source's addresses: nothing about one address on two machines.
+      dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400);
+      const as0 = A.M.byId(j.id).job.addresses;
+      A.M.byId(j.id).job.addresses = [{ card: 1, source: ['192.0.2.10/24'], gone: ['192.0.2.10'], address: '198.51.100.20/24' }];
+      btn(j, 'boot').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(T('hold.confirm.l2new')) >= 0 && dlg().textContent.indexOf(T('hold.confirm.l2')) < 0, 'another address: ' + dlg().textContent);
+      A.M.byId(j.id).job.addresses = as0;
+      dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400);
       // It went quiet: from when on, and when it goes on by itself.
       const quiet = { why: 'silent', watched: true, answers: seen, quiet_since: at(2), starts_at: at(-3), cards_off: true };
       j = next();
       await open(j, quiet);
-      assert.ok(has(T('story.hold.quiet', { since: C.clock(quiet.quiet_since), at: C.clock(quiet.starts_at) })) && !has(T('story.hold.seen', { time: C.clock(seen.at), addr: seen.addr, port: seen.port })), lang + ' quiet: ' + main().textContent.slice(0, 700));
+      assert.ok(has(T('story.hold.quiet', { since: C.clock(quiet.quiet_since), at: C.clock(quiet.starts_at) }) + ' ' + T('story.hold.sooner', off)) && !has(T('story.hold.look')) && !has(T('story.hold.seen', { time: C.clock(seen.at), addr: seen.addr, port: seen.port })), lang + ' quiet: ' + main().textContent.slice(0, 700));
       // Started without its network: the dialog says what that means.
       btn(j, 'hold-cards-off').click(); await win.timers.advance(100);
-      assert.ok(dlg().textContent.indexOf(T('hold.cards.l1')) >= 0 && dlg().textContent.indexOf(T('hold.cards.l2')) >= 0, dlg().textContent);
+      assert.ok(dlg().textContent.indexOf(T('hold.cards.l1', off)) >= 0 && dlg().textContent.indexOf(T('hold.cards.l2')) >= 0, dlg().textContent);
       dlg().querySelectorAll('button').filter((b) => b.textContent.indexOf(T('addr.cards.do')) >= 0)[0].click(); await win.timers.advance(2500);
       assert.ok(j.state === 'failed' && j.source_hold && j.vm_cards_off && j.vm_cards_off.runs, 'the cutover still waits');
-      assert.ok(has(T('story.hold.titleRuns')) && has(T('story.hold.todoRuns')) && btn(j, 'connect-cards') && !btn(j, 'boot') && !btn(j, 'hold-cards-off'), lang + ' runs: ' + main().textContent.slice(0, 700));
+      assert.ok(has(T('story.hold.titleRuns')) && has(T('story.hold.sooner', { off: off.off, button: T('hold.connect') })) && btn(j, 'connect-cards') && !btn(j, 'boot') && !btn(j, 'hold-cards-off'), lang + ' runs: ' + main().textContent.slice(0, 700));
       // Giving it up, or removing the machine: a new VM that runs is switched off, not "not started".
       btn(j, 'stop').click(); await win.timers.advance(100);
       assert.ok(dlg().textContent.indexOf(T('confirm.giveUpHeld.l1runs')) >= 0 && dlg().textContent.indexOf(T('confirm.giveUpHeld.l1')) < 0, dlg().textContent);
-      dlg().querySelectorAll('button').filter((b) => /Cancel|ยกเลิก$/.test(b.textContent))[0].click(); await win.timers.advance(200);
+      dlg().querySelector('.dialog-actions').querySelectorAll('button')[0].click(); await win.timers.advance(200);
       btn(j, 'delete').click(); await win.timers.advance(100);
       assert.ok(dlg().textContent.indexOf(T('confirm.remove.held')) >= 0, 'removed while it waits: ' + dlg().textContent);
       dlg().querySelectorAll('button').filter((b) => /Cancel|ยกเลิก$/.test(b.textContent))[0].click(); await win.timers.advance(200);
@@ -6311,7 +9131,7 @@ function stateWith(jobs, extraNodes) {
       let j2 = next();
       await open(j2, { untaken: true, again: true });
       let src2 = w.nodes[j2.source_node].name;
-      assert.ok(has(T('story.hold.untaken', { src: src2 })) && btn(j2, 'source-off') && !has(T('story.hold.auto')), lang + ' never told: ' + main().textContent.slice(0, 700));
+      assert.ok(has(T('story.hold.untaken', { src: src2 })) && btn(j2, 'source-off') && !has(T('story.hold.auto', off)) && has(T('story.hold.look') + ' ' + T('story.hold.then', off)), lang + ' never told: ' + main().textContent.slice(0, 700));
       // It is off now, but had worked on for two hours: a person decides.
       const late = { off: at(1), seconds: 7200 };
       j2 = next(); src2 = w.nodes[j2.source_node].name;
@@ -6320,6 +9140,21 @@ function stateWith(jobs, extraNodes) {
       btn(j2, 'boot').click(); await win.timers.advance(100);
       assert.ok(dlg().textContent.indexOf(T('hold.late.l1', { worked: C.duration(7200) })) >= 0 && dlg().textContent.indexOf(T('hold.confirm.l1', { src: src2 })) < 0, dlg().textContent);
       dlg().querySelectorAll('button').filter((b) => /Cancel|ยกเลิก/.test(b.textContent))[0].click(); await win.timers.advance(200);
+      // The same, its new VM running without its network: what the source did is known, so nobody is asked to check it.
+      j2.vm_cards_off = { at: at(3), runs: true };
+      await show(j2);
+      btn(j2, 'connect-cards').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(T('hookhold.startL2')) >= 0 && dlg().textContent.indexOf(T('hold.connect.l3')) < 0 && dlg().textContent.indexOf(T('hold.connect.do')) < 0, dlg().textContent);
+      dlg().querySelectorAll('button').filter((b) => /Cancel|ยกเลิก/.test(b.textContent))[0].click(); await win.timers.advance(200);
+      delete j2.vm_cards_off;
+      // It said that it goes off and answers no more: not "still on". One that was to leave the network is not told to be shut down.
+      await open(j2, { why: 'answers', watched: true, quiet_since: at(2), starts_at: at(-3) });
+      assert.ok(has(T('story.hold.went', { src: src2 })) && !has(T('story.hold.answers', { src: src2 })), lang + ' went: ' + main().textContent.slice(0, 700));
+      const net = { off: T('hold.offNet'), button: off.button };
+      await open(j2, { why: 'answers', after: 'disconnect', watched: true });
+      assert.ok(has(T('story.hold.answersNet', { src: src2 })) && has(T('story.hold.onNet') + ' ' + T('story.hold.auto', net)), lang + ' answers on the network: ' + main().textContent.slice(0, 700));
+      await open(j2, { why: 'silent', after: 'disconnect', watched: true });
+      assert.ok(has(T('story.hold.lookNet') + ' ' + T('story.hold.auto', net) + ' ' + T('story.hold.sooner', net)) && !has(T('story.hold.look')), lang + ' net: ' + main().textContent.slice(0, 700));
       // A finished machine whose cards were left disconnected.
       j2 = j;
       j2.vm_cards_off = { at: at(3), runs: true };
@@ -6365,6 +9200,7 @@ function stateWith(jobs, extraNodes) {
       // A domain controller: not on a person's word, unless it runs already.
       p = await open(['NTDS'], back);
       says(p, [['story.hold.todoSvcDC']], [['story.hold.todoSvc']]);
+      assert.ok(p.text.indexOf(T('story.hold.autoSvc') + ' ') < 0, 'that it goes on once the source has confirmed is said once');
       assert.ok(p.main !== 'boot' && / boot /.test(p.all), p.main + ' of' + p.all);
       const boot = () => main().querySelector('[data-key="d-' + j.id + ':boot"]');
       boot().click(); await win.timers.advance(100);
@@ -6407,7 +9243,7 @@ function stateWith(jobs, extraNodes) {
       // Switched to its own disk already: given up first, then a new final copy.
       let p = await open(j.id, hold('ran'), ran);
       says(p, [['story.hold.titleRan'], ['story.hold.ran', { src: p.src, at: C.clock(ran.since) }], ['story.hold.todoRan'], ['story.hold.todoRanOld']]);
-      assert.ok(p.text.indexOf(T('story.hold.silent', { src: p.src })) < 0 && p.text.indexOf(T('story.hold.todo')) < 0, 'not the words of a source nobody heard of');
+      assert.ok(p.text.indexOf(T('story.hold.silent', { src: p.src })) < 0 && p.text.indexOf(T('story.hold.look')) < 0, 'not the words of a source nobody heard of');
       assert.ok(p.main === 'stop' && / boot /.test(p.all), 'given up first, the start is offered second: ' + p.all);
       main().querySelector('[data-key="d-' + j.id + ':boot"]').click(); await win.timers.advance(100);
       assert.ok(dlg().textContent.indexOf(T('hold.ran.l1')) >= 0 && dlg().textContent.indexOf(T('hold.ran.l2')) >= 0 && dlg().textContent.indexOf(T('hold.confirm.l1', { src: p.src })) < 0, dlg().textContent);
@@ -6466,6 +9302,12 @@ function stateWith(jobs, extraNodes) {
     assert.ok(/itself still answers on the new VM's network: 192\.0\.2\.10 \(00:50:56:aa:bb:01\)/.test(main().textContent) && /has the full copy but was not started/.test(main().textContent) &&
       /Nothing was done to the source/.test(main().textContent), 'who answered, and what was not done');
     assert.ok(main().textContent.indexOf(T('story.addr.todoOwn')) >= 0, 'what to do');
+    // The last moment in which a licence can be released there; not where its file says what it is bound to.
+    for (const [hosts, want] of [[[], true], [[{ kind: 'mac', value: '00:50:56:aa:bb:01' }], false]]) {
+      j1.guest_roles = { roles: [{ kind: 'licence-service', name: 'Example Licensing', hosts: hosts }] }; j1.log.push('01:00:00 this machine has a licence server'); w._rowsClean = false; w.changed(); await open(j1); // (the record has a line for each)
+      assert.deepStrictEqual([main().textContent.indexOf(T('story.addr.todoOwnLic', { what: 'Example Licensing' })) >= 0, main().textContent.indexOf(T('story.addr.todoOwn')) >= 0], [want, !want], 'its licences first: ' + JSON.stringify(hosts));
+    }
+    delete j1.guest_roles; w._rowsClean = false; w.changed(); await open(j1);
     assert.ok(main().textContent.indexOf(T('story.addr.same')) < 0, 'nothing of DHCP where nothing is known of it');
     const it1 = A.M.items.filter((x) => x.job && x.job.id === j1.id)[0];
     assert.strictEqual(it1.turn, 'you', 'counts as needing a person, as a held start does');
@@ -6493,6 +9335,19 @@ function stateWith(jobs, extraNodes) {
     dlg().querySelectorAll('button').filter((b) => /Start without the network/.test(b.textContent))[0].click();
     await win.timers.advance(2500);
     assert.ok(!w.jobs[j2.id].source_hold && w.jobs[j2.id].state === 'done' && w.jobs[j2.id].log.some((l) => /without its network, because 192\.0\.2\.10 answers from/.test(l)), 'started disconnected, recorded');
+    // A server that stands in for the source has the address, and has taken over: which one, and both ways on.
+    for (const cards of [true, false]) {
+      const j6 = held(false, cards);
+      Object.assign(j6.source_hold.addrs[0], cards ? { taken: true, by: 'crm-db2' } : { taken: true });
+      await open(j6);
+      const text = main().textContent;
+      assert.ok(text.indexOf(T('story.addr.titleTaken')) >= 0 && text.indexOf(T('story.addr.taken', { who: cards ? 'crm-db2' : 'Another server', ip: '192.0.2.10', src: w.nodes[j6.source_node].name })) >= 0 && text.indexOf('Another machine uses') < 0, 'who took over: ' + text.slice(0, 600));
+      assert.ok(text.indexOf(T('story.addr.todoTaken') + ' ' + T(cards ? 'story.addr.takenCards' : 'story.addr.takenOther')) >= 0 && text.indexOf(T('story.addr.todoOther')) < 0, 'both ways on');
+      btn(j6, cards ? 'addr-cards-off' : 'boot').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(T(cards ? 'addr.cards.taken' : 'addr.confirm.taken')) >= 0 && !/once that machine is off|would then use one IP/.test(dlg().textContent), 'what it means: ' + dlg().textContent);
+      dlg().querySelectorAll('button').filter((b) => /Cancel/.test(b.textContent))[0].click(); await win.timers.advance(200);
+      delete j6.source_hold; j6.passes.pop(); j6.state = 'synced'; // for the next one
+    }
     // Started on a person's word.
     const j3 = held(false, false);
     await open(j3);
@@ -6510,9 +9365,34 @@ function stateWith(jobs, extraNodes) {
     j5.source_hold.addrs[0].lease = 'same';
     await open(j5);
     assert.ok(main().textContent.indexOf(T('story.addr.same')) >= 0, 'why an address from DHCP holds it');
+    // Read from outside, only its cards are known: it may be a bridge inside the source.
+    j5.source_hold.addrs[0].lease = ''; j5.source_hold.addrs[0].source = false; j5.source_hold.addrs[0].outside = true; w._rowsClean = false; w.changed();
+    await visit(win, '#/all'); await win.timers.advance(3000); await open(j5);
+    const from = w.nodes[j5.source_node].name;
+    assert.ok(main().textContent.indexOf(T('story.addr.maybe', { src: from, who: '192.0.2.10 (00:50:56:aa:bb:01)' })) >= 0 && main().textContent.indexOf(T('story.addr.todoMaybe', { src: from })) >= 0 && main().textContent.indexOf(T('story.addr.todoOther')) < 0, 'what is not known is not said');
+    assert.strictEqual(win.HC.core.managerText('192.0.2.10 answers from 00:50:56:aa:bb:01 (no card of the source: another machine, or a bridge inside the source)'), T('ms.hdAddrOut', { ip: '192.0.2.10', mac: '00:50:56:aa:bb:01' }));
+    // The new VM's own new address is another machine's: not called the source's. With another one chosen the new VM
+    // is not started with the one before: only another try sets it, and the page offers that alone.
+    const j6 = held(false, false);
+    j6.new_addrs = [{ address: '192.0.2.10/24' }];
+    const boots = w.nodes[j6.receiver]; boots.online = true; w._rowsClean = false; w.changed();
+    await open(j6);
+    const again = T('act.cutoverAgain').replace(/…$/, ''), says = (k, v) => main().textContent.indexOf(T(k, v)) >= 0;
+    assert.ok(says('story.addr.titleNew') && says('story.addr.todoNew', { again }) && !says('story.addr.title') && btn(j6, 'addr-look'), 'its new address is in use: said so');
+    w.setAddresses(j6, [{ card: 1, address: '192.0.2.11/24' }]); w._rowsClean = false; w.changed();
+    await open(j6);
+    assert.ok(says('story.addr.titleLater') && says('story.addr.todoLater', { again }) && !btn(j6, 'addr-look') && !btn(j6, 'boot') && btn(j6, 'cutover'), 'another one was chosen: only another try');
+    boots.online = false; w._rowsClean = false; w.changed();
+    await open(j6);
+    assert.ok(!btn(j6, 'cutover') && !btn(j6, 'boot') && btn(j6, 'reimage'), 'its boot image does not report: that first');
+    boots.online = true;
+    assert.throws(() => w.action(j6.id, 'boot', ''), /Cut over again: that sets them/, 'as the manager refuses it');
+    w.setAddresses(j6, [{ card: 1, address: '192.0.2.10/24' }]); w._rowsClean = false; w.changed();
+    await open(j6);
+    assert.ok(says('story.addr.titleNew') && btn(j6, 'addr-look') && btn(j6, 'boot'), 'the one before again: it can go on');
     // The words in Thai, technical terms in Latin letters.
     const { th } = win.HC.i18n.dicts;
-    ['story.addr.title', 'story.addr.own', 'story.addr.other', 'story.addr.same', 'story.addr.todoOwn', 'story.addr.todoOther', 'story.addr.looking', 'addr.look', 'addr.start', 'addr.cardsOff', 'addr.lookDone',
+    ['story.addr.title', 'story.addr.own', 'story.addr.other', 'story.addr.maybe', 'story.addr.todoMaybe', 'story.addr.same', 'story.addr.todoOwn', 'story.addr.todoOwnLic', 'story.addr.todoOther', 'story.addr.looking', 'story.addr.titleNew', 'story.addr.new', 'story.addr.todoNew', 'story.addr.titleLater', 'story.addr.later', 'story.addr.todoLater', 'addr.look', 'addr.start', 'addr.cardsOff', 'addr.lookDone',
       'addr.confirm.l1', 'addr.confirm.l3', 'addr.confirm.do', 'addr.cards.title', 'addr.cards.l1', 'addr.cards.l2', 'addr.cards.do', 'set.addr.label', 'set.addr.hint', 'set.addr.on', 'set.addr.off', 'cut.bothOnNoLook']
       .forEach((k) => assert.ok(th[k] && /[฀-๿]/.test(th[k]), 'Thai text for ' + k));
     assert.ok(/MAC address/.test(th['story.addr.todoOther']) && /ARP/.test(th['set.addr.hint']) && /IPv6/.test(th['set.addr.hint']), 'technical terms stay in Latin letters in Thai');
@@ -6551,7 +9431,7 @@ function stateWith(jobs, extraNodes) {
     j1.source_services_again = 'the manager was not heard for 15m0s'; w._rowsClean = false; w.changed(); await open(j1);
     assert.ok(/run on the source again, and what they write is not on the new VM/.test(main().textContent), 'the services ran again since: said');
     delete j1.source_services_again;
-    for (const [set, said] of [[{ source_services_stopped: ['app.service'] }, /app\.service\) stay stopped meanwhile and serve nobody/], [{ source_services_stopped: null, source_off_first: true }, /was shut down for this cutover and stays off/]]) {
+    for (const [set, said] of [[{ source_services_stopped: ['app.service'] }, /app\.service\) stay stopped meanwhile and serve nobody/], [{ source_services_stopped: null, source_off_first: true }, /was switched off for this cutover and stays off/]]) {
       Object.assign(j1, set); w._rowsClean = false; w.changed(); await open(j1);
       assert.ok(said.test(main().textContent) && !/Nothing was done to the source/.test(main().textContent) && btn(j1, 'stop'), 'what the source is left in: ' + main().textContent.slice(0, 500));
     }
@@ -6572,11 +9452,58 @@ function stateWith(jobs, extraNodes) {
     await open(j2);
     assert.ok(main().textContent.indexOf(T('story.adapt.unknown')) >= 0, 'not known: said so');
     btn(j2, 'boot').click(); await win.timers.advance(100);
-    assert.ok(dlg().textContent.indexOf(T('adapt.confirm.off')) >= 0, 'says that the source goes off');
+    assert.ok(dlg().textContent.indexOf(T('adapt.confirm.shutdown')) >= 0, 'says that the source goes off');
+    dlg().querySelectorAll('button').filter((b) => /Cancel/.test(b.textContent))[0].click(); await win.timers.advance(200);
     const { th } = win.HC.i18n.dicts;
-    ['story.adapt.no', 'story.adapt.unknown', 'story.adapt.body', 'story.adapt.todo', 'adapt.start', 'adapt.confirm.l1', 'adapt.confirm.keep', 'adapt.confirm.off', 'cause.held.adapt', 'stepname.finalize.starts']
+    // A volume whose journal nobody can apply: the adaptation's own words, in Thai too.
+    const open3 = win.HC.t('ms.asOpen'), j3 = held('no', open3, 'shutdown');
+    for (const l of ['en', 'th']) {
+      win.HC.setLang(l); await open(j3);
+      assert.ok(main().textContent.indexOf(win.HC.t('story.adapt.body', { why: win.HC.t('ms.asOpen') })) >= 0, l + ', the story: ' + main().textContent.slice(0, 500));
+      btn(j3, 'boot').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(win.HC.t('adapt.confirm.l1', { why: win.HC.t('ms.asOpen') })) >= 0, l + ', the confirmation: ' + dlg().textContent);
+      dlg().querySelectorAll('button').filter((b) => b.textContent.indexOf(win.HC.t('common.cancel')) >= 0)[0].click(); await win.timers.advance(200);
+    }
+    win.HC.setLang('en');
+    ['story.adapt.no', 'story.adapt.unknown', 'story.adapt.body', 'story.adapt.todo', 'adapt.start', 'adapt.confirm.l1', 'adapt.confirm.keep', 'adapt.confirm.shutdown', 'adapt.confirm.disconnect', 'cw.held.adapt', 'stepname.finalize.starts']
       .forEach((k) => assert.ok(th[k] && /[\u0E00-\u0E7F]/.test(th[k]), 'Thai text for ' + k));
     assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('a copy that stopped: the card says what cannot be read and where to look for it, and sends nobody after an instruction that the line above does not give (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, C = win.HC.core;
+    const w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main').textContent;
+    const j = Object.values(w.jobs).filter((x) => x.name === 'billing')[0];
+    const gone = 'PhysicalDrive1: the source disk stopped answering during the copy (at 48.2 GiB: what was read moments before can no longer be read: The device is not ready). The disk is gone, or a program removed the snapshot or shadow copy that it was read from. Nothing was replaced by zeros, and what was copied is kept';
+    const show = async (detail) => {
+      j.detail = detail; w._rowsClean = false; w.changed(); await visit(win, '#/settings'); await win.timers.advance(3500);
+      await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+      return main();
+    };
+    const press = { button: T('act.retry') }, it = () => A.M.byId(j.id), n = (hay, k, v) => hay.split(T(k, v)).length - 1;
+    // How the source is read decides where to look.
+    const m = it().src.machine, was = m.platform;
+    for (const [platform, boot, key] of [['windows', false, 'win'], ['linux', false, 'lin'], ['linux', true, 'boot'], ['image', false, 'boot'], ['vmware', false, 'plat']]) {
+      const node = w.nodes[j.source_node]; node.machine.platform = platform; if (boot) node.machine.boot_image = true; else delete node.machine.boot_image;
+      const text = await show(gone);
+      assert.strictEqual(n(text, 'story.failed.read'), 1, key + ': the title');
+      assert.strictEqual(n(text, 'todo.failed.read.' + key, Object.assign({ src: it().src.name || it().name }, press)), 1, key + ': where to look: ' + text.slice(0, 900));
+      assert.ok(text.indexOf(T('todo.failed.copy', press)) < 0 && text.indexOf(T('todo.failed.copyDo', press)) < 0, key + ': one instruction');
+    }
+    w.nodes[j.source_node].machine.platform = was; delete w.nodes[j.source_node].machine.boot_image;
+    // The words of releases before this one mean the same.
+    for (const old of ['reading the source at offset 128849018880: The device is not ready', 'disk 1 (PhysicalDrive1): the source could not be read at offset 128849018880: The device is not ready (nothing was replaced by zeros)'])
+      assert.strictEqual(n(await show(old), 'story.failed.read'), 1, old);
+    // Any other failure: "do what the line says" only where the line says something to do.
+    const says = 'the new VM has no disk of the size of PhysicalDrive1. Add one on the platform, then try again', only = 'sending block 77: unexpected end of the stream';
+    let text = await show(says);
+    assert.ok(n(text, 'todo.failed.copyDo', press) === 1 && !n(text, 'todo.failed.copy', press) && n(text, 'story.failed.title') >= 1, 'an instruction above: ' + text.slice(0, 900));
+    text = await show(only);
+    assert.ok(n(text, 'todo.failed.copy', press) === 1 && !n(text, 'todo.failed.copyDo', press), 'none above: ' + text.slice(0, 900));
+    [[says, true], [only, false], ['the new VM did not take what was written to it: input/output error', false], ['the destination has no room: free space on VirtualDatastore1', true], ['nothing was sent, and nothing is to be done at all', false],
+      ['the VM\'s network cards are on: disconnect them on its platform', true], ['stopped: the copy of another disk failed', false], ['dial tcp 192.0.2.9:8443: connect: connection refused', false], ['open /dev/sdb: permission denied', false], ['what was written cannot be read: read sda at 4096: input/output error', false],
+      ['the manager is older: update it first', true]].forEach((x) => assert.strictEqual(C.tellsWhat(x[0]), x[1], x[0]));
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
@@ -6598,6 +9525,18 @@ function stateWith(jobs, extraNodes) {
       assert.ok(said.indexOf(T(starts)) >= 0 && (goes ? said.indexOf(T(goes)) >= 0 && /worked on for .+ after the final copy/.test(said) : said.indexOf(T('cut.shutdown')) < 0 && said.indexOf(T('cut.disconnect')) < 0 && !/worked on/.test(said)), after + ': ' + said);
       dlg().querySelectorAll('button').filter((b) => /Cancel/.test(b.textContent))[0].click(); await win.timers.advance(200);
     }
+    // The source has worked on for longer than a cutover goes on after: the manager refuses a start from
+    // that copy at first, so a new final copy is what the page offers, and says why.
+    const sel = (p) => win.HC.app.M.items.filter((x) => x.job && x.job.id === j.id)[0].actions.filter(p).map((x) => x.id).join(','), press = { button: T('act.cutoverAgain').replace(/\u2026$/, '') };
+    assert.strictEqual(sel((x) => x.primary) + '|' + sel((x) => x.rare && /^(boot|cutover|reimage)$/.test(x.id)), 'boot|cutover', 'soon after the final copy');
+    assert.strictEqual((main().textContent.match(/still runs|is running/g) || []).length, 1, 'the source\'s state once: ' + main().textContent.slice(0, 900));
+    j.source_went_on = 'it has worked on for 45 min since'; await open();
+    assert.strictEqual(sel((x) => x.primary) + '|' + sel((x) => x.rare && /^(boot|cutover|reimage)$/.test(x.id)), 'cutover|boot', 'later');
+    assert.ok(main().textContent.indexOf(T('todo.failed.wentOn', press)) >= 0 && main().textContent.indexOf(T('todo.failed.boot')) < 0, 'the page, later: ' + main().textContent.slice(0, 900));
+    rcv.online = false; w._rowsClean = false; await open();
+    assert.strictEqual(sel((x) => x.primary), 'reimage', 'its new VM is not on the boot image any more');
+    assert.ok(btn('reimage') && main().querySelector('.next .todo').textContent.indexOf(btn('reimage').textContent) >= 0, 'the text names the button as it is: ' + main().querySelector('.next .todo').textContent);
+    rcv.online = true; delete j.source_went_on; await open();
     // The services stopped for that copy run again: only a new one holds what they write.
     const first = () => win.HC.app.M.items.filter((x) => x.job && x.job.id === j.id)[0].actions.filter((x) => x.primary).map((x) => x.id).join(',');
     assert.strictEqual(first(), 'boot', 'the first way');
@@ -6611,8 +9550,48 @@ function stateWith(jobs, extraNodes) {
     assert.ok(btn('boot') && btn('reimage') && !btn('cutover'), 'the new VM has left the boot image: it is restarted from it first');
     // The source had its order to go off already: nobody is served, and the page says that.
     Object.assign(j, { start_refused: 'the services stopped for the final copy ran again on the source', source_by_cutover: 'off', failed_step: 'source.services' }); await open();
-    assert.ok(btn('boot') && btn('stop') && main().textContent.indexOf(T('story.hookhold.src.off')) >= 0 && !/run there again/.test(main().textContent), 'both are off: ' + main().textContent.slice(0, 600));
+    assert.ok(btn('boot') && btn('stop') && main().textContent.indexOf(T('story.hookhold.src.off' + (win.HC.core.backByHand(w.nodes[j.source_node]) ? '.hand' : ''))) >= 0 && main().textContent.indexOf(T('story.hold.todoRan') + ' ' + T('story.refused.ranOld')) >= 0 && !/run there again/.test(main().textContent), 'both are off: ' + main().textContent.slice(0, 600));
+    assert.strictEqual(first(), 'stop', 'a new final copy comes first');
     assert.deepStrictEqual(badText(win), []);
+  });
+
+  await test('a new VM whose system could not be prepared: cutting over again comes first, and it can be started as it is; the question says what may be missing and that the source goes off first (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const w = win.HC.app.demo.world, C = win.HC.core, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const j = Object.values(w.jobs).filter((x) => x.failed_step === 'finalize.initramfs' && x.state === 'failed')[0], last = j.passes[j.passes.length - 1];
+      const btn = (id) => main().querySelector('[data-key="d-' + j.id + ':' + id + '"]'), again = { button: T('act.cutoverAgain').replace(/…$/, '') };
+      const open = async () => {
+        w._rowsClean = false; w.changed(); win.dispatch('online'); await win.timers.advance(1000);
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+      };
+      await open();
+      const first = win.HC.app.M.items.filter((x) => x.job && x.job.id === j.id)[0].actions.filter((x) => x.primary).map((x) => x.id).join(',');
+      assert.ok(first === 'cutover' && btn('boot').textContent.indexOf(T('adapt.start').replace(/…$/, '')) >= 0, lang + ': ' + first);
+      assert.ok(main().textContent.indexOf(T('todo.failed.unfit', again)) >= 0 && main().textContent.indexOf(C.managerText(j.detail)) >= 0, lang + ', what to do: ' + main().textContent.slice(0, 700));
+      for (const [after, goes, starts] of [['shutdown', 'cut.shutdown', 'cut.startAfterOff'], ['keep', '', 'cut.start']]) {
+        j.source_after = after; await open();
+        btn('boot').click(); await win.timers.advance(100);
+        const said = dlg().textContent;
+        assert.ok(said.indexOf(T('adapt.confirm.unfit')) >= 0 && said.indexOf(T(starts)) >= 0 && (said.indexOf(T('cut.shutdown')) >= 0) === !!goes, lang + ', ' + after + ': ' + said);
+        dlg().querySelectorAll('button')[0].click(); await win.timers.advance(200);
+      }
+      // Its source runs again after a cutover that took it off first: not from that copy.
+      last.given_up = true; await open();
+      assert.ok(btn('cutover') && !btn('boot') && main().textContent.indexOf(T('todo.failed.finalDo', again)) >= 0, lang + ', given up: ' + main().textContent.slice(300, 900));
+      delete last.given_up;
+      // It was started from its last copy, without its source: that comes first again, and copies nothing.
+      const why = j.detail;
+      Object.assign(j, { from_copy: { gone: true }, last_copy: { data_from: j.created, pass: 1 }, failed_step: 'address.look', detail: 'the new VM was not started, because something answers at its address: 192.0.2.77 accepted a connection on port 22. That is the source\'s address, so the old machine may still be at work, or another machine has its address. Take it off the network, then start the new VM' });
+      await open();
+      assert.ok(btn('boot') && btn('start-from-copy').classList.contains('btn-primary') && main().textContent.indexOf(T('todo.failed.unfit', { button: T('act.fromCopy').replace(/…$/, '') })) >= 0, lang + ', its source is gone: ' + main().textContent.slice(300, 1000));
+      assert.ok(main().textContent.indexOf(T('ms.fcAnswersNot', { what: '' }).trim()) >= 0 && main().textContent.indexOf(T('ms.fcAnswersDo')) >= 0, lang + ', what answers: ' + main().textContent.slice(300, 1000));
+      delete j.from_copy; delete j.last_copy; Object.assign(j, { failed_step: 'finalize.initramfs', detail: why }); await open();
+      btn('boot').click(); await win.timers.advance(100); lastBtn(win).click(); await win.timers.advance(1500);
+      assert.ok(j.state === 'done' && j.log.some((l) => /a person started the new VM although the copied system could not be prepared/.test(l)), lang + ': ' + j.state);
+      assert.deepStrictEqual(badText(win), []);
+    }
   });
 
   await test('a first copy that did not begin under a wrong host clock: the page says both times and what a snapshot would do, trying again comes first, one click copies anyway; the list does it for many', async () => {
@@ -6645,7 +9624,8 @@ function stateWith(jobs, extraNodes) {
       await visit(win, '#/machines?cause=' + encodeURIComponent('failed:source.clock'));
       await win.timers.advance(1500);
       const row = main().querySelector('[data-row="' + k.id + '"]');
-      assert.ok(row && row.textContent.indexOf(T('cw.held.clock')) >= 0 && row.textContent.indexOf(T('fl.act.accept-clock')) >= 0 && row.textContent.indexOf('More of it') < 0, lang + ', the row: ' + (row || main()).textContent.slice(0, 400));
+      const rest = (s) => s.replace(/^[^:]*: (.)/, (m, a) => a.toUpperCase()); // the badge says the first half
+      assert.ok(row && row.textContent.indexOf(T('status.clock')) >= 0 && row.textContent.indexOf(rest(T('cw.held.clock'))) >= 0 && row.textContent.indexOf(T('cw.held.clock')) < 0 && row.textContent.indexOf(T('fl.act.accept-clock')) >= 0 && row.textContent.indexOf('More of it') < 0, lang + ', the row: ' + (row || main()).textContent.slice(0, 400));
       const pick = row.querySelectorAll('input').filter((x) => x.getAttribute('data-pick') === k.id)[0];
       pick.checked = true; pick.dispatchEvent(mkEvent('change')); await win.timers.advance(100);
       const bar = main().querySelector('[data-bulk]').querySelectorAll('button').map((b) => b.getAttribute('data-key') || '').filter((x) => /^fl-act-/.test(x));
@@ -6677,6 +9657,66 @@ function stateWith(jobs, extraNodes) {
     assert.ok(box('set-addr').checked === false, 'shown off');
   });
 
+  for (const lang of ['en', 'th']) {
+    await test('Windows copies without shadow copies (' + lang + '): off by default, switched beside the record that they need; the newest copy says that no VM is started from it, and so does a refused test', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const row = () => main().querySelectorAll('[data-rec-kind]').filter((r) => r.getAttribute('data-rec-kind') === 'windows')[0];
+      const box = () => main().querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'set-rec-live')[0];
+      const set = async (on) => { box().checked = on; box().dispatchEvent(mkEvent('change')); await win.timers.advance(1500); };
+      const sel = async (v) => { const x = row().querySelector('select'); x.value = v; x.dispatchEvent(mkEvent('change')); await win.timers.advance(1500); };
+      await visit(win, '#/settings?g=copy'); await win.timers.advance(800);
+      assert.ok(row().getAttribute('data-rec-mode') === 'trusted' && box(), 'a record that was tested is trusted, as the manager does');
+      await sel('checked');
+      assert.ok(row() && !box(), 'nothing comes of it where the record is only checked');
+      await sel('trusted');
+      assert.ok(box() && box().checked === false && !('windows_live_copies' in A.S.options), 'off');
+      assert.ok(row().textContent.indexOf(T('rec.live.label')) >= 0 && row().textContent.indexOf(T('rec.live.hint')) >= 0, 'in the row of the Windows agent: ' + row().textContent);
+      await set(true);
+      assert.ok(w.options.windows_live_copies === true && A.S.options.windows_live_copies === true && box().checked === true, 'switched on');
+      await sel('checked');
+      assert.ok(box() && box().checked === true, 'it is on for a machine that is set to trusted by itself');
+      await set(false);
+      assert.ok(w.options.windows_live_copies === false && !A.S.options.windows_live_copies && !box(), 'switched off, and gone');
+      const j = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.state === 'synced' && x.passes.length > 2 && x.passes.every((p) => p.ok))[0];
+      const said = async () => { w._rowsClean = false; w.changed(); await visit(win, '#/machines'); await visit(win, '#/machine/' + encodeURIComponent(j.id) + '?tab=copies'); await win.timers.advance(1500); return main().querySelectorAll('[data-copy-live]').map((x) => x.textContent); };
+      j.passes[0].shadow = j.passes[1].shadow = 'live';
+      assert.deepStrictEqual(await said(), [], 'an older one: what it left is not what the new VM holds');
+      j.passes[j.passes.length - 1].shadow = 'live';
+      assert.deepStrictEqual(await said(), [T('copies.live')], 'the newest one');
+      // Volumes that no shadow copy is made of are named; those without a letter are not.
+      const newest = j.passes[j.passes.length - 1], ps = String.fromCharCode(92, 92, 63, 92);
+      newest.shadow = 'writers'; j.shadow = { mode: 'writers', volumes: ['C:'], live: ['F: (it is exFAT)', ps + 'Volume{11} (it is FAT32)', 'G: (it is FAT32)'], settles: ['F:', 'G:'] };
+      assert.deepStrictEqual(await said(), [T('copies.liveVols', { vols: 'F:, G:' })], 'some of its volumes');
+      j.shadow.live = [ps + 'Volume{11} (it is FAT32)'];
+      assert.deepStrictEqual(await said(), [], 'nothing that a person knows by a name');
+      j.shadow.live = ['F: (it is exFAT)']; newest.final = true;
+      assert.deepStrictEqual(await said(), [], 'a final copy has an end that sees to it');
+      newest.final = false;
+      // What broke off before the first whole copy was a first copy too: it brought no changes.
+      const kinds = async () => { await said(); return main().querySelectorAll('tr').map((r) => r.querySelectorAll('td')[1]).filter(Boolean).map((x) => x.textContent).reverse(); };
+      const of = (n) => Array.from({ length: j.passes.length }, (x, i) => T(i < n ? 'copies.first' : 'copies.copy'));
+      assert.deepStrictEqual(await kinds(), of(1), 'whole at once');
+      Object.assign(j.passes[0], { ok: false, error: 'connection reset' });
+      assert.deepStrictEqual(await kinds(), of(2), 'whole at the second try');
+      j.passes.forEach((p) => Object.assign(p, { ok: false, error: 'connection reset' }));
+      assert.deepStrictEqual(await kinds(), of(j.passes.length), 'not whole yet');
+      // After days of regular copies the list holds the newest fifty: none of them is the first one.
+      const few = j.passes;
+      j.passes = Array.from({ length: 50 }, (x, i) => Object.assign({}, few[0], { no: 151 + i, ok: true, error: '', final: false }));
+      assert.ok((await kinds()).every((k) => k === T('copies.copy')), 'the first one has left the list');
+      j.passes.forEach((p, i) => { p.no = 1 + i; });
+      assert.strictEqual((await kinds())[0], T('copies.first'), 'fifty copies and no more');
+      j.passes = few;
+      newest.final = false;
+      const no = win.HC.i18n.dicts.en['ms.tsLive'];
+      assert.strictEqual(win.HC.core.managerText(no), T('ms.tsLive'), 'the refused test');
+      assert.ok(T('ms.tsLive').indexOf('"' + T('act.syncNow') + '"') > 0, 'names the button as it is');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+
   await test('the cutover dialog asks SCP before the confirmation; a planned cutover that waits or did not start says so on the page', async () => {
     const win = await bootDemo('?demo=1&scale=300', 'en');
     const A = win.HC.app, w = A.demo.world;
@@ -6684,6 +9724,7 @@ function stateWith(jobs, extraNodes) {
     const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
     const j = Object.values(w.jobs).filter((x) => x.state === 'synced' && x.target && x.target.pool && !(x.scp && x.scp.state === 'done') && !x.cutover_plan)[0];
     assert.ok(j, 'a copied machine going into a pool');
+    [j.source_node, j.receiver].forEach((id) => { w.nodes[id].online = true; });
     const openCut = async () => {
       await visit(win, '#/machine/' + encodeURIComponent(j.id));
       await win.timers.advance(1500);
@@ -6698,14 +9739,20 @@ function stateWith(jobs, extraNodes) {
     assert.ok(line && line.getAttribute('data-cc-scp') === 'ok' && /SCP was asked: the tenant has room/.test(line.textContent), 'said that SCP was asked: ' + d.textContent.slice(0, 300));
     d.querySelectorAll('button').filter((b) => b.textContent === 'Cancel')[0].click(); await win.timers.advance(100);
     // SCP would refuse it: its words and what to do, before the name is typed.
-    j.scp_refuse = 'tenant retail has 2 cores left in pool Pool-A; this machine needs 8';
+    j.scp_refuse = 'tenant retail has 2 cores left in pool Pool-A: needs 8 (this machine)';
     d = await openCut();
     line = d.querySelector('[data-cc-scp]');
     assert.ok(line && line.getAttribute('data-cc-scp') === 'refused', 'the refusal is in the dialog');
     assert.ok(line.textContent.indexOf(j.scp_refuse) >= 0 && /Raise the tenant's quota in SCP/.test(line.textContent), 'SCP\'s words and what to do: ' + line.textContent);
     assert.ok(d.querySelector('[data-cutover-check]').getAttribute('data-cutover-check') === 'not-now', 'not now');
-    assert.ok(!/It cannot start now/.test(line.textContent) && d.querySelectorAll('[data-cc-scp]').length === 1, 'said once');
+    assert.ok(d.querySelectorAll('[data-cc-scp]').length === 1, 'said once');
+    // The title says that it cannot, instead of asking whether to; what a cutover would bring over is not said then.
+    assert.ok(d.querySelector('h2').textContent === win.HC.t('cut.notNow', { name: j.name }) && !/The last copy ended|What the cutover does/.test(d.textContent), d.textContent);
     d.querySelectorAll('button').filter((b) => b.textContent === 'Close')[0].click(); await win.timers.advance(100);
+    win.HC.setLang('th'); d = await openCut();
+    assert.ok(d.querySelector('[data-cc-scp]').textContent.indexOf('tenant retail เหลือ 2 core ใน pool Pool-A แต่ต้องใช้ 8 core (เครื่องนี้)') >= 0, 'in Thai on a Thai page: ' + d.querySelector('[data-cc-scp]').textContent);
+    d.querySelectorAll('button').filter((b) => b.textContent === win.HC.t('common.close'))[0].click(); await win.timers.advance(100);
+    win.HC.setLang('en');
     delete j.scp_refuse;
     // A system hcimig cannot adapt is named before the name is typed, in this dialog and the one for a planned cutover.
     const mc = w.nodes[j.source_node].machine, osWas = mc.os;
@@ -6808,12 +9855,15 @@ function stateWith(jobs, extraNodes) {
     r3k(main(), 'button', 'd-retarget').click(); await win.timers.advance(600);
     const form = main().querySelector('[data-form="retarget"]');
     assert.ok(form && form.querySelector('[data-ds-fixed]') && !r3k(form, 'select', 'rt-ds'), 'no datastore picker for a made VM');
-    assert.ok(/hcimig does not move it\. Move it on the platform \(storage migration\), or tick "Make the new VM again with these settings" below/.test(form.textContent), 'and the way out');
+    assert.ok(form.textContent.split('hcimig does not move it').length === 2 && form.querySelector('[data-rt-stays]'), 'the way out, said once: ' + form.textContent.slice(0, 300));
+    // Its place is a fact too: nothing that the manager would refuse is offered, and nothing to save.
+    assert.ok(!r3k(form, 'button', 'rt-where-x') && !form.querySelector('[data-where-opt]') && !r3k(form, 'button', 'rt-save') && r3k(form, 'button', 'rt-cancel').textContent === 'Close', 'nothing to choose, nothing to save');
     // Make it again: the picker comes back, the cost is said, the name is typed, and the VM is deleted only then.
     const rm = r3k(form, 'input', 'rt-remake');
     assert.ok(rm && !rm.checked && /Everything copied so far is lost: the first copy runs again in full/.test(form.textContent), 'offered, not ticked, with its cost');
     rm.checked = true; rm.dispatchEvent(mkEvent('change')); await win.timers.advance(600);
     let f2 = main().querySelector('[data-form="retarget"]');
+    assert.ok(!f2.querySelector('[data-rt-stays]') && r3k(f2, 'button', 'rt-where-x'), 'to be made again: every place can be chosen');
     assert.ok(!f2.querySelector('[data-ds-fixed]') && r3k(f2, 'select', 'rt-ds'), 'the datastore can be chosen again');
     const save = r3k(f2, 'button', 'rt-save');
     assert.strictEqual(save.textContent, 'Delete the VM and make it again');
@@ -6860,9 +9910,15 @@ function stateWith(jobs, extraNodes) {
       assert.ok(M().jobs.filter((x) => x.manual || !hci(x) || x.job.state !== 'synced').every((x) => !has(x, 'test-start')), 'only synced machines on HCI');
       await visit(win, '#/machine/' + encodeURIComponent(s.id)); await win.timers.advance(1500);
       assert.ok(!main().querySelector('[data-test-vm]'), 'no test VM line before a test');
-      main().querySelector('[data-key="d-' + s.id + ':test-start"]').click(); await win.timers.advance(100);
+      const start = '[data-key="d-' + s.id + ':test-start"]', live = T('test.live', { vols: 'F:' });
+      main().querySelector(start).click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(live) < 0, 'every volume was read from a shadow copy');
+      dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(100);
+      w.jobs[s.id].shadow = { mode: 'writers', volumes: ['C:'], live: ['F: (it is exFAT)'], settles: ['F:'] };
+      w._rowsClean = false; w.changed(); await visit(win, '#/machines'); await visit(win, '#/machine/' + encodeURIComponent(s.id)); await win.timers.advance(1500);
+      main().querySelector(start).click(); await win.timers.advance(100);
       let d = dlg();
-      [T('test.l2'), T('test.l3')].forEach((l) => assert.ok(d.textContent.indexOf(l) >= 0, 'the dialog says: ' + l));
+      [T('test.l2'), T('test.l3'), live].forEach((l) => assert.ok(d.textContent.indexOf(l) >= 0, 'the dialog says: ' + l));
       d.querySelectorAll('button').filter((b) => b.textContent === T('act.testStart'))[0].click();
       await win.timers.advance(1500);
       assert.ok(w.jobs[s.id].test && w.jobs[s.id].state === 'synced', 'a test VM, and the job is still synced');
@@ -6891,6 +9947,14 @@ function stateWith(jobs, extraNodes) {
       await visit(win, '#/machine/' + encodeURIComponent(s.id)); await win.timers.advance(6000);
       const bad = main().querySelector('[data-test-vm="failed"]');
       assert.ok(bad && /no system found/.test(bad.textContent) && bad.querySelectorAll('button').length === 1, 'a failed test: ' + (bad && bad.textContent));
+      assert.ok(bad.textContent.indexOf(T('test.state.failed')) < 0, 'why it did not work, not that and why: ' + bad.textContent);
+      // One that starts from the boot image: said once, not also in the manager's words, unless it is late. Of when its data is, only while there is something to look at.
+      for (const [detail, late] of [['the test VM starts from the boot image and reports in by itself', false], ['the test VM has not reported in for 15m0s: look at its screen on the platform (it needs an address on the network the new VM uses). End the test to remove it', true]]) {
+        w.jobs[s.id].test = { state: 'booting', detail: detail, data_as_of: new Date().toISOString(), started: new Date().toISOString(), vm: { id: 'x', name: 'x-test' } }; w.changed();
+        await visit(win, '#/machines'); await win.timers.advance(1500); await visit(win, '#/machine/' + encodeURIComponent(s.id)); await win.timers.advance(6000);
+        const boots = main().querySelector('[data-test-vm="booting"]').querySelector('p').textContent;
+        assert.strictEqual(boots, T('test.line', { vm: 'x-test' }) + ' ' + (late ? win.HC.core.managerText(detail) + (lang === 'th' ? '' : '.') : T('test.state.booting')));
+      }
       assert.deepStrictEqual(badText(win), []);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
@@ -6978,27 +10042,42 @@ function stateWith(jobs, extraNodes) {
       return main().querySelector('[data-form="jset"]');
     };
     let form = await open(j.id);
-    assert.ok(form && /These can change until the cutover starts\. A change holds from the next copy/.test(form.textContent), 'the form says when it holds');
-    assert.ok(/The disks to copy are fixed once a machine is set up/.test(form.textContent), 'and what cannot change');
+    assert.ok(form && /Times and speed hold at once, the rest from the next copy\./.test(form.textContent), 'the form says when it holds');
+    assert.ok(/Which disks the new VM has is fixed once a machine is set up/.test(form.textContent), 'and what cannot change');
     // The form stands in place of the lists: no setting read above and asked below.
     const cardNow = () => main().querySelector('.card-settings');
     assert.ok(cardNow().getAttribute('data-settings') === 'edit' && !cardNow().querySelector('dl') && !cardNow().querySelector('details'), 'while changing: the form only, not the lists too');
     assert.ok(r3k(form, 'select', 'js-record'), 'the record setting is in the form, saved with the rest');
-    const lim = r3k(form, 'input', 'js-limit'), path = r3k(form, 'select', 'js-path');
-    assert.strictEqual(lim.value, j.limit_mbps ? String(j.limit_mbps) : '', 'as it is now');
+    const put = (tag, k, v) => { const x = r3k(main().querySelector('[data-form="jset"]'), tag, k); x.value = v; x.dispatchEvent(mkEvent(tag === 'input' ? 'input' : 'change')); };
+    assert.ok(r3k(form, 'select', 'js-times').value === '' && !r3k(form, 'input', 'js-times-mbps'), 'as it is now');
     // A wrong number is said in the form, nothing is sent.
-    lim.value = 'fast'; lim.dispatchEvent(mkEvent('input'));
+    put('select', 'js-times', 'limit'); put('input', 'js-times-mbps', 'fast');
     r3k(main(), 'button', 'js-save').click(); await win.timers.advance(300);
-    assert.ok(/Enter a whole number/.test(main().querySelector('[data-form="jset"]').textContent) && sent.length === 0, 'a wrong limit is not sent');
-    form = main().querySelector('[data-form="jset"]');
-    const lim2 = r3k(form, 'input', 'js-limit'); lim2.value = '150'; lim2.dispatchEvent(mkEvent('input'));
-    const path2 = r3k(form, 'select', 'js-path'); path2.value = 'relay'; path2.dispatchEvent(mkEvent('change'));
+    assert.ok(/whole number of Mbit/.test(main().querySelector('[data-form="jset"]').querySelector('[data-times-error]').textContent) && sent.length === 0, 'a wrong limit is not sent');
+    put('input', 'js-times-mbps', '150'); put('select', 'js-path', 'relay');
     r3k(main(), 'button', 'js-save').click(); await win.timers.advance(1500);
     assert.deepStrictEqual(sent.map((x) => x[0]), ['settings'], 'one call, the source choice untouched');
-    assert.deepStrictEqual(JSON.parse(sent[0][1]), { limit_mbps: 150, path: 'relay' }, 'only what differs');
-    assert.ok(w.jobs[j.id].limit_mbps === 150 && w.jobs[j.id].path === 'relay', 'applied');
-    assert.ok(!main().querySelector('[data-form="jset"]') && /Settings saved\. They hold from the next copy\./.test(win.document.body.textContent), 'closed and said');
-    assert.ok(/150 Mbit\/s/.test(main().textContent), 'the page shows the new limit');
+    assert.deepStrictEqual(JSON.parse(sent[0][1]), { times: { rest: 'limit', mbps: 150 }, path: 'relay' }, 'only what differs');
+    assert.ok(w.jobs[j.id].times.mbps === 150 && w.jobs[j.id].path === 'relay', 'applied');
+    assert.ok(!main().querySelector('[data-form="jset"]') && /Settings saved\. Times and speed hold at once, the rest from the next copy\./.test(win.document.body.textContent), 'closed and said');
+    assert.ok(/^At most 150 Mbit\/s/.test(main().querySelector('[data-times-is]').textContent), 'the page shows the new limit');
+    // Who changes how often it copies reads there when it may, with the way to that setting.
+    const sched = async () => { main().querySelectorAll('button').filter((b) => b.textContent.trim() === win.HC.t('act.schedule'))[0].click(); await win.timers.advance(300); return win.document.body.querySelector('dialog'); };
+    let dlg = await sched();
+    assert.strictEqual(dlg.querySelector('[data-sched-times]').textContent, 'Times and speed: At most 150 Mbit/sChange');
+    r3k(dlg, 'button', 'sched-times').click(); await win.timers.advance(700);
+    assert.ok(!win.document.body.querySelector('dialog') && r3k(main(), 'select', 'js-times').value === 'limit', 'the settings are open, and the dialog is gone');
+    r3k(main(), 'button', 'js-cancel').click(); await win.timers.advance(300);
+    w.setTimes({ for: 'all', times: { rest: 'none', rows: [{ days: [['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][(new Date().getDay() + 3) % 7]], from: '03:00', to: '03:01', do: 'auto' }] } }); await win.timers.advance(3000); // (not now)
+    dlg = await sched();
+    assert.ok(/^Times and speed: At most 150 Mbit\/sNo copies until .*, as set for all copies\.Change$/.test(dlg.querySelector('[data-sched-times]').textContent), 'what others have set holds too: ' + dlg.querySelector('[data-sched-times]').textContent);
+    dlg.querySelectorAll('button').filter((b) => b.textContent === win.HC.t('common.cancel'))[0].click();
+    w.setTimes({ for: 'all', times: null });
+    w.jobs[j.id].then_cutover = true; await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+    dlg = await sched();
+    assert.ok(dlg.querySelector('[data-sched-times]') && !r3k(dlg, 'button', 'sched-times'), 'no way to what cannot be changed now');
+    dlg.querySelectorAll('button').filter((b) => b.textContent === win.HC.t('common.cancel'))[0].click();
+    w.jobs[j.id].then_cutover = false; await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
     // Nothing changed: nothing is sent.
     await open(j.id);
     r3k(main(), 'button', 'js-save').click(); await win.timers.advance(600);
@@ -7027,7 +10106,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(form, 'offered again');
     w.jobs[j.id].then_cutover = true;
     {
-      const l3 = r3k(form, 'input', 'js-limit'); l3.value = '10'; l3.dispatchEvent(mkEvent('input'));
+      put('input', 'js-times-mbps', '10');
       r3k(main(), 'button', 'js-save').click(); await win.timers.advance(800);
       const no = main().querySelector('[data-jset-refusal]');
       assert.ok(no && /cutover has started or is over/.test(no.textContent), 'the refusal in the form');
@@ -7040,10 +10119,16 @@ function stateWith(jobs, extraNodes) {
     const nv = Object.values(w.jobs).filter((x) => x.state === 'new' && !x.vm && !w.isManual(x) && x.spec)[0];
     if (nv) {
       form = await open(nv.id);
-      const cp = r3k(form, 'input', 'js-cpus'), me = r3k(form, 'input', 'js-mem');
-      assert.ok(cp && me && cp.value === String(nv.spec.cpus), 'the size as it is: ' + (cp && cp.value));
-      cp.value = String(nv.spec.cpus + 2); cp.dispatchEvent(mkEvent('input'));
-      me.value = '6'; me.dispatchEvent(mkEvent('input'));
+      const cp = r3k(form, 'input', 'js-cpus');
+      assert.ok(cp && r3k(form, 'input', 'js-mem') && cp.value === String(nv.spec.cpus), 'the size as it is: ' + (cp && cp.value));
+      // HCI and SCP make no VM with 3 or 5: said while such a number stands there, and only then.
+      const says = () => main().querySelector('[data-jset-size="1"]').textContent.indexOf(win.HC.t('jset.cpusEven')) >= 0;
+      const type = (v) => { const c = r3k(main(), 'input', 'js-cpus'); c.value = String(v); c.dispatchEvent(mkEvent('input')); };
+      assert.ok(!says(), 'nothing of odd numbers beside ' + nv.spec.cpus);
+      type(5); assert.ok(says(), 'said for 5');
+      type(1); assert.ok(!says(), 'not for 1');
+      type(nv.spec.cpus + 2); assert.ok(!says(), 'nor for ' + (nv.spec.cpus + 2));
+      const mem = r3k(main(), 'input', 'js-mem'); mem.value = '6'; mem.dispatchEvent(mkEvent('input'));
       const want = nv.spec.cpus + 2, before = sent.length;
       r3k(main(), 'button', 'js-save').click(); await win.timers.advance(1500);
       const last = JSON.parse(sent[sent.length - 1][1]);
@@ -7062,9 +10147,9 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
-  await test('copy priority: one setting for a machine read by an agent on it, low unless changed; not offered for a VM read through its platform', async () => {
+  await test('times and speed of one machine: one choice for every kind of source; what others have set for it is said there, and against their full speed "Automatic" is a setting', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
-    const A = win.HC.app, w = A.demo.world;
+    const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
     const main = () => win.document.getElementById('main');
     const plat = (x) => ((w.nodes[x.source_node] || {}).machine || {});
     const jobs = Object.values(w.jobs).filter((x) => ['new', 'ready', 'synced'].indexOf(x.state) >= 0 && !x.then_cutover);
@@ -7073,23 +10158,79 @@ function stateWith(jobs, extraNodes) {
     assert.ok(j && o, 'one of each');
     const sent = []; const act = w.action;
     w.action = function (id, action, arg) { if (action === 'settings') sent.push(JSON.parse(arg)); return act.apply(this, arguments); };
+    const form = () => main().querySelector('[data-form="jset"]'), sel = () => r3k(form(), 'select', 'js-times'), choices = () => sel().querySelectorAll('option').map((x) => x.value + '=' + x.textContent).slice(0, 4);
     const open = async (id) => {
-      await visit(win, '#/machine/' + encodeURIComponent(id)); await win.timers.advance(1500);
-      r3k(main(), 'button', 'd-jset').click(); await win.timers.advance(200);
-      return r3k(main().querySelector('[data-form="jset"]'), 'select', 'js-prio');
+      await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(id)); await win.timers.advance(1500);
+      r3k(main(), 'button', 'd-jset').click(); await win.timers.advance(700);
     };
-    for (const v of ['normal', 'low']) {
-      const sel = await open(j.id);
-      assert.ok(sel && sel.querySelectorAll('option').filter((x) => x.selected)[0].value === (v === 'normal' ? 'low' : 'normal'), 'as it is now');
-      sel.value = v; sel.dispatchEvent(mkEvent('change'));
-      r3k(main(), 'button', 'js-save').click(); await win.timers.advance(1500);
-      assert.deepStrictEqual(sent.pop(), { copy_priority: v }, 'only the setting is sent');
-      assert.strictEqual(main().querySelector('[data-copy-priority]').getAttribute('data-copy-priority'), v, 'and read back');
+    const save = async (v) => { sel().value = v; sel().dispatchEvent(mkEvent('change')); r3k(main(), 'button', 'js-save').click(); await win.timers.advance(1500); };
+    const hint = () => win.document.getElementById('js-times-hint').textContent;
+    for (const x of [j, o]) {
+      await open(x.id);
+      assert.deepStrictEqual(choices(), ['=Automatic', 'full=Full speed', 'limit=At most … Mbit/s', 'office=Slow in office hours']);
+      assert.ok(sel().value === '' && hint() === T('tm.h.auto'), 'as it is without a setting');
+      await save('full');
+      assert.deepStrictEqual(sent.pop(), { times: { rest: 'full' } }, 'only the setting is sent');
+      assert.strictEqual(main().querySelector('[data-times-is]').textContent, 'Full speed', 'and read back');
+      await open(x.id);
+      assert.ok(sel().value === 'full' && hint() === T('tm.h.full'), 'what it does to the programs of the machine');
+      await save('');
+      assert.deepStrictEqual(sent.pop(), { times: null }); assert.ok(!w.jobs[x.id].times);
     }
-    assert.ok(!(await open(o.id)), 'not offered for a VMware VM');
-    assert.throws(() => w.action(o.id, 'settings', JSON.stringify({ copy_priority: 'normal' })), /only for a running machine/);
+    // Somebody has set full speed for everything: without a setting this one has it too, and "Automatic" is one.
+    w.setTimes({ for: 'all', times: { rest: 'full' } });
+    await open(j.id);
+    assert.deepStrictEqual(choices().slice(0, 3), ['=As set for all copies: full speed', 'auto=Automatic', 'full=Full speed']);
+    assert.ok(hint() === T('tm.h.full') && !form().querySelector('[data-times-over]'), 'what holds: ' + hint());
+    await save('auto');
+    assert.deepStrictEqual(sent.pop(), { times: { rest: 'auto' } });
+    assert.ok(w.speedNow(w.jobs[j.id]).do === 'auto' && w.speedNow(w.jobs[o.id]).do === 'full', 'the nearest one says it');
+    // A limit and a time without copies hold beside what the machine has: said under the choice.
+    w.setTimes({ for: 'all', times: { rest: 'limit', mbps: 80, rows: [{ days: ['sun'], from: '01:00', to: '02:00', do: 'none' }] } });
+    await open(j.id);
+    assert.strictEqual(form().querySelector('[data-times-over]').textContent, 'Also holds here, as set for all copies: Sun 01:00–02:00 no copies; otherwise at most 80 Mbit/s');
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  // The owner's word: what people have to set up is to be as little as before, or less.
+  await test('times and speed: no form asks for more than before it, and a source, a destination and a wave have one line and one button', async () => {
+    const win = await bootDemo('?demo=1&all=1&ops=1', 'en'), A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelector('dialog');
+    const fields = (box) => box.querySelectorAll('input,select,textarea').filter((x) => /(^|-)(limit|prio|mbps|times|auto|first|first-at|hours-[a-z]+|tm)(-|$)/.test(x.getAttribute('data-key') || '')).map((x) => x.getAttribute('data-key'));
+    const key = (tag, k, where) => (where || main()).querySelectorAll(tag).filter((x) => x.getAttribute('data-key') === k)[0];
+    await visit(win, '#/setup/' + A.M.sources.filter((x) => x.name === 'mail-gw')[0].id); await win.timers.advance(700);
+    assert.deepStrictEqual(fields(main()), ['setup-times'], 'the set-up page: one choice (before: a limit and a priority)');
+    const j = Object.values(w.jobs).filter((x) => x.state === 'synced' && (w.dests[x.destination] || {}).driver === 'hci' && !x.then_cutover)[0];
+    await visit(win, '#/machine/' + j.id); await win.timers.advance(1500);
+    key('button', 'd-jset').click(); await win.timers.advance(700);
+    assert.deepStrictEqual(fields(main()), ['js-times'], 'a machine: one choice (before: a limit and a priority)');
+    await visit(win, '#/waves/new'); await win.timers.advance(1000);
+    assert.deepStrictEqual(fields(main()), ['wv-f-times'], 'a wave: one choice (before: a limit)');
+    await visit(win, '#/settings?g=copy'); await win.timers.advance(1000);
+    assert.deepStrictEqual(fields(main()), [], 'Settings: a button (before: three fields and a source)');
+    // Nothing is said on the cards of sources and destinations until something is set there.
+    for (const [page, kind, name] of [['#/add/vmware?conn=vcenter.lab.local', 'source', 'vcenter.lab.local'], ['#/add/hci?conn=hci-bkk.lab.local', 'source', 'hci-bkk.lab.local'], ['#/destinations', 'destination', 'HCI Bangkok']]) {
+      await visit(win, page); await win.timers.advance(1500);
+      if (kind === 'destination') { key('button', 'dest-open-' + name).click(); await win.timers.advance(500); }
+      const b = () => key('button', 'times-' + kind + '-' + name), lines = () => main().querySelectorAll('[data-times-is]').map((x) => x.textContent);
+      assert.ok(b() && b().textContent === 'Times and speed' && !lines().length, kind + ': a button and no line: ' + lines());
+      b().click(); await win.timers.advance(1000);
+      assert.ok(dlg() && dlg().textContent.indexOf(win.HC.t('tm.titleOf', { who: win.HC.t('tm.who.' + kind, { name: name }) })) >= 0 && !key('select', 'tm-for', dlg()), 'its own dialog');
+      const s = key('select', 'tm', dlg()); s.value = 'night'; s.dispatchEvent(mkEvent('change')); await win.timers.advance(700);
+      dlg().querySelectorAll('button').filter((x) => x.textContent === 'Save')[0].click(); await win.timers.advance(1500);
+      assert.deepStrictEqual(lines(), ['Times and speed: 20:00–06:00 automatic; otherwise no copies'], kind);
+      assert.strictEqual((kind === 'source' ? w.conns : w.dests)[name].times.rest, 'none');
+    }
+    // In Settings an HCI is among the sources only while one of its VMs is read.
+    for (const read of [true, false]) {
+      if (!read) { w.hciSources = []; w.changed(); }
+      await visit(win, '#/settings?g=copy'); await win.timers.advance(1000);
+      key('button', 'times-new').click(); await win.timers.advance(1000);
+      const of = key('select', 'tm-for', dlg()).querySelectorAll('option').map((x) => x.value);
+      assert.ok(of.indexOf('source:vcenter.lab.local') > 0 && of.indexOf('source:hci-bkk.lab.local') > 0 === read, String(of));
+      dlg().querySelectorAll('button').filter((x) => x.textContent === 'Cancel')[0].click(); await win.timers.advance(300);
+    }
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
   await test('a Nutanix VM: tracking through a protection domain is one setting (auto, existing, off), auto unless changed, sent as nutanix_pd; the hint names the domain the VM is in; no such setting for other sources', async () => {
@@ -7166,7 +10307,12 @@ function stateWith(jobs, extraNodes) {
       let form = main().querySelector('[data-form="jset"]');
       const sel = r3k(form, 'select', 'js-tpm');
       assert.ok(sel && sel.querySelectorAll('option').length === 3 && form.querySelector('[data-tpm-field="source"]'), lang + ': one control with three values, as the source chosen');
-      assert.ok(form.textContent.indexOf(win.HC.t('tpm.hint')) >= 0 && /BitLocker/.test(form.textContent), lang + ': the hint says what it means for BitLocker');
+      // What it means for BitLocker: by who reads the volumes, and nothing for a Linux.
+      const mc = w.nodes[j.source_node].machine, was = [mc.platform, mc.os], hint = async (platform, os) => { mc.platform = platform; mc.os = os; w.changed(); await win.timers.advance(6500); const s = r3k(main(), 'select', 'js-tpm'); s.dispatchEvent(mkEvent('change')); await win.timers.advance(50); form = main().querySelector('[data-form="jset"]'); return form.querySelector('[data-tpm-field]').textContent.split(win.HC.t('tpm.hint'))[1].trim(); };
+      assert.strictEqual(await hint('windows', 'Windows Server 2022 Standard'), win.HC.t('tpm.hint.agent'), lang);
+      assert.strictEqual(await hint('vmware', 'Windows Server 2022 Standard'), win.HC.t('tpm.hint.asks'), lang);
+      assert.strictEqual(await hint('vmware', 'Ubuntu 22.04'), '', lang);
+      await hint(was[0], was[1]);
       sel.value = 'off'; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
       r3k(main(), 'button', 'js-save').click(); await win.timers.advance(1500);
       assert.deepStrictEqual(sent, [{ tpm: 'off' }], lang + ': only the setting is sent');
@@ -7230,8 +10376,9 @@ function stateWith(jobs, extraNodes) {
     const h = Object.values(w.jobs).filter((x) => x.vm && w.isManual(x) && x.state === 'synced')[0];
     if (h) {
       await visit(win, '#/machine/' + encodeURIComponent(h.id)); await win.timers.advance(1500);
-      r3k(main(), 'button', 'd-retarget').click(); await win.timers.advance(600);
-      assert.ok(!r3k(main().querySelector('[data-form="retarget"]'), 'input', 'rt-remake'), 'not for a hand-made VM');
+      assert.ok(!r3k(main(), 'button', 'd-retarget'), 'not for a hand-made VM: hcimig neither moves it nor makes it again');
+      r3k(main(), 'button', 'd-jset').click(); await win.timers.advance(600);
+      assert.ok(main().querySelector('[data-form="jset"]').textContent.indexOf(win.HC.t('jset.fixed.own')) > 0, 'and says what to do for another place');
     }
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
@@ -7257,6 +10404,15 @@ function stateWith(jobs, extraNodes) {
       await visit(win, '#/machine/' + encodeURIComponent(g.id)); await win.timers.advance(1500);
       assert.ok(!main().querySelector('[data-fix-here]'), 'not when the VM exists');
     }
+    // A new VM that a person made is not in the job before the cutover. It reports in, and what stopped is the copy.
+    const h = A.demo.world.jobs[f.id];
+    const copied = A.M.jobs.filter((x) => (x.job.passes || []).length)[0].job;
+    Object.assign(h, { destination: 'manual', failed_step: 'pass.done', receiver: copied.receiver, half_made_vm: undefined, passes: copied.passes.slice(0, 1),
+      detail: 'the machine was restarted 3 times in a row in the middle of its copy. The copy may be what brings it down, so it is not started again by itself. Look for disk and driver errors in its system log, then start the copy again: what was copied is kept' });
+    A.demo.world._rowsClean = false; A.demo.world.changed();
+    await visit(win, '#/machine/' + encodeURIComponent(f.id)); win.dispatch('online'); await win.timers.advance(2500);
+    const says = nextBox().textContent;
+    assert.ok(/restarted 3 times in a row/.test(says) && !/creating the VM/.test(says) && !main().querySelector('[data-fix-here]'), 'the copy stopped, not the making of the VM: ' + says.slice(0, 700));
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
@@ -7275,8 +10431,8 @@ function stateWith(jobs, extraNodes) {
     r3k(main(), 'button', 'd-retarget').click(); await win.timers.advance(800);
     let form = main().querySelector('[data-form="retarget"]');
     const part = form.querySelector('[data-hci-nets]');
-    assert.ok(part && /Networks of the new VM/.test(part.textContent) && /Only for what you set up here/.test(part.textContent), 'the networks part: ' + form.textContent.slice(0, 400));
-    const sel = r3k(part, 'select', 'rt-hn-0');
+    assert.ok(part && /Networks of the new VM/.test(part.textContent) && /All cards/.test(part.textContent) && !/by the network they are on at the source/.test(part.textContent) && form.textContent.split('Only for what you set up here').length === 2, 'the networks part: ' + form.textContent.slice(0, 400));
+    const sel = r3k(part, 'select', 'rt-hn-*');
     assert.ok(sel && sel.value === '' && /^As the destination: /.test(sel.querySelectorAll('option')[0].textContent), 'as the destination unless chosen');
     const pick = sel.querySelectorAll('option').map((o) => o.value).filter(Boolean)[0];
     assert.ok(pick, 'the HCI\'s networks are offered');
@@ -7285,7 +10441,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(put.length === 1 && !put[0].networks, 'untouched, no networks: ' + JSON.stringify(put[0]));
     r3k(main(), 'button', 'd-retarget').click(); await win.timers.advance(800);
     form = main().querySelector('[data-form="retarget"]');
-    const sel2 = r3k(form, 'select', 'rt-hn-0'); sel2.value = pick; sel2.dispatchEvent(mkEvent('change')); await win.timers.advance(100);
+    const sel2 = r3k(form, 'select', 'rt-hn-*'); sel2.value = pick; sel2.dispatchEvent(mkEvent('change')); await win.timers.advance(100);
     r3k(main(), 'button', 'rt-save').click(); await win.timers.advance(1200);
     const nets = put[1] && put[1].networks;
     assert.ok(nets && Object.keys(nets).length === 1 && nets[Object.keys(nets)[0]] === pick, 'the chosen network is sent by source network: ' + JSON.stringify(put[1]));
@@ -7296,7 +10452,7 @@ function stateWith(jobs, extraNodes) {
       r3k(main(), 'button', 'd-retarget').click(); await win.timers.advance(800);
       form = main().querySelector('[data-form="retarget"]');
       assert.ok(form.querySelector('[data-hn-fixed]') && !form.querySelector('[data-hci-nets]'), 'no picker for a made VM');
-      assert.ok(/already made with its cards on this network/.test(form.textContent), 'and why');
+      assert.ok(/change its datastore and network on the platform, or have it made again/.test(form.textContent), 'and what to do');
     }
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
@@ -7310,6 +10466,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(rows.length >= 2, 'ready machines in a wave: ' + rows.length);
     const wave = rows[0].wave, mine = rows.filter((r) => r.wave === wave);
     assert.ok(mine.length >= 2, 'two in one wave');
+    w.handle('/api/app-groups/crm-portal/plan', { method: 'POST', body: {} }); // the demo's own, of an application group
     const past = new Date(Date.now() - 20 * 60000).toISOString();
     const missed = w.jobs[mine[0].id], waiting = w.jobs[mine[1].id];
     missed.plan_missed = { at: past, why: 'the source is not reporting in', when: past };
@@ -7320,7 +10477,7 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/'); await win.timers.advance(2500);
     const notes = () => main().querySelectorAll('div').concat(main().querySelectorAll('p')).filter((x) => x.getAttribute('data-plan-notice'));
     const byKind = (k) => notes().filter((x) => x.getAttribute('data-plan-notice') === k)[0];
-    assert.ok(byKind('missed') && /One planned cutover did not start/.test(byKind('missed').textContent) && /Their sources were left as they were/.test(byKind('missed').textContent), 'Today says one did not start: ' + notes().length);
+    assert.ok(byKind('missed') && /One cutover did not start/.test(byKind('missed').textContent) && /Its source was left as it was/.test(byKind('missed').textContent) && /There you plan it again/.test(byKind('missed').textContent), 'Today says one did not start: ' + notes().length);
     assert.ok(byKind('missed').querySelectorAll('a').some((a) => a.getAttribute('href') === '#/machines?view=table&plan=missed'), 'with the way to it');
     assert.ok(byKind('waiting') && /One cutover is due and waits/.test(byKind('waiting').textContent), 'and one waits, as a quiet line');
     assert.ok(/quiet-line/.test(byKind('waiting').getAttribute('class')), 'the one that starts by itself is not a warning');
@@ -7451,6 +10608,19 @@ function stateWith(jobs, extraNodes) {
       let rb = main().querySelectorAll('div').filter((x) => x.getAttribute('data-signin-refused') === vc.name)[0];
       assert.ok(rb, 'the vCenter card says the sign-in was refused');
       assert.ok(rb.textContent.indexOf(T('signin.refused.title', { name: vc.name })) >= 0 && rb.textContent.indexOf(T('net.wrongPw')) >= 0, 'with why, in words a person knows: ' + rb.textContent);
+      // Nothing can be read there now: what its check found is told as past, and no VM is offered.
+      const says = (c, x) => { const n = win.HC.check.counts(c.check); return x.textContent.indexOf(T('check.past', { ok: n.ok, n: n.ran, time: win.HC.core.when(c.check.when, Date.now()) })) >= 0; };
+      const quiet = (x) => x.textContent.indexOf(T('check.again')) < 0 && !x.querySelector('[data-vm-pick]') && x.textContent.indexOf(T('vs.childTodo')) < 0;
+      assert.ok(vc.check && says(vc, cardV) && quiet(cardV), 'what is past is told as past: ' + cardV.textContent.slice(0, 900));
+      const hv = Object.values(w.conns).filter((x) => x.kind === 'hyperv')[0];
+      const hvCard = () => main().querySelectorAll('div').filter((x) => x.getAttribute('data-conn') === hv.name)[0];
+      await visit(win, '#/add/hyperv'); await win.timers.advance(600);
+      assert.ok(hv.check && !says(hv, hvCard()) && hvCard().querySelector('[data-vm-pick]'), 'a host that reports: its VMs');
+      hv.online = hv.host.online = false; w.changed(); await win.timers.advance(6500);
+      assert.ok(says(hv, hvCard()) && quiet(hvCard()) && hvCard().textContent.indexOf(T('hv.offline', { name: hv.name })) >= 0, 'one that does not: ' + hvCard().textContent.slice(0, 600));
+      hv.online = hv.host.online = true;
+      await visit(win, '#/add/vmware'); await tab(win, 'vcenter.lab.local'); await win.timers.advance(600);
+      rb = main().querySelectorAll('div').filter((x) => x.getAttribute('data-signin-refused') === vc.name)[0];
       r3k(rb, 'button', 'refused-signin-' + vc.name).click(); await win.timers.advance(200);
       assert.ok(A.forms.resign && A.forms.resign.name === vc.name, 'its button opens the sign-in form of that connection');
       A.forms.resign = null;
@@ -7539,7 +10709,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(d.textContent.indexOf('Its new VM ' + a.vm.name + ' stays on') >= 0 && /makes another VM and copies everything again/.test(d.textContent), 'names the VM that stays: ' + d.textContent);
     let box = r3k(d, 'input', 'rm-with-vm');
     assert.ok(box && !box.checked, 'offered, not ticked');
-    assert.ok(/the copy is lost\. The source is not touched/.test(d.textContent), 'what ticking it means');
+    assert.ok(/the copy is lost\. That does not touch the source/.test(d.textContent), 'what ticking it means');
     d.querySelectorAll('button').filter((b) => b.textContent === 'Remove')[0].click();
     await win.timers.advance(1500);
     assert.ok(!w.jobs[a.id] && !(w.removedVMs || []).length, 'removed, its VM left');
@@ -7579,6 +10749,9 @@ function stateWith(jobs, extraNodes) {
     // In use: no refusal to run into, the way to its machines.
     let card = await openCard(busy);
     assert.ok(card, 'the card of ' + busy);
+    // A machine that is migrated is not "in progress", also while its check or its old source waits for a person.
+    assert.ok(A.M.jobs.some((x) => x.job.destination === busy && x.status === 'done' && x.turn === 'you'), 'the sample has such a machine');
+    assert.strictEqual(main().querySelector('[data-dest-row="' + busy + '"]').querySelectorAll('td').slice(-1)[0].textContent, String(openN(busy)));
     r3k(card, 'button', 'dest-remove-' + busy).click(); await win.timers.advance(100);
     assert.ok(/machines? that (is|are) not cut over still go(es)? there/.test(dlg().textContent) && /Show these machines/.test(dlg().textContent), 'says how many and leads to them: ' + dlg().textContent);
     lastBtn(win).click(); await win.timers.advance(600);
@@ -7611,8 +10784,17 @@ function stateWith(jobs, extraNodes) {
     const ctl = main().querySelector('[data-scp-controls="scp-demo"]');
     assert.ok(ctl && /Change sign-in/.test(ctl.textContent) && /Remove connection/.test(ctl.textContent), 'Change sign-in and Remove on the SCP card');
     assert.ok(ctl.querySelectorAll('a').some((a) => /#\/destinations\/scp\?name=scp-demo/.test(a.getAttribute('href') || '')), 'its sign-in form, filled in');
-    w.dests['scp-pool-x'] = { name: 'scp-pool-x', driver: 'scp', params: { connection: 'scp-demo', pool: 'az-9', pool_name: 'Pool-X' } };
-    ctl.querySelectorAll('button').filter((b) => /Remove connection/.test(b.textContent))[0].click(); await win.timers.advance(100);
+    // A destination makes its VMs through it: the page names it, and has no Remove that would be refused.
+    const removeScp = () => main().querySelector('[data-scp-controls="scp-demo"]').querySelectorAll('button').filter((b) => /Remove connection/.test(b.textContent))[0].click();
+    removeScp(); await win.timers.advance(100);
+    assert.ok(/Remove the destination scp-pool-f first/.test(dlg().textContent) && dlg().querySelectorAll('button').map((b) => b.textContent).join() === 'Close', 'named first: ' + dlg().textContent);
+    lastBtn(win).click(); await win.timers.advance(200);
+    // One that somebody else added a moment ago is not on this page yet: the manager's refusal is shown as said.
+    const was = w.dests['scp-pool-f'];
+    delete w.dests['scp-pool-f']; w.changed();
+    await visit(win, '#/destinations'); await win.timers.advance(1500);
+    removeScp(); await win.timers.advance(100);
+    w.dests['scp-pool-f'] = was; w.dests['scp-pool-x'] = { name: 'scp-pool-x', driver: 'scp', params: { connection: 'scp-demo', pool: 'az-9', pool_name: 'Pool-X' } };
     lastBtn(win).click(); await win.timers.advance(1200);
     assert.ok(w.conns['scp-demo'], 'not removed under its destination');
     assert.ok(/destination [a-z0-9-, ]*scp-pool-x[a-z0-9-, ]* makes its VMs through this SCP/.test(win.document.body.textContent), 'the manager\'s reason');
@@ -7663,10 +10845,12 @@ function stateWith(jobs, extraNodes) {
     r3k(main(), 'button', 'd-retarget').click(); await win.timers.advance(50);
     assert.ok(/Its new VM exists/.test(main().textContent), 'says what can still change');
     const other = w.realDests().filter((d) => d !== copied.destination)[0];
-    await pickWhere(win, () => main().querySelector('[data-form="retarget"]'), 'rt', 'dest:' + other);
-    r3k(main(), 'button', 'rt-save').click(); await win.timers.advance(800);
-    const ref = main().querySelector('[data-retarget-refusal]');
-    assert.ok(ref && /the new VM exists on .+: its destination stays/.test(ref.textContent), 'the refusal, verbatim: ' + (ref && ref.textContent));
+    // Another destination is not offered for a VM that exists; the manager refuses it as well.
+    const opens = r3k(main(), 'button', 'rt-where-x'); // only where an SCP pool is on the same destination
+    if (opens) { opens.click(); await win.timers.advance(50); }
+    const offered = main().querySelector('[data-form="retarget"]').querySelectorAll('[data-where-opt]').map((x) => x.getAttribute('data-where-opt'));
+    assert.ok(offered.every((x) => x === 'dest:' + copied.destination || /^pool:/.test(x)) && !!opens === offered.length > 1 && !!opens === !!r3k(main(), 'button', 'rt-save'), 'its place stays: ' + offered.join());
+    assert.throws(() => w.setTarget(copied, { destination: other }), /the new VM exists on .+: its destination stays/);
     const fresh = Object.values(w.jobs).filter((j) => j.state === 'new' && !j.target && !w.isManual(j))[0];
     await visit(win, '#/machine/' + fresh.id);
     r3k(main(), 'button', 'd-retarget').click(); await win.timers.advance(50);
@@ -7699,10 +10883,10 @@ function stateWith(jobs, extraNodes) {
       const main = win.document.getElementById('main');
       const btn = main.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'd-' + it.id + ':verify')[0];
       assert.ok(btn && btn.textContent.indexOf(T('act.verify')) >= 0, 'offered');
-      assert.ok(main.querySelector('[data-verify-cost]'), 'what it costs, under the button');
+      assert.ok(btn.closest('.more-panel'), 'behind More: it is needed once, if at all');
       btn.click(); await win.timers.advance(50);
       const d = win.document.body.querySelector('dialog');
-      assert.ok(d.textContent.indexOf(T('confirm.verify.l1')) >= 0, 'what it does');
+      assert.ok(T('confirm.verify.l1', { size: '@' }).split('@').every((x) => d.textContent.indexOf(x) >= 0), 'what it does');
       assert.ok(/no extra downtime|ไม่มี downtime เพิ่ม/.test(d.textContent), 'what it costs');
       d.querySelectorAll('button').slice(-1)[0].click();
       await win.timers.advance(800);
@@ -7748,6 +10932,41 @@ function stateWith(jobs, extraNodes) {
     assert.ok(asked.some((p) => /^\/api\/machines\?page_size=1&group=problem/.test(p)), 'counts per destination from the list');
     assert.ok(!asked.some((p) => p === '/api/state' || /^\/api\/state\?(?!jobs=0)/.test(p)), 'never the whole state: ' + asked.filter((p) => /api\/state/.test(p)).join(' '));
     assert.deepStrictEqual(badText(win), []);
+  });
+
+  await test('lean: at a change Today asks for what there is, and the list for its rows: the summary and the counts of all machines rest', async () => {
+    const win = await bootDemo('?demo=1&scale=3000', 'en');
+    const A = win.HC.app, w = A.demo.world;
+    let asked = [], slow = 0;
+    const api0 = A.demo.api; A.demo.api = function (p, o) { asked.push(p); return new Promise((r) => win.setTimeout(r, slow)).then(() => api0.call(this, p, o)); };
+    await visit(win, '#/'); await win.timers.advance(12000);
+    const n = (re) => asked.filter((p) => re.test(p)).length;
+    asked = []; w.changed(); await win.timers.advance(1500);
+    assert.strictEqual(n(/^\/api\/summary/), 1, 'Today reads the counts: ' + asked.join(' '));
+    assert.ok(n(/^\/api\/machines/) <= 2, 'the first that waits, and the copies: ' + asked.join(' '));
+    assert.ok(asked.length - n(/^\/api\/(state\?jobs=0|nodes\?)/) <= 4, 'beside what is read every 15 s: ' + asked.join(' '));
+    // Changes while one reading is under way: one more in the end.
+    asked = []; w.changed(); w.changed(); w.changed(); await win.timers.advance(3000);
+    assert.strictEqual(n(/^\/api\/summary/), 2, 'the last change is read: ' + asked.join(' '));
+    // None that need a person: not asked for one by one.
+    const has = A.summary.groups.ready;
+    assert.ok(has > 0);
+    slow = 150; // very many machines, or a slow line
+    await visit(win, '#/machines?view=table'); await win.timers.advance(12000);
+    asked = [];
+    for (let i = 0; i < 5; i++) { w.changed(); await win.timers.advance(1100); }
+    assert.ok(n(/^\/api\/machines/) >= 5, 'the rows follow each change: ' + asked.join(' '));
+    assert.ok(n(/^\/api\/summary/) <= 1, 'the list shows nothing of the summary: ' + asked.join(' '));
+    assert.ok(n(/facets=1/) < 5, 'the counts rest: ' + asked.join(' '));
+    asked = []; w.changed(); await win.timers.advance(12000);
+    assert.ok(/facets=1/.test(asked.filter((p) => /^\/api\/machines/.test(p)).pop()), 'and are of the last change in the end: ' + asked.join(' '));
+    // One machine less: the head of the page says so at once.
+    const total = () => win.document.getElementById('main').querySelector('[data-sum-total]').getAttribute('data-sum-total');
+    const was = +total();
+    const gone = Object.values(w.jobs)[0];
+    delete w.jobs[gone.id]; delete w.nodes[gone.source_node]; w._rowsClean = false; w._rowsAt = 0;
+    w.changed(); await win.timers.advance(3000);
+    assert.strictEqual(+total(), was - 1, 'how many machines there are');
   });
 
   await test('lean: opening one page after the other reads the state, the waves and the groups again only when the manager has said that something changed', async () => {
@@ -7809,6 +11028,9 @@ function stateWith(jobs, extraNodes) {
     main.querySelector('[data-bulk]').querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'fl-act-set-target')[0].click();
     await win.timers.advance(100);
     const dlg = () => win.document.body.querySelector('dialog');
+    // How many places there are is said once: in the field that searches them, not in a line below it as well.
+    const places = dlg().querySelector('[data-where-pick]').getAttribute('data-where-pick'), find = dlg().querySelectorAll('input').filter((i) => i.getAttribute('data-key') === 'fl-tg-where-q')[0];
+    assert.ok(find.getAttribute('placeholder').indexOf(places) >= 0 && !new RegExp('(^|\\D)' + places + '(\\D|$)').test(dlg().textContent), places + ' places, once: ' + dlg().textContent.slice(0, 400));
     const opt = dlg().querySelectorAll('[data-where-opt]').filter((b) => /^dest:/.test(b.getAttribute('data-where-opt')))[0];
     if (opt) {
       opt.click(); await win.timers.advance(50);
@@ -7833,6 +11055,7 @@ function stateWith(jobs, extraNodes) {
     const main = win.document.getElementById('main');
     const u = main.querySelector('[data-unreadable]');
     assert.ok(u && /web01_20261203-0900/.test(u.textContent), 'named on Today');
+    assert.strictEqual(main.textContent.split('web01_20261203-0900').length, 2, 'once');
     assert.ok(main.textContent.indexOf(win.HC.tn('unread.title', 1, { n: 1 })) >= 0, 'titled in Thai');
     // Problems by cause: worded from the key, the step by its name, in Thai.
     const causes = main.querySelectorAll('.queue-group, [data-cause]').map((x) => x.textContent).join(' | ');
@@ -7843,14 +11066,32 @@ function stateWith(jobs, extraNodes) {
     assert.ok(!/ctl|PUT/.test(plain("set one in the manager's network settings (Settings > Network, PUT /api/manager/network, hcimig ctl network --dns, or key 2 on the manager's console screen)")));
 
   });
+  await test('every text stands once in each language: of two under one name the second would silently be the one that is shown', async () => {
+    const seen = { en: {}, th: {} }, twice = [];
+    // The file is a row of blocks, each of one language: "var en = {" ... "};", "Object.assign(th, {" ... "});".
+    SRC['i18n.js'].replace(/^\s*\/\/.*$/gm, '').split(/^  (?=var (?:en|th) = \{$|Object\.assign\((?:en|th), \{$)/m).slice(1).forEach((b) => {
+      const lang = /en|th/.exec(b.slice(0, 20).replace('Object', ''))[0], text = b.slice(0, b.search(/^  \}\)?;$/m)), re = /"(?:[^"\\]|\\.)*"|'((?:[^'\\]|\\.)*)'(\s*:)?/g;
+      for (let x; (x = re.exec(text));) if (x[2]) { if (seen[lang][x[1]]) twice.push(lang + ' ' + x[1]); seen[lang][x[1]] = true; }
+    });
+    const n = (l) => Object.keys(seen[l]).length, dicts = (await bootDemo('?demo=1', 'en')).HC.i18n.dicts;
+    assert.deepStrictEqual([n('en'), n('th')], [Object.keys(dicts.en).length, Object.keys(dicts.th).length], 'each text was found');
+    assert.deepStrictEqual(twice, []);
+    const names = {}, said = SRC['core.js'].slice(SRC['core.js'].indexOf('var SAID = ')), list = said.slice(0, said.indexOf('\n  ];'));
+    (list.match(/'\w+'(?=[,\s])/g) || []).forEach((n) => { names[n] = (names[n] || 0) + 1; });
+    assert.ok(Object.keys(names).length > 1500, Object.keys(names).length + ' rows');
+    assert.deepStrictEqual(Object.keys(names).filter((x) => names[x] > 1 && dicts.en['ms.' + x.slice(1, -1)]), []);
+  });
+
   await test('the manager\'s sentences around a cutover, in Thai: each is written so by the Go code, is found by its own row, says every part, and stays whole in English', async () => {
     const win = await bootDemo('?demo=1', 'th'), HC = win.HC, C = HC.core, { en, th } = HC.i18n.dicts;
     const dir = path.join(WEB, '..');
     // The manager's, and what the readers of the platforms say through it.
-    const go = [dir].concat(['nutanix', 'hyperv', 'scp', 'vmware', 'collector', 'transfer', 'spaceguard', 'inventory', 'source', 'dest', 'dest/hci', 'dest/scpdest', 'compat', 'planlist', '../cmd/hcimig'].map((p) => path.join(dir, '..', p))).map((d) =>
+    const go = [dir].concat(['nutanix', 'hyperv', 'scp', 'vmware', 'collector', 'transfer', 'spaceguard', 'inventory', 'source', 'dest', 'dest/hci', 'dest/scpdest', 'compat', 'planlist', 'platform', 'addrlook', '../cmd/hcimig'].map((p) => path.join(dir, '..', p))).map((d) =>
       fs.readdirSync(d).filter((f) => /\.go$/.test(f) && !/_test\.go$/.test(f)).map((f) => fs.readFileSync(path.join(d, f), 'utf8')).join('\n')).join('\n')
+      .concat(fs.readFileSync(path.join(dir, '../../bootimg/rootfs/usr/lib/hcimig/finalize.sh'), 'utf8')) // why a cutover waits after the adaptation
       .replace(/"\s*\+\s*"/g, '').replace(/\\(["'\\])/g, '$1').replace(/%%/g, '%');
-    const bad = [];
+    const bad = [], rows = C.saidRows().map((r) => r.key);
+    Object.keys(en).filter((k) => /^ms\./.test(k) && rows.indexOf(k) < 0).forEach((k) => bad.push(k + ': no row of SAID (core.js) looks for it, so it is never shown'));
     C.saidRows().forEach((row) => {
       const { key, names, whole } = row;
       if (!/^ms\./.test(key)) return; // a time, in the console's own words
@@ -7859,22 +11100,55 @@ function stateWith(jobs, extraNodes) {
       const from = whole ? en[key] : row.re.source.slice(1).replace(/\((\.|\[\^"\]|\(\?:.*?\)\))\+\??\)/g, '{x}').replace(/\\/g, '');
       from.split(/\{\w+\}| \(|[.,:;()]+(?: |$)/).map((x) => x.trim().replace(/^"|"$/g, '').trim()).filter((x) => x.length >= 12).forEach((x) => { if (go.indexOf(x) < 0) bad.push(key + ': no Go sentence says "' + x + '"'); });
       if (!whole) return;
-      const v = {}, fill = (s) => s.replace(/\{(\w+)\}/g, (m, n) => v[n]);
+      const v = {}, fill = (s, say) => s.replace(/\{(\w+)\}/g, (m, n) => (say && n === 'whom' ? C.whomText(v[n]) : v[n])); // for whom: in the words of the page
       names.forEach((n, i) => { v[n] = n + i; });
       HC.setLang('en');
       if (C.managerText(fill(en[key])) !== fill(en[key])) bad.push(key + ': changed in English');
       HC.setLang('th');
       const said = C.managerText(fill(en[key]));
-      if (said !== fill(th[key])) bad.push(key + ': another row takes it: ' + said);
+      if (said !== fill(th[key], true)) bad.push(key + ': another row takes it: ' + said);
       names.forEach((n) => { if (n[0] !== '_' && said.indexOf(v[n]) < 0) bad.push(key + ': the Thai leaves out ' + n); });
     });
     assert.deepStrictEqual(bad, []);
     // Put together, as the manager sends them.
     const s = (m) => C.managerText(m);
+    // What Stop takes back on a machine that only waits: a time ends where the next sentence begins.
+    assert.strictEqual(s('the cutover ordered at 22:10 UTC+07:00 is taken back. Nothing was done to the source'), 'ยกเลิกแล้ว: Cutover ที่สั่งไว้ตอน 22:10 UTC+07:00 ยังไม่ได้ทำอะไรกับต้นทาง');
+    assert.strictEqual(s('the copy that waited is taken back. It waited: its turn at host esx-a has not come, it is number 2 of 5 there'), 'ยกเลิกแล้ว: การคัดลอกที่รออยู่ เหตุที่รอ: ยังไม่ถึงคิวที่ host esx-a อยู่ลำดับที่ 2 จาก 5');
+    assert.strictEqual(C.recordText('stopped by a person before it had begun: the copy that waited is taken back. It waited: its turn has not come'), 'มีคนสั่งหยุดก่อนเริ่ม: ยกเลิกแล้ว: การคัดลอกที่รออยู่ เหตุที่รอ: ยังไม่ถึงคิว');
+    // A machine that is away and keeps its place in the line.
+    const kept = '; it keeps its place in the line, and its copy starts when it is back';
+    assert.strictEqual(s('waits: the source is not reporting in' + kept), 'รอ: ต้นทางขาดการติดต่อ ยังอยู่ลำดับเดิมในคิว จะเริ่มคัดลอกเมื่อกลับมา');
+    assert.strictEqual(s('waits: the hcimig that reads db01 was ended, or lost its connection, at 22:10 UTC+07:00' + kept), 'รอ: hcimig ที่อ่าน db01 ถูกปิดหรือขาดการเชื่อมต่อเมื่อ 22:10 UTC+07:00 ยังอยู่ลำดับเดิมในคิว จะเริ่มคัดลอกเมื่อกลับมา');
+    assert.strictEqual(s('the hcimig that reads the source was ended in the middle of the copy (its machine was shut down or restarted, or its service was stopped) \u2014 trying again at 22:10 UTC+07:00 (1 of 5)'), 'hcimig ที่อ่านต้นทางถูกปิดระหว่างคัดลอก (เครื่องถูกปิดหรือรีสตาร์ต หรือ service ถูกหยุด) จะลองอีกครั้งเมื่อ 22:10 UTC+07:00 (ครั้งที่ 1 จาก 5)');
+    assert.strictEqual(s('waits: the reader of this VM runs on the collector "col1", which is not reporting in' + kept), 'รอ: ตัวอ่านของ VM นี้อยู่บน collector ชื่อ "col1" ซึ่งขาดการติดต่อ ยังอยู่ลำดับเดิมในคิว จะเริ่มคัดลอกเมื่อกลับมา');
+    assert.strictEqual(s('waits: this VM is not read, because hcimig has no sign-in that vc-a takes: sign in again on that connection\'s card; it keeps its place in the line, and its copy starts after that'),
+      'รอ: hcimig อ่าน VM นี้ไม่ได้ เพราะไม่มีรหัสผ่านที่ใช้กับ vc-a ได้ เข้าสู่ระบบอีกครั้งที่การ์ดของการเชื่อมต่อนั้น ยังอยู่ลำดับเดิมในคิว จะเริ่มคัดลอกหลังจากนั้น');
     assert.strictEqual(s('hcimig is at work on this machine (starting the new VM): try again in a moment'), 'hcimig กำลังทำงานกับเครื่องนี้ (กำลังเปิด VM ใหม่) ลองอีกครั้งในอีกสักครู่');
     assert.strictEqual(s('a copy is still running; the cutover window of wave w-finance is over'), 'ยังคัดลอกอยู่ และหมดเวลา Cutover ของเวฟ w-finance แล้ว');
+    assert.strictEqual(s('192.0.2.11 accepted a connection on port 22 (sshd) (asked by the manager at 2026-12-26 09:09 UTC, 1 min 31 s after the start). The server that stands in for this one (db2) has port 5432 (postgres) open now. That is every port on which the source accepted before the cutover'),
+      '192.0.2.11 รับการเชื่อมต่อที่ port 22 (sshd) (manager ลองเมื่อ 2026-12-26 09:09 UTC หลังเปิดเครื่อง 1 นาที 31 วินาที) เซิร์ฟเวอร์ที่ทำงานแทนเครื่องนี้ได้ (db2) เปิด port 5432 (postgres) อยู่ในตอนนี้ ครบทุก port ที่ต้นทางเคยรับก่อน Cutover');
+    assert.strictEqual(s('10.0.0.46 accepted connections on ports 22 (sshd) and 443 (nginx) (asked by the manager at 2026-12-26 09:09 UTC, 1 min 31 s after the start). 192.0.2.210, which it has too, did not answer: the manager may have no way to that network. That is every port on which the source accepted before the cutover'),
+      '10.0.0.46 รับการเชื่อมต่อที่ port 22 (sshd) และ 443 (nginx) (manager ลองเมื่อ 2026-12-26 09:09 UTC หลังเปิดเครื่อง 1 นาที 31 วินาที) 192.0.2.210 ซึ่งเครื่องนี้มีอยู่ด้วย ไม่ตอบ อาจเป็นเพราะ manager ไปไม่ถึงเครือข่ายนั้น ครบทุก port ที่ต้นทางเคยรับก่อน Cutover');
+    assert.strictEqual(s('the new VM does not have port 514/udp (syslog-ng) open. The server that stands in for this one may do that work now: look on another server (the new system said so at 2026-12-26 09:09 UTC)'),
+      'VM ใหม่ไม่ได้เปิด port 514/udp (syslog-ng) เซิร์ฟเวอร์ที่ทำงานแทนเครื่องนี้ได้อาจทำงานนั้นอยู่ ให้ดูที่ เซิร์ฟเวอร์อีกเครื่อง (ระบบใหม่แจ้งเมื่อ 2026-12-26 09:09 UTC)');
+    assert.strictEqual(s('The server that stands in for this one (db2) has port 5432 (postgres) open now. The server that stands in for this one (db3) has ports 80 and 443 (nginx) open now. That is every port on which the source accepted before the cutover'),
+      'เซิร์ฟเวอร์ที่ทำงานแทนเครื่องนี้ได้ (db2) เปิด port 5432 (postgres) อยู่ในตอนนี้ เซิร์ฟเวอร์ที่ทำงานแทนเครื่องนี้ได้ (db3) เปิด port 80 และ 443 (nginx) อยู่ในตอนนี้ ครบทุก port ที่ต้นทางเคยรับก่อน Cutover');
     assert.strictEqual(s('the source was started again, not by hcimig (since about 09:52 UTC) after the final copy, and it is not off now: the new VM is not started beside it. Shut the source down yourself, then start the new VM once more; or cut over again'),
       'ต้นทางถูกเปิดอีกครั้ง โดยไม่ใช่ hcimig (ตั้งแต่ประมาณ 09:52 UTC) หลังรอบสุดท้าย และตอนนี้ไม่ได้ปิดอยู่ จึงไม่เปิด VM ใหม่คู่กัน ปิดต้นทางเอง แล้วสั่งเปิด VM ใหม่อีกครั้ง หรือสั่ง Cutover อีกครั้ง');
+    assert.strictEqual(s('the source has 2 disks but the destination only has 1. Nothing is written to its disks on USB: sdb (400.0 MiB), sdc (2.0 GiB). To use one of them for the copy, press 7 on the screen of the new machine'),
+      'ดิสก์ของเครื่องใหม่ไม่พอหรือเล็กไป (the source has 2 disks but the destination only has 1) ไม่เขียนลงดิสก์ที่ต่อผ่าน USB: sdb (400.0 MiB), sdc (2.0 GiB) ถ้าต้องการใช้ดิสก์นั้นรับข้อมูล ให้กด 7 ที่หน้าจอของเครื่องใหม่');
+    // Other disks than the copies read: what is gone and what is new, each in the reader's words.
+    assert.strictEqual(s('the source\'s disks are not the ones the earlier copies read (gone: Hard disk 2; new: Hard disk 3), so nothing is copied. Put the disks back as they were. If the change is meant, remove this machine and add it again, so that its new VM is made for the disks the source has now'),
+      th['ms.dfSet'].replace('{what}', 'หายไป: Hard disk 2 · เพิ่มใหม่: Hard disk 3'));
+    // A driver that guards files, named as what may be behind a failure.
+    assert.strictEqual(s('the new VM does not accept connections on port 1433, as the source did before the cutover. A program on it can encrypt files (Example File Guard (exguard)) and may have got no key. See whether its files open there, then look at that service and at the firewall'),
+      'VM ใหม่ไม่รับการเชื่อมต่อที่ port 1433 ทั้งที่ต้นทางเคยรับก่อน Cutover บนเครื่องมีโปรแกรมที่เข้ารหัสไฟล์ได้ (Example File Guard (exguard)) และอาจยังไม่ได้ key ลองเปิดไฟล์บนเครื่องนั้นก่อน แล้วจึงดู service นั้นและ firewall');
+    assert.strictEqual(s('Open its console: its network card may have no IP address, or its firewall blocks. A program on it can refuse what it does not know (Example Lock (exlock)), and hcimig\'s first start sets the IP addresses. Allow %SystemRoot%\\Temp\\hcimig-firstboot in it for one start and restart the new VM'),
+      'เปิด console ของเครื่อง การ์ดเครือข่ายอาจไม่มี IP หรือ firewall กั้นอยู่ บนเครื่องมีโปรแกรมที่อาจไม่ยอมให้สคริปต์ของ hcimig ซึ่งตั้ง IP ตอนบูตครั้งแรกทำงาน (Example Lock (exlock)) ให้อนุญาต %SystemRoot%\\Temp\\hcimig-firstboot ในโปรแกรมนั้นเฉพาะครั้งนี้ แล้วรีสตาร์ต VM ใหม่');
+    // Why a new VM does not start: its system is up after all, or its disks could not be read.
+    assert.strictEqual(s('the new VM\'s system is up: the platform reports its guest tools from inside the VM (seen 2026-12-26 09:09 UTC)'), th['ms.nsIsUp'].replace('{how}', th['ms.ckUpLate'].replace('{at}', '2026-12-26 09:09 UTC')));
+    assert.strictEqual(s('the boot image could not read the new VM\'s disks: reading them took longer than 4 min'), 'boot image อ่านดิสก์ของ VM ใหม่ไม่ได้: อ่านนานเกิน 4 นาที');
     // A text of several sentences is said sentence by sentence; a part ends with its own brackets.
     assert.strictEqual(s('this machine has SQL Server (instance ERP) (service MSSQL$ERP). While it stays stopped, nothing writes to its databases. Nobody wrote this one here; The server repairs that at its first start'),
       'เครื่องนี้มี SQL Server (instance ERP) (service MSSQL$ERP) ตราบใดที่ยังหยุดอยู่ จะไม่มีอะไรเขียนลงฐานข้อมูล Nobody wrote this one here; เซิร์ฟเวอร์จะซ่อมเองเมื่อเปิดครั้งแรก');
@@ -7887,7 +11161,129 @@ function stateWith(jobs, extraNodes) {
     HC.setLang('th');
     // One that nobody put here stays as the manager wrote it, without the words for the command line.
     assert.strictEqual(s('something new happened; confirm that you want to go on (accept-live yes)'), 'something new happened; confirm that you want to go on');
+    // What stands in the way of a setting, without the setting's name.
+    assert.strictEqual(s('keep_uuid: the hardware id of this machine is not known'), 'ไม่ทราบ hardware ID ของเครื่องนี้');
+    assert.ok(/^VM ใหม่จะใช้ hardware ID ของตัวเอง .*: ไม่ทราบ hardware ID ของเครื่องนี้ เพราะ/.test(s('the new VM gets a hardware id of its own, although this machine\'s setting asks for that of the source: the hardware id of this machine is not known: hcimig on it is of an earlier version, which does not report it. Update hcimig on that machine first')));
     assert.strictEqual(s(undefined), '');
+  });
+  await test('a cutover that was given up or waits, a source that nothing says is off, a copied system that would not start: on a Thai page no sentence of the manager\'s line stays English', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'th'), HC = win.HC, s = (m) => HC.core.managerText(m);
+    const image = '. The new VM is started from the boot image again, so that it can be copied to (the log says whether that worked). The next copy compares everything';
+    const up = 'the cutover was given up: the new VM was not started. ', seen = ' (192.0.2.10 accepted a connection on port 22 at 01:18 UTC)', ready = 'the new VM is ready but was not started: ';
+    const ran = 'the new VM was not started: the services stopped for the final copy run again on the source ', use = ', and what they write is not on the new VM. The source is the machine in use: cut over again';
+    const asks = 'the manager stopped while the new VM was being started: the platform is asked whether it runs. Nothing is done to the source and nothing is started before it answers ';
+    const look = '. Look whether it still runs: what is written to it now is not on the new VM', although = 'a person let the cutover go on although ', open = '. Open the VM\'s console on the platform and look whether its system starts';
+    const lines = [
+      // given up (shutfirst.go, startlook.go, manager.go)
+      up + 'Nothing was done to the source: the order had not reached it and is taken back' + image,
+      up + 'The source could not be shut down for this cutover: it works on. hcimig removed itself from it before that: install hcimig on it again before the next copy (the same machine is taken as the same source)' + image,
+      up + 'The source was told to be shut down for this cutover and was still on at 01:18 UTC (192.0.2.10 accepted a connection on port 22): a slow shutdown may still come to its end. Look at it, and start it yourself if it is off',
+      up + 'The source was told to be taken off the network for this cutover and did not say whether it was: look at it, and connect its network cards yourself if they are off',
+      up + 'Services may still be stopped on the source (db.service). To do it yourself, on the source: systemctl start db.service',
+      'the cutover was given up by a person, who found the new VM off: it was not started. The source VM is started again through its platform (the log says whether that worked)' + image,
+      'the cutover was stopped before anything was switched: the source VM is started again through its platform (the log says whether that worked). What was copied is kept',
+      'the cutover of its application group shop was given up after its hand-over to SCP had failed: the new VM was not started. The next copy compares everything',
+      // another machine asks to be the new VM, and the old one comes back (ownimage.go, fromcopy.go)
+      'copied. A machine started from this migration\'s boot image (192.0.2.31) is not taken as its new VM: this boot image was used before, by another machine. If this one is to be the new VM, download its boot image again on the machine\'s page and start it from that one',
+      'the old machine reports again since 2026-12-26 21:10 UTC. It is the same machine as the new VM, and holds what was written after the last copy. Take it off the network',
+      // its source is not confirmed off, or runs again (srcgone.go, srclook.go)
+      'the new VM runs without its network: the source is not confirmed off' + seen + ', and the two must not be on the network together. Check the source (shut it down yourself if it is still on), then connect the network. It is connected by itself when the agent on the source says that it is off, or when its address has not answered for 5 minutes',
+      'the new VM runs without its network: HCI did not connect its network cards (HTTP 502). Connect them here once more, or on the platform and then here',
+      ready + 'the source is not confirmed off the network, and the two must not be in use at once: it starts the services again that were stopped for the final copy (db) at 01:34 UTC unless it reaches this manager before. Check the source (take it off the network yourself if it is still on), then start the new VM. It starts by itself when the source\'s platform says that it is off the network',
+      'the source is off now, but it worked on for 2 h after the final copy. What was written to it in that time is not on the new VM, so the new VM is not started by itself from that copy. Start the new VM if that is no loss; or start the source again and cut over again',
+      'the source was started, not by hcimig (since about 01:15 UTC): the new VM is not started from the old final copy. It is a domain controller, and the copy would not notice what it misses: give this cutover up and cut over again, with the source off before the final copy',
+      'the source was connected to the network again, not by hcimig (before 01:19 UTC): the new VM is not started from the old final copy. hcimig does not shut it down again: somebody may have started it on purpose',
+      'the new VM was not started: the source could not be confirmed off (its reader did not answer within 1m30s). Check the source, then start the new VM anyway, or cut over again',
+      'ready: its new VM is ready but not started; it waits for the other machines of application group shop. Meanwhile the source, shut down before the final copy, stays off',
+      // whether the new VM runs is not known, or both do (startlook.go, startback.go)
+      asks + '(the platform says that it is off, and may still be starting it: this is believed at 02:19 UTC). Look on the platform: if the new VM is off there, give this cutover up, and the source is put back',
+      'the manager stopped while the new VM was being started, and the platform says it is off: it was not started. The source VM is started again through its platform (the log says whether that worked)' + image,
+      'the new VM runs, and so does its source: the platform started the new VM after all. hcimig powers neither off, because people may work on either. To keep the new VM, shut the source down, then start the new VM here (hcimig finds that it runs). To keep the source, give this cutover up, then choose Go back, which powers the new VM off',
+      // the services of the source (svcback.go, cmd/hcimig/services.go)
+      ready + 'the source has not confirmed that the services stopped on it for the final copy stay stopped (NTDS); it did not answer, and was last heard at 01:18 UTC. Its agent starts them again at 01:33 UTC unless it reaches this manager before, and both machines would be at work. It is a domain controller, and both at work would damage the directory, so the new VM cannot be started by hand here: it starts by itself as soon as the source has confirmed. Otherwise give this cutover up and cut over again. If the source is lost for good, start the new VM on the platform, then here',
+      ready + 'the source has not confirmed that the services stopped on it for the final copy stay stopped (db); it did not answer. The new VM starts by itself as soon as the source has confirmed. If the source is off, or you made sure that they stay stopped there, start the new VM here',
+      ran + '(the manager was not heard for 15m0s after the final copy, and had not said that the new VM took over. If it did, what is written here from now on is not on the new VM)' + use,
+      ran + '(this machine was restarted after the final copy; running now: db.service)' + use,
+      ran + '(this machine was restarted after the final copy). It is a domain controller: the others may have changes from it that this copy does not hold, so the new VM cannot be started from this copy. Give this cutover up if it still waits, and cut over again',
+      'Services are still stopped on the source, and it could not start them. Start them there: app.service: exit status 1',
+      // the check after the cutover (srcgone.go, adaptcheck.go)
+      'the source did not say that it is off' + look, 'the source said that it goes off, and was still on' + look, 'the source could not be taken off the network' + look, 'a person started the new VM while the source was not confirmed off' + look,
+      'the source did not say that it is off the network, and nothing else says so. Look whether it still runs',
+      although + 'the copied system does not start on the new VM (kernel 5.14.0-1, which it starts by default, has a driver for the new VM\'s disk neither built in nor in its ramdisk)' + open,
+      although + 'the copied system does not see all its disks on the new VM (no VirtIO disk driver was found in what the system starts from, so the new VM\'s disks would be IDE disks, and its system would see only 3 of its 5 disks)' + open,
+      although + 'it is not known whether the copied system starts on the new VM (no Linux or Windows system was found on the copied disks)' + open,
+      // one VM that was added twice (readerrest.go)
+      'the reader of this VM could not be started again: this VM is read as "web01-old" for another migration, "web01-move". Finish or delete that one first',
+      // until a person has done something (dest.go, vmware/session.go)
+      'The new VM "web01" switches itself off. Set it to boot from disk 1, or take the boot image out of its CD drive, then start it. Its network cards must be e1000, because no VirtIO network driver was found in its system: change the model of each card to e1000 before you start it (keep its MAC address and network).',
+      'The new VM "web01" switches itself off. Do not start the new VM yet: 192.0.2.10 answers from 00:50:56:aa:bb:01 (the source itself); 192.0.2.11 answers from 00:50:56:aa:bb:02 (another machine, not the source) on its network. Take that machine off the network first. Set it to boot from disk 1, or take the boot image out of its CD drive, then start it.',
+      'waits: another program is at work on the source — trying again at 01:23 UTC (1 of 9). vmware: another program is at work on this machine: VM "db" has a snapshot that is not hcimig\'s ("BACKUP", taken 2026-12-24 01:10 UTC), as a backup makes one while it runs. Nothing was read. If nothing is running that will remove it, delete it in vSphere, or let it get a day old: then the VM is copied with the snapshot left as it is',
+    ];
+    assert.deepStrictEqual(lines.map((m) => [m.slice(0, 60), leftEnglish(s(m))]).filter((x) => x[1].length), []);
+    // Every reason that the boot image gives for a system that would not start (finalize.sh).
+    const why = []; fs.readFileSync(path.join(WEB, '../../../bootimg/rootfs/usr/lib/hcimig/finalize.sh'), 'utf8').replace(/starts_is (?:no|unknown|disks|empty) "((?:\\.|[^"\\])*)"/g, (m, w) => { if (w[0] !== '$') why.push(w.replace(/\\"/g, '"').replace(/\$\{[^}]*\}|\$\w+/g, 'x1')); });
+    assert.ok(why.length >= 14, 'found in finalize.sh: ' + why.length);
+    assert.deepStrictEqual(why.filter((w) => !/[\u0e00-\u0e7f]/.test(s(w)) || leftEnglish(s(w)).length), []);
+    assert.strictEqual(HC.core.recordText('this VM is read already as "web01-old", the name under which it was added once more: this migration goes on with that source'),
+      'hcimig อ่าน VM นี้อยู่แล้วในชื่อ "web01-old" ซึ่งเป็นชื่อที่ใช้ตอนเพิ่มอีกครั้ง การย้ายนี้ทำต่อโดยใช้ต้นทางนั้น');
+    // Two orders are not taken for one: what is taken back ends with its own sentence.
+    assert.strictEqual(s(up + 'Nothing was done to the source: the order had not reached it and is taken back'), 'Cutover ถูกยกเลิก: ไม่ได้เปิด VM ใหม่ ไม่ได้ทำอะไรกับต้นทาง: คำสั่งยังไปไม่ถึง จึงถูกถอนคืน');
+    // A machine whose source VM was put back shows its line in the reader's words too.
+    const w = HC.app.demo.world, j = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.name === 'fin-hv')[0], line = lines[1];
+    Object.assign(j, { state: 'failed', failed_step: 'power.source-off', detail: line }); const n = w.nodes[j.source_node]; Object.assign(n, { online: false, reader_ended: new win.Date(win.Date.now() - 600000).toISOString(), machine: Object.assign({}, n.machine, { boot_image: true }) });
+    w.changed(); await win.timers.advance(16000); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000);
+    const text = win.document.getElementById('main').textContent;
+    assert.ok(text.indexOf(HC.t('story.putBack.title')) >= 0, 'its source was put back');
+    assert.ok(text.indexOf(s(line).slice(0, 80)) >= 0 && text.indexOf('could not be shut down') < 0, 'the line on its page');
+  });
+  await test('changed settings in a machine\'s record: every sentence of the Go code, and times and speed in all its forms, is there in the reader\'s words; what is copied for others stays as it was written', async () => {
+    const win = await bootDemo('?demo=1&all=1', 'th'), HC = win.HC, C = HC.core, read = (f) => fs.readFileSync(path.join(WEB, '..', f), 'utf8');
+    const s = (m) => C.recordText('settings changed, from the next copy: ' + m), head = 'เปลี่ยนการตั้งค่า มีผลตั้งแต่การคัดลอกรอบถัดไป: ';
+    // What jobsettings.go puts together, with "x1" for what is worked out: none is left in English.
+    const goText = (x) => x.replace(/^fmt\.Sprintf\(("(?:[^"\\]|\\.)*").*$/, '$1').replace(/orText\(\w+, ("[^"]*")\)/, '$1').replace(/"((?:[^"\\]|\\.)*)"/g, (m, a) => '\u0001' + a.replace(/\\(.)/g, '$1') + '\u0001')
+      .split('\u0001').map((p, i) => (i % 2 ? p.replace(/%[dsqv]/g, '7') : /[a-z]/i.test(p) ? 'x1' : '')).join('');
+    const code = read('jobsettings.go'), all = [];
+    code.replace(/flag\("\w+", &[\w.]+, ("[^\n]*?"), ("[^\n]*?")\);/g, (m, a, b) => { all.push(goText(a), goText(b)); });
+    (code + read('emptydisks.go')).replace(/said = append\(said, ([^\n]+)\)\n/g, (m, a) => { if (/^map\[/.test(a)) a.replace(/"[^"]+"/g, (x) => all.push(goText(x))); else if (/"/.test(a)) all.push(goText(a)); });
+    assert.ok(all.length > 50, 'found in the Go code: ' + all.length);
+    const left = all.filter((x) => { const y = s(x); return y.indexOf(head) !== 0 || !/[\u0e00-\u0e7f]/.test(y.slice(head.length)) || /[a-z]{3,} [a-z]{2,} [a-z]{3,}/.test(y); });
+    assert.deepStrictEqual(left.map((x) => x + ' => ' + s(x)), []);
+    // For when: each of the forms.
+    const whens = []; code.replace(/when :?= "((?:from|also) [^"]+)"/g, (m, w) => { whens.push(C.recordText('settings changed, ' + w + ': no speed limit')); });
+    assert.ok(whens.length === 4 && whens.every((y) => /^เปลี่ยนการตั้งค่า มีผล/.test(y) && !/copy/.test(y)), whens.join(' | '));
+    // Times and speed: what times_test.go expects of Words is read back, row by row.
+    const words = []; read('times_test.go').replace(/^\t\t\{(?:say\(|&Times)[^\n]*, "([^"\n]+)"\},$/gm, (m, w) => { if (/, the rest of the time /.test(w)) words.push(w); }); // the others there are refusals
+    assert.ok(words.length >= 8, 'found in the Go test: ' + words.length);
+    const eng = words.filter((w) => /every|copies|automatic|speed|most|the rest|\b(mon|tue|wed|thu|fri|sat|sun)\b/.test(s('times and speed: ' + w).slice(head.length)));
+    assert.deepStrictEqual(eng.map((w) => w + ' => ' + s('times and speed: ' + w)), []);
+    const tm = (w) => { const y = s('times and speed: ' + w), h = head + 'ช่วงเวลาและความเร็ว: '; assert.ok(y.indexOf(h) === 0, y); return y.slice(h.length); };
+    const T = HC.times.say, row = (days, from, to, what, mbps) => ({ days, from, to, do: what, mbps });
+    assert.strictEqual(tm('nothing of its own'), 'ไม่มีค่าของตัวเอง');
+    assert.deepStrictEqual(['automatic', 'full speed', 'no copies', 'at most 50 Mbit/s'].map(tm), ['อัตโนมัติ', 'เต็มความเร็ว', 'งดคัดลอก', 'ไม่เกิน 50 Mbit/s']);
+    assert.strictEqual(tm('every day 14:01-14:32 no copies, mon-fri 08:00-18:00 at most 50 Mbit/s, the rest of the time automatic (Asia/Bangkok)'),
+      T({ rest: 'auto', rows: [row([], '14:01', '14:32', 'none'), row(['mon', 'tue', 'wed', 'thu', 'fri'], '08:00', '18:00', 'limit', 50)] }) + ' (Asia/Bangkok)');
+    assert.strictEqual(tm('mon-wed, sat 22:00-22:00 no copies, sun 03:00-05:00 full speed, the rest of the time at most 20 Mbit/s (+07:00)'),
+      T({ rest: 'limit', mbps: 20, rows: [row(['mon', 'tue', 'wed', 'sat'], '22:00', '22:00', 'none'), row(['sun'], '03:00', '05:00', 'full')] }) + ' (+07:00)');
+    // What nobody can read is not made up.
+    ['once in a while', 'mon-fri 08:00-18:00 at walking pace, the rest of the time automatic (UTC)', 'mon 08:00-18:00 no copies, now and then, the rest of the time automatic (UTC)'].forEach((w) => assert.strictEqual(tm(w), w));
+    assert.strictEqual(s('speed limit 50 Mbit/s; times and speed: full speed; its first copy begins at once'), head + 'จำกัดความเร็วที่ 50 Mbit/s · ช่วงเวลาและความเร็ว: เต็มความเร็ว · การคัดลอกครั้งแรกเริ่มทันที');
+    // On the page: the opened step says it in Thai; a line that no row knows, and what is copied for others, stay as written.
+    const w = HC.app.demo.world, it = pickJob(win, 'pos-db'), events = w.trailEvents, line = 'settings changed, from the next copy: times and speed: no copies', odd = 'copy finished: 3 blocks; no speed limit';
+    w.trailEvents = function (j) { const l = events.call(w, j), e = Object.assign({}, l[l.length - 1], { role: 'manager', node: 'manager', level: 'info', ph: 'ok', err: undefined, f: undefined, disk: undefined }); return l.concat([Object.assign({}, e, { step: 'job.option', msg: line }), Object.assign({}, e, { step: 'job.option', msg: odd })]); };
+    await visit(win, '#/machine/' + encodeURIComponent(it.id));
+    const find = () => win.document.querySelectorAll('li.tl-row').filter((r) => r.getAttribute('data-step') === 'job.option')[0];
+    for (let n = 0; n < 8 && !find(); n++) {
+      const shut = win.document.querySelectorAll('li.tl-row').filter((r) => r.getAttribute('data-run') && r.querySelector('button').getAttribute('aria-expanded') === 'false')[0];
+      if (!shut) break;
+      shut.querySelector('button').click(); await win.timers.advance(20);
+    }
+    assert.ok(find(), 'the step is in the record');
+    find().querySelector('.tl-row-head').click(); await win.timers.advance(20);
+    const shown = find().querySelector('.tl-evlist').textContent;
+    assert.ok(shown.indexOf(head + 'ช่วงเวลาและความเร็ว: งดคัดลอก') >= 0 && shown.indexOf('settings changed') < 0 && shown.indexOf(odd) >= 0, shown);
+    assert.ok(HC.trail.text(w.trailEvents(w.jobs[it.id])).indexOf(line) >= 0, 'for others as it was written');
+    HC.setLang('en');
+    assert.strictEqual(C.recordText('settings changed, from the next copy: chosen by hcimig (net_shut auto)'), 'settings changed, from the next copy: chosen by hcimig (net_shut auto)', 'whole in English');
   });
   for (const lang of ['en', 'th']) {
     await test('round 9 (' + lang + '): a record caught wrong is loud until the copy has repaired it, then a quiet line with the copies; the Cut over dialog lists its steps from cutover-check; the record per kind in Settings and per machine', async () => {
@@ -7925,9 +11321,14 @@ function stateWith(jobs, extraNodes) {
       assert.strictEqual(rw.getAttribute('data-record-repaired'), '1');
       assert.ok(/tone-warn/.test(rw.getAttribute('class')) && !/tone-bad/.test(rw.getAttribute('class')), 'a warning, not red: ' + rw.getAttribute('class'));
       assert.ok(rw.querySelector('[data-record-means]'), 'what it means for the cutover');
+      assert.ok(lang === 'th' || rw.textContent.split('blocks').length === 3, 'that they are copied now stands in its title only: ' + rw.textContent);
       j.record_wrong.audit = false;
-      // Another synced machine: its row says short and checked; the dialog lists compare then final.
+      // Another synced machine: its row says short. Set to checked, it says so; the dialog lists compare then final.
       const k = Object.keys(w.jobs).map((x) => w.jobs[x]).filter((x) => x.state === 'synced' && !x.record_wrong)[0];
+      const plain = w.cutoverCheck(k);
+      assert.ok(plain.record.proven && plain.record.mode === 'trusted' && plain.record.from === 'default' && plain.forecast.record_proven && !plain.forecast.compare_first && plain.steps.join() === 'final', 'as the manager where nothing was chosen: ' + JSON.stringify(plain.record));
+      assert.strictEqual(w.shortCutover(k).record, 'trusted');
+      k.params = Object.assign({}, k.params, { change_record: 'checked' }); w.changed();
       await visit(win, '#/machine/' + encodeURIComponent(k.id));
       await win.timers.advance(1500);
       const sl = main().querySelector('[data-short-cutover]');
@@ -7945,10 +11346,19 @@ function stateWith(jobs, extraNodes) {
       assert.ok(!main().querySelectorAll('[data-panel]').some((x) => /is-picked/.test(x.getAttribute('class'))), 'and not again when the page redraws');
       // VMware's tracking does not answer (a site, 2026-12-23): said on the page and in the cutover dialog, with the reset.
       assert.ok(!main().querySelector('[data-tracking-dead]'), 'nothing said while it answers');
-      k.tracking_fail = { at: new Date().toISOString(), pass: 3, count: 2, dead: true, error: 'FileFault' };
-      w.changed(); await win.timers.advance(4000);
-      const trk = main().querySelector('[data-tracking-dead]');
+      const from = w.nodes[k.source_node].machine, own = from.platform;
+      const silent = async (platform, count) => {
+        from.platform = platform; w.changed(); await win.timers.advance(4000);
+        k.tracking_fail = { at: new Date().toISOString(), pass: 3, count: count, dead: true, error: 'FileFault' };
+        w.changed(); await win.timers.advance(4000);
+        return main().querySelector('[data-tracking-dead]');
+      };
+      // That of the agent on the machine, or of another platform: no word of VMware's, and no reset.
+      const other = await silent('linux', 3);
+      assert.ok(other && other.textContent.indexOf(T('stepname.source.tracking-dead')) >= 0 && !/VMware/.test(other.textContent) && !other.querySelector('button'), 'another record: ' + (other && other.textContent));
+      const trk = await silent('vmware', 2);
       assert.ok(trk && trk.textContent.indexOf(T('trk.means')) >= 0, 'said on the page');
+      assert.ok(!main().querySelector('[data-short-cutover]'), 'once: not again with the copies');
       assert.ok(trk.querySelectorAll('button').some((b) => b.getAttribute('data-key') === 'trk-' + k.id), 'with the reset');
       main().querySelectorAll('button').filter((b) => (b.getAttribute('data-key') || '') === 'd-' + k.id + ':cutover')[0].click(); await win.timers.advance(50);
       const td = win.document.body.querySelector('dialog'), tb = td.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'trk-cut-' + k.id)[0];
@@ -7958,7 +11368,7 @@ function stateWith(jobs, extraNodes) {
       assert.ok(rd && k.state === 'synced', 'asked first, nothing done yet');
       rd.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('common.cancel')) >= 0)[0].click(); await win.timers.advance(400);
       delete k.tracking_fail; w.changed(); await win.timers.advance(4000);
-      assert.ok(!main().querySelector('[data-tracking-dead]'), 'gone when it answers again');
+      assert.ok(!main().querySelector('[data-tracking-dead]') && main().querySelector('.chart'), 'gone when it answers again');
       // It answers and is known to leave writes out: said what happened, and on a host that has to be updated first, that.
       const doubt = async (kind) => {
         k.tracking_fail = { at: new Date().toISOString(), pass: 3, count: 1, dead: true, error: 'x', doubt: kind };
@@ -7971,13 +11381,14 @@ function stateWith(jobs, extraNodes) {
       says(host, 'trk.doubt.title', 'trk.doubt.host', 'trk.meansHost');
       assert.ok(host.indexOf(T('trk.means')) < 0, 'a reset alone does not help there: ' + host);
       says(later, 'trk.doubt.title', 'trk.means');
-      delete k.tracking_fail; w.changed(); await win.timers.advance(4000);
+      from.platform = own; delete k.tracking_fail; w.changed(); await win.timers.advance(4000);
       const cut = main().querySelectorAll('button').filter((b) => (b.getAttribute('data-key') || '') === 'd-' + k.id + ':cutover')[0];
       cut.click(); await win.timers.advance(50);
       const d = win.document.body.querySelector('dialog');
       const st = d && d.querySelector('[data-cc-steps]');
       assert.ok(st && st.getAttribute('data-cc-steps') === 'compare,final', 'steps: ' + (st && st.getAttribute('data-cc-steps')));
       assert.ok(d.querySelector('[data-cc-checked]') && d.querySelector('[data-cc-age]'), 'checked sentence and the age of the last copy');
+      assert.ok(d.textContent.indexOf(T('cc.checkedWhy.chosen')) >= 0 && d.textContent.indexOf(T('cc.checkedWhy')) < 0, 'chosen, and not "never tested": Settings names what it was tested with');
       d.querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(50);
       // Why everything is compared first: not proven, chosen, or no record at all.
       const checkWas = w.cutoverCheck, why = async (fc, lost) => {
@@ -7993,22 +11404,28 @@ function stateWith(jobs, extraNodes) {
       assert.ok((await why({ record: 'trusted', record_proven: true })).indexOf(T('cc.checkedWhy.none')) >= 0, 'no record');
       assert.ok((await why({ record: 'checked', record_proven: false }, { at: new Date().toISOString() })).indexOf(T('cc.checkedWhy.none')) >= 0, 'lost');
       w.cutoverCheck = checkWas; delete k.record_lost; w._rowsClean = false; w.changed(); await win.timers.advance(4000);
-      // Settings: seven kinds, each record with what it is and what it was
+      // Settings: eight kinds, each record with what it is and what it was
       // tested with, in the reader's language; one changed.
       await visit(win, '#/settings?g=copy');
       await win.timers.advance(800);
       const rows = main().querySelectorAll('[data-rec-kind]');
-      assert.strictEqual(rows.length, 7, 'seven kinds');
+      assert.strictEqual(rows.length, 8, 'eight kinds');
       const mechs = main().querySelectorAll('[data-rec-mech]');
-      assert.strictEqual(mechs.length, 8, 'eight records');
+      assert.strictEqual(mechs.length, 9, 'nine records');
+      const table = fs.readFileSync(path.join(__dirname, '../../platform/platform.go'), 'utf8'), kinds = w.recordModes();
       for (const m of mechs) {
-        const id = m.getAttribute('data-rec-mech');
+        const id = m.getAttribute('data-rec-mech'), [route, mech] = id.split('.');
+        // The manager's table says the same (GET /api/options, proven and note).
+        const go = new RegExp('Route: (?:"' + route + '"|' + route.replace(/(^|-)(\w)/g, (x, dash, c) => c.toUpperCase()) + '), ID: "' + mech + '"[\\s\\S]*?Support: (\\w+), Note: "([^"]*)"').exec(table);
+        assert.strictEqual(go && go[1] === 'Tested', kinds[route].mechs.filter((x) => x.id === mech)[0].proven, id + ': tested or not, as in platform.go');
+        if (go[1] !== 'Tested') {
+          assert.strictEqual(m.textContent, T('rec.notProven') + ' ' + T('rec.how.' + id), id + ': said to be untested, and not with what it was tried');
+          assert.ok(rows.filter((r) => r.getAttribute('data-rec-kind') === route)[0].getAttribute('data-rec-mode') === 'off' && kinds[route].default === 'off', id + ': off');
+          continue;
+        }
         assert.strictEqual(m.textContent, T('rec.how.' + id) + T('rec.tested.' + id), id + ': two sentences and nothing of the lab\'s own notes');
         assert.ok(T('rec.tested.' + id).length < 130 && (lang === 'en' || /ทดสอบแล้วกับ/.test(T('rec.tested.' + id))), id + ': short, and in this language');
-        // The manager's table says the same (GET /api/options, note).
-        const [route, mech] = id.split('.');
-        const go = new RegExp('Route: "' + route + '", ID: "' + mech + '"[\\s\\S]*?Note: "([^"]*)"').exec(fs.readFileSync(path.join(__dirname, '../../platform/platform.go'), 'utf8'));
-        assert.strictEqual(go && go[1], win.HC.i18n.dicts.en['rec.tested.' + id], id + ': platform.go and i18n.js say the same');
+        assert.strictEqual(go[2], win.HC.i18n.dicts.en['rec.tested.' + id], id + ': platform.go and i18n.js say the same');
       }
       // What a level means is said once above the rows, not on each of them.
       const levels = main().querySelector('[data-rec-levels]');
@@ -8080,12 +11497,59 @@ function stateWith(jobs, extraNodes) {
     });
   }
   for (const lang of ['en', 'th']) {
+    await test('a silent source whose machine asks from another network (' + lang + '): the page asks whether it is the source, the answer is the one thing to do, and the migration goes on', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const j = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.state === 'synced' && !x.claimed && !x.plan_held)[0], n = w.nodes[j.source_node], copies = j.passes.length;
+      Object.keys(w.jobs).forEach((k) => { if (w.jobs[k].state === 'failed') w.jobs[k].state = 'synced'; }); // they come first on Today
+      w.elsewhereSeed(j);
+      await visit(win, '#/');
+      await win.timers.advance(3000);
+      const key = (id) => (b) => (b.getAttribute('data-key') || '').endsWith(j.id + ':' + id);
+      const cause = () => main().querySelectorAll('[data-cause-row]').filter((r) => r.getAttribute('data-cause-row') === 'source-elsewhere:198.51.100.7')[0];
+      const card = main().querySelectorAll('article').filter((x) => x.getAttribute('data-item') === j.id)[0];
+      assert.ok(!cause() && card && card.textContent.indexOf('198.51.100.7') >= 0 && card.textContent.indexOf(j.name) >= 0, 'Today names it, once: ' + (card && card.textContent));
+      assert.ok(card && card.textContent.indexOf(T('story.srcElse.todo')) >= 0, 'and shows it first: ' + main().textContent.slice(0, 600));
+      assert.deepStrictEqual(card.querySelectorAll('button').filter((b) => /:/.test(b.getAttribute('data-key') || '')).map((b) => b.textContent), [T('act.sourceTake')], 'with the answer as its one button');
+      const row = w.machineRows().filter((r) => r.id === j.id)[0];
+      assert.deepStrictEqual([row.status, row.group, row.turn, row.cause], ['src-offline', 'problem', 'you', 'source-elsewhere:198.51.100.7'], 'its row');
+      await visit(win, '#/machine/' + encodeURIComponent(j.id));
+      let text = main().textContent;
+      assert.ok(text.indexOf(T('story.srcElse.title')) >= 0 && text.indexOf(T('story.srcElse.todo')) >= 0 && text.indexOf('203.0.113.9') >= 0 && text.indexOf('192.168.1.20 (198.51.100.7)') >= 0, 'asked, with both addresses: ' + text.slice(0, 900));
+      assert.ok(text.indexOf(T('story.srcOff.title')) < 0, 'and not only told that it is silent');
+      const button = (id) => main().querySelectorAll('button').filter(key(id))[0];
+      const offered = () => main().querySelectorAll('button').map((b) => b.getAttribute('data-key') || '').filter((k) => k.indexOf('d-' + j.id + ':') === 0).map((k) => k.slice(3 + j.id.length));
+      const asked = offered();
+      assert.ok(asked[0] === 'source-take', 'the answer comes first: ' + asked);
+      button('source-take').click(); await win.timers.advance(50);
+      const d = win.document.body.querySelector('dialog');
+      assert.ok(d.textContent.indexOf(T('confirm.sourceTake.l1', { from: '192.168.1.20' })) >= 0, 'what to compare: ' + d.textContent);
+      d.querySelectorAll('button').filter((b) => b.textContent === T('act.sourceTake'))[0].click();
+      await win.timers.advance(3000);
+      assert.ok(n.online && !j.source_elsewhere && j.passes.length === copies, 'taken, with what was copied');
+      text = main().textContent;
+      assert.ok(text.indexOf(T('story.srcElse.title')) < 0 && button('cutover'), 'it goes on: ' + text.slice(0, 600));
+      assert.deepStrictEqual(badText(win), [], 'no missing words');
+      // The machine is silent and nobody asks: as before.
+      Object.assign(n, { online: false, last_seen: new Date(Date.now() - 30 * 60000).toISOString() }); w.changed(); await win.timers.advance(3000);
+      assert.ok(main().textContent.indexOf(T('story.srcOff.title')) >= 0, 'only silent');
+      assert.deepStrictEqual(asked.slice(1), offered(), 'the rest was offered as it is for a silent source');
+      // Its copy keeps its place until it is back: no line keeps it ("The next copy waits for host.").
+      const inLine = () => main().querySelector('[data-queued]');
+      j.queued_at = new Date().toISOString(); w.changed(); await win.timers.advance(3000);
+      assert.ok(!inLine(), 'waits for its source: ' + (inLine() || {}).textContent);
+      j.queue_for = 'host esx1'; w.changed(); await win.timers.advance(3000);
+      assert.ok(inLine() && inLine().textContent.indexOf('esx1') > 0, 'waits in a line');
+    });
+  }
+  for (const lang of ['en', 'th']) {
     await test('rounds 10-11 (' + lang + '): what a copy took on the platform\'s word and wrote during it; a copy that stands still; parts of the source not read refuse the cutover, with zeros as a choice', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
       const w = A.demo.world, byName = (n) => Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.name === n)[0];
       const erp = byName('erp-db01'), web = byName('web01'), hv = byName('fin-hv');
       assert.ok(erp && web && hv, 'fixtures');
+      web.heard = { source_at: new win.Date(win.Date.now() - 2 * 60000).toISOString(), text: 'no progress for a minute; the source was last heard 2 min ago', session_over: false };
       await visit(win, '#/machine/' + encodeURIComponent(erp.id) + '?tab=copies');
       await win.timers.advance(1500);
       const un = main().querySelector('[data-unused]'), wd = main().querySelector('[data-written-during]');
@@ -8093,23 +11557,49 @@ function stateWith(jobs, extraNodes) {
       assert.ok(wd, 'written during the copy');
       await visit(win, '#/machine/' + encodeURIComponent(web.id));
       await win.timers.advance(1500);
-      let hd = main().querySelector('[data-heard]');
-      assert.ok(hd && hd.getAttribute('data-heard') === 'still', 'still: ' + (hd && hd.textContent));
-      web.heard.session_over = true; w.changed();
-      await visit(win, '#/machines'); await visit(win, '#/machine/' + encodeURIComponent(web.id));
-      await win.timers.advance(1500);
-      hd = main().querySelector('[data-heard]');
-      assert.ok(hd && hd.getAttribute('data-heard') === 'over' && hd.textContent.indexOf(T('heard.over')) >= 0, 'over');
-      web.heard.session_over = false; web.heard.freeing = true; w.changed();
-      await visit(win, '#/machines'); await visit(win, '#/machine/' + encodeURIComponent(web.id));
-      await win.timers.advance(1500);
-      hd = main().querySelector('[data-heard]');
-      assert.ok(hd && hd.getAttribute('data-heard') === 'freeing' && hd.textContent.indexOf(T('heard.freeing')) >= 0 && !/tone-/.test(hd.className), 'the source is given free');
+      // It says one thing: that it stands still, since when, and what then. Not that the source is
+      // in use and the page can be closed, and no speed and no time left beside it.
+      const again = async () => { w.changed(); await visit(win, '#/machines'); await visit(win, '#/machine/' + encodeURIComponent(web.id)); await win.timers.advance(1500); return main().querySelector('.next'); };
+      const at = win.HC.core.clock(web.heard.source_at), said = (n) => n.querySelector('.next-body').textContent, plain = T('story.copying.body');
+      let nx = await again();
+      const text = nx.textContent;
+      assert.strictEqual(nx.getAttribute('data-still'), 'on', text);
+      assert.ok(nx.querySelector('.next-title').textContent === T('still.title') && said(nx) === T('still.since', { name: 'web01', time: at }) && nx.querySelector('.todo').textContent.indexOf(T('still.todo', { name: 'web01', dest: 'HCI Bangkok' })) >= 0, 'still: ' + text);
+      assert.ok(text.indexOf(plain) < 0 && !nx.querySelector('.progress-rate') && !nx.querySelector('[data-heard]') && !/is-busy|tone-info/.test(nx.className), 'and nothing else beside it: ' + text);
+      assert.ok(text.indexOf(T('prog.stalled', { line: '', for: win.HC.core.duration(120) }).trim()) > 0, 'for how long: ' + text);
+      const src = w.nodes[web.source_node];
+      assert.ok(src && src.online, 'its source reports in');
+      src.online = false; nx = await again();
+      assert.ok(nx.querySelector('.next-title').textContent === T('story.srcOff.title') && nx.textContent.indexOf(plain) < 0 && !nx.querySelector('.progress-rate'), 'its source is silent: ' + nx.textContent);
+      src.online = true; web.heard.stop = true; nx = await again();
+      assert.ok(nx.getAttribute('data-still') === 'on' && nx.querySelector('.todo').textContent.indexOf(T('heard.stop')) > 0 && T('heard.stop').indexOf(T('act.stop')) > 0, 'still, and how to end it: ' + nx.textContent);
+      // Its line is down, and the source goes on trying: that, where it wants to go, and what to look at.
+      delete web.heard.stop; web.heard.line_down = web.heard.source_at; web.heard.line_to = '192.0.2.9:7443';
+      const l = { name: 'web01', addr: '192.0.2.9:7443', time: at }, item = () => A.M.byId(web.id), kept = web.progress;
+      nx = await again();
+      assert.ok(nx.querySelector('.next-title').textContent === T('still.title') && said(nx) === T('still.line', l) && nx.querySelector('.todo').textContent.indexOf(T('still.line.todo', l)) >= 0 && nx.textContent.indexOf(T('still.todo', { name: 'web01', dest: 'HCI Bangkok' })) < 0, 'no line: ' + nx.textContent);
+      assert.ok(item().tone !== 'bad' && !item().notThrough, 'it is no trouble that somebody has to look at yet');
+      web.progress = null; nx = await again();
+      assert.ok(nx.textContent.indexOf(T('prog.lineDown')) >= 0 && nx.textContent.indexOf(T('prog.starting')) < 0, 'from its beginning: ' + nx.textContent);
+      web.progress = kept; web.link_trouble = { since: web.heard.line_down, target: l.addr, long: true }; nx = await again();
+      assert.ok(item().tone === 'bad' && item().turn === 'auto' && win.HC.core.causeOf(item()) === 'not-through' && said(nx) === T('still.line', l) && nx.textContent.indexOf(T('story.notThrough.before')) < 0, 'down for long: ' + nx.textContent);
+      delete web.link_trouble; delete web.heard.line_down; delete web.heard.line_to;
+      web.heard.session_over = true; nx = await again();
+      assert.ok(nx.getAttribute('data-still') === 'over' && said(nx) === T('heard.over') && !nx.querySelector('.todo'), 'over: ' + nx.textContent);
+      web.heard.session_over = false; web.heard.freeing = true; nx = await again();
+      const hd = nx.querySelector('[data-heard]');
+      assert.ok(!nx.getAttribute('data-still') && said(nx) === plain && hd && hd.getAttribute('data-heard') === 'freeing' && hd.textContent.indexOf(T('heard.freeing')) >= 0 && !/tone-/.test(hd.className), 'the source is given free');
+      const hours = { do: 'none', for: 'all', until: new win.Date(win.Date.now() + 3600000).toISOString(), stands: true }, speedNow = w.speedNow;
+      web.heard = null; w.speedNow = function (j) { return j === web ? hours : speedNow.call(this, j); }; nx = await again();
+      const why = win.HC.times.nowLines(hours)[0];
+      assert.ok(nx.querySelector('.next-title').textContent === T('still.hours') && said(nx) === why && nx.textContent.split(why).length === 2 && !nx.querySelector('.todo') && nx.textContent.indexOf(plain) < 0, 'its hours, said once: ' + nx.textContent);
+      w.speedNow = speedNow; nx = await again();
+      assert.ok(!nx.getAttribute('data-still') && !nx.querySelector('[data-heard]') && said(nx) === plain, 'it moves again: ' + nx.textContent);
       const it = A.itemsAll ? null : null; void it;
       await visit(win, '#/machine/' + encodeURIComponent(hv.id));
       await win.timers.advance(1500);
       let uj = main().querySelector('[data-unreadable-job]');
-      assert.ok(uj && uj.getAttribute('data-unreadable-job') === 'refused' && uj.textContent.indexOf(T('unr.where', { where: /\((.+?)\): /.exec(hv.unreadable.detail)[1] })) >= 0 && uj.textContent.indexOf('Repair or replace') < 0, 'refused, with the place');
+      assert.ok(uj && uj.getAttribute('data-unreadable-job') === 'refused' && uj.textContent.indexOf(T('unr.where', { where: T('unr.place', { disk: hv.unreadable.detail.replace(/^.*?\((.+?) at .*$/, '$1'), at: '37 GB' }) })) >= 0 && uj.textContent.indexOf('Repair or replace') < 0, 'refused, with the place');
       const b = uj.querySelectorAll('button').filter((x) => x.textContent === T('unr.zeros'))[0];
       assert.ok(b, 'choice offered');
       b.click(); await win.timers.advance(1500);
@@ -8137,6 +11627,21 @@ function stateWith(jobs, extraNodes) {
       assert.ok(up && up.getAttribute('data-agent-updating') === 'running', 'updating: ' + (up && up.textContent));
       const sv = main().querySelector('[data-agent-service]');
       assert.ok(sv && sv.getAttribute('data-agent-service') === '1' && sv.textContent.indexOf(T('agent.service')) >= 0, 'runs as the service');
+      // The version it runs stands before it, so it is not named again. One that did not work says how it goes on.
+      const hn = w.nodes[hr.source_node], from = hn.version;
+      assert.strictEqual(up.closest('dd').textContent.split(from).length, 2, 'its version once: ' + up.closest('dd').textContent);
+      const row = async () => { w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(hr.id) + '?tab=machine'); await win.timers.advance(6500); return main(); };
+      hn.updating = Object.assign({}, hn.updating, { error: 'it reported in again on ' + from, tries: 2 });
+      let line2 = (await row()).querySelector('[data-agent-updating="error"]');
+      assert.ok(line2 && line2.textContent.indexOf(T('ms.huSame', { version: from }).slice(1)) > 0 && line2.textContent.indexOf(T('agent.updateTries', { n: 2 })) > 0, 'failed: ' + (line2 && line2.textContent));
+      // Older: the install command is named only where there is one on the source.
+      delete hn.updating; hn.version = '2026.10.01.0800';
+      const service = hn.service, image = hn.machine.boot_image, older = async (how, name) => { const o = (await row()).querySelector('[data-agent-older]'); assert.ok(o && o.textContent === T('agent.older' + how, { manager: A.S.options.version, name: name }), how + ': ' + (o && o.textContent)); };
+      await older('Auto');
+      hn.service = false; await older('Manual');
+      hn.machine.boot_image = true; await older('Image'); hn.machine.boot_image = image;
+      hn.via = 'collector-one'; await older('Via', 'collector-one'); delete hn.via;
+      hn.service = service; hn.version = from;
       await visit(win, '#/settings?g=sites');
       await win.timers.advance(1500);
       const card = main().querySelector('[data-options="agent"]');
@@ -8263,6 +11768,10 @@ function stateWith(jobs, extraNodes) {
       await win.timers.advance(300);
       const cc = main().querySelector('[data-cert-changed]');
       assert.ok(cc && cc.textContent.indexOf(T('cert.changed.title')) >= 0, 'changed');
+      // Nothing is sent there: it is not said to be signed in or to work, and no list of VMs asks for a choice.
+      const vc = main().querySelector('[data-conn="vcenter.lab.local"]').textContent, sin = T('login.signedIn');
+      assert.ok(vc.indexOf(T('login.cert')) >= 0 && vc.indexOf(sin) < 0 && vc.indexOf(T('login.as', { user: w.conns['vcenter.lab.local'].user })) < 0 && vc.indexOf(T('vs.choose')) < 0 && !main().querySelector('.inventory'), vc.slice(0, 700));
+      assert.ok(main().querySelector('[data-conn="vcenter.lab.local"]').querySelector('[data-check-panel]').querySelectorAll('button').some((b) => b.textContent === T('check.again')), 'its certificate can be read again');
       cc.querySelectorAll('button').filter((b) => b.textContent === T('cert.accept'))[0].click(); await win.timers.advance(50);
       const d = win.document.body.querySelector('dialog');
       d.querySelectorAll('button').filter((b) => b.textContent === T('cert.accept'))[0].click();
@@ -8305,7 +11814,12 @@ function stateWith(jobs, extraNodes) {
     assert.ok(main().querySelector('[data-signin="password"]'), 'sign-in');
     const name = r3k(main(), 'input', 'signin-name');
     assert.ok(name, 'a name for a named account');
-    name.value = 'noi'; name.dispatchEvent(mkEvent('input'));
+    assert.ok(!/console password/.test(main().textContent) && /An admin can set a new password for your account/.test(main().textContent), 'an account has a password of its own: ' + main().textContent.slice(0, 400));
+    name.value = 'nobody'; name.dispatchEvent(mkEvent('input'));
+    { const p0 = r3k(main(), 'input', 'signin-pw'); p0.value = 'a long enough demo password'; p0.dispatchEvent(mkEvent('input')); }
+    r3k(main(), 'button', 'signin-go').click(); await win.timers.advance(1500);
+    assert.ok(/Wrong name or password, or the account is switched off\./.test(main().textContent), 'which of them is wrong the manager does not say');
+    { const n2 = r3k(main(), 'input', 'signin-name'); n2.value = 'noi'; n2.dispatchEvent(mkEvent('input')); }
     const pw = r3k(main(), 'input', 'signin-pw'); pw.value = 'a long enough demo password'; pw.dispatchEvent(mkEvent('input'));
     r3k(main(), 'button', 'signin-go').click(); await win.timers.advance(2500);
     assert.strictEqual(A.me && A.me.actor, 'noi', 'signed in as noi');
@@ -8314,6 +11828,8 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(names, ['w-finance', 'w-pilot'], 'only its waves');
     const nav = win.document.querySelectorAll('a.mainnav-link').map((a) => a.getAttribute('href'));
     assert.ok(nav.indexOf('#/settings') < 0 && nav.indexOf('#/destinations') < 0, 'no Settings, no Destinations: ' + nav.join(' '));
+    assert.deepStrictEqual(win.document.querySelectorAll('a.tab').map((a) => a.getAttribute('href')), ['#/', '#/machines', '#/waves', '#/add'], 'nor on a phone');
+    assert.ok(!win.document.querySelector('[data-key="hdr-settings"]'), 'and no gear');
     // Round 5: an operator reads the VMs of the connections in its scope: Add is there.
     assert.ok(win.document.querySelector('[data-key="hdr-add"]'), 'Add for an operator');
     await visit(win, '#/add'); await win.timers.advance(800);
@@ -8321,6 +11837,9 @@ function stateWith(jobs, extraNodes) {
     const txt0 = main().textContent, scope0 = w.accounts.noi.scope.connections;
     const named = Object.keys(w.conns).filter((c) => txt0.indexOf(c) >= 0);
     assert.ok(named.length > 0 && named.every((c) => scope0.indexOf(c) >= 0 || w.conns[c].account === 'noi'), 'only its connections: ' + named.join(' '));
+    const own = named.filter((c) => w.conns[c].kind === 'vsphere')[0];
+    await visit(win, '#/add/vmware'); await tab(win, own); await win.timers.advance(1000);
+    assert.ok(main().querySelector('[data-vm-pick="' + own + '"]') && !main().querySelectorAll('button').some((b) => /^times-/.test(b.getAttribute('data-key') || '')), 'how fast its copies go is not an operator\'s to set');
     assert.deepStrictEqual(badText(win), []);
     // An install command of its own for each kind of machine; for one at
     // another site it is told to ask an admin (who makes the join codes).
@@ -8377,7 +11896,7 @@ function stateWith(jobs, extraNodes) {
     const main = () => win.document.getElementById('main');
     await visit(win, '#/accounts');
     assert.ok(main().querySelectorAll('[data-account]').length >= 3, 'the accounts');
-    assert.ok(/admin token stay as they are/.test(main().textContent), 'the owner\'s way in');
+    assert.ok(/admin token always sign in as admin/.test(main().textContent), 'the owner\'s way in');
     r3k(main(), 'button', 'acct-add').click(); await win.timers.advance(50);
     const set = (k, v) => { const i = r3k(main(), 'input', k); i.value = v; i.dispatchEvent(mkEvent('input')); };
     set('acct-f-name', 'mali'); set('acct-f-pw', 'short');
@@ -8394,6 +11913,116 @@ function stateWith(jobs, extraNodes) {
     r3k(main(), 'button', 'acct-f-save').click(); await win.timers.advance(1200);
     const ref = main().querySelector('[data-acct-refusal]');
     assert.ok(ref && /an account called mali exists already/.test(ref.textContent), 'the refusal: ' + (ref && ref.textContent));
+    assert.deepStrictEqual(badText(win), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('accounts page: what an account may see already stands first in the long lists, and each search says what it finds (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1', lang);
+    const w = win.HC.app.demo.world, T = win.HC.t, main = () => win.document.getElementById('main');
+    await visit(win, '#/accounts');
+    const names = win.HC.app.S.connections.filter((c) => c.kind !== 'hci' && c.kind !== 'scp').map((c) => c.name).sort(win.HC.core.compareNames), last = names[names.length - 1];
+    assert.ok(names.length > 41, 'more than one list shows: ' + names.length);
+    w.accounts.noi.scope.connections = ['gone.example', last]; w.changed(); win.HC.app.accts.at = 0;
+    await visit(win, '#/'); await visit(win, '#/accounts'); await win.timers.advance(1500);
+    r3k(main(), 'button', 'acct-edit-noi').click(); await win.timers.advance(50);
+    const box = () => main().querySelector('[data-scope-kind="connections"]'), said = () => box().querySelectorAll('label').map((x) => x.textContent.trim());
+    assert.deepStrictEqual(said().slice(1, 4), ['gone.example', last, names[0]], 'its own first, also one that is gone, then the others');
+    // A tick moves nothing, also when the page is drawn again.
+    const boxes = () => box().querySelectorAll('input[type="checkbox"]');
+    boxes()[5].checked = true; boxes()[5].dispatchEvent(mkEvent('change'));
+    const was = said(); win.HC.appInternals.render(); await win.timers.advance(50);
+    assert.deepStrictEqual(said(), was);
+    const find = (k) => (r3k(main(), 'input', 'acct-q-' + k) || { getAttribute: () => '' }).getAttribute('placeholder');
+    assert.deepStrictEqual([find('connections'), find('destinations')], [T('conn.search'), T('dest.search')]);
+    // Name and password: both are needed for a new account, and both say so.
+    r3k(main(), 'button', 'acct-f-cancel').click(); await win.timers.advance(50);
+    r3k(main(), 'button', 'acct-add').click(); await win.timers.advance(50);
+    assert.deepStrictEqual(['acct-f-name', 'acct-f-pw'].map((k) => r3k(main(), 'input', k).getAttribute('aria-required')), ['true', 'true']);
+    assert.deepStrictEqual(badText(win), []);
+    // The waves come while the name is typed: the page is not drawn again then, and they are there all the same.
+    r3k(main(), 'button', 'acct-f-cancel').click(); await win.timers.advance(50);
+    win.HC.app.waves = null;
+    r3k(main(), 'button', 'acct-add').click(); await win.timers.advance(10);
+    r3k(main(), 'input', 'acct-f-name').focus();
+    await win.timers.advance(3000);
+    assert.strictEqual(win.document.activeElement, r3k(main(), 'input', 'acct-f-name'), 'the field is still in hand');
+    const waves = main().querySelector('[data-scope-kind="waves"]').querySelectorAll('label').map((x) => x.textContent.trim());
+    assert.deepStrictEqual(waves.slice(1, 3), win.HC.app.waves.list.slice(0, 2).map((x) => x.name), 'the waves: ' + waves.slice(0, 4));
+  });
+
+  // The second factor of a sign-in: nobody has to have one, each person sets up their own,
+  // and the ways back are named where they are needed.
+  for (const lang of ['en', 'th']) await test('two-factor sign-in: set up, asked for, required, and taken away for who lost the phone (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&all=1', lang);
+    const A = win.HC.app, w = A.demo.world, t = (k, v) => win.HC.t(k, v);
+    w.accountsSeed();
+    const main = () => win.document.getElementById('main'), text = () => main().textContent;
+    const key = (k) => main().querySelector('[data-key="' + k + '"]');
+    const press = async (k, ms) => { assert.ok(key(k), 'there is ' + k + ' in: ' + text().slice(0, 300)); key(k).click(); await win.timers.advance(ms || 1200); };
+    const set = (k, v) => { const i = key(k); assert.ok(i, 'a field ' + k); i.value = v; i.dispatchEvent(mkEvent('input')); };
+    const tick = async (k) => { const c = key(k).type === 'checkbox' || key(k).tagName === 'INPUT' ? key(k) : key(k).querySelector('input'); c.checked = !c.checked; c.dispatchEvent(mkEvent('change')); await win.timers.advance(1500); };
+    const PW = 'a long enough demo password';
+    const signIn = async (name) => {
+      win.document.querySelector('[data-key="hdr-signout"]').click(); await win.timers.advance(1500);
+      if (name) set('signin-name', name);
+      set('signin-pw', PW); await press('signin-go', 2500);
+    };
+    // Set up in Settings; the setting for everybody waits for one's own.
+    await visit(win, '#/settings?g=security');
+    assert.ok(text().indexOf(t('tf.mustFirst')) >= 0, 'one\'s own first');
+    await press('tf-begin');
+    set('tf-pw', 'wrong password'); await press('tf-next');
+    assert.ok(text().indexOf(t('pw.wrongCurrent')) >= 0, 'a wrong password');
+    set('tf-pw', PW); await press('tf-next');
+    const picture = main().querySelector('.tf-qr');
+    assert.ok(picture && picture.querySelector('path').getAttribute('d').length > 900, 'the picture for the phone');
+    set('tf-first', '000000'); await press('tf-on');
+    assert.ok(text().indexOf(t('tf.wrong')) >= 0 && main().querySelector('.tf-qr'), 'a wrong first code: said, and the picture stays');
+    set('tf-first', '123 456'); await press('tf-on');
+    const codes = main().querySelector('.tf-codes').textContent.trim().split('\n');
+    assert.ok(codes.length === 10 && codes.every((c) => /^[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/.test(c)), 'the recovery codes: ' + codes);
+    assert.deepStrictEqual(badText(win), []);
+    await press('tf-kept');
+    assert.ok(main().querySelector('[data-second-factor="on"]').textContent.indexOf(win.HC.tn('tf.left', 10, { n: 10 })) >= 0, 'how it is');
+    assert.ok(!main().querySelector('.tf-codes') && !/recovery0|demo0/.test(JSON.stringify(A.forms) + JSON.stringify(A.secret)), 'shown once');
+    await tick('tf-must');
+    assert.strictEqual(w.options.second_factor_required, true, 'required for everybody who can order something');
+    assert.ok(!key('tf-off') && text().indexOf(t('tf.required')) >= 0, 'nor can one turn off one\'s own then');
+
+    // The console password: a code as well; a recovery code in its place.
+    await signIn('');
+    assert.ok(main().querySelector('[data-signin="code"]') && text().indexOf(t('tf.lostConsole')) >= 0, 'the second step: ' + text().slice(0, 200));
+    set('signin-code', '000000'); await press('signin-code-go');
+    assert.ok(text().indexOf(t('tf.wrong')) >= 0, 'a wrong code');
+    await press('signin-code-other');
+    set('signin-code', codes[2]); await press('signin-code-go', 2500);
+    assert.ok(A.signedIn === true && !A.secret.pw && w.auth.second.codes.length === 9, 'signed in with a recovery code');
+
+    // An operator without one sets it up first and then goes on.
+    await signIn('noi');
+    assert.ok(main().querySelector('[data-signin="factor-first"]') && main().querySelector('.tf-qr'), 'the set-up at once: ' + text().slice(0, 200));
+    assert.ok(!win.document.querySelector('a.mainnav-link'), 'and nothing else');
+    assert.deepStrictEqual(badText(win), []);
+    set('tf-first', '654321'); await press('tf-on');
+    await press('tf-kept', 2500);
+    assert.ok(A.signedIn === true && A.me.actor === 'noi' && win.document.querySelector('a.mainnav-link'), 'on to the work');
+    await visit(win, '#/me');
+    assert.ok(main().querySelector('[data-second-factor="on"]') && key('pw-new') && !key('tf-must'), 'their own page: password and second factor');
+    assert.ok(win.document.querySelector('a[data-me="noi"]').getAttribute('href') === '#/me', 'reached from the bar');
+    assert.deepStrictEqual(badText(win), []);
+    // A read-only account is not asked.
+    await signIn('lek');
+    assert.strictEqual(A.signedIn, true, 'a read-only account signs in as before');
+
+    // Phone and recovery codes are lost: an administrator takes it away.
+    await signIn('ploy'); set('signin-code', '246810'); await press('signin-code-go', 2500);
+    await visit(win, '#/accounts');
+    const has = () => main().querySelectorAll('[data-account]').filter((r) => r.textContent.indexOf(t('tf.badge')) >= 0).map((r) => r.getAttribute('data-account')).sort();
+    assert.deepStrictEqual(has(), ['noi', 'ploy'], 'who has one');
+    await press('acct-edit-noi');
+    assert.ok(key('acct-f-second'), 'a tick to take it away');
+    await tick('acct-f-second'); await press('acct-f-save', 1500);
+    assert.deepStrictEqual(has(), ['ploy'], 'taken away');
     assert.deepStrictEqual(badText(win), []);
   });
 
@@ -8530,7 +12159,7 @@ function stateWith(jobs, extraNodes) {
     let b = await look('shutdown', 'seen shutdown');
     assert.ok(b && b.getAttribute('data-go-back') === 'shutdown', 'the steps are on the page');
     assert.ok(/Shut the new VM down first/.test(b.textContent) && /must never be on one network together/.test(b.textContent), 'the new VM off first, and why');
-    assert.ok(/The source was shut down\. Start it again on its own platform\./.test(b.textContent), 'what the cutover did and its undo');
+    assert.ok(/The source was switched off\. Start it again on its own platform\./.test(b.textContent), 'what the cutover did and its undo');
     assert.ok(/hcimig copies one way/.test(b.textContent) && /hcimig does it only when you say so/.test(b.textContent), 'what is lost, and that it is done on a person\'s word only');
     b = await look('keep', 'seen keep');
     assert.ok(b.getAttribute('data-go-back') === 'keep' && /left running and on the network\. The cutover changed nothing on it/.test(b.textContent), 'a source left running');
@@ -8545,6 +12174,491 @@ function stateWith(jobs, extraNodes) {
   });
   // ------------------------------------------------ the check after a cutover
   for (const lang of ['en', 'th']) {
+    await test('after a cutover: who used the source and has not come back is one line, with all of them one press away (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v);
+      const jobs = Object.values(w.jobs), part = jobs.filter((j) => j.users && j.users.back < j.users.of)[0], all = jobs.filter((j) => j.users && j.users.back === j.users.of)[0];
+      const row = async (j) => {
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        return win.document.getElementById('main').querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === 'users')[0];
+      };
+      let r = await row(all);
+      assert.ok(r.textContent.indexOf(T('ms.usAll', { n: 64 })) >= 0 && r.getAttribute('data-check-row-state') === 'checked' && !r.querySelector('button'), 'all are back: ' + r.textContent);
+      r = await row(part);
+      assert.ok(part.check.state === 'checked' && r.getAttribute('data-check-row-state') === 'unknown' && r.textContent.indexOf(T('check.rowState.part')) >= 0, 'nobody is called for it');
+      [T('ms.usOf', { n: 39, of: 64 }), T('ms.usNotYet', { list: '198.51.100.0/24 (23), 192.0.2.131, print-01 (192.0.2.140)' }), T('ms.usAtWork')].forEach((s) => assert.ok(r.textContent.indexOf(s) >= 0, s + ' in ' + r.textContent));
+      r.querySelector('button').click(); await win.timers.advance(500);
+      const d = win.document.querySelector('dialog'), nets = d.querySelectorAll('li');
+      assert.ok(d.textContent.indexOf(T('users.intro')) >= 0 && d.querySelectorAll('button').length === 1, 'nothing to decide in it: ' + d.textContent);
+      assert.deepStrictEqual(nets.map((x) => x.querySelector('strong').textContent), [T('users.netPorts', { net: '198.51.100.0/24', n: 23, ports: '443' }), T('users.netPorts', { net: '192.0.2.0/24', n: 1, ports: '443' }), T('users.netPorts', { net: '192.0.2.0/24', n: 1, ports: '443, 445' })]);
+      assert.ok(nets[0].textContent.indexOf('198.51.100.42') > 0 && nets[2].textContent.indexOf('print-01 (192.0.2.140)') > 0, 'each by its name or address');
+      // All came meanwhile.
+      d.querySelector('button').click(); part.users.back = part.users.of;
+      win.document.getElementById('main').querySelectorAll('button').filter((x) => x.textContent === T('users.all'))[0].click(); await win.timers.advance(500);
+      assert.ok(win.document.querySelector('dialog').textContent.indexOf(T('users.none')) >= 0);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('after a cutover: a new VM that nobody reaches names its new MAC address, one that kept its own does not (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v);
+      const j = Object.values(w.jobs).filter((x) => x.check && x.check.rows.some((r) => r.key === 'answers' && r.state === 'look'))[0];
+      const row = async () => {
+        await visit(win, '#/'); w.changed(); await win.timers.advance(4000);
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        return win.document.getElementById('main').querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === 'answers')[0].textContent;
+      };
+      j.vm.macs = ['fe:fc:fe:20:00:01']; j.check = w.demoCheck(j, { check: 'look' }, w.now - 3600000);
+      const says = T('ms.ckMuteMac', { now: 'fe:fc:fe:20:00:01', was: w.nodes[j.source_node].machine.nics[0].mac });
+      let r = await row();
+      assert.ok(r.indexOf(says) > r.indexOf(T('ms.ckMuteDo')) && r.indexOf(T('ms.ckMuteDo')) > 0, 'after what to look at first: ' + r);
+      j.keep_mac = true; j.check = w.demoCheck(j, { check: 'look' }, w.now - 3600000);
+      r = await row();
+      assert.ok(r.indexOf(T('ms.ckMuteDo')) > 0 && r.indexOf('MAC') < 0, r);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('after a cutover: whom the machine connects to itself, and what the old machine goes on doing (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const jobs = Object.values(w.jobs), of = (n) => jobs.filter((j) => j.calls && n(j))[0];
+      const row = async (j, key) => {
+        await visit(win, '#/'); w.changed(); await win.timers.advance(4000);
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        return main().querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === (key || 'calls'))[0];
+      };
+      const says = (r, l) => l.forEach((s) => assert.ok(r.textContent.indexOf(s) >= 0, s + ' in ' + r.textContent));
+      const dlg = () => win.document.querySelector('dialog');
+      let r = await row(of((j) => j.calls.over));
+      says(r, [T('check.row.calls'), T('ms.csAll', { n: 9 })]);
+      assert.ok(r.getAttribute('data-check-row-state') === 'checked' && !r.querySelector('button'), 'all are reached: nothing to press');
+      // Some have not been called yet: said, and nobody is called for it.
+      const part = of((j) => !j.calls.over && j.check.state === 'checked');
+      r = await row(part);
+      says(r, [T('check.rowState.part'), T('ms.csOf', { n: 7, of: 12 }), T('ms.csNotYet', { list: '198.51.100.0/24 (4), 203.0.113.40 (port 22, winscp)' })]);
+      r.querySelector('button').click(); await win.timers.advance(500);
+      assert.ok(dlg().textContent.indexOf(T('calls.intro')) >= 0 && dlg().querySelectorAll('button').length === 1, 'nothing to decide in it: ' + dlg().textContent);
+      assert.deepStrictEqual(dlg().querySelectorAll('li').map((x) => x.textContent), [T('calls.netBy', { net: '198.51.100.0/24', n: 4, port: 9100, by: 'badges' }) + ' 198.51.100.61, 198.51.100.62, 198.51.100.63, 198.51.100.64',
+        T('calls.netBy', { net: '203.0.113.0/24', n: 1, port: 22, by: 'winscp' }) + ' 203.0.113.40']);
+      dlg().querySelector('button').click(); part.calls.back = part.calls.of;
+      main().querySelectorAll('button').filter((x) => x.getAttribute('data-key') === 'calls-' + part.id)[0].click(); await win.timers.advance(500);
+      assert.ok(dlg().textContent.indexOf(T('calls.none')) >= 0, 'all were reached meanwhile');
+      dlg().querySelector('button').click();
+      // One gives no answer: that needs a look, with what to look at.
+      const look = of((j) => j.check.rows.some((x) => x.key === 'calls' && x.state === 'look'));
+      r = await row(look);
+      says(r, [T('ms.csSilent', { list: '192.168.20.71 (port 3306, php-fpm)' }), T('ms.csSilentWas'), T('ms.csSilentDo')]);
+      assert.ok(!r.querySelector('button'), 'it is named already');
+      // What else the row and that of the old machine can say, in the words of the manager.
+      const list = '192.0.2.10 → 192.0.2.200 (port 3306, php-fpm)', to = '203.0.113.40 (port 22, winscp)';
+      for (const [key, m, want] of [
+        ['calls', 'the new VM still connects to addresses of before a cutover: ' + list + '. Put the new address into the settings of these programs. An old machine answers there: what they write goes to it', [T('ms.csOld', { list: list }), T('ms.csOldDo'), T('ms.csOldOn')]],
+        ['calls', 'the new VM does not reach the internet: it has tried 4 addresses there, and none answers. The source reached some at this time of day. Look at its gateway, and whether the firewall lets it out', [T('ms.csOut', { n: 4 }), T('ms.csOutWas'), T('ms.csOutDo')]],
+        ['calls', 'the new VM has no connection to any of the 5 machines of 198.51.100.0/24 that the source was connected to day and night. Look at its network card and the route for that network, and whether the program runs that connects to them', [T('ms.csNet', { n: 5, nets: '198.51.100.0/24' }), T('ms.csNetDo')]],
+        ['calls', 'the new VM gets no answer from ' + to + '. The source got one at this time of day. Look at the route and the firewalls on the way, and whether they let its new address, 192.0.2.200, through', [T('ms.csSilent', { list: to }), T('ms.csSilentDoNew', { addr: '192.0.2.200' })]],
+        ['calls', 'the new VM has reached 1 of 2 machines that the source connected to at the same time of day. shop-db (192.0.2.21, port 3306): connected to the source day and night, not to the new VM yet. See whether the program that connects there runs on the new VM', [T('ms.usServers', { names: 'shop-db (192.0.2.21, port 3306)' }), T('ms.csServersDo')]],
+        ['old-works', 'the old machine still runs and works on with ' + to + '. What it takes there is missing on the new VM, and what it sends there comes twice. Shut it down, or stop those programs on it', [T('check.row.old-works'), T('ms.owRow', { list: to }), T('ms.owWhat'), T('ms.owDo')]]]) {
+        look.check.rows = look.check.rows.filter((x) => x.key !== key).concat({ key: key, state: 'look', text: m, at: look.check.since });
+        r = await row(look, key);
+        says(r, want);
+        assert.strictEqual(!!r.querySelector('button'), /the 5 machines/.test(m), 'a list only where not all are named: ' + m);
+      }
+      // A statement that is the migration report's: the manager gives it in both languages.
+      const own = ['Look at the network settings: those of eth1 could not be carried over', 'ตรวจการตั้งค่าเครือข่าย: นำค่าของ eth1 มาไม่ได้'], here = own[lang === 'th' ? 1 : 0], other = own[lang === 'th' ? 0 : 1], kept = Object.assign({}, look.check);
+      look.check = Object.assign({}, kept, { why: own[0], why_th: own[1], rows: kept.rows.concat({ key: 'report', state: 'look', text: own[0], text_th: own[1], at: kept.since }) });
+      r = await row(look, 'report');
+      assert.ok(r.textContent.indexOf(here) >= 0 && main().textContent.split(here).length > 2 && main().textContent.indexOf(other) < 0, 'in the page\'s language: ' + main().textContent.slice(0, 900));
+      look.check = kept;
+      // One that gives no answer, and one that has another address now.
+      look._missed = [{ addr: '192.0.2.10', port: 3306, silent: true, now: '192.0.2.200' }, { addr: '192.0.2.21', name: 'shop-db', by: 'app' }];
+      look.check.rows.filter((x) => x.key === 'calls')[0].text = 'the new VM gets no answer from a, b, c, d, e +2. The source got one at this time of day';
+      r = await row(look); r.querySelector('button').click(); await win.timers.advance(500);
+      assert.deepStrictEqual(dlg().querySelectorAll('li').map((x) => x.textContent), [T('calls.net', { net: '192.0.2.0/24', n: 1, port: 3306 }) + ' 192.0.2.10: ' + T('calls.silent') + ', ' + T('calls.now', { addr: '192.0.2.200' }),
+        T('calls.netBy', { net: '192.0.2.0/24', n: 1, port: '32768+', by: 'app' }) + ' shop-db (192.0.2.21)']);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('the clocks: one line for a destination that is off, one row on a new VM, and the manager\'s own said once (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), th = lang === 'th';
+      const notes = async () => { w.changed(); await visit(win, '#/all'); await visit(win, '#/'); await win.timers.advance(1500); return main().querySelectorAll('[data-manager-notice]').map((x) => [x.getAttribute('data-manager-notice'), x.textContent]); };
+      const own = { id: 'clock-manager', text: 'The manager\'s clock is 7 h ahead of the clocks of the source machines', text_th: 'นาฬิกาของ manager เร็วกว่าของเครื่องต้นทาง 7 ชม.' }, dest = w.notices[0];
+      assert.deepStrictEqual(await notes(), [['clock-destination', th ? dest.text_th : dest.text]]);
+      // This browser sees it too, and cannot know which of the two is wrong: the manager can.
+      const st0 = w.state.bind(w);
+      w.state = () => { const s = st0(); s.now = new Date(win.Date.now() + 7 * 3600 * 1000).toISOString(); return s; };
+      assert.deepStrictEqual((await notes()).map((x) => x[0]), ['clock-destination', 'manager-clock']);
+      w.notices = [own, dest];
+      assert.deepStrictEqual(await notes(), [['clock-manager', th ? own.text_th : own.text], ['clock-destination', th ? dest.text_th : dest.text]]);
+      w.state = st0; w.notices = [];
+      assert.deepStrictEqual(await notes(), []);
+      const with_ = (state) => Object.values(w.jobs).filter((j) => j.check && j.check.rows.some((r) => r.key === 'clock' && r.state === state))[0];
+      const row = async (j) => {
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        const r = main().querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === 'clock')[0].textContent;
+        assert.ok(r.indexOf(T('check.row.clock')) === 0, r);
+        return r;
+      };
+      const ahead = (n, whose) => T('clock.ahead', { n: T('dur.m', { m: n }), whose: T(whose) }), says = (r, key, off) => assert.ok(r.indexOf(T(key, { off: off })) > 0, T(key, { off: off }) + ' in ' + r);
+      says(await row(with_('checked')), 'ms.ncSet', ahead(4, 'clock.right'));
+      says(await row(with_('unknown')), 'ms.ncWait', ahead(4, 'clock.mgr'));
+      const look = with_('look');
+      says(await row(look), 'ms.ncLookMgr', ahead(4, 'clock.mgr'));
+      for (const [m, want] of [
+        ['its clock and those of the source machines agree within a minute', T('ms.ncRight', { whose: T('clock.srcs') })],
+        ['its clock is 1 h 10 min behind those of the source machines, as the old machine\'s was', T('ms.ncBefore', { off: T('clock.behind', { n: T('dur.hm', { h: 1, m: 10 }), whose: T('clock.srcs') }) })],
+        ['its clock was 7 h behind the manager\'s when it reported last. Look at the time on the new VM, and set a time server for it', T('ms.ncWas', { off: T('clock.behind', { n: T('dur.h', { h: 7 }), whose: T('clock.mgr') }) })]]) {
+        assert.strictEqual(win.HC.core.managerText(m), want);
+        assert.strictEqual(want === m, !th, want);
+      }
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('programs that need somebody signed in: named before the cutover, and looked for after it (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), th = lang === 'th';
+      const item = (n) => win.HC.app.M.items.filter((x) => x.name === n)[0], open = async (it) => { await visit(win, '#/machine/' + encodeURIComponent(it.id)); await win.timers.advance(1500); };
+      // Among what was checked before starting: the program and what it works with, in the page's language.
+      const what = T('ms.bhDesk', { what: T('bh.to', { name: 'labels', addr: '192.168.20.71' }) });
+      await open(item('print-srv'));
+      const pre = main().querySelector('[data-preflight]');
+      assert.ok(pre && pre.textContent.indexOf(what) >= 0, what + ' in ' + (pre && pre.textContent));
+      // After the cutover: a row of its check, from the first word on them until they run.
+      const old = item('hr-old'), desk = w.jobs[old.job.id].check.rows.filter((x) => x.key === 'desk')[0], row = async () => {
+        w.changed(); await visit(win, '#/all'); await win.timers.advance(3000); await open(old);
+        const r = main().querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === 'desk')[0].textContent;
+        assert.ok(r.indexOf(T('check.row.desk')) === 0, r);
+        return r;
+      };
+      let r = await row();
+      assert.ok(r.indexOf(T('check.rowState.part')) > 0 && r.indexOf(T('ms.dkOld', { what: 'scans' })) > 0, r);
+      for (const [state, text, want] of [
+        ['look', 'not seen running on the new VM yet: scans, control. On the old machine this ran at the desktop of somebody who was signed in, and here nobody was yet. Sign in on the new VM\'s console, and start it if it does not start by itself', T('ms.dkNobody', { what: 'scans, control' })],
+        ['checked', 'running on the new VM: scans, control', T('ms.dkRuns', { what: 'scans, control' })]]) {
+        Object.assign(desk, { state: state, text: text });
+        r = await row();
+        assert.ok(r.indexOf(want) > 0, want + ' in ' + r);
+      }
+      for (const [m, want] of [
+        ['control, scale: this ran at the desktop of somebody who was signed in to the old machine, so on the new VM it starts only after a sign-in there. hcimig has no word yet whether it runs', T('ms.dkWait', { what: 'control, scale' })],
+        ['not seen running on the new VM yet: scale. On the old machine this ran at the desktop of somebody who was signed in. Somebody was signed in here too: start it there', T('ms.dkOpen', { what: 'scale' })],
+        ['not seen running on the new VM yet: scale. The old machine was left running and may still do this work. When it is off, sign in on the new VM\'s console: this starts only after a sign-in', T('ms.dkOld', { what: 'scale' })]]) {
+        assert.strictEqual(win.HC.core.managerText(m), want);
+        assert.strictEqual(want === m, !th, want);
+      }
+      // The port that such a program served: the reason goes before what was seen, which stays as it was.
+      const port = win.HC.core.managerText('the new VM does not accept connections on port 80 (httpd), as the source did before the cutover. Not seen running there yet: httpd. hcimig looked 6 times in 25 min (no answer at 2026-12-26 10:11 UTC; the source: 192.0.2.60 at 2026-12-26 09:11 UTC)');
+      assert.ok(port.indexOf(T('ms.dkPort', { what: 'httpd' }) + (th ? ' hcimig ' : '. hcimig ')) > 0, port);
+      // Or its firewall keeps the port closed: the same way, with the command as it is typed.
+      const shut = win.HC.core.managerText('the new VM does not accept connections on port 445 (System), as the source did before the cutover. Windows on the new VM treats its network as public, and its firewall keeps port 445 (System) closed there. If this is your own network, make it a private one, in PowerShell as Administrator: Set-NetConnectionProfile -InterfaceIndex 12 -NetworkCategory Private. hcimig looked 3 times in 6 min (the last at 2026-12-26 10:11 UTC, ports 445, 3389)');
+      for (const s of [T('ms.ckSvc', { ports: 'port 445 (System)' }), T('ms.pnPublic', { ports: 'port 445 (System)' }), T('ms.pnSet', { n: 12 })]) assert.ok(shut.indexOf(s) >= 0, s + ' in ' + shut);
+      // In the Cut over dialog, beside what else would not start by itself.
+      const j = Object.values(w.jobs).filter((x) => x.state === 'synced')[0], roles = w.cutoverRoles.bind(w);
+      w.cutoverRoles = (x) => { const o = roles(x); o.roles = [{ kind: 'by-hand', note: 'x', label: 'a program in somebody\'s session (scale): give it a service of its own, or it starts again only when that person signs in; service Old (old, port 8080): set its start type to automatic; 2 more' }]; return o; };
+      await open(j); main().querySelectorAll('button').filter((b) => b.textContent === T('act.cutover'))[0].click(); await win.timers.advance(800);
+      const line = win.document.querySelector('dialog').querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'by-hand')[0];
+      for (const s of [T('ms.bhDesk', { what: 'scale' }), T('ms.bhManual', { name: 'Old', what: 'old, port 8080' }), T('bh.more', { n: 2 })]) assert.ok(line.textContent.indexOf(s) > 0, s + ' in ' + line.textContent);
+    });
+
+    await test('after a cutover: which services of the old machine do not run on the new one (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const row = async (state) => {
+        const j = Object.values(w.jobs).filter((x) => x.check && x.check.rows.some((r) => r.key === 'own-services' && r.state === state))[0];
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        return main().querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === 'own-services')[0].textContent;
+      };
+      for (const [state, key, v] of [['checked', 'ms.srBegun', { list: 'intranet-search.service' }], ['unknown', 'ms.srWait', { list: 'spool-forward.service', k: 1, n: 6 }], ['look', 'ms.srLook', { list: 'docs-index.service (exit-code 1)' }]]) {
+        const r = await row(state);
+        assert.ok(r.indexOf(T('check.row.own-services')) === 0 && r.indexOf(T(key, v)) > 0, T(key, v) + ' in ' + r);
+      }
+      const all = ' that ran on the old machine ', th = lang === 'th';
+      for (const [m, want] of [
+        ['all 9 services' + all + 'run on the new VM. Set to start by hand, and started by hcimig: a, b, c, d, e +2', T('ms.srAll', { n: 9 }) + (th ? ' ' : '. ') + T('ms.srBegun', { list: 'a, b, c, d, e +2' })],
+        ['3 of 4 services' + all + 'run on the new VM. Not running, without an error: Import', T('ms.srOf', { up: 3, n: 4, list: 'Import' })],
+        ['services that ran on the old machine and did not run on the new VM when it reported last: a, b (2 of 4). Look whether they run now', T('ms.srWas', { list: 'a, b', k: 2, n: 4 })],
+        ['8 services' + all + 'do not run on the new VM: a (error 1067), b (timeout). Look at their logs there, and start them', T('ms.srLookN', { k: 8, list: 'a (error 1067), b (timeout)' })]]) {
+        assert.strictEqual(win.HC.core.managerText(m), want);
+        assert.strictEqual(want === m, !th, want);
+      }
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('after a cutover: the drives of the old machine that the new one has, and those it lacks (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const row = async (state) => {
+        const j = Object.values(w.jobs).filter((x) => x.check && x.check.rows.some((r) => r.key === 'disks' && r.state === state))[0];
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        return main().querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === 'disks')[0].textContent;
+      };
+      for (const [state, said] of [['checked', [T('ms.dvAll', { list: 'C:, D: "HR"' })]], ['look', [T('ms.dvNoMount', { list: '/srv/docs (27.9 GiB)' }), T('ms.dvMountAll')]]]) {
+        const r = await row(state);
+        assert.ok(r.indexOf(T('check.row.disks')) === 0 && r.indexOf(T('check.rowState.' + state)) > 0, r);
+        for (const s of said) assert.ok(r.indexOf(s) > 0, s + ' in ' + r);
+      }
+      const th = lang === 'th', put = (...l) => l.join(th ? ' ' : '. '), logs = 'E: "Logs" (500.0 GiB)';
+      for (const [m, want] of [
+        ['every drive of the old machine is there: C:, D: "Data", E: "Logs", F:, G: +2', T('ms.dvAll', { list: 'C:, D: "Data", E: "Logs", F:, G: +2' })],
+        ['missing on the new VM: ' + logs + '. Disk 2 (500.0 GiB) is offline on the new VM. Bring it online in Disk Management', put(T('ms.dvGone', { list: logs }), T('ms.dvOff', { k: '2 (500.0 GiB)' }).replace(/^d/, 'D'), T('ms.dvOffDo'))],
+        ['missing on the new VM: ' + logs + '. Disks 1, 2 are offline on the new VM. Bring them online in Disk Management', put(T('ms.dvGone', { list: logs }), T('ms.dvOffs', { list: '1, 2' }).replace(/^d/, 'D'), T('ms.ckDisksOffDo'))],
+        ['missing on the new VM: D: "Data" (2.0 TiB), ' + logs + '. Its system sees 1 of 3 disks of the new VM. Look on the platform whether a disk of the new VM is missing', put(T('ms.dvGone', { list: 'D: "Data" (2.0 TiB), ' + logs }), T('ms.dvFewer', { n: 1, of: 3 }).replace(/^i/, 'I'), T('ms.dvFewerDo'))],
+        ['missing on the new VM: ' + logs + '. hcimig looks again', put(T('ms.dvGone', { list: logs }), T('ms.ckAgain'))],
+        ['by another drive letter on the new VM: E: "Logs" -> F:. Give each its old letter in Disk Management: programs look for it there', put(T('ms.dvMoved', { list: 'E: "Logs" -> F:' }), T('ms.dvMovedDo'))],
+        ['locked by BitLocker on the new VM: E:. Unlock there with the password or the recovery key', put(T('ms.dvLocked', { list: 'E:' }), T('ms.dvLockedDo'))],
+        ['not mounted on the new VM: /srv/rec (2.0 TiB). /etc/fstab there names what the new VM does not have: /dev/mapper/vg-rec. Run "lsblk" there: it shows the disks that it has', put(T('ms.dvNoMount', { list: '/srv/rec (2.0 TiB)' }), T('ms.dvLost', { what: '/dev/mapper/vg-rec' }), T('ms.dvLostDo'))],
+        ['its system sees all 3 disks of the new VM, with these drives: /, /srv/rec. In /etc/fstab there, but not mounted: /backup', put(T('ms.dvSees', { n: 3, list: '/, /srv/rec' }), T('ms.dvFstab', { list: '/backup' }))]]) {
+        assert.strictEqual(win.HC.core.managerText(m), want);
+        assert.strictEqual(want === m, !th, want);
+      }
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('the activation of Windows: a row of the check, and what is said before the cutover (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), why = '0xC004F00F';
+      const it = win.HC.app.M.items.filter((x) => x.name === 'hr-old')[0], act = w.jobs[it.job.id].check.rows.filter((x) => x.key === 'activation')[0], row = async () => {
+        w.changed(); await visit(win, '#/all'); await win.timers.advance(3000); await visit(win, '#/machine/' + encodeURIComponent(it.id)); await win.timers.advance(1500);
+        return main().querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === 'activation')[0].textContent;
+      };
+      let r = await row();
+      assert.ok(r.indexOf(T('check.row.activation')) === 0 && r.indexOf(T('check.rowState.checked')) > 0 && r.indexOf(T('ms.acYes')) > 0, r);
+      const said = [
+        ['its Windows is no longer activated (0xC004F00F): to its licence the new VM is another machine. Run "slmgr /ato" on the new VM', T('ms.acMoved', { why: why })],
+        ['its Windows is no longer activated (0xC004F00F): its licence came with the old machine (OEM) and stays with that. Put in the key of another licence on the new VM (slmgr /ipk)', T('ms.acOem', { why: why })],
+        ['its Windows is not activated (0xC004F00F). It asks the activation server of the site (KMS) or its domain by itself, and has had no answer since the new VM started. Run "slmgr /ato" on the new VM: its answer says what is in the way', T('ms.acKms', { why: why })],
+        ['its Windows has a product key that is good only on a Hyper-V host (AVMA), and does not stay activated here. Put in a key of its own on the new VM (slmgr /ipk)', T('ms.acAvma')],
+        ['its Windows has another product key now, and is not activated with it yet (0xC004F00F). Run "slmgr /ato" on the new VM: its answer says what is in the way', T('ms.acNewKey', { why: why })],
+        ['its Windows is not activated, so it activates no other PC. Run "slmgr /ato" on the new VM', T('ms.acHost')],
+        ['this machine activates Windows and Office on other PCs (KMS, service sppsvc). Its own activation is bound to the old hardware, and without it the new VM activates nobody. After the cutover, run "slmgr /ato" on the new VM', T('ms.roLicKms', { name: 'KMS', why: 'service sppsvc' })],
+        ['this Windows is activated by the Hyper-V host that it runs on (AVMA), and the new platform cannot do that. Have a product key of its own at hand, and put it in on the new VM after the cutover (slmgr /ipk)', T('ms.gnAvma')]];
+      for (const [m, want] of said) {
+        assert.strictEqual(win.HC.core.managerText(m), want);
+        assert.strictEqual(want === m, lang === 'en', want);
+      }
+      Object.assign(act, { state: 'look', text: said[0][0] });
+      r = await row();
+      assert.ok(r.indexOf(T('check.rowState.look')) > 0 && r.indexOf(said[0][1]) > 0, r);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('a kernel that the new system does not start by itself got no ramdisk: the check names it with the command (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), k = '5.14.0-570.18.1.el9_6.x86_64', two = '6.8.0-31-generic, 6.8.0-35-generic';
+      const said = [
+        ['kernel ' + k + ' may not start on the new VM: no new ramdisk could be made for it. The system does not start it by itself. If you still need it, run there: sudo dracut -f --kver ' + k, T('ms.krOne', { k: k, cmd: 'sudo dracut -f --kver ' + k })],
+        ['kernel ' + k + ' may not start on the new VM: /boot has no room for its new ramdisk. The system does not start it by itself. If you still need it, make room in /boot there, then run: sudo dracut -f --kver ' + k, T('ms.krOneRoom', { k: k, cmd: 'sudo dracut -f --kver ' + k })],
+        ['2 kernels may not start on the new VM: no new ramdisks could be made for them (' + two + '). The system starts none of them by itself. If you still need them, run there: sudo update-initramfs -u -k all', T('ms.krMany', { n: 2, list: two, cmd: 'sudo update-initramfs -u -k all' })],
+        ['2 kernels may not start on the new VM: /boot has no room for their new ramdisks (' + two + '). The system starts none of them by itself. If you still need them, make room in /boot there, then run: sudo update-initramfs -u -k all', T('ms.krManyRoom', { n: 2, list: two, cmd: 'sudo update-initramfs -u -k all' })],
+        ['the ramdisks of the kernels that the new system does not start by itself (4) are ready for the new VM (118 s)', T('ms.krReady', { n: 4, s: 118 })],
+        ['the new system made ramdisks for the kernels that it does not start by itself: 1 of 4 failed. Its log says why: /var/log/hcimig-vmtools.log', T('ms.krFailed', { a: 1, n: 4, log: '/var/log/hcimig-vmtools.log' })]];
+      for (const [m, want] of said) {
+        assert.strictEqual(win.HC.core.managerText(m), want);
+        assert.strictEqual(want === m, lang === 'en', want);
+      }
+      const j = Object.values(w.jobs).filter((x) => x.state === 'done' && x.check && x.check.state === 'checked' && !x.check.rows.some((r) => r.key === 'activation'))[0], at = new Date(Date.now() - 60000).toISOString();
+      j.check.rows.push({ key: 'kernels', state: 'look', text: said[0][0], at: at }); Object.assign(j.check, { state: 'look', at: at });
+      w.changed(); await visit(win, '#/all'); await win.timers.advance(3000); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+      const r = main().querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === 'kernels')[0].textContent;
+      assert.ok(r.indexOf(T('check.row.kernels')) === 0 && r.indexOf(T('check.rowState.look')) > 0 && r.indexOf(said[0][1]) > 0, r);
+      await visit(win, '#/report'); await win.timers.advance(1500);
+      const p = main().querySelector('[data-rp-point="look.kernels"]');
+      assert.ok(p && p.textContent.indexOf(lang === 'th' ? 'สร้าง ramdisk ของ kernel อื่นบน VM ใหม่' : 'Make the ramdisk of another kernel on the new VM') >= 0, 'what is open in the report');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('a planned cutover whose platform needs a new sign-in: the page names the connection and opens it, and who may not sign in there is told whom to ask (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), T = (k, v) => win.HC.t(k, v), w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
+      const j = Object.values(w.jobs).filter((x) => x.state === 'synced' && !x.source_hold && !x.cutover_plan && !x.app_group && !x.claimed && w.dests[x.destination] && w.dests[x.destination].driver === 'hci')[0];
+      const c = w.conns[w.dests[j.destination].params.connection];
+      c.unlocked = false; // the manager was started again and keeps no passwords
+      j.cutover_plan = new Date(Date.now() + 3600000).toISOString();
+      const open = async () => { w._rowsClean = false; w._rowsAt = 0; w.changed(); await visit(win, '#/machines'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500); };
+      await open();
+      const text = main().textContent, btn = () => main().querySelectorAll('button').filter((b) => b.textContent === T('act.planCard'));
+      assert.ok(text.indexOf(T('story.planHeld.titleCard', { name: c.name })) >= 0 && text.indexOf(T('ms.orSign', { name: c.name })) >= 0 && text.indexOf(T('story.planHeld.todo')) < 0, text.slice(0, 900));
+      assert.ok(btn().length >= 1 && !main().querySelectorAll('button').some((b) => b.textContent === T('act.planSettle')), 'one way to it');
+      btn()[0].click(); await win.timers.advance(1500);
+      const rows = () => main().querySelectorAll('[data-dest-row]').map((r) => r.getAttribute('data-dest-row'));
+      assert.ok(win.location.hash.indexOf('#/destinations?q=') === 0 && rows().indexOf(j.destination) >= 0 && rows().every((k) => w.dests[k].params.connection === c.name), win.location.hash + ': ' + rows());
+      assert.ok(main().querySelectorAll('input').some((x) => x.getAttribute('type') === 'password'), 'the sign-in stands open');
+      const other = Object.values(w.dests).filter((d) => d.driver === 'hci' && d.params.connection !== c.name)[0];
+      await visit(win, '#/destinations?q=' + encodeURIComponent(other.params.connection)); await win.timers.advance(400);
+      assert.ok(rows().indexOf(other.name) >= 0 && rows().indexOf(j.destination) < 0, 'the next link shows its own: ' + rows());
+      const me = win.HC.app.me;
+      win.HC.app.me = Object.assign({}, me, { role: 'operator' });
+      await open();
+      assert.ok(btn().length === 0 && main().textContent.indexOf(T('story.planHeld.admin')) >= 0, main().textContent.slice(0, 900));
+      win.HC.app.me = me;
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('a platform that takes orders and does not begin them: the machine that found it out, the ones that wait, and the dialog say so (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const end = (s) => (lang === 'en' ? s + '. ' : s + ' '), text = () => main().textContent;
+      const said = win.HC.core.managerText, waits = 'scp-a takes orders and does not begin them (since 20:54 UTC+07:00). hcimig asks it every 2 minutes';
+      const wait = T('ms.wOrders', { name: 'scp-a', time: '20:54 UTC+07:00', n: '2' });
+      const why = 'the new VM is ready but could not be switched to its own disk: switching to disk boot: SCP took this order twice and in 2m3s did not begin it. ' +
+        '7 of its tasks have not ended, the oldest since 2026-12-26 18:04:56 by SCP\'s clock. Look at the tasks in SCP: it carries out no change of a VM as long as they stand still. It may carry out this one later';
+      [[waits, wait], ['scp-a took orders and did not begin them (since 20:54 UTC+07:00). Another cutover goes first to find out whether it does now', T('ms.wOrdersFirst', { name: 'scp-a', time: '20:54 UTC+07:00' })],
+        ['scp-a begins orders again. It did not since 20:54 UTC+07:00. The cutovers that waited for it go on', T('ms.ordersAgain', { name: 'scp-a', time: '20:54 UTC+07:00' })],
+        ['HCI Bangkok has not answered since 20:54 UTC+07:00. hcimig asks it every 2 minutes', T('ms.wSilent', { name: 'HCI Bangkok', time: '20:54 UTC+07:00', n: '2' })],
+        ['HCI Bangkok answers again. It did not since 20:54 UTC+07:00. The cutovers that waited for it go on', T('ms.answersAgain', { name: 'HCI Bangkok', time: '20:54 UTC+07:00' })],
+        [why, T('ms.obFail', { why: T('ms.obOrder', { why: end(T('ms.obTwice', { time: said('2m3s') })) + end(T('ms.obOpen', { n: '7', date: '2026-12-26 18:04:56' })) + end(T('ms.obLook')) + T('ms.obLater') }) })]
+      ].forEach((x) => { assert.strictEqual(said(x[0]), x[1]); assert.strictEqual(x[0] === x[1], lang === 'en', x[1]); });
+      // One that is planned, or was ordered for now, says on its page what it waits for.
+      const js = Object.values(w.jobs).filter((x) => x.state === 'synced' && !x.source_hold && !x.cutover_plan), j = js[0];
+      Object.assign(j, { cutover_plan: new Date(Date.now() - 60000).toISOString(), plan_wait: waits });
+      await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+      assert.ok(main().querySelector('[data-plan-wait]').textContent.indexOf(wait.slice(0, wait.indexOf('20:54'))) >= 0, text().slice(0, 900)); // (the time is the reader's own)
+      // Who orders one now reads it before.
+      const roles = w.cutoverRoles.bind(w), i = js[1];
+      w.cutoverRoles = (x) => { const r = roles(x); r.roles = [{ kind: 'orders', label: 'scp-a', note: waits + '. The cutover waits for it, and nothing is done to the source before' }, { kind: 'silent', label: 'HCI Bangkok', note: '' }].concat(r.roles || []); return r; };
+      await visit(win, '#/machine/' + encodeURIComponent(i.id)); await win.timers.advance(1500);
+      main().querySelectorAll('button').filter((b) => b.textContent === T('act.cutover'))[0].click(); await win.timers.advance(800);
+      const n = win.document.querySelector('dialog').querySelectorAll('p').filter((x) => /^(orders|silent)$/.test(x.getAttribute('data-role')));
+      assert.ok(n.length === 2 && n[0].textContent === T('role.orders', { what: 'scp-a' }) && n[1].textContent === T('role.silent', { what: 'HCI Bangkok' }), n.map((x) => x.textContent).join(' | '));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('application groups: what is refused, why a cutover did not start and what stands beside a machine is in the reader\'s language (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), T = (k, v) => win.HC.t(k, v), said = win.HC.core.managerText, end = (s) => (lang === 'en' ? s + '. ' : s + ' ');
+      [['there is already an application group called "erp"', T('ms.gqHave', { name: 'erp' })],
+        ['already in application group erp: a machine is in one group at most (take it out there first)', T('ms.gqOther', { name: 'erp' })],
+        ['a tier is a number from 1 to 9 (1 starts first)', T('ms.gqTier', { n: '9' })],
+        ['the cutover did not start: the copy before the cutover failed on db01: its source is not reporting in', T('ms.gqNot', { why: T('ms.gqCopy', { name: 'db01', why: said('its source is not reporting in') }) })],
+        ['the copies before it did not finish within 2 hours (db01: a copy is still running)', T('ms.gwSlowN', { dur: said('2 hours'), name: 'db01', why: said('a copy is still running') })],
+        ['go on without app02', T('ms.gdWithout', { names: 'app02' })],
+        ['an admin: go on without app02', T('ms.whoAdmin') + ': ' + T('ms.gdWithout', { names: 'app02' })],
+        ['account noi: give up', T('ms.whoAcct', { name: 'noi' }) + ': ' + T('ms.gdGiveUp')],
+        ['db01: its final copy cannot reach the new VM, retrying since 21:04 UTC+07:00', 'db01: ' + T('ms.gnLinkF', { time: '21:04 UTC+07:00' })],
+        ["the cutover of application group erp was given up. This machine's new VM was not switched and not started. Nothing was done to its source: it still runs, on the network, with hcimig on it. Cut over again when the cause is removed (the next copy compares everything)",
+          end(T('ms.ggUp', { group: 'erp' })) + end(T('ms.ggNoSwitch')) + end(T('ms.ggStill')) + T('ms.ggAgain')],
+        ['its new VM was not started: the services stopped for its final copy run again on its source (postgresql), and what they write is not on the new VM. Go on without it, and cut it over again when the group is through', end(T('ms.gqRan', { list: 'postgresql' })) + T('ms.gqRanDo')],
+        ['the planned cutovers of wave W1 wait: db01 needs a look after its cutover (3 planned now, 7 machines not cut over). What runs is not stopped, and you can still start a cutover yourself. Fix this machine, or let the others go on (on the wave\'s page)',
+          end(T('ms.gqWvHeld', { wave: 'W1', name: 'db01', n: '3', of: '7' })) + end(T('ms.gqWvRuns')) + T('ms.gqWvDo')]
+      ].forEach((x) => { assert.strictEqual(said(x[0]), x[1]); assert.strictEqual(x[0] === x[1], lang === 'en', x[1]); });
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('the start page and the list say why a machine stopped in the reader\'s language, not as the manager wrote it (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      await visit(win, '#/');
+      const why = (c) => (main().querySelector('[data-cause-row="' + c + '"] [data-why]') || {}).textContent || '';
+      assert.ok(main().querySelector('article.turn-card').textContent.indexOf(T('ms.hdPrep')) >= 0 && !why('failed:finalize.initramfs'), 'the start page, on the card of the one that comes next: ' + main().querySelector('article.turn-card').textContent);
+      assert.ok(why('failed:provision.check').indexOf(T('ms.hdStorage', { name: 'datastore-a', a: '96', b: '120' })) > 0, 'the start page: ' + why('failed:provision.check'));
+      await visit(win, '#/machines?view=table&cause=failed%3Afinalize.initramfs');
+      const cell = main().querySelectorAll('.cell-sub[data-why]')[0];
+      assert.ok(cell && cell.textContent.indexOf(T('ms.hdPrep')) >= 0 && cell.getAttribute('title').indexOf(T('ms.hdPrep')) >= 0, 'the list: ' + (cell || {}).textContent + ' | ' + (cell && cell.getAttribute('title')));
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('an IP address that another machine has: said long before the cutover, which waits for it unless a person does not want to (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), said = win.HC.core.managerText;
+      const end = (s) => (lang === 'en' ? s + '. ' : s + ' '), dlg = () => win.document.querySelector('dialog'), mac = '00:50:56:cc:dd:09';
+      const js = Object.values(w.jobs).filter((x) => x.state === 'synced' && !x.source_hold && !x.cutover_plan && !x.new_addrs && !x.moves && win.HC.core.ipv4((((w.nodes[x.source_node] || {}).machine || {}).nics || [{}])[0].addrs).length);
+      const j = js[0], ip = win.HC.core.ipv4(w.nodes[j.source_node].machine.nics[0].addrs)[0], list = ip + ' (MAC address ' + mac + ')';
+      const who = "another machine on the new VM's network has an IP address that the new VM is to get: " + list, waits = who + '. Take that machine off the network, or choose another address for the new VM. hcimig looks every 5 minutes';
+      const wait = end(T('ms.aheadWho', { list: list })) + end(T('ms.aheadDo')) + T('ms.aheadEvery', { n: '5' });
+      [[waits, wait], [who + '. A cutover waits until that machine is off the network', end(T('ms.aheadWho', { list: list })) + T('ms.aheadWait')],
+        ['no other machine has ' + ip + " on the new VM's network any more", T('ms.aheadGone', { ips: ip })], ['the choice to cut over all the same was taken back', T('ms.aheadBack')],
+        [who + '. A person chose to cut over all the same: unless that machine goes off the network, two machines have one IP address', end(T('ms.aheadWho', { list: list })) + T('ms.aheadAll')]
+      ].forEach((x) => { assert.strictEqual(said(x[0]), x[1]); assert.strictEqual(x[0] === x[1], lang === 'en', x[1]); });
+      j.addr_ahead = { at: new Date().toISOString(), of: ip + '#0', taken: [{ ip: ip, mac: mac, card: 'eth0' }] };
+      // Its page: who has it and what to do, once.
+      const where = { title: '"' + T('addr.title') + '"', where: T('detail.settings') }, ips = ip + ' (' + mac + ')';
+      const open = async () => { w.changed(); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500); };
+      await open();
+      const note = () => main().querySelectorAll('p').filter((p) => p.getAttribute('data-address-taken'))[0];
+      [T('ahead.title', { ips: ips }), T('ahead.do', where), T('ahead.waits')].forEach((x) => assert.ok(note().textContent.indexOf(x.replace(/[.]$/, '')) >= 0, x + ' in ' + note().textContent));
+      assert.ok(main().textContent.indexOf(T('addr.sum.taken', { addrs: ip })) >= 0, 'where it is chosen');
+      // The dialog: without the tick the cutover is ordered and nothing else, with it the person's word goes first.
+      const press = async () => { main().querySelectorAll('button').filter((b) => b.textContent === T('act.cutover'))[0].click(); await win.timers.advance(800); };
+      const box = () => dlg().querySelectorAll('[data-address-taken]')[0];
+      const close = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(300); };
+      await press();
+      assert.ok(box() && box().getAttribute('data-address-taken') === 'waits' && box().textContent.indexOf(T('ahead.cut', where)) >= 0 && box().textContent.indexOf(T('ahead.ack')) >= 0, box() && box().textContent);
+      assert.strictEqual(dlg().textContent.split(mac).length, 2, 'it is said once: ' + dlg().textContent);
+      const orders = [], act = w.action.bind(w);
+      w.action = function (id, a, arg) { orders.push(a + (arg ? ' ' + arg : '')); return a === 'cutover' ? { ok: true, cutover_waits: waits } : act.apply(null, arguments); };
+      const go = async (tick) => {
+        if (tick) { const x = box().querySelector('input'); x.checked = true; x.dispatchEvent(mkEvent('change')); }
+        const name = dlg().querySelectorAll('input').filter((i) => i.getAttribute('type') === 'text' || !i.getAttribute('type')).pop(); name.value = j.name; name.dispatchEvent(mkEvent('input'));
+        await win.timers.advance(50);
+        dlg().querySelectorAll('button').filter((b) => b.textContent === T('act.cutoverNow'))[0].click(); await win.timers.advance(1500);
+      };
+      await go(false);
+      assert.ok(orders.indexOf('cutover') >= 0 && !orders.some((o) => /^accept-address/.test(o)), orders.join(', '));
+      // It waits: the line says for what, and has the way to go on without waiting.
+      Object.assign(j, { cutover_plan: new Date(Date.now() - 1000).toISOString(), plan_wait: waits, cutover_waits: waits, cutover_ordered: new Date(Date.now() - 1000).toISOString() });
+      await open();
+      const line = main().querySelector('[data-plan-wait]');
+      assert.ok(line.textContent.indexOf(wait) >= 0 && !note(), line.textContent);
+      line.querySelectorAll('button').filter((b) => b.textContent === T('plan.pairOff'))[0].click(); await win.timers.advance(800);
+      orders.length = 0; await go(true);
+      assert.ok(orders.indexOf('accept-address yes') >= 0 && orders.indexOf('accept-address yes') < orders.indexOf('cutover') && j.addr_ahead.accepted_at, orders.join(', '));
+      ['cutover_plan', 'plan_wait', 'cutover_waits', 'cutover_ordered'].forEach((k) => { delete j[k]; });
+      await open();
+      assert.ok(note().getAttribute('data-address-taken') === 'accepted' && note().textContent.indexOf(T('ahead.waits').replace(/[.]$/, '')) < 0, note().textContent);
+      await press(); assert.ok(box().querySelector('input').checked, 'the tick stands'); await close();
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('before a cutover: who has to allow the new address, and that both machines would do the same work, only where it is so (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1&scp=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const dlg = () => win.document.querySelector('dialog'), note = (k) => dlg().querySelectorAll('p').filter((x) => x.getAttribute('data-role') === k)[0];
+      const roles = w.cutoverRoles.bind(w), j = Object.values(w.jobs).filter((x) => x.state === 'synced' && x._worksWith && ((x.target || {}).cards || []).length)[0];
+      const who = j._worksWith, open = async () => {
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        main().querySelectorAll('button').filter((b) => b.textContent === T('act.cutover'))[0].click(); await win.timers.advance(800);
+      };
+      await open();
+      // On its page, among what was checked before starting.
+      const pre = main().querySelector('[data-preflight]');
+      [T('ms.pfCalls', { to: '198.51.100.24' }), T('ms.pfCallsDo', { list: who })].forEach((s) => assert.ok(pre.textContent.indexOf(s) >= 0, s + ' in ' + pre.textContent));
+      assert.strictEqual(win.HC.core.managerText('the new VM is at another site and reaches the internet from another address. The machines it connects to there may have to allow it before the cutover: ' + who),
+        T('ms.pfCallsSite') + (lang === 'en' ? '. ' : ' ') + T('ms.pfCallsSiteDo', { list: who }));
+      // In the dialog: the address always, the same work only while both would run.
+      assert.strictEqual(note('new-address').textContent, T('role.new-address', { to: '198.51.100.24', what: who }));
+      const pick = async (a) => { const x = dlg().querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio' && i.value === a)[0]; x.checked = true; x.dispatchEvent(mkEvent('change')); await win.timers.advance(50); };
+      await pick('shutdown'); assert.ok(!note('works-with'), 'the source is off');
+      await pick('keep'); assert.strictEqual(note('works-with').textContent, T('role.works-with.same'), 'the same machines are named once');
+      await pick('disconnect'); assert.ok(!note('works-with'), 'the source reaches nobody');
+      dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(300);
+      // More than a sentence holds: all of them behind a fold. Nothing else to say: no empty box.
+      const all = ['a (192.0.2.1, port 22)', 'b', 'c', 'd', 'e', 'f', 'g'];
+      w.cutoverRoles = (x) => ({ roles: [{ kind: 'new-site', label: 'a, b, c, d, e +2', note: '', all: all }] });
+      await open();
+      assert.strictEqual(note('new-site').textContent, T('role.new-site', { what: 'a, b, c, d, e +2' }));
+      const f = dlg().querySelectorAll('details').filter((d) => /^role-new-site/.test(d.getAttribute('data-fold') || ''))[0];
+      assert.ok(f.querySelector('summary').textContent === T('role.calls.all', { n: 7 }) && f.querySelectorAll('li').length === 7);
+      dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(300);
+      w.cutoverRoles = (x) => ({ roles: roles(x).roles.filter((r) => r.kind === 'works-with') });
+      await open(); await pick('keep'); assert.strictEqual(note('works-with').textContent, T('role.works-with', { what: who }), 'by itself it names them');
+      await pick('shutdown');
+      assert.ok(dlg().querySelector('[data-cut-roles]').hidden, 'no empty box');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('after a cutover: the web sites that do not answer as before are named, with all of them one press away (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v);
+      const jobs = Object.values(w.jobs), part = jobs.filter((j) => j.web_look && !j.web_look.over)[0], all = jobs.filter((j) => j.web_look && j.web_look.over)[0];
+      const row = async (j) => {
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        return win.document.getElementById('main').querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') === 'websites')[0];
+      };
+      const broken = T('ms.wsBroken', { list: T('ms.wsErr', { site: 'archive.example.org', n: 503 }) }), err = (n) => T('ms.wsErr', { site: n + '.example.org', n: 500 });
+      let r = await row(all);
+      assert.ok(r.textContent.indexOf(T('ms.wsAll', { n: 7 })) >= 0 && r.textContent.indexOf(broken) >= 0 && r.getAttribute('data-check-row-state') === 'checked' && !r.querySelector('button'), 'all are there: ' + r.textContent);
+      r = await row(part);
+      assert.strictEqual(r.getAttribute('data-check-row-state'), 'look');
+      [T('ms.wsOf', { n: 113, of: 120 }), T('ms.wsNot', { list: err('reg') }), err('alumni'), T('ms.wsMore', { n: 2 }), T('ms.wsDo'), broken].forEach((s) => assert.ok(r.textContent.indexOf(s) >= 0, s + ' in ' + r.textContent));
+      r.querySelector('button').click(); await win.timers.advance(500);
+      const d = win.document.querySelector('dialog'), lists = d.querySelectorAll('ul');
+      assert.ok(d.textContent.indexOf(T('web.intro')) >= 0 && d.querySelectorAll('button').length === 1, 'nothing to decide in it: ' + d.textContent);
+      assert.deepStrictEqual(lists.map((x) => x.querySelectorAll('li').length), [7, 1]);
+      assert.ok(lists[0].textContent.indexOf(T('ms.wsNone', { site: 'journal.example.org' })) >= 0, lists[0].textContent);
+      // Some are there and hcimig goes on asking: not all, and not "not checked".
+      d.querySelector('button').click();
+      part.check.rows.filter((x) => x.key === 'websites')[0].state = 'unknown';
+      await visit(win, '#/'); w.changed(); await win.timers.advance(4000); r = await row(part);
+      assert.ok(r.textContent.indexOf(T('check.rowState.part')) >= 0, r.textContent);
+      // All came meanwhile: the one that was broken before stays by itself.
+      part.web_look.sites.forEach((s) => { if (s.was.status < 500) { s.say = ''; s.back = true; } });
+      await visit(win, '#/'); w.changed(); await win.timers.advance(4000); r = await row(part);
+      assert.ok(!r.querySelector('button'), 'the row names it already');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
     await test('after a cutover: the page and the row say checked, not checked yet or needs a look; Today counts them (' + lang + ')', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, w = A.demo.world, T = (k) => win.HC.t(k);
@@ -8562,12 +12676,21 @@ function stateWith(jobs, extraNodes) {
       assert.ok(c && c.getAttribute('data-check') === 'checked' && c.textContent.indexOf(T('check.checked')) >= 0, 'checked, in one line');
       assert.ok(!c.querySelectorAll('p').some((x) => x.classList.contains('tone-warn')), 'the good case is quiet');
       assert.ok(c.querySelectorAll('li').filter((x) => x.getAttribute('data-check-row')).length >= 3, 'what each statement rests on, behind a fold');
+      // told: it takes longer than it should, and the page offers to look why it does not start.
+      const told = done[1].check.told;
+      assert.strictEqual(told, 'pending');
       c = await page(done[1]);
-      assert.ok(c.getAttribute('data-check') === 'pending' && c.textContent.indexOf(T('check.pending')) >= 0 && c.textContent.indexOf(T('check.pending.note')) >= 0, 'not checked yet is not a failure, and says so');
+      assert.ok(c.textContent.indexOf(T('check.pending')) >= 0 && c.textContent.indexOf(T('check.pending.note')) < 0, lang + ': does not say beside that that it is no failure: ' + c.textContent.slice(0, 200));
+      done[1].check.told = ''; w.changed(); await win.timers.advance(1500);
+      c = await page(done[1]);
+      assert.ok(c.getAttribute('data-check') === 'pending' && c.textContent.indexOf(T('check.pending')) >= 0 && c.textContent.indexOf((lang === 'en' ? '. ' : ' ') + T('check.pending.note')) >= 0, 'not checked yet is not a failure, and says so');
+      done[1].check.told = told; w.changed();
       c = await page(done[2]);
       // The story above is the check's: the state is its title and the reason stands before what to do, each said once.
-      const txt = main().textContent, nth = (s) => txt.split(s).length - 1, why = win.HC.core.managerText(done[2].check.why);
-      assert.ok(c.getAttribute('data-check') === 'look' && nth(T('check.look')) === 1 && nth(why) === 1, 'needs a look, with why, said once: ' + why);
+      const txt = main().textContent, nth = (s) => txt.split(s).length - 1, why = win.HC.core.localTimes(win.HC.core.managerText(done[2].check.why));
+      // The fold has it once more.
+      const folded = c.querySelectorAll('li').filter((x) => x.getAttribute('data-check-row') && x.textContent.indexOf(why) >= 0).length;
+      assert.ok(c.getAttribute('data-check') === 'look' && nth(T('check.look')) === 1 && nth(why) - folded === 1, 'needs a look, with why, said once: ' + why);
       assert.ok(txt.indexOf(why) < txt.indexOf(T('check.look.todo')), 'the reason before what to do');
       assert.ok(main().textContent.indexOf(T('check.look.todo')) >= 0, 'and what to do');
       // The list and Today, from the manager's rows and summary.
@@ -8580,7 +12703,7 @@ function stateWith(jobs, extraNodes) {
       await visit(win, '#/'); await win.timers.advance(1500);
       const un = main().querySelector('[data-unchecked]');
       assert.ok(un && un.getAttribute('data-unchecked') === '1' && un.querySelector('a').getAttribute('href') === '#/machines?view=table&unchecked=yes', 'Today: a quiet count with the way to them');
-      assert.ok(main().querySelectorAll('li').some((x) => x.getAttribute('data-cause-row') === 'check-look' && x.textContent.indexOf(T('cause.check-look')) >= 0), 'Today: needs a look among what needs a person');
+      assert.ok(main().querySelectorAll('li').some((x) => x.getAttribute('data-cause-row') === 'check-look' && x.textContent.indexOf(T('fl.cause.check-look')) >= 0), 'Today: needs a look among what needs a person');
       await visit(win, '#/machines?view=table&cause=check-look'); await win.timers.advance(1500);
       assert.ok(main().textContent.indexOf(T('check.short.look')) >= 0 && main().textContent.indexOf(done[2].name) >= 0, 'the row says it');
       // Settings: the look at the address can be switched off for the site.
@@ -8590,6 +12713,229 @@ function stateWith(jobs, extraNodes) {
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     });
   }
+  await test('Mark as checked: a person\'s word on the new VM, with a note; asked with what the check found, kept on the page, and no longer among what needs a person', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const [j, k, ok] = Object.values(w.jobs).filter((x) => x.state === 'done' && !x.target);
+      assert.ok(ok, 'three finished machines in the demo');
+      const at = w.now - 3 * 3600000, why = 'its system is up, but hcimig has not seen it on the network. It has the source\'s IP address 192.0.2.10, and its card is on another network than the source: before the start nobody answered for that address there, although the source was on. Connect the card to the right network on the platform, or give the new VM an address of the network it is on. If it is meant to be like this, choose Mark as checked';
+      [j, k, ok].forEach((x, i) => { x.check = w.demoCheck(x, { check: ['look', 'pending', 'checked'][i] }, at); });
+      j.check.why = why; j.check.rows.filter((r) => r.state === 'look').forEach((r) => { r.text = why; });
+      j.wave = 'w-finance';
+      w._rowsClean = false; w.changed(); await win.timers.advance(3000);
+      const open = async (x) => { await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(x.id)); await win.timers.advance(1500); };
+      const btn = (x) => main().querySelector('[data-key="d-' + x.id + ':mark-checked"]');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const line = () => main().querySelectorAll('div').filter((x) => x.getAttribute('data-check'))[0];
+      await open(ok);
+      assert.ok(!btn(ok), lang + ': nothing to mark on a machine that is checked');
+      await open(k);
+      assert.ok(btn(k) && !btn(k).classList.contains('btn-primary'), lang + ': offered quietly while nothing is wrong');
+      await open(j);
+      const said = win.HC.core.managerText(why);
+      assert.ok(main().textContent.indexOf(said) >= 0 && (lang === 'en' ? said === why : !/system is up|IP address 192|Connect the card|meant to be/.test(said)), lang + ', what was found, in the reader\'s language: ' + said);
+      assert.ok(btn(j) && btn(j).classList.contains('btn-primary'), 'the way out of "needs a look" is a button');
+      btn(j).click(); await win.timers.advance(200);
+      const d = dlg();
+      for (const x of [T('mark.title', { name: win.HC.core.machineName ? win.HC.core.machineName(A.S, j) : j.name }), T('mark.found'), said, T('mark.wave', { wave: 'w-finance' }), T('mark.keep'), T('mark.note')]) assert.ok(d.textContent.indexOf(x) >= 0, lang + ', the dialog says "' + x + '": ' + d.textContent);
+      const note = d.querySelectorAll('input')[0], go = d.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('act.markChecked')) >= 0)[0];
+      assert.ok(note && go, 'a note and one button');
+      note.value = 'x'.repeat(501); note.dispatchEvent(mkEvent('input')); go.click(); await win.timers.advance(300);
+      assert.ok(w.jobs[j.id].check.state === 'look' && d.textContent.indexOf(T('mark.tooLong')) >= 0, lang + ': a note that is too long is said, and nothing is recorded');
+      note.value = '  address typed in  '; note.dispatchEvent(mkEvent('input')); go.click(); await win.timers.advance(1500);
+      const c = w.jobs[j.id].check;
+      assert.ok(c.state === 'checked' && c.person && c.person.by === 'admin' && c.person.note === 'address typed in' && c.person.why === why && !c.why, 'as the manager: ' + JSON.stringify(c.person));
+      await open(j);
+      const l = line(), p = l.querySelector('[data-check-person]');
+      assert.ok(l.getAttribute('data-check') === 'checked' && p && p.getAttribute('data-check-person') === 'admin' && p.textContent.indexOf('address typed in') >= 0, 'who, when and the note: ' + l.textContent);
+      assert.ok(l.querySelectorAll('li').some((x) => x.getAttribute('data-check-row-state') === 'look' && x.textContent.indexOf(T('check.rowState.seen')) >= 0 && x.textContent.indexOf(T('check.rowState.look')) < 0), 'what it was about stays, as looked at');
+      assert.ok(!btn(j), 'not offered twice');
+      const row = w.machines({}).machines.filter((r) => r.id === j.id)[0];
+      assert.ok(row.check === 'checked' && row.turn !== 'you' && !row.cause, 'its row asks nobody any more: ' + JSON.stringify([row.check, row.turn, row.cause]));
+      // Found later: it counts again, and the word stays.
+      c.state = 'look'; c.why = 'the platform says that the new VM is powered off'; w._rowsClean = false; w.changed();
+      await open(j);
+      assert.ok(line().getAttribute('data-check') === 'look' && line().querySelector('[data-check-person]') && btn(j), 'needs a look again, with the earlier word beside it');
+      // Only the start was ticked in the report: the word is on that, not on the whole machine.
+      c.person.left = ['role']; w.changed();
+      await open(j);
+      const st = line().querySelector('[data-check-person]').textContent;
+      assert.ok(st.indexOf(lang === 'en' ? 'admin says that the new VM was started (' : 'admin ยืนยันว่าเปิด VM ใหม่แล้ว (') === 0 && !/in order|เรียบร้อย/.test(st), 'the start alone: ' + st);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+    // An older manager makes no check: no button.
+    const old = await bootDemo('?demo=1&all=1&old=1', 'en');
+    const oj = Object.values(old.HC.app.demo.world.jobs).filter((x) => x.state === 'done')[0];
+    await visit(old, '#/machine/' + encodeURIComponent(oj.id)); await old.timers.advance(1500);
+    assert.ok(!old.document.getElementById('main').querySelector('[data-key="d-' + oj.id + ':mark-checked"]'), 'an older manager: not offered');
+  });
+  await test('See why a new VM does not start: offered when nothing says that it is up, asked with what happens to the VM, shown while it runs, then what its disks say and what to do, in the reader\'s language', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const w = win.HC.app.demo.world, C = win.HC.core, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const all = Object.values(w.jobs).filter((x) => x.state === 'done' && !x.target && !w.isManual(x)), hand = Object.values(w.jobs).filter((x) => x.state === 'done' && w.isManual(x))[0];
+      const j = all.filter((x) => !/windows/i.test(x.spec.os))[0], k = all.filter((x) => /windows/i.test(x.spec.os))[0];
+      [j, k, hand].forEach((x) => { x.check = w.demoCheck(x, { check: 'pending' }, w.now - 60000); delete x.not_adapted; });
+      const open = async (x) => { w._rowsClean = false; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(x.id)); await win.timers.advance(1000); };
+      const btn = (x, what) => main().querySelector('[data-key="d-' + x.id + ':' + (what || 'see-why') + '"]'), seen = () => main().querySelectorAll('[data-no-start]')[0];
+      const said = (s) => { const x = C.managerText(s), y = x.charAt(0).toUpperCase() + x.slice(1); assert.ok(lang === 'en' ? x === s : /[ก-๙]/.test(x) && !/\b(the|new|its|was)\b/.test(x), 'in the reader\'s language: ' + x); return [x, y]; };
+      const has = (s) => said(s).some((x) => x.split(/\d{4}-\d\d-\d\d \d\d:\d\d UTC/).every((y) => main().textContent.indexOf(y) >= 0)); // the page shows a time as of the reader's clock
+
+      await open(j);
+      assert.ok(main().querySelectorAll('.more-panel').some((x) => x.contains(btn(j))), lang + ': a minute after its start it waits behind "More"');
+      j.check.told = 'pending'; await open(j);
+      assert.ok(btn(j) && btn(j).classList.contains('btn-primary'), lang + ': nothing said that it is up, and people were told');
+      btn(j).click(); await win.timers.advance(200);
+      const d = win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      for (const x of ['ns.ask.l1', 'ns.ask.l2']) assert.ok(d.textContent.indexOf(T(x)) >= 0, lang + ', asked with: ' + T(x));
+      d.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('act.seeWhy')) >= 0)[0].click(); await win.timers.advance(1200);
+      const ways = [];
+      for (let l = w.jobs[j.id].no_start; l.state !== 'over'; w.whyStep(w.jobs[j.id], Date.now()), l = w.jobs[j.id].no_start) {
+        await open(j);
+        assert.ok(main().textContent.indexOf(T('ns.run.title')) >= 0 && has(l.detail), lang + ', ' + l.state + ': ' + main().textContent.slice(0, 600));
+        assert.ok(!btn(j) && !btn(j, 'mark-checked'), 'nothing else is ordered meanwhile');
+        assert.strictEqual(!!main().querySelector('[data-key="see-why-end-' + j.id + '"]'), l.state !== 'off' && l.state !== 'back', 'the way to end it: ' + l.state);
+        ways.push(l.state);
+      }
+      assert.strictEqual(ways.join(), 'asks,off,waits,looks,back', 'every state was on the page');
+      await open(j);
+      const l = w.jobs[j.id].no_start, txt = main().textContent;
+      assert.strictEqual(win.HC.app.M.byId(j.id).tone, 'warn', 'no green tick beside "does not start"');
+      assert.ok(txt.indexOf(T('ns.title')) >= 0 && has(l.found[0].text) && has(l.found[0].do) && has(l.detail), lang + ', what was found: ' + txt.slice(0, 900));
+      assert.ok(seen().querySelectorAll('li').length === 1 && has(l.found[1].text) && seen().querySelectorAll('pre')[0].textContent === l.log, 'the rest, and the lines of the log');
+      assert.ok(txt.split(said(l.found[0].text)[0]).length - 1 <= 2, 'the first is said once, and once more in the fold of the check');
+      assert.ok(btn(j) && !btn(j).classList.contains('btn-primary') && btn(j, 'mark-checked') && !btn(j, 'mark-checked').classList.contains('btn-primary'), 'it can look again, and nobody is led to call this VM in order');
+      // What its Windows says, and every other sentence, has the reader's language too: the manager's test has them all.
+      k.no_start = { state: 'looks', at: j.created, since: j.created, detail: '' }; w.whyStep(k, w.now); w.whyStep(k, w.now); delete k._whyAt; await open(k);
+      k.no_start.found.unshift({ code: 'firmware', text: 'the new VM starts with BIOS, and its system only with UEFI', do: 'power the new VM off, set it to UEFI in its settings on the platform (Sangfor HCI: Other Hardware, BIOS Type) and start it. A computer has that in its setup' });
+      await open(k);
+      k.no_start.found.forEach((f) => assert.ok(has(f.text) && has(f.do), lang + ', ' + f.code));
+      k.no_start.found.shift();
+      // It went back to the source: what is to be put right before the next cutover stays on the page.
+      k.state = 'failed'; k.failed_step = 'cutover.go-back'; k.back = { at: k.created }; k.detail = 'went back after the cutover'; await open(k);
+      assert.ok(seen() && seen().querySelectorAll('li').length === 2 && main().textContent.indexOf(T('ns.was')) >= 0, lang + ', went back: ' + main().textContent.slice(0, 600));
+      // It could not look: why, and what became of the VM.
+      Object.assign(l, { end: 'silent', why: 'the new VM did not report from the boot image within 15 min: it got no IP address there, or it cannot reach this manager', found: undefined, log: '' });
+      await open(j); assert.ok(main().textContent.indexOf(T('ns.cannot')) >= 0 && has(l.why) && main().textContent.indexOf(T('ns.cannot.todo')) >= 0, lang + ', could not look');
+      // Its system came up: nothing of it stays.
+      j.check.rows.filter((r) => r.key === 'up').forEach((r) => { r.state = 'checked'; }); j.check.state = 'checked'; delete j.check.why; await open(j);
+      assert.ok(!seen() && !btn(j) && main().textContent.indexOf(T('ns.title')) < 0, 'it is up: not a word');
+      // By hand: what the person does, with the image.
+      hand.check.told = 'pending'; await open(hand);
+      // hcimig does not learn when a person started it there: the first button is the word that it is in order.
+      const firsts = (x) => win.HC.app.M.byId(x.id).actions.filter((z) => z.primary).map((z) => z.id).join(' ');
+      assert.strictEqual(firsts(hand), 'mark-checked', lang + ', the first button there');
+      btn(hand).click(); await win.timers.advance(200);
+      const h = win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      assert.ok(h.textContent.indexOf(T('ns.ask.hand')) >= 0 && h.textContent.indexOf(T('ns.ask.l1')) < 0, 'a person starts it from the image');
+      h.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('act.seeWhy')) >= 0)[0].click(); await win.timers.advance(1200); await open(hand);
+      assert.ok(has(hand.no_start.detail) && seen().querySelector('[data-job-iso]'), 'what to do, and the image');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+  await test('Start from the last copy: offered when the source is gone, not while it can be copied; what is lost is said, each thing hcimig cannot see is confirmed; the record, the copies and the page keep it', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, C = win.HC.core, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const btn = (x) => main().querySelector('[data-key="d-' + x.id + ':start-from-copy"]');
+      const parts = (k) => T(k, { src: '|', when: '|', at: '|', name: '|' }).split('|'), has = (text, k) => parts(k).every((x) => text.indexOf(x) >= 0);
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const open = async (x) => { await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(x.id)); await win.timers.advance(1500); };
+      const go = (d) => d.querySelectorAll('button').filter((b) => b.textContent.indexOf(T('act.fromCopyNow')) >= 0)[0];
+      const tick = (d, k) => { const c = d.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'from-copy-' + k)[0]; if (c) { c.checked = true; c.dispatchEvent(mkEvent('change')); } return !!c; };
+      // Its source reports: a cutover brings over everything, so nothing else is offered.
+      const live = Object.values(w.jobs).filter((x) => x.state === 'synced' && (w.nodes[x.source_node] || {}).online && !w.isManual(x))[0];
+      await open(live);
+      assert.ok(!btn(live), lang + ': not while the source can be copied');
+      // Its source is gone.
+      const j = live, src = w.nodes[j.source_node], good = j.passes.filter((p) => p.ok).pop();
+      src.online = false; src.last_seen = new Date(w.now - 3 * 3600000).toISOString();
+      delete src.rest; j.interval_min = 0; delete j.next_sync; delete j.cutover_plan;
+      j.passes.push({ start: new Date(Date.parse(good.start) + good.seconds * 1000 + 60000).toISOString(), seconds: 60, ok: false, compared: 5e9, changed: 1e9, wire: 5e8, read_errors: 0, error: 'connection lost' });
+      j.roles = { at: j.created, from: 'source', roles: [] };
+      w._rowsClean = false; w.changed();
+      await open(j);
+      const b = btn(j);
+      assert.ok(b && !b.classList.contains('btn-primary') && b.textContent.indexOf(T('act.fromCopy')) >= 0, lang + ': offered quietly: most sources that are silent only need to be switched on');
+      assert.ok(has(main().textContent, 'story.fromCopy'), lang + ', the page says when to use it and what it does: ' + main().textContent.slice(0, 900));
+      b.click(); await win.timers.advance(200);
+      const d = dlg(), name = (C.machineName && C.machineName(A.S, j)) || j.name;
+      const says = (k) => assert.ok(has(d.textContent, k), lang + ', the dialog says "' + parts(k).join('…') + '": ' + d.textContent);
+      assert.ok(d.textContent.indexOf(T('fromCopy.title', { name: name })) >= 0, 'which machine');
+      for (const k of ['fromCopy.l1', 'fromCopy.mixed', 'fromCopy.silent', 'fromCopy.ackOff', 'fromCopy.ackMixed']) says(k);
+      go(d).click(); await win.timers.advance(300);
+      assert.ok(w.jobs[j.id].state === 'synced' && d.textContent.indexOf(T('fromCopy.needAll')) >= 0, lang + ': nothing before every line is confirmed');
+      assert.ok(tick(d, 'off'), 'the old machine is off');
+      go(d).click(); await win.timers.advance(300);
+      assert.strictEqual(w.jobs[j.id].state, 'synced', lang + ': one of two is not enough');
+      assert.ok(tick(d, 'mixed') && !tick(d, 'dc'), 'and the disks of two times; not a domain controller');
+      go(d).click(); await win.timers.advance(1500);
+      const x = w.jobs[j.id];
+      assert.ok(x.state === 'cutover' && x.from_copy && x.from_copy.gone && x.from_copy.data_at === good.start && x.from_copy.mixed && x.adapting, 'as the manager: ' + JSON.stringify([x.state, x.from_copy]));
+      await open(j);
+      assert.ok(main().textContent.indexOf(T('story.cutting.fromCopy')) >= 0, lang + ', what happens now: ' + main().textContent.slice(0, 900));
+      x._copyAt = Date.now() - 1; w.tick(); await win.timers.advance(1500); // (the demo's clock is the real one)
+      assert.strictEqual(w.jobs[j.id].state, 'done', 'started: ' + w.jobs[j.id].detail);
+      await open(j);
+      const text = main().textContent;
+      assert.ok(has(text, 'story.done.fromCopy'), lang + ', the page keeps it: ' + text.slice(0, 900));
+      assert.ok(!btn(j), 'not offered twice');
+      const rows = win.document.body.querySelectorAll('tr').filter((r) => r.getAttribute('data-pass-from-copy') != null);
+      assert.ok(!rows.length || rows.every((r) => r.textContent.indexOf(T('copies.fromCopy')) >= 0), 'its line among the copies is not one of them');
+      assert.strictEqual(C.lastOkCopy(w.jobs[j.id]).start, good.start, 'the last copy is the one it was started from');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+    // A domain controller: the word for it goes first; without it, nothing.
+    const win = await bootDemo('?demo=1&all=1', 'en'), w = win.HC.app.demo.world, T = win.HC.t;
+    const j = Object.values(w.jobs).filter((x) => x.state === 'synced' && (w.nodes[x.source_node] || {}).online && !w.isManual(x))[0];
+    const src = w.nodes[j.source_node]; src.online = false; src.last_seen = new Date(w.now - 3 * 3600000).toISOString();
+    w.isDC = () => true; win.HC.core.isDC = () => true;
+    j.interval_min = 0; delete j.next_sync; delete j.role_ack; j.guest_roles = { at: j.created, from: 'source', roles: [{ kind: 'domain-controller', name: 'Active Directory domain controller' }] };
+    w._rowsClean = false; w.changed();
+    await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+    const b = win.document.getElementById('main').querySelector('[data-key="d-' + j.id + ':start-from-copy"]');
+    assert.ok(b, 'offered'); b.click(); await win.timers.advance(200);
+    const d = win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    assert.ok(d.textContent.indexOf(T('fromCopy.dc')) >= 0 && d.textContent.indexOf(T('fromCopy.ackDC')) >= 0, 'what an old directory means: ' + d.textContent);
+    d.querySelectorAll('input').forEach((c) => { c.checked = true; c.dispatchEvent(mkEvent('change')); });
+    d.querySelectorAll('button').filter((x) => x.textContent.indexOf(T('act.fromCopyNow')) >= 0)[0].click(); await win.timers.advance(1500);
+    assert.ok(w.jobs[j.id].role_ack && w.jobs[j.id].role_ack.kind === 'domain-controller' && w.jobs[j.id].state === 'cutover', 'both words were sent: ' + JSON.stringify([w.jobs[j.id].role_ack, w.jobs[j.id].state, w.jobs[j.id].detail]));
+  });
+  await test('a server older than what PCs keep of its files: said before going back and before a start from the last copy, only where it shares folders or serves web pages', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, w = A.demo.world, T = win.HC.t;
+      const last = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const said = async (j, id) => {
+        w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+        win.HC.appInternals.perform(A.M.byId(j.id), { id: id }); await win.timers.advance(400);
+        const text = last().textContent;
+        last().querySelectorAll('button').filter((x) => x.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400);
+        assert.ok(text.indexOf(T(id === 'go-back' ? 'back.ask.title' : 'fromCopy.title', { name: j.name })) >= 0, id + ': ' + text.slice(0, 200));
+        return text.indexOf(T('older.onPCs')) >= 0;
+      };
+      const j = Object.values(w.jobs).filter((x) => x.state === 'done' && !x.target && w.nodes[x.source_node] && !w.isManual(x))[0], m = w.nodes[j.source_node].machine;
+      const as = (os, roles, listens, sites) => { m.os = os; j.guest_roles = { roles: roles.map((k) => ({ kind: k, evidence: 'x' })) }; m.listens = listens.map((p) => ({ port: p })); m.web_sites = sites; };
+      as('Windows Server 2019 Standard', ['sql-server'], [135, 445, 1433], []);
+      assert.ok(!await said(j, 'go-back'), lang + ': a database server, whose Windows has 445 open as each has');
+      as('Windows Server 2019 Standard', ['file-server'], [445], []);
+      assert.ok(await said(j, 'go-back'), lang + ': a file server');
+      as('Ubuntu 22.04.5 LTS', [], [22], []);
+      assert.ok(!await said(j, 'go-back'), lang + ': neither folders nor web pages');
+      for (const p of [445, 443]) { as('Ubuntu 22.04.5 LTS', [], [22, p], []); assert.ok(await said(j, 'go-back'), lang + ': Linux with ' + p); }
+      as('Ubuntu 22.04.5 LTS', [], [22], [{ name: 'files.example.com' }]);
+      assert.ok(await said(j, 'go-back'), lang + ': its web sites');
+      j.state = 'synced'; j.last_copy = { data_from: j.created, pass: 1 };
+      assert.ok(await said(j, 'start-from-copy'), lang + ': the start from the last copy');
+      as('Ubuntu 22.04.5 LTS', [], [22], []);
+      assert.ok(!await said(j, 'start-from-copy'), lang + ': not there either where nothing serves files');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
   await test('going back after a cutover: on a person\'s order with the name typed; the new VM off and kept, the machine ready for a new cutover; not offered without a source or on an older manager', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app, w = A.demo.world;
@@ -8604,16 +12950,30 @@ function stateWith(jobs, extraNodes) {
     assert.ok(b, 'the action is with the steps of going back');
     b.click(); await win.timers.advance(600);
     const d = win.document.body.querySelectorAll('dialog').slice(-1)[0];
-    assert.ok(/the new VM is powered off/.test(d.textContent) && /The VM and its disks are kept/.test(d.textContent) && /stays only there/.test(d.textContent) && /Then the source is started again/.test(d.textContent), 'what it does and what is lost, before it is done');
+    assert.ok(/the new VM is powered off/.test(d.textContent) && /The VM and its disks are kept/.test(d.textContent) && /stays only there/.test(d.textContent) && /Then (the source is started again|start the source yourself)/.test(d.textContent), 'what it does and what is lost, before it is done');
     assert.strictEqual(w.jobs[j.id].state, 'done', 'nothing before the name is typed');
     await typeAndConfirm(win, j.name); await win.timers.advance(2500);
     const g = w.jobs[j.id];
     assert.ok(g.state === 'failed' && g.failed_step === 'cutover.go-back' && g.back && !g.check && g.vm && g.passes[g.passes.length - 1].given_up, 'as the manager: not cut over any more, the new VM kept');
     assert.strictEqual(w.machines({}).machines.filter((r) => r.id === j.id)[0].cause, 'went-back', 'its row has its own cause, not "the new VM does not report in"');
     await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
-    assert.ok(/Went back to the source/.test(main().textContent) && /This machine counts as not cut over again/.test(main().textContent), 'the page says what was done');
-    assert.ok(/Restart the new VM from the boot image/.test(main().textContent), 'the next step to a new cutover is offered');
+    assert.ok(/Went back to the source/.test(main().textContent) && /This machine is not cut over any more\. Its new VM is off/.test(main().textContent), 'the page says what was done');
+    assert.ok(/Start it from the boot image again/.test(main().textContent), 'the next step to a new cutover is offered');
     assert.ok(!btn('go-back-' + j.id), 'not offered twice');
+    // What was written on the new VM in between is only there: said before the next copy to it is made ready (which
+    // nobody starts by itself after going back), and before the machine is removed.
+    assert.ok(main().textContent.indexOf(win.HC.t('back.done.again')) >= 0 && /overwrites what was written on the new VM since the cutover/.test(main().textContent), 'on the page');
+    const T = win.HC.t, last = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    const cancel = async () => { last().querySelectorAll('button').filter((x) => x.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); };
+    const it = () => A.M.byId(j.id);
+    win.HC.appInternals.perform(it(), { id: 'reimage' }); await win.timers.advance(400);
+    assert.ok(last().textContent.indexOf(T('reimage.back')) >= 0 && last().textContent.indexOf(T('older.confirm.copy')) < 0, 'before the restart from the boot image: ' + last().textContent);
+    await cancel();
+    win.HC.appInternals.perform(it(), { id: 'delete' }); await win.timers.advance(400);
+    assert.ok(last().textContent.indexOf(T('confirm.remove.back')) >= 0, 'before it is removed: ' + last().textContent);
+    await cancel();
+    assert.ok(w.jobs[j.id] && w.jobs[j.id].vm, 'nothing was removed');
+    assert.throws(() => w.actOne(w.jobs[j.id], 'remove', 'with-vm'), /written on its new VM in between is only there/, 'not with the new VMs of others');
     // A source hcimig no longer knows: the steps stay, the action is not offered.
     delete w.nodes[other.source_node]; w.changed();
     await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(other.id)); await win.timers.advance(1500);
@@ -8650,7 +13010,7 @@ function stateWith(jobs, extraNodes) {
     const r = row(j);
     assert.deepStrictEqual([r.group, r.turn, r.cause], ['problem', 'you', 'source-off'], 'among the problems, for a person');
     await visit(win, '#/'); await win.timers.advance(1500);
-    assert.ok(main().textContent.indexOf(T('cause.source-off')) >= 0 || main().textContent.indexOf(T('needs.srcDown', { name: j.name })) >= 0, 'Today names it');
+    assert.ok(main().textContent.indexOf(T('fl.cause.source-off')) >= 0, 'Today names it');
     delete j.source_down; j.detail = ''; w.changed();
     await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
     assert.ok(main().textContent.indexOf(T('story.synced.title')) >= 0 && row(j).group === 'ready', 'gone once it runs');
@@ -8678,8 +13038,11 @@ function stateWith(jobs, extraNodes) {
     w._rowsClean = false; w.changed();
     await visit(win, '#/waves/w-pilot'); await win.timers.advance(1500);
     const hold = () => main().querySelectorAll('div').filter((x) => x.getAttribute('data-wave-hold'))[0];
-    assert.ok(hold() && hold().getAttribute('data-wave-hold') === j.id && hold().textContent.indexOf(j.name) >= 0 && hold().textContent.indexOf(win.HC.core.managerText(j.check.why).split(' (')[0]) >= 0, 'the wave says it is held, by which machine and why');
-    assert.ok(/The planned cutovers of this wave wait: /.test(hold().textContent) && /What runs is not stopped, and you can still order a cutover yourself/.test(hold().textContent), 'and what that means');
+    assert.ok(hold() && hold().getAttribute('data-wave-hold') === j.id && hold().textContent.indexOf(j.name) >= 0 && hold().textContent.indexOf(win.HC.core.managerText(j.check.why).split(' (')[0].slice(1)) >= 0, 'the wave says it is held, by which machine and why');
+    assert.ok(/Planned cutovers of this wave wait: /.test(hold().textContent) && /the others then go on by themselves\. What runs is not stopped, and you can still order a cutover yourself/.test(hold().textContent), 'and what that means');
+    assert.ok(hold().textContent.indexOf(win.HC.core.managerText(j.check.why).slice(1, 20)) < hold().textContent.indexOf('Fix that machine'), 'first what is the case, then what to do');
+    const notes = main().querySelectorAll('.banner, .quiet-line, .plan-note').filter((x) => !x.closest || !x.closest('[data-fleet]'));
+    assert.ok(notes[0] && notes[0].getAttribute('data-wave-hold') === j.id, 'before everything else that is said of the wave: ' + (notes[0] && notes[0].textContent));
     const rel = win.document.body.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'wv-release')[0];
     assert.ok(rel, 'a person can release it');
     rel.click(); await win.timers.advance(2500);
@@ -8688,6 +13051,51 @@ function stateWith(jobs, extraNodes) {
     // The setting is the wave's own, on by default.
     await visit(win, '#/waves/w-pilot/edit'); await win.timers.advance(1500);
     assert.ok(/Stop and ask when a machine of this wave needs a look after its cutover/.test(main().textContent), 'the wave\'s setting');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('a wave asks only what is so: copies without a limit, the sources its plan is for, a removal only when it is possible; an empty one shows no count (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&scale=300', lang), A = win.HC.app, w = A.demo.world, T = win.HC.t, tn = win.HC.tn;
+    const main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+    const btn = (k) => main().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === k)[0];
+    const show = async (h) => { w._rowsClean = false; w.changed(); A.wave = null; A.forms = {}; await visit(win, '#/waves'); await visit(win, h); await win.timers.advance(3000); };
+    const buttons = () => dlg().querySelector('.dialog-actions').querySelectorAll('button');
+    const js = Object.values(w.jobs).filter((j) => j.wave === 'w-pilot');
+    js.slice(0, 3).forEach((j) => { j.state = 'provisioned'; j.passes = []; j.detail = ''; });
+    // Copies: with the wave's own limit it is named, without one no number is made up.
+    for (const max of [4, 0]) {
+      w.waves['w-pilot'].max_copies = max;
+      await show('#/waves/w-pilot');
+      btn('wv-start').click(); await win.timers.advance(50);
+      const said = dlg().textContent;
+      assert.ok(said.indexOf(max ? T('wv.askIntro.start-copies', { max: 4 }) : T('wv.askIntro.start-copies.free')) >= 0 && said.indexOf(T('wv.noLimit')) < 0, max + ': ' + said);
+      buttons()[0].click(); await win.timers.advance(50);
+    }
+    // The plan: the sources that stay are those of the machines it is for, not of one that is cutting over.
+    js.forEach((j) => { delete j.source_after; delete j.shutdown_source; });
+    js[5].state = 'cutover';
+    await show('#/waves/w-pilot');
+    btn('wv-plan').click(); await win.timers.advance(1500);
+    const n = js.filter((j) => j.state !== 'done' && j.state !== 'cutover').length, off = js.filter((j) => j.state !== 'done' && j.state !== 'cutover' && w.srcOff(j)).length;
+    assert.ok(n < js.length && dlg().textContent.indexOf(tn('wv.planBoth', n - off, { n: n - off })) >= 0, (n - off) + ' of ' + js.length + ': ' + dlg().textContent);
+    buttons()[0].click(); await win.timers.advance(50);
+    // Removing it: while machines are left, how to take them out and nothing to press; then the question.
+    await show('#/waves/w-pilot/edit');
+    btn('wv-f-remove').click(); await win.timers.advance(50);
+    assert.ok(dlg().textContent.indexOf(tn('wv.removeNot', n, { n: n })) >= 0 && buttons().length === 1, dlg().textContent);
+    buttons()[0].click(); await win.timers.advance(50);
+    assert.ok(w.waves['w-pilot'], 'nothing is removed');
+    js.forEach((j) => { delete j.wave; });
+    w.waves['w-pilot'].window_start = w.waves['w-pilot'].window_end = null;
+    await show('#/waves/w-pilot');
+    assert.ok(main().querySelector('[data-wave-target]') && !main().querySelector('.wv-big'), 'no "0" beside "no machines in this wave yet"');
+    assert.ok(new RegExp(T('wv.noWindow') + '\\s*$').test(main().querySelector('.wv-window-line').textContent), 'nothing hangs behind it: ' + main().querySelector('.wv-window-line').textContent);
+    await show('#/waves/w-pilot/edit');
+    btn('wv-f-remove').click(); await win.timers.advance(50);
+    assert.ok(dlg().textContent.indexOf(T('wv.removeIntro')) >= 0 && buttons().length === 2, dlg().textContent);
+    lastBtn(win).click(); await win.timers.advance(1500);
+    assert.ok(!w.waves['w-pilot'], 'removed');
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
@@ -8713,7 +13121,7 @@ function stateWith(jobs, extraNodes) {
     // Automatic datastore: no policy to choose, and the form says why.
     await setSel('route-ds-' + pool, '');
     assert.ok(!key('select', 'route-pol-' + pool), 'no policy field with the automatic datastore');
-    assert.ok(/chosen together with its datastore/.test(form().textContent), 'and why');
+    assert.ok(/To choose a storage policy, choose a datastore first/.test(form().textContent), 'and why');
     assert.ok(/uploads its boot image to SCP by itself/.test(form().textContent), 'the boot image is the manager\'s own by default');
     await setSel('route-ds-' + pool, 'ds-' + pool);
     const pol = key('select', 'route-pol-' + pool);
@@ -8764,6 +13172,14 @@ function stateWith(jobs, extraNodes) {
     j.vm.no_tools = true; j.detail = 'made by id'; w.changed();
     await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
     assert.ok(note() && /tools image is not in this new VM/.test(note().textContent) && /After the cutover, install the tools/.test(note().textContent), 'the page says it and what to do: ' + (note() && note().textContent));
+    // SCP's own console can put it into the running VM: said while that still saves the work after the cutover.
+    const saysOf = async (state) => { j.target = Object.assign({}, j.target, { pool: 'pool-1' }); j.state = state; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500); return (note() || {}).textContent || ''; };
+    const target = j.target;
+    let says = await saysOf('synced');
+    assert.ok(/Before the cutover, open this VM in SCP and install vmTools from its page/.test(says), says);
+    says = await saysOf('cutover');
+    assert.ok(!says || /Install the tools from the VM's page in SCP/.test(says) && !/Before the cutover/.test(says), says);
+    await saysOf('synced'); j.target = target; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
     const cut = cutBtn(j.id);
     assert.ok(cut, 'Cut over is offered');
     cut.click(); await win.timers.advance(1500);
@@ -8791,7 +13207,7 @@ function stateWith(jobs, extraNodes) {
     let dlg = await press();
     const box = () => dlg.querySelectorAll('input').filter((i) => i.getAttribute('data-key') === 'fl-with-vm')[0];
     assert.ok(box() && !box().checked, 'the choice is there and not ticked');
-    assert.ok(/Also delete the new VMs hcimig made for them/.test(dlg.textContent) && /new VM of a finished migration is never deleted/.test(dlg.textContent), 'with what it does and does not do');
+    assert.ok(/Also delete the new VMs hcimig made for them/.test(dlg.textContent) && /new VM of a finished migration, or of one that went back after its cutover, is never deleted/.test(dlg.textContent), 'with what it does and does not do');
     box().checked = true; box().dispatchEvent(mkEvent('change'));
     dlg.querySelectorAll('button').filter((b) => /^Remove/.test(b.textContent.trim()))[0].click(); await win.timers.advance(1500);
     assert.ok(calls.length === 1 && calls[0].action === 'remove' && calls[0].arg === 'with-vm', 'sent with the word: ' + JSON.stringify(calls));
@@ -8888,7 +13304,7 @@ function stateWith(jobs, extraNodes) {
     const dlg = () => win.document.body.querySelector('dialog');
     const k = (key) => dlg().querySelectorAll('input,select').filter((x) => x.getAttribute('data-key') === key)[0];
     assert.ok(/Only what you choose here changes; each machine keeps the rest/.test(dlg().textContent), 'the dialog says only what is chosen changes');
-    ['fl-set-prio', 'fl-set-path', 'fl-set-freeze', 'fl-set-start_destination', 'fl-set-remove_agent', 'fl-set-keep_mac', 'fl-set-virtio'].forEach((x) => {
+    ['fl-set-times', 'fl-set-path', 'fl-set-freeze', 'fl-set-start_destination', 'fl-set-remove_agent', 'fl-set-keep_mac', 'fl-set-keep_uuid', 'fl-set-virtio'].forEach((x) => {
       const o = k(x) && k(x).querySelectorAll('option')[0];
       assert.ok(o && o.selected && o.textContent === 'Leave as it is', x + ' starts at "leave as it is"');
     });
@@ -8896,17 +13312,23 @@ function stateWith(jobs, extraNodes) {
     go().click(); await win.timers.advance(200);
     assert.ok(dlg() && /Choose at least one setting to change/.test(win.document.body.textContent) && !calls.length, 'nothing chosen: nothing sent, and the page says why');
     const set = (key, v, ev) => { const x = k(key); x.value = v; x.dispatchEvent(mkEvent(ev || 'change')); };
-    set('fl-set-limit', 'fast', 'input');
+    set('fl-set-times', 'limit'); set('fl-set-times-mbps', 'fast', 'input');
     go().click(); await win.timers.advance(200);
-    assert.ok(dlg() && !calls.length, 'a speed limit that is not a number is not sent');
-    set('fl-set-limit', '120', 'input'); set('fl-set-virtio', 'no'); set('fl-set-remove_agent', 'no');
+    assert.ok(dlg() && /whole number of Mbit/.test(dlg().querySelector('[data-times-error]').textContent) && !calls.length, 'a speed limit that is not a number is not sent');
+    set('fl-set-times-mbps', '120', 'input'); set('fl-set-virtio', 'no'); set('fl-set-remove_agent', 'no');
     go().click(); await win.timers.advance(1500);
     assert.ok(calls.length === 1 && calls[0].action === 'settings', 'sent once: ' + JSON.stringify(calls));
-    assert.deepStrictEqual(JSON.parse(JSON.stringify(calls[0].arg)), { limit_mbps: 120, keep_agent: true, virtio: false }, 'only what was chosen, as the manager names it');
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(calls[0].arg)), { times: { rest: 'limit', mbps: 120 }, keep_agent: true, virtio: false }, 'only what was chosen, as the manager names it');
     const res = main().querySelectorAll('div').filter((x) => x.getAttribute('data-act-result') === 'settings')[0];
     assert.ok(res, 'the result says what was done and refused');
     const doneId = (A.fleet.result.done[0] || {}).id;
-    if (doneId) assert.ok(w.jobs[doneId].limit_mbps === 120 && (w.jobs[doneId].params || {}).virtio === 'off' && w.jobs[doneId].keep_agent === true, 'changed on the machine');
+    if (doneId) assert.ok(w.jobs[doneId].times.mbps === 120 && (w.jobs[doneId].params || {}).virtio === 'off' && w.jobs[doneId].keep_agent === true, 'changed on the machine');
+    // "Automatic" for many takes back what each of them has.
+    main().querySelectorAll('input[data-pick]').filter((c) => !c.disabled).slice(0, 2).forEach((c) => { c.checked = true; c.dispatchEvent(mkEvent('change')); });
+    main().querySelector('[data-bulk]').querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'fl-act-settings')[0].click(); await win.timers.advance(100);
+    set('fl-set-times', ''); go().click(); await win.timers.advance(1500);
+    assert.deepStrictEqual(plain(calls[calls.length - 1].arg), { times: null });
+    if (doneId) assert.ok(!w.jobs[doneId].times, 'taken back');
     // One machine's own form: the disk type is there, and goes with the rest.
     const it = A.M.items.filter((x) => x.job && x.job.state === 'synced' && !x.manual && (x.job.params || {}).virtio !== 'off')[0];
     await visit(win, '#/machine/' + encodeURIComponent(it.id)); await win.timers.advance(1500);
@@ -8958,9 +13380,13 @@ function stateWith(jobs, extraNodes) {
     assert.ok(j, 'a failed hand-over in the demo');
     j.scp.error = 'task 8f2c ended with an error: internal error (50012)'; w._rowsClean = false; w.changed();
     await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(2500);
-    const part = win.document.getElementById('main').querySelector('[data-scp-part="failed"]');
-    assert.ok(part && part.querySelector('[data-scp-error]').textContent === j.scp.error, 'SCP\'s words as they are');
-    const todo = part.querySelector('[data-scp-todo]');
+    const part = () => win.document.getElementById('main').querySelector('[data-scp-part="failed"]');
+    assert.ok(win.document.getElementById('main').textContent.indexOf(j.scp.error) > 0 && part().textContent.indexOf(j.scp.error) < 0, 'SCP\'s words as they are, and not here once more');
+    assert.ok(/hcimig does not know these words of SCP: its operation log of that time says more/.test(part().textContent), 'while the new VM waits: ' + part().textContent);
+    // Started outside the tenant: nothing at the top of the page asks for it any more.
+    j.scp.pending = false; w._rowsClean = false; w.changed(); await win.timers.advance(1500);
+    assert.ok(part().querySelector('[data-scp-error]').textContent === j.scp.error, 'and here');
+    const todo = part().querySelector('[data-scp-todo]');
     assert.ok(todo && todo.getAttribute('data-scp-todo') === 'task' && /Look it up in SCP's operation log/.test(todo.textContent), 'and where to read more: ' + (todo && todo.textContent));
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
@@ -8996,7 +13422,7 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/machine/' + encodeURIComponent(id)); await win.timers.advance(1500);
     assert.ok(/The new VM could not be created/.test(main().textContent) && !/Something went wrong/.test(main().textContent), 'the story names what failed');
     assert.ok(/the storage is busy/.test(main().textContent), 'with the platform\'s reason');
-    assert.ok(/Press Delete the half-made VM first, then create the VM again/.test(main().textContent), 'and what to do first');
+    assert.ok(/Press Delete the half-made VM first, then create the VM again/.test(main().textContent) && !/4411|action remove-half-made/.test(main().textContent), 'and what to do first, once and without the words of the command line');
     const btn = (re) => main().querySelectorAll('button').filter((b) => re.test(b.textContent.trim()))[0];
     assert.ok(btn(/^Delete the half-made VM/) && !btn(/^Try creating the VM again/), 'one next step: the half-made VM first');
     const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
@@ -9006,8 +13432,9 @@ function stateWith(jobs, extraNodes) {
     assert.ok(!calls.length, 'nothing before the confirmation');
     // The platform cannot be asked: the reason, and the person may say it is gone.
     press(/^Delete it$/); await win.timers.advance(600);
-    assert.ok(/The half-made VM was not deleted/.test(dlg().textContent) && /cannot tell whether VM 4411 is still on HCI/.test(dlg().textContent), 'the refusal in the manager\'s words: ' + dlg().textContent);
+    assert.ok(/The half-made VM was not deleted/.test(dlg().textContent) && /Cannot tell whether VM 4411 is still on HCI/.test(dlg().textContent), 'the refusal in the manager\'s words: ' + dlg().textContent);
     assert.ok(w.jobs[id].half_made_vm === '4411', 'still on record');
+    assert.strictEqual(dlg().textContent.split('was not deleted').length, 2, 'said once: ' + dlg().textContent);
     press(/^It is deleted: clear the note$/); await win.timers.advance(1500);
     assert.deepStrictEqual(calls, ['remove-half-made', 'remove-half-made?arg=gone'], 'asked, then cleared on the person\'s word');
     assert.ok(!w.jobs[id].half_made_vm && !/half-made/.test(w.jobs[id].detail), 'cleared, and the detail no longer speaks of it');
@@ -9042,6 +13469,14 @@ function stateWith(jobs, extraNodes) {
     A.forms.inv[name].stage = 'setup'; A.forms.inv[name].count = 2;
     win.HC.appInternals.render(); await win.timers.advance(300);
     assert.strictEqual(main.querySelector('[data-add-stage]').getAttribute('data-add-stage'), '4', 'the indicator moved on');
+    // One that does not fold, of HCI: "Ready" is said alone there too; a refused sign-in beside it is said.
+    await visit(win, '#/add/hci'); await win.timers.advance(1500);
+    await tab(win, 'hci-bkk.lab.local');
+    const h = A.S.connections.filter((x) => x.name === 'hci-bkk.lab.local')[0], marks = () => main.querySelectorAll('[data-conn]').filter((x) => x.getAttribute('data-conn') === h.name)[0].querySelector('[data-conn-badges]').textContent;
+    assert.ok(/Ready/.test(marks()) && !/Signed in/.test(marks()), marks());
+    h.sign_in_refused = { at: new Date().toISOString() }; win.HC.appInternals.render(); await win.timers.advance(50);
+    assert.ok(/Sign-in refused/.test(marks()), marks());
+    delete h.sign_in_refused;
   });
 
   await test('add a machine: the VM table always fits its box, so the row\'s Migrate button is never off to the right', async () => {
@@ -9116,18 +13551,14 @@ function stateWith(jobs, extraNodes) {
     win.getComputedStyle = gcs; card.remove ? card.remove() : card.parentNode.removeChild(card);
   });
 
-  await test('all machines and Today: one Export menu; a few connections then one link to all; one arrow per cause row', async () => {
+  await test('all machines and Today: one Report button; a few connections then one link to all; one arrow per cause row', async () => {
     const win = await bootDemo('?demo=1&scale=300', 'en');
     const main = () => win.document.getElementById('main');
     await visit(win, '#/machines?view=table'); await win.timers.advance(2500);
-    // One Export button, the two ways behind it.
+    // One button for the report; no list of files to choose from.
     const head = main().querySelector('.page-actions');
-    const menu = head.querySelector('[data-more="export"]');
-    assert.ok(menu && /Export/.test(menu.querySelector('summary').textContent), 'one Export button');
-    assert.strictEqual(head.querySelectorAll('a').filter((a) => a.getAttribute('data-report')).length, 3, 'report, CSV and the CSV per network card are in the menu');
-    assert.ok(/rows=cards/.test(menu.querySelector('[data-report="cards"]').getAttribute('href')) && /one line per network card/.test(menu.textContent), 'the cards CSV says what it is');
-    assert.ok(head.querySelectorAll('a').filter((a) => a.getAttribute('data-report')).every((a) => menu.contains(a)), 'and nowhere else in the head');
-    assert.ok(/Report to read or print/.test(menu.textContent) && /CSV for a spreadsheet/.test(menu.textContent), 'each says what it is for');
+    assert.deepStrictEqual(head.querySelectorAll('a').filter((a) => /report/.test(a.getAttribute('href'))).map((a) => a.textContent), ['Report']);
+    assert.ok(!head.querySelector('[data-more]') && !/CSV|Export/.test(head.textContent), 'no menu');
     // Connections under the list: the first four, then one link to all of them.
     const strip = main().querySelector('[data-conn-links]');
     assert.ok(strip && +strip.getAttribute('data-conn-links') > 4, 'many connections at scale');
@@ -9135,10 +13566,9 @@ function stateWith(jobs, extraNodes) {
     const all = strip.querySelector('[data-conn-links-all]');
     assert.ok(all && all.getAttribute('href') === '#/add' && all.textContent === 'All ' + strip.getAttribute('data-conn-links') + ' connections', 'then one link to all: ' + (all && all.textContent));
     assert.ok(!strip.querySelector('details'), 'no fold of chips here');
-    // Today: the same, and the cause rows carry one arrow each, named for what it opens.
+    // Today, with machines: the button in the head is the way to more. The cause rows carry one arrow each, named for what it opens.
     await visit(win, '#/'); await win.timers.advance(2500);
-    const ts = main().querySelector('[data-conn-links]');
-    assert.ok(ts && ts.querySelectorAll('a').filter((a) => a.getAttribute('data-conn-link')).length === 4 && ts.querySelector('[data-conn-links-all]'), 'Today: four and one link');
+    assert.ok(!main().querySelector('[data-conn-links]'), 'Today: no connections once there are machines');
     const rows = main().querySelectorAll('[data-cause-row]');
     assert.ok(rows.length > 1, 'cause rows');
     assert.ok(rows.every((r) => { const a = r.querySelector('a.needs-link'); return a && /cause=/.test(a.getAttribute('href')) && /in the list$/.test(a.getAttribute('aria-label') || '') && a.textContent.trim() === ''; }), 'an arrow with its name, not the same words on every row');
@@ -9199,19 +13629,28 @@ function stateWith(jobs, extraNodes) {
     assert.ok(tgt && tgt.querySelector('.field-titled'), 'the field under the title carries no second visible label');
     const note = tgt.querySelector('[data-rules-note]');
     assert.ok(note && note.getAttribute('data-rules-note') === 'link' && note.querySelector('a').getAttribute('href') === '#/rules' && !/first matching rule/.test(note.textContent), 'the way to the rules, not the sentence again: ' + (note && note.textContent));
-    // Speed limit and copy schedule: one closed line on a new wave.
+    // Times and speed and the copy schedule: one closed line on a new wave.
     const more = form.querySelector('[data-fold="wv-more-limits"]');
-    assert.ok(more && !more.hasAttribute('open') && r3k(more, 'input', 'wv-f-mbps') && r3k(more, 'select', 'wv-f-int'), 'the two rare limits are folded');
+    assert.ok(more && !more.hasAttribute('open') && r3k(more, 'select', 'wv-f-times') && r3k(more, 'select', 'wv-f-int'), 'the two rare limits are folded');
     assert.ok(r3k(form, 'input', 'wv-f-max') && !more.contains(r3k(form, 'input', 'wv-f-max')), 'copies at a time stays in sight');
     assert.ok(/planned cutover/i.test(form.textContent), 'the window paragraph stays');
     // A wave that has one of them set opens on it.
     const wv = Object.values(w.waves || {})[0];
     assert.ok(wv && wv.name, 'the demo has a wave');
     {
-      wv.limit_mbps = 200; w.changed(); A.waves = null; A.forms.wave = null;
+      wv.interval_min = 0; // nothing else is set in that fold
+      w.setTimes({ for: 'wave', name: wv.name, times: { rest: 'limit', mbps: 200 } }); A.waves = null; A.forms.wave = null;
       await visit(win, '#/waves/' + encodeURIComponent(wv.name) + '/edit'); await win.timers.advance(2000);
       const m2 = main().querySelector('[data-fold="wv-more-limits"]');
-      assert.ok(m2 && m2.hasAttribute('open'), 'a wave with a speed limit shows it');
+      assert.ok(m2 && m2.hasAttribute('open') && r3k(m2, 'input', 'wv-f-times-mbps').value === '200' && m2.textContent.indexOf(win.HC.t('tm.h.limitOne')) > 0, 'a wave with a speed limit shows it, and that it is for each copy');
+      // A wrong number opens the fold it is in; what is right is saved with the wave, and read on its page.
+      const save = () => r3k(main(), 'button', 'wv-save') || main().querySelectorAll('button').filter((b) => b.textContent.trim() === win.HC.t('act.save'))[0];
+      const put = (v) => { const x = r3k(main(), 'input', 'wv-f-times-mbps'); x.value = v; x.dispatchEvent(mkEvent('input')); };
+      put('x'); save().click(); await win.timers.advance(500);
+      assert.ok(/whole number of Mbit/.test(main().querySelector('[data-times-error]').textContent) && w.waves[wv.name].times.mbps === 200, 'not saved');
+      put('90'); save().click(); await win.timers.advance(2500);
+      assert.ok(w.waves[wv.name].times.mbps === 90 && w.waves[wv.name].limit_mbps === 90, JSON.stringify(w.waves[wv.name].times));
+      assert.ok(main().textContent.indexOf('Each copy: at most 90 Mbit/s') > 0, 'its page: ' + main().textContent.slice(0, 500));
     }
     // The audit record: what was asked in words, the manager's id on hover; refused rows keep their reason.
     await visit(win, '#/audit'); await win.timers.advance(2000);
@@ -9235,6 +13674,61 @@ function stateWith(jobs, extraNodes) {
     await visit(th, '#/waves/new'); await th.timers.advance(1500);
     assert.ok(/[\u0E00-\u0E7F]/.test(th.document.getElementById('main').querySelector('[data-fold="wv-more-limits"]').querySelector('summary').textContent), 'the fold in Thai');
     assert.deepStrictEqual(badText(th), []); assert.deepStrictEqual(Object.keys(th.HC.i18n.missing), []);
+  });
+
+  await test('an order that is refused leaves the automatic retry and the pause as they were', async () => {
+    const go = fs.readFileSync(path.join(__dirname, '..', 'retry.go'), 'utf8');
+    const ends = /var endsRetry = map\[string\]bool\{([\s\S]*?)\}/.exec(go)[1].match(/"[a-z-]+"/g).map((s) => s.slice(1, -1)).sort();
+    const win = await bootDemo('?demo=1&all=1', 'en'), w = win.HC.app.demo.world;
+    assert.deepStrictEqual([...w.ENDS_RETRY].sort(), ends, 'the demo goes by the same orders as the manager');
+    const j = Object.values(w.jobs).filter((x) => x.retry_at)[0];
+    assert.ok(j && j.state === 'failed', 'a machine that is tried again by itself');
+    const at = j.retry_at, detail = j.detail;
+    for (const [a, arg] of [['provision', ''], ['bind', 'nobody'], ['accept-unreadable', 'yes']]) {
+      assert.throws(() => w.action(j.id, a, arg), Error, a + ' is refused');
+      assert.strictEqual(j.retry_at, at, a); assert.strictEqual(j.detail, detail, a);
+    }
+    await visit(win, '#/machine/' + j.id); await win.timers.advance(1500);
+    const main = win.document.getElementById('main');
+    assert.ok(/again/i.test(main.textContent) && main.querySelector('[data-key="d-' + j.id + ':stop-retry"]'), 'its page still says that it is tried again');
+    w.action(j.id, 'stop-retry', '');
+    assert.ok(!j.retry_at, 'an order that is taken ends it');
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('audit record: every order the manager can write down has words, in both languages', async () => {
+    const dir = path.join(__dirname, '..');
+    const src = (f) => fs.readFileSync(path.join(dir, f), 'utf8');
+    const list = (f, re) => (re.exec(src(f)) || [])[1].match(/"[a-z-]+"/g).map((s) => s.slice(1, -1));
+    const names = new Set(['refused']);
+    list('server.go', /var jobActions = \[\]string\{([\s\S]*?)\}/).forEach((a) => names.add('job.' + a));
+    const members = (kind, l) => l.forEach((a) => names.add(kind + (a === 'remove' ? '.remove-machines' : '.' + a)));
+    members('wave', list('waves.go', /var waveActions = \[\]string\{([\s\S]*?)\}/));
+    members('app-group', list('appgroup.go', /var appGroupActions = \[\]string\{([\s\S]*?)\}/));
+    const many = /var actActions = map\[string\]string\{([\s\S]*?)\n\}/.exec(src('act.go'))[1];
+    for (const m of many.matchAll(/^\t"([a-z-]+)":/gm)) names.add('machines.' + m[1]);
+    names.add('machines.old-off');
+    // Names written out where the entry is made, and those a call's path gives.
+    for (const f of fs.readdirSync(dir).filter((x) => /\.go$/.test(x) && !/_test\.go$/.test(x))) {
+      const s = src(f);
+      for (const m of s.matchAll(/\.audit(?:As|Many|Result|Node|Actor|)\((?:[^"\n]|"manager"|"")*?"([a-z-]+(?:\.[a-z-]+)+)"/g)) names.add(m[1]);
+      for (const m of s.matchAll(/\b(?:act|action)\s*:?= "([a-z-]+\.[a-z-]+)"/g)) names.add(m[1]);
+    }
+    for (const m of src('auditnames.go').matchAll(/return "([a-z-]+(?:\.[a-z-]+)+)"/g)) names.add(m[1]);
+    assert.ok(names.size > 120 && ['job.source-take', 'machines.old-off', 'wave.remove-machines', 'node.reclaimed', 'connection.certificate-renewed', 'settings.change'].every((n) => names.has(n)), 'the names were found: ' + names.size);
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&scale=300', lang), T = win.HC.t;
+      assert.deepStrictEqual([...names].filter((n) => !win.HC.hasText('hk.au.a.' + n)), [], lang + ': an order without words');
+      if (lang === 'th') assert.deepStrictEqual([...names].filter((n) => !/[\u0E00-\u0E7F]/.test(T('hk.au.a.' + n)) && n !== 'job.cutover'), [], 'Thai words');
+      const A = win.HC.app, orig = A.demo.api;
+      const row = (action, f) => ({ at: new Date(Date.now() - 60000).toISOString(), actor: 'ops', action: action, target: 'x', f: f });
+      A.demo.api = (p, o) => /^\/api\/audit/.test(p) ? Promise.resolve({ entries: [row('machines.start.start', { matched: 900 }), row('machines.start.stop', { not_started: 12 }), row('wave.remove', { done: ['a'] }), row('wave.remove'), row('app-group.remove', { done: 0, refused: 1 }), row('job.source-take'), row('api.post')] }) : orig(p, o);
+      A.audit = null;
+      await visit(win, '#/audit'); await win.timers.advance(2000);
+      const said = win.document.getElementById('main').querySelectorAll('[data-audit]').map((r) => r.querySelector('[data-audit-action]').textContent);
+      assert.deepStrictEqual(said, [T('hk.au.many.start', { what: T('hk.au.a.machines.start') }), T('hk.au.many.stop', { what: T('hk.au.a.machines.start') }), T('hk.au.a.wave.remove-machines'), T('hk.au.a.wave.remove'), T('hk.au.a.app-group.remove-machines'), T('hk.au.a.job.source-take'), 'api.post'], lang);
+      assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
   });
 
   await test('Thai console: a failed step and the capacity notice read in Thai, the platform\'s own words stay; the SCP form ends with its two optional choices', async () => {
@@ -9270,7 +13764,10 @@ function stateWith(jobs, extraNodes) {
     const form = sm().querySelectorAll('div').filter((x) => x.getAttribute('data-route-form') === pool)[0];
     assert.ok(form, 'the form');
     assert.ok(r3k(form, 'select', 'route-net-' + pool) && r3k(form, 'select', 'route-ds-' + pool) && r3k(form, 'input', 'route-name-' + pool) && r3k(form, 'input', 'route-useimg-' + pool), 'its fields');
-    const at = ['Network while copying', 'Datastore', 'VM group while copying', 'What this destination is called', 'Use an ISO image already in SCP', 'Use this pool through SCP'].map((x) => form.textContent.indexOf(x));
+    const at = ['Network while copying', 'Datastore', 'VM group while copying', 'What this destination is called', 'Use an ISO image already in SCP', 'Use this pool'].map((x) => form.textContent.indexOf(x));
+    // While it is open the row's state is what the form asks for; nothing sends the person to the HCI's sign-in.
+    const top = sm().querySelectorAll('[data-pool]').filter((r) => r.getAttribute('data-pool') === pool)[0];
+    assert.ok(top.textContent.indexOf(sw.HC.t('scp.state.chooseNet')) >= 0 && !top.querySelector('[data-pool-text]') && !/Sign in to the HCI|Needs the HCI sign-in/.test(top.textContent), top.textContent);
     assert.ok(at.every((x) => x >= 0) && at.every((x, i) => !i || x > at[i - 1]), 'network, datastore, group; then the name and an image already in SCP, last before the button: ' + at);
     assert.deepStrictEqual(badText(sw), []); assert.deepStrictEqual(Object.keys(sw.HC.i18n.missing), []);
   });
@@ -9307,7 +13804,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(asked.some((p) => /[?&]since=/.test(p)) && !asked.some((p) => /[?&]until=/.test(p)), 'since is sent, an empty until is not: ' + asked.slice(-1)[0]);
     assert.strictEqual(main().querySelectorAll('[data-audit]').length, 0, 'nothing from tomorrow on');
     to.value = day(new Date()); to.dispatchEvent(mkEvent('input')); to.dispatchEvent(mkEvent('change')); await win.timers.advance(1500);
-    assert.ok(main().querySelector('[data-audit-range-bad]'), 'a first day after the last day is said');
+    assert.ok(main().querySelector('[data-audit-range-bad]') && !main().querySelector('.empty') && !main().querySelector('[data-audit-shown]'), 'a first day after the last day is said, once');
     from.value = day(new Date()); from.dispatchEvent(mkEvent('input')); from.dispatchEvent(mkEvent('change')); await win.timers.advance(1500);
     assert.ok(!main().querySelector('[data-audit-range-bad]') && main().querySelectorAll('[data-audit]').length >= 2, 'today: its entries');
     assert.ok(asked.some((p) => /[?&]until=/.test(p)), 'until is sent');
@@ -9327,7 +13824,10 @@ function stateWith(jobs, extraNodes) {
     r3k(main(), 'input', 'arch-days').value = '45'; r3k(main(), 'input', 'arch-days').dispatchEvent(mkEvent('input'));
     r3k(main(), 'button', 'arch-save').click(); await win.timers.advance(800);
     assert.strictEqual(w.options.archive_after_days, 45);
-    assert.ok(/Keep the file like a password/.test(main().textContent) && /tokens the sources use/.test(main().textContent), 'the backup warning');
+    r3k(main(), 'button', 'bk-get').click(); await win.timers.advance(50);
+    const ask = win.document.body.querySelector('dialog');
+    assert.ok(/Keep the file like a password/.test(ask.textContent) && /tokens the sources use/.test(ask.textContent), 'the backup warning, where it is taken');
+    ask.querySelectorAll('button').filter((b) => b.textContent === win.HC.t('common.cancel'))[0].click(); await win.timers.advance(50);
     assert.ok(main().querySelector('[data-audit-card]').querySelectorAll('[data-audit]').length >= 1, 'the newest changes');
     await visit(win, '#/archive');
     await win.timers.advance(300);
@@ -9337,6 +13837,7 @@ function stateWith(jobs, extraNodes) {
     else assert.ok(!r3k(main(), 'button', 'arch-more'), 'no More when all are shown');
     const q = r3k(main(), 'input', 'arch-q'); q.value = 'zzzz-nothing'; q.dispatchEvent(mkEvent('input')); await win.timers.advance(600);
     assert.strictEqual(main().querySelectorAll('[data-archived]').length, 0, 'searched');
+    assert.ok(/No machine matches/.test(main().textContent) && !/after its cutover|0 machines/.test(main().textContent), 'what was not found is not said of the archive: ' + main().textContent.slice(0, 300));
     await visit(win, '#/audit');
     await win.timers.advance(300);
     const all = +main().querySelector('[data-audit-shown]').getAttribute('data-audit-shown');
@@ -9344,12 +13845,16 @@ function stateWith(jobs, extraNodes) {
     const shown = +main().querySelector('[data-audit-shown]').getAttribute('data-audit-shown');
     assert.ok(shown > 0 && shown < all, 'refused only: ' + shown + ' of ' + all);
     assert.ok(main().querySelectorAll('[data-audit]').every((r) => r.classList.contains('is-bad')), 'each with its reason');
-    // The manager's address: the rule is said before the change; then the countdown.
+    assert.ok(main().querySelectorAll('[data-audit]').every((r) => !/done/.test(r.textContent)), 'an order that was taken is not called done');
+    // The manager's address: the rule is said in the question before the change; then the countdown.
     await visit(win, '#/settings?g=manager');
+    const card = () => main().querySelector('[data-network-card]');
+    assert.ok(/192\.0\.2\.53, 192\.0\.2\.54/.test(card().textContent) && !/data disk/.test(card().textContent), 'what holds now; that it is kept is said once, below');
     r3k(main(), 'button', 'net-open').click(); await win.timers.advance(50);
-    assert.ok(/within 60 seconds/.test(main().textContent), 'the 60 seconds said before');
+    assert.ok(!/192\.0\.2\.53, 192\.0\.2\.54/.test(card().textContent), 'while it is being changed the values stand in the form only');
     const dns = r3k(main(), 'input', 'net-dns'); dns.value = '192.0.2.99'; dns.dispatchEvent(mkEvent('input'));
     r3k(main(), 'button', 'net-apply').click(); await win.timers.advance(50);
+    assert.ok(/within 60 seconds/.test(win.document.querySelectorAll('dialog').slice(-1)[0].textContent), 'the 60 seconds said before');
     lastBtn(win).click(); await win.timers.advance(800);
     assert.ok(main().querySelector('[data-net-left]') && r3k(main(), 'button', 'net-keep'), 'counting down, with Keep');
     r3k(main(), 'button', 'net-keep').click(); await win.timers.advance(800);
@@ -9357,9 +13862,86 @@ function stateWith(jobs, extraNodes) {
     // Time zone: refused text as the manager says it.
     const tz = r3k(main(), 'input', 'tz-in'); tz.value = 'nowhere'; tz.dispatchEvent(mkEvent('input'));
     r3k(main(), 'button', 'tz-save').click(); await win.timers.advance(800);
-    assert.ok(/unknown time zone "nowhere"/.test(main().textContent), 'refused, in its words');
+    assert.ok(main().textContent.includes('"nowhere" is not a time zone.') && main().textContent.split('+07:00').length === 2, 'refused, and what the field takes is said once');
+    // A backup that is set aside: once that it waits, and what to do; a file that is none is said to be none.
+    const R = win.HC.app.restore, h = w.handle.bind(w);
+    R.staged = await h('/api/restore', { method: 'POST', body: { format: 'hcimig-backup/1', manager_id: 'old-one', state: { manager_id: 'old-one', jobs: [1, 2] }, archive: [1] } });
+    await visit(win, '#/settings?g=house');
+    const bk = main().querySelector('[data-backup-card]').textContent;
+    assert.ok(bk.includes('Restart the manager to put it in place. The file holds 2 machines and 1 in the archive (manager old-one).') && !/restart it now|takes the place/.test(bk), bk);
+    assert.ok(/holds no certificate/.test(main().querySelector('[data-restore-note]').textContent), 'the note in plain words');
+    await assert.rejects(async () => h('/api/restore', { method: 'POST', body: { format: 'x' } }), (e) => win.HC.core.managerText(e.message) === 'This file is not a backup of hcimig.');
     assert.deepStrictEqual(badText(win), []);
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('the name of the manager (' + lang + '): given in Settings beside its IP, checked first, and taken back; machines that lost it are named with what to do', async () => {
+    const win = await bootDemo('?demo=1&scale=300', lang), T = win.HC.t;
+    const A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main');
+    const box = () => main().querySelector('[data-mgr-name]');
+    await visit(win, '#/settings?g=manager'); await win.timers.advance(400);
+    assert.strictEqual(box().getAttribute('data-mgr-name'), 'none');
+    assert.ok(box().textContent.includes('192.0.2.50:8443') && box().textContent.includes(T('hk.name.why')) && !box().querySelector('[data-moved]'), box().textContent);
+    assert.ok(!r3k(box(), 'button', 'mgrname-ip'), 'nothing to take back');
+    const type = async (v) => { const i = r3k(main(), 'input', 'mgrname-in'); i.value = v; i.dispatchEvent(mkEvent('input')); r3k(main(), 'button', 'mgrname-save').click(); await win.timers.advance(800); };
+    r3k(box(), 'button', 'mgrname-open').click(); await win.timers.advance(50);
+    assert.ok(box().textContent.includes(T('hk.name.hint', { ip: '192.0.2.50' })), 'where it has to lead');
+    // DNS does not know it: said in this language, with what to enter there, and only then a way round.
+    assert.ok(!r3k(main(), 'button', 'mgrname-anyway'));
+    await type('typo.example.com');
+    assert.ok(box().textContent.includes(T('hk.name.lookup', { name: 'typo.example.com', ip: '192.0.2.50' })) && !w.mgrName.name, box().textContent);
+    assert.ok(r3k(main(), 'button', 'mgrname-anyway'), 'a person may know better');
+    await type('hcimig.example.com');
+    assert.strictEqual(box().getAttribute('data-mgr-name'), 'hcimig.example.com');
+    assert.ok(/hcimig\.example\.com:8443 \(192\.0\.2\.50\)/.test(box().textContent), box().textContent);
+    r3k(box(), 'button', 'mgrname-ip').click(); await win.timers.advance(800);
+    assert.strictEqual(box().getAttribute('data-mgr-name'), 'none');
+    r3k(box(), 'button', 'mgrname-open').click(); await win.timers.advance(50);
+    await type('only-there.example.com');
+    r3k(main(), 'button', 'mgrname-anyway').click(); await win.timers.advance(800);
+    assert.strictEqual(w.mgrName.name, 'only-there.example.com');
+    // Its IP changed, and some have not called since.
+    const names = Array.from({ length: 8 }, (_, i) => 'app0' + (i + 1));
+    const mv = { was: '192.0.2.9', at: new Date(Date.now() - 3600e3).toISOString(), know: 3, of: 13, not: names.map((n) => ({ name: n, kind: 'agent', why: 'silent', do: 'install' }))
+      .concat([{ name: 'db-iso', kind: 'agent', why: 'silent', do: 'screen' }, { name: 'new-web', kind: 'receiver', why: 'silent', do: 'itself' }]) };
+    w.mgrName.moved = mv; A.mgrName.at = 0;
+    await visit(win, '#/settings?g=copy'); await visit(win, '#/settings?g=manager'); await win.timers.advance(800);
+    const said = main().querySelector('[data-network-card]').querySelector('[data-moved="own"]');
+    assert.ok(said, 'said where the address is set');
+    const line = (d) => said.querySelector('[data-moved-do="' + d + '"]').textContent;
+    assert.ok(line('install').includes('app01, app02, app03, app04, app05, app06') && line('install').includes(T('hk.moved.more', { n: 2 })) && !line('install').includes('app07'), line('install'));
+    assert.ok(line('screen').includes('db-iso') && line('itself').includes('new-web') && said.querySelector('a').getAttribute('href') === '#/add');
+    assert.ok(main().textContent.includes(win.HC.tn('hk.moved.own', 10, { n: 10, was: '192.0.2.9' })));
+    // Where the operating system has the network, only the name can be set here.
+    w.net.managed = false; A.net.at = 0;
+    await visit(win, '#/settings?g=copy'); await visit(win, '#/settings?g=manager'); await win.timers.advance(800);
+    assert.ok(main().querySelector('[data-network-os]') && !r3k(main(), 'button', 'net-open') && r3k(main(), 'button', 'mgrname-open') && !main().textContent.includes(T('hk.net.static')), 'nothing else to change');
+    assert.ok(!main().textContent.includes(T('hk.net.intro')), 'and no keys of a screen that it does not have');
+    // The same for the public address, where that is set.
+    A.wan = Object.assign({}, A.wan || {}, { enabled: true, running: true, listen: ':8444', public_address: '100.72.1.2:443', moved: { was: 'old.example.com:443', know: 0, of: 1, not: [{ name: 'branch-1', kind: 'agent', why: 'older', do: 'install' }] } });
+    A.forms.wan = null;
+    await visit(win, '#/settings?g=sites'); await win.timers.advance(50);
+    const sites = main().querySelector('[data-moved="public"]');
+    assert.ok(sites && sites.textContent.includes('branch-1') && sites.textContent.includes(T('hk.moved.keep')), 'at the public address');
+    assert.ok(main().textContent.includes(T('wan.addressShared')), 'an address that the internet does not lead to');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  await test('machines that are silent for a reason at this end have one cause with what to do, in both languages', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&scale=300', lang), T = win.HC.t;
+      const w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
+      const was = w.causeFor;
+      w.causeFor = function () { const c = was.apply(this, arguments); return /^source-offline/.test(c || '') ? 'sites-offline:4' : /^receiver-offline/.test(c || '') ? 'manager-moved:192.0.2.9' : c; };
+      w._rowsClean = false; w._rowsAt = 0; w.changed();
+      await visit(win, '#/today'); await win.timers.advance(1500);
+      await visit(win, '#/machines?cause=' + encodeURIComponent('sites-offline:4')); await win.timers.advance(800);
+      assert.ok(main().textContent.includes(T('fl.cause.sites-offline', { v: '4' })), main().textContent.slice(0, 600));
+      assert.ok(T('cw.manager-moved', { was: '192.0.2.9' }).includes('192.0.2.9') && T('cw.sites-offline', { n: '4' }).includes('4'));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
   });
 
   await test('an older manager: one banner names what needs a newer one; All machines falls back to the pipeline instead of an error', async () => {
@@ -9444,6 +14026,20 @@ function stateWith(jobs, extraNodes) {
       assert.ok(erp.shadow_live.accepted_at && erp.shadow_live.accepted_by, 'the word is recorded first, with who');
       assert.strictEqual(erp.state, 'cutover', 'then the cutover is taken');
     });
+    await test('volumes of which no shadow copy can be made (' + lang + '): the Cut over dialog says to stop what writes there, not to put a shadow copy right', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const w = win.HC.app.demo.world, erp = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.name === 'erp-db01')[0];
+      const F = 'F: (no shadow copy is made of it: it is exFAT, and hcimig takes only NTFS and ReFS volumes into a shadow copy set)', D = 'D: (no shadow copy: Win32_ShadowCopy.Create returned 0x8004231f)';
+      for (const c of [[[F], 'live.unsafeFs'], [[F, D], 'live.unsafe']]) {
+        erp.shadow_live = { volumes: c[0], at: new Date().toISOString(), pass: 3 };
+        await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(erp.id)); w.changed(); await win.timers.advance(4000);
+        win.document.getElementById('main').querySelectorAll('button').filter((x) => (x.getAttribute('data-key') || '') === 'd-' + erp.id + ':cutover')[0].click();
+        await win.timers.advance(50);
+        const all = win.document.body.querySelectorAll('dialog'), d = all[all.length - 1], hold = d.querySelector('[data-live-hold]');
+        assert.ok(hold && hold.textContent.indexOf(win.HC.t(c[1], { at: win.HC.core.when(erp.shadow_live.at, Date.now()), vols: c[0].join('; ') })) >= 0, c[1] + ': ' + (hold && hold.textContent));
+        d.close(); await win.timers.advance(50);
+      }
+    });
     await test('disks that stay behind (' + lang + '): named with their size when the machine is set up and in the Cut over dialog, which asks for the person\'s word', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
@@ -9476,6 +14072,67 @@ function stateWith(jobs, extraNodes) {
       await press(T('act.cutoverNow'));
       assert.ok(erp.stay_behind && erp.stay_behind.accepted_by && erp.stay_behind.disks.length === 2, 'the word is recorded first, with who and for which disks');
       assert.strictEqual(erp.state, 'cutover', 'then the cutover is taken');
+    });
+    await test('new and empty disks (' + lang + '): chosen when a machine is set up or later, offered only where the system does not need the disk, and copied first where the copied system turns out to need it', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), w = A.demo.world;
+      const key = (at, k) => at.querySelectorAll('button,input').filter((x) => x.getAttribute('data-key') === k)[0], tick = async (b, on) => { b.checked = on; b.dispatchEvent(mkEvent('change')); await win.timers.advance(50); };
+      const says = () => main().querySelector('[data-disks-left]').textContent, job = (name) => Object.values(w.jobs).filter((x) => x.name.indexOf(name) >= 0)[0];
+      // Set up: the disk of recordings, not the one that the machine starts from and not that of its database.
+      const src = A.M.sources.filter((x) => x.name === 'cctv-rec')[0];
+      const open = async () => { await visit(win, '#/'); await visit(win, '#/setup/' + src.id); if (key(main(), 'setup-adv-btn').getAttribute('aria-expanded') !== 'true') key(main(), 'setup-adv-btn').click(); await win.timers.advance(50); };
+      const offered = () => [0, 1, 2].map((i) => !!key(main(), 'setup-empty-PhysicalDrive' + i));
+      await open();
+      assert.deepStrictEqual(offered(), [false, true, false]);
+      assert.ok(main().textContent.indexOf('PhysicalDrive1 · 7.3 TB · D: Recordings (' + T('src.used', { size: '7.1 TB' }) + ')') >= 0 && main().textContent.indexOf(T('newdisk.hint')) >= 0, 'what lies on it, and what the choice means');
+      const caps = A.caps.list, knows = w.nodes[src.id].knows;
+      A.caps.list = caps.filter((x) => x !== 'jobs.empty-disks'); await open();
+      assert.deepStrictEqual(offered(), [false, false, false], 'a manager of before');
+      A.caps.list = caps; w.nodes[src.id].knows = []; w.changed(); await win.timers.advance(16000); await open();
+      assert.deepStrictEqual(offered(), [false, false, false], 'a reader of before');
+      w.nodes[src.id].knows = knows; w.changed(); await win.timers.advance(16000); await open();
+      await tick(key(main(), 'setup-disk-PhysicalDrive1'), false);
+      assert.deepStrictEqual(offered(), [false, false, false], 'one that the new VM does not have');
+      await tick(key(main(), 'setup-disk-PhysicalDrive1'), true); await tick(key(main(), 'setup-empty-PhysicalDrive1'), true);
+      assert.ok(main().textContent.indexOf(win.HC.tn('newdisk.shares', 1, { list: 'Export' })) > 0, 'the folder that others reach');
+      key(main(), 'setup-save-only').click(); await win.timers.advance(2000);
+      const cam = job('cctv-rec');
+      assert.deepStrictEqual([plain(cam.empty_disks).join(), plain(cam.disks).join(), cam.spec.disk_mb.length], ['PhysicalDrive1', 'PhysicalDrive0,PhysicalDrive1,PhysicalDrive2', 3]);
+      assert.ok(/ those that others reach over the network: Export$/.test(cam.log.filter((l) => /as chosen, the new VM gets PhysicalDrive1/.test(l))[0]), cam.log.join('\n'));
+      assert.strictEqual(says(), 'PhysicalDrive0, PhysicalDrive2 · ' + T('newdisk.list', { list: 'PhysicalDrive1' }));
+      // Later, where a disk is written over again and again.
+      const nvr = job('gate-nvr'), page = async () => { await visit(win, '#/'); w.changed(); await win.timers.advance(4000); await visit(win, '#/machine/' + nvr.id); await win.timers.advance(1500); };
+      await page();
+      assert.ok(main().querySelector('[data-written-over]').textContent === T('newdisk.over', { disk: 'sdb', size: '690 GB' }) && T('newdisk.over').indexOf(T('newdisk.choose')) > 0 && T('newdisk.over').indexOf(T('jset.change')) > 0, 'names the button and the choice as they are');
+      const sent = [], act = w.action; w.action = function (id, what, arg) { sent.push(what + ' ' + (typeof arg === 'string' ? arg : JSON.stringify(arg))); return act.apply(this, arguments); };
+      key(main(), 'd-jset').click(); await win.timers.advance(200);
+      assert.ok(key(main(), 'js-empty-sdb') && !key(main(), 'js-empty-sda'), 'the settings');
+      await tick(key(main(), 'js-empty-sdb'), true); key(main(), 'js-save').click(); await win.timers.advance(2000);
+      assert.deepStrictEqual(sent, ['settings {"empty_disks":["sdb"]}']);
+      await page();
+      assert.ok(says() === 'sda · ' + T('newdisk.list', { list: 'sdb' }) && !main().querySelector('[data-written-over]') && !main().querySelector('[data-empty-hold]'), says());
+      // The copied system has its swap file there: on the page with a button, in the dialog with a box.
+      nvr.empty_needed = [{ disk: 'sdb', why: 'paging', on: '/srv/rec' }];
+      await page();
+      const note = main().querySelector('[data-empty-hold]'), why = lang === 'en' ? 'disk sdb cannot be new and empty on the new VM: the page file or swap file of the system lies on it (/srv/rec). Choose to copy it' : T('ms.emDisk', { disk: 'sdb', why: T('ms.emPaging', { on: '/srv/rec' }) }) + ' ' + T('ms.emCopy');
+      assert.ok(note.textContent.indexOf(T('newdisk.title', { list: 'sdb' })) >= 0 && note.textContent.indexOf(why) >= 0 && note.textContent.indexOf(win.HC.tn('newdisk.copy', 1)) > 0, note.textContent);
+      nvr.state = 'syncing'; await page();
+      assert.ok(!key(main(), 'empty-copy-' + nvr.id) && main().querySelector('[data-empty-hold]').textContent.indexOf(T('newdisk.wait')) > 0, 'not while a copy runs');
+      nvr.state = 'synced'; await page();
+      main().querySelectorAll('button').filter((x) => x.getAttribute('data-key') === 'd-' + nvr.id + ':cutover')[0].click(); await win.timers.advance(50);
+      const d = win.document.body.querySelector('dialog'), cut = async () => { d.querySelectorAll('button').filter((b) => b.textContent === T('act.cutoverNow'))[0].click(); await win.timers.advance(2000); };
+      const name = d.querySelectorAll('input').filter((x) => ['radio', 'checkbox'].indexOf(x.getAttribute('type')) < 0 && x.getAttribute('data-key') !== 'cut-stop-services')[0]; name.value = nvr.name; name.dispatchEvent(mkEvent('input'));
+      assert.ok(d.querySelector('[data-empty-hold]').textContent.indexOf(T('newdisk.copyFirst', { size: '3.6 TB', took: win.HC.core.duration(3726 * 1073741824 / 180e6) })) > 0, d.querySelector('[data-empty-hold]').textContent);
+      sent.length = 0; await cut();
+      assert.ok(d.open && !sent.length && d.textContent.indexOf(T('newdisk.ackNeeded')) > 0, 'asked for first');
+      await tick(key(d, 'cut-empty-copy'), true); await cut();
+      assert.ok(sent[0] === 'settings {"empty_disks":[]}' && /^cutover/.test(sent[sent.length - 1]) && nvr.state === 'cutover', sent.join('; '));
+      // The adaptation found it: the story says so and names the button.
+      Object.assign(nvr, { state: 'failed', failed_step: 'finalize.starts', empty_disks: ['sdb'], empty_needed: [{ disk: 'sdb', why: 'paging' }], source_hold: { why: 'adapt', starts: 'empty', reason: 'x', at: new Date().toISOString() } });
+      await page();
+      assert.ok(main().textContent.indexOf(T('story.adapt.empty')) >= 0 && main().textContent.indexOf(T('story.adapt.todoEmpty', { button: win.HC.tn('newdisk.copy', 1), again: T(win.HC.core.onceMore(nvr).label).replace(/…$/, '') })) > 0, main().textContent);
+      key(main(), 'empty-copy-' + nvr.id).click(); await win.timers.advance(3000);
+      assert.ok(!(nvr.empty_disks || []).length && !main().querySelector('[data-empty-hold]'), 'copied from now on');
+      assert.deepStrictEqual(badText(win), []);
     });
     await test('one moment (' + lang + '): a running Linux machine whose writes are not recorded is asked about before its cutover: pause them, or a person\'s word; after a final copy that did not get there the ways on are offered, none is forced', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
@@ -9591,6 +14248,270 @@ function stateWith(jobs, extraNodes) {
       d = await open('cutover');
       assert.ok(!hold(d), 'nothing of it once it has served');
     });
+    await test('volumes of a Windows machine read while it runs (' + lang + '): the final copy that did not come to one point in time says what can be done there, and each question takes its own word', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), w = A.demo.world;
+      const j = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.name === 'erp-db01')[0], now = () => new Date().toISOString();
+      const box = (key) => win.document.body.querySelector('dialog').querySelectorAll('input').filter((x) => x.getAttribute('data-key') === key)[0];
+      const why = 'parts of D: are up to 9 s later than others';
+      const open = async () => {
+        await visit(win, '#/'); await win.timers.advance(16000); w.changed();
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000);
+        const page = main().textContent;
+        main().querySelectorAll('button').filter((x) => /:cutover$/.test(x.getAttribute('data-key') || ''))[0].click(); await win.timers.advance(50);
+        return page;
+      };
+      const go = async (tick) => {
+        const d = win.document.body.querySelector('dialog');
+        const i = d.querySelectorAll('input').filter((x) => ['radio', 'checkbox', 'datetime-local'].indexOf(x.getAttribute('type')) < 0 && x.getAttribute('data-key') !== 'cut-stop-services')[0];
+        i.value = j.name; i.dispatchEvent(mkEvent('input'));
+        tick.forEach((k) => { box(k).checked = true; box(k).dispatchEvent(mkEvent('change')); });
+        d.querySelectorAll('button').filter((b) => b.textContent === T('act.cutoverNow'))[0].click(); await win.timers.advance(2000);
+      };
+      const failed = () => { delete j.retry_at; j.state = 'failed'; j.failed_step = 'source.moment'; j.detail = 'the final copy does not show this machine as it was at one moment: x'; j.one_moment = { of: ['D:'], why: why, at: now(), pass: 4 }; };
+      failed();
+      j.shadow_live = { volumes: ['F: (it is FAT32; the writes to PhysicalDrive2 are not recorded)'], at: now(), pass: 3 };
+      const page = await open();
+      assert.ok(page.indexOf(T('story.mixed.title')) >= 0 && page.indexOf(why) >= 0 && page.indexOf(T('story.mixed.todoPaused')) >= 0 && page.indexOf(T('story.mixed.todo')) < 0, 'the page offers no pause, which Windows has not');
+      const h = win.document.body.querySelector('[data-moment-hold]');
+      assert.ok(h && h.getAttribute('data-moment-hold') === 'word' && h.textContent.indexOf(why.slice(1)) >= 0 && h.textContent.indexOf(T('moment.pause')) < 0, 'nor does the dialog: ' + (h && h.textContent));
+      await go(['cut-live-ack']);
+      assert.ok(j.state === 'cutover' && j.shadow_live.accepted_at && !j.one_moment.accepted_at, 'the word for F: is not one for D:');
+      failed(); delete j.shadow_live.accepted_at;
+      await open(); await go(['cut-live-ack', 'cut-moment-ack']);
+      assert.ok(j.state === 'cutover' && j.shadow_live.accepted_at && j.one_moment.accepted_at, 'both, each by its own tick');
+      // The final copy that could not begin: whole, and in the reader's language.
+      const said = win.HC.core.managerText('the final copy did not start, and the cutover did not happen: it has to read D: (no shadow copy: no room; the writes to PhysicalDrive1 are not recorded) while Windows runs, and cannot read again at its end what is written there meanwhile. What is read while Windows writes may not fit together, so nothing was read. Cut over again when the cause is gone. Or make another copy first: if the volume has to be read while Windows runs, you can accept that before the cutover');
+      if (lang === 'th') assert.ok(said.indexOf('D: (no shadow copy: no room; the writes to PhysicalDrive1 are not recorded)') >= 0 && !/did not start|Cut over again|Or make/.test(said), said);
+    });
+    await test('time for a cutover (' + lang + '): under the field stands in which hours least changes, one click takes them, and a word when the time chosen is among the busiest; of a machine, a wave and a group', async () => {
+      const win = await bootDemo('?demo=1&scale=3000', lang), w = win.HC.app.demo.world, C = win.HC.core;
+      const T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const field = () => dlg().querySelectorAll('input').filter((i) => i.type === 'datetime-local' || i.getAttribute('type') === 'datetime-local')[0];
+      const box = () => dlg().querySelector('.cut-time'), busy = () => box().querySelector('[data-time-busy]'), take = () => r3k(dlg(), 'button', 'time-take');
+      const least = () => box().querySelector('[data-time-least]'), set = async (ms) => { field().value = C.localInput(ms); field().dispatchEvent(mkEvent('input')); await win.timers.advance(800); };
+      const cancel = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(50); };
+      const next = (h) => { const d = new Date(Date.now() + 86400000); d.setHours(h, 0, 0, 0); return d.getTime(); };
+      const asked = [], handle = w.handle;
+      w.handle = function (path, o) { if (/cutover-time/.test(path)) asked.push(path); return handle.call(this, path, o); };
+
+      // A machine: no time is chosen yet.
+      const j = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.state === 'synced' && x.passes.filter((p) => p.ok).length > 1 && !x.app_group && !x.cutover_plan && w.nodes[x.source_node].online)[0];
+      await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(300);
+      r3k(main(), 'button', 'd-' + j.id + ':plan').click(); await win.timers.advance(500);
+      assert.ok(asked.length === 1 && /\/api\/jobs\/[^/]+\/cutover-time$/.test(asked[0]), 'asked about now: ' + asked);
+      // The sample is busiest from 21:00. In the hour before, "now" runs into it: that is no word yet, no time is chosen.
+      assert.ok(!busy() && least() && take() && box().textContent.indexOf(T('ct.seen', { n: 6 })) > 0 && box().textContent.indexOf('03:00–05:00') > 0 && box().textContent.indexOf('21:00–23:00') > 0, box().textContent);
+      take().click(); await win.timers.advance(800);
+      assert.ok(/T03:00$/.test(field().value) && Date.parse(field().value) > Date.now(), 'one click: ' + field().value);
+      assert.ok(least() && !take() && asked.length === 2 && /\?at=/.test(asked[1]), 'nothing left to take: ' + box().textContent);
+      await set(next(21) + 600000);
+      assert.ok(busy() && take() && box().textContent.indexOf('21:00–23:00') < 0, 'a busy hour, said once: ' + box().textContent);
+      await set(next(12));
+      assert.ok(!busy() && take(), 'neither busy nor quiet: ' + box().textContent);
+      // An answer for a time that is not chosen any more is not shown; nor is anything where nothing is known.
+      const was = w.cutoverTime, late = [];
+      w.cutoverTime = function (js, q) { late.push(q.at); return { at: q.at, changes: Object.assign(was.call(this, js, q).changes, { days: late.length }) }; };
+      field().value = C.localInput(next(14)); field().dispatchEvent(mkEvent('input')); await win.timers.advance(310);
+      field().value = C.localInput(next(15)); field().dispatchEvent(mkEvent('input')); await win.timers.advance(800);
+      assert.ok(late.length === 2 && box().textContent.indexOf(T('ct.seen', { n: 2 })) >= 0, late.join(' ') + box().textContent);
+      w.cutoverTime = function (js, q) { return { at: q.at, changes: { days: 5, machines: 1, unseen: 'weekend', least: { from: new Date(next(3)).toISOString(), to: new Date(next(5)).toISOString(), bytes: 1000 }, most: { from: new Date(next(8)).toISOString(), to: new Date(next(18)).toISOString(), bytes: 5e8 } } }; };
+      await set(next(16));
+      assert.ok(box().textContent.indexOf(T('ct.little')) > 0 && box().textContent.indexOf(T('ct.no.weekend')) > 0, box().textContent);
+      w.cutoverTime = function (js, q) { return { at: q.at }; };
+      await set(next(17));
+      assert.strictEqual(box().textContent, '');
+      w.cutoverTime = function () { throw Object.assign(new Error('gone'), { status: 404 }); };
+      await set(next(18));
+      assert.strictEqual(box().textContent, '');
+      w.cutoverTime = was;
+      await cancel();
+
+      // A wave: inside its window. More machines than are named, one that is busy in the quiet hours too.
+      const wave = w.waves['w-pilot'];
+      wave.window_start = new Date(next(20)).toISOString(); wave.window_end = new Date(next(20) + 10 * 3600000).toISOString();
+      await visit(win, '#/waves/w-pilot'); await win.timers.advance(300);
+      asked.length = 0;
+      r3k(main(), 'button', 'wv-plan').click(); await win.timers.advance(500);
+      assert.ok(asked.length === 1 && /\/api\/waves\/w-pilot\/cutover-time\?at=/.test(asked[0]), 'asked about the start of the window: ' + asked);
+      assert.ok(busy() && take() && box().textContent.indexOf(win.HC.tn('bulk.andMore', +busy().getAttribute('data-time-busy') - 3, { n: +busy().getAttribute('data-time-busy') - 3 })) > 0, box().textContent);
+      take().click(); await win.timers.advance(800);
+      assert.ok(!busy() && !take() && Date.parse(field().value) === next(21), field().value + ' ' + box().textContent);
+      w.cutoverTime = function (js, q, x) { const r = was.call(this, js, q, x); r.changes.least.busy = ['odd-01']; return r; };
+      await set(next(23));
+      assert.ok(box().textContent.indexOf(T('ct.leastBut', { names: 'odd-01' })) > 0, box().textContent);
+      w.cutoverTime = was;
+      await cancel();
+
+      // A group.
+      await visit(win, '#/groups/web-farm'); await win.timers.advance(300);
+      asked.length = 0;
+      r3k(main(), 'button', 'ag-plan').click(); await win.timers.advance(500);
+      assert.ok(asked.length === 1 && /\/api\/app-groups\/web-farm\/cutover-time\?at=/.test(asked[0]) && least(), asked + box().textContent);
+      await cancel();
+      assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+
+      // A manager of before is not asked.
+      win.HC.app.caps.list = win.HC.app.caps.list.filter((x) => x !== 'cutover-time'); asked.length = 0;
+      r3k(main(), 'button', 'ag-plan').click(); await win.timers.advance(400);
+      await set(next(21));
+      assert.ok(!asked.length && box().textContent === '', asked + box().textContent);
+      await cancel();
+    });
+    await test('scheduled jobs (' + lang + '): what the machine starts by itself about the time of the cutover is named before somebody decides, with a time without one to take; that they run twice only beside a source that stays on; nothing where there is none', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, C = win.HC.core;
+      const T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const close = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(50); };
+      const press = async (key) => { r3k(main(), 'button', key).click(); await win.timers.advance(800); };
+      const due = () => dlg().querySelector('[data-due]'), own = () => dlg().querySelector('[data-own-times]'), twice = () => dlg().querySelector('[data-cut-jobs]'), take = () => r3k(dlg(), 'button', 'time-take');
+      const db = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.source_node && w.nodes[x.source_node].name === 'erp-db01')[0], jobs = w.nodes[db.source_node].machine.scheduled.jobs, name = db.name;
+      const clock = (min) => { const d = new Date(); d.setHours(0, min, 0, 0); return C.clock(d.toISOString()); };
+      const next = (h, min) => { const d = new Date(Date.now() + 86400000); d.setHours(h, min, 0, 0); return d.getTime(); };
+      const day = new Date(), now = day.getHours() * 60 + day.getMinutes(), was = jobs.map((x) => x.times);
+
+      // Ordered now: one runs since ten minutes ago, the next comes in twenty.
+      jobs[0].times = [{ at: [(now + 1430) % 1440] }]; jobs[2].times = [{ at: [(now + 20) % 1440] }];
+      await visit(win, '#/machine/' + encodeURIComponent(db.id)); await win.timers.advance(300);
+      await press('d-' + db.id + ':cutover');
+      let txt = due().textContent;
+      assert.ok(due().getAttribute('data-due') === '2' && txt.indexOf(T('due.job', { name: 'Day end', at: clock((now + 1430) % 1440) }) + ' ' + T('due.took', { took: C.duration(2400) })) > 0 && txt.indexOf('Send GL to bank') > 0 && txt.indexOf(T('due.nowDo')) > 0, txt);
+      assert.ok(own().textContent.indexOf('SQL Server Agent') >= 0, own().textContent);
+      const both = () => { let n = twice(); while (n && n !== dlg()) { if (n.hidden) return false; n = n.parentNode; } return !!n; };
+      const after = async (v) => { const r = dlg().querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio' && i.value === v)[0]; r.checked = true; r.dispatchEvent(mkEvent('change')); await win.timers.advance(20); };
+      await after('keep');
+      assert.ok(both() && twice().textContent === T('due.both', { names: 'Day end, SQL Server Agent, Send GL to bank' }), 'both run them: ' + twice().textContent);
+      await after('shutdown');
+      assert.ok(!both(), 'a source that is shut down runs none');
+      await close();
+      jobs.forEach((x, i) => { x.times = was[i]; });
+
+      // Planned: under the time that is chosen, with one that is free of them.
+      await press('d-' + db.id + ':plan');
+      const field = () => dlg().querySelectorAll('input').filter((i) => i.getAttribute('type') === 'datetime-local')[0];
+      const set = async (ms) => { field().value = C.localInput(ms); field().dispatchEvent(mkEvent('input')); await win.timers.advance(800); };
+      assert.ok(!due() && own() && dlg().textContent.indexOf(T('due.nowDo')) < 0, 'no time is chosen yet: ' + dlg().textContent.slice(0, 600));
+      await set(next(22, 10));
+      txt = due().textContent;
+      assert.ok(due().getAttribute('data-due') === '2' && txt.indexOf(clock(1320)) > 0 && txt.indexOf(clock(1350)) > 0 && txt.indexOf(T('due.thenDo')) > 0, txt);
+      assert.ok(dlg().textContent.indexOf(T('ct.cut')) < 0 && take(), 'said once what is cut into: ' + dlg().textContent.slice(0, 900));
+      take().click(); await win.timers.advance(800);
+      assert.ok(!due() && Date.parse(field().value) > Date.now() && !take(), 'one click: ' + field().value);
+      // Nothing is known of the changes: the next time without a job.
+      const ask = w.cutoverTime;
+      w.cutoverTime = function (js, q, x) { const r = ask.call(this, js, q, x); delete r.changes; r.take = due2(r); return r; };
+      const due2 = (r) => r.due ? new Date(w.dueJobs([db]).near(Date.parse(r.at), Date.parse(r.at), Date.parse(r.at) + 86400000)).toISOString() : undefined;
+      await set(next(22, 10)); take().click(); await win.timers.advance(800);
+      assert.ok(field().value.slice(-5) === '23:30' && !due() && !take(), field().value);
+      w.cutoverTime = ask;
+      await close();
+      assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+
+      // One that starts nothing by itself: not a word.
+      const none = Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => { const n = w.nodes[x.source_node]; return x.state === 'synced' && n && n.online && !n.machine.scheduled && !w.srcOff(x); })[0];
+      await visit(win, '#/machine/' + encodeURIComponent(none.id)); await win.timers.advance(300);
+      await press('d-' + none.id + ':cutover');
+      assert.ok(dlg() && !due() && !own() && !twice(), dlg().textContent.slice(0, 600));
+      await close();
+    });
+    await test('when it is finished (' + lang + '): a wave and a group say it against the end of their window, and what to do where that is later: for the time that is chosen, on their pages, and before a group is cut over now', async () => {
+      const win = await bootDemo('?demo=1&scale=3000', lang), w = win.HC.app.demo.world, C = win.HC.core, HOUR = 3600000;
+      const T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const field = () => dlg().querySelectorAll('input').filter((i) => i.type === 'datetime-local' || i.getAttribute('type') === 'datetime-local')[0];
+      const set = async (ms) => { field().value = C.localInput(ms); field().dispatchEvent(mkEvent('input')); await win.timers.advance(800); };
+      const cancel = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(50); };
+      const next = (h) => { const d = new Date(Date.now() + 86400000); d.setHours(h, 0, 0, 0); return d.getTime(); };
+      const all = (root) => root.querySelectorAll('[data-finish]').map((x) => x.textContent.trim()), soon = (t) => C.soon(t, Date.now());
+      const asked = [], handle = w.handle;
+      w.handle = function (path, o) { if (/cutover-time/.test(path)) asked.push(path); return handle.call(this, path, o); };
+
+      const wave = w.waves['w-pilot'], js = w.waveJobs('w-pilot').map((id) => w.jobs[id]).filter((j) => j.state !== 'done');
+      js.forEach((j) => { delete j.app_group; delete j.cutover_plan; j.state = 'synced'; j.source_after = 'keep'; j.check = null; if (!j.passes.some((p) => p.ok)) j.passes = [{ ok: true, start: new Date(Date.now() - HOUR).toISOString(), seconds: 60 }]; });
+      const a = js[0], b = js[1], span = (from, to) => { wave.window_start = new Date(from).toISOString(); wave.window_end = new Date(to).toISOString(); };
+      a.cutover_forecast = { reads: 'written', seconds: 3 * 3600, up_seconds: 600 };
+      b.passes = []; b.state = 'ready';
+      span(next(20), next(20) + 10 * HOUR); w.changed();
+      await visit(win, '#/waves/w-pilot'); await win.timers.advance(300);
+      assert.deepStrictEqual(all(main()), [], 'nothing is planned');
+      r3k(main(), 'button', 'wv-plan').click(); await win.timers.advance(500);
+      const none = win.HC.tn('fin.unknown', 1, { names: b.name }), ends = next(20) + 10 * HOUR, took = win.HC.tn('fin.longest', 1, { names: a.name + ' (' + C.duration(11400) + ')' });
+      assert.deepStrictEqual(all(dlg()), [T('fin.window', { at: soon(next(23) + 600000), end: soon(ends) }) + ' ' + none]);
+      await set(next(20) + 8 * HOUR);
+      const late = T('fin.late', { at: soon(next(20) + 11 * HOUR + 600000), late: C.duration(4200) }) + ' ', by = T('fin.by', { by: soon(next(20) + 6 * HOUR + 50 * 60000) });
+      let said = all(dlg());
+      assert.ok(said.length === 1 && said[0] === late + by + ' ' + took + ' ' + none, said.join('|'));
+      const take = r3k(dlg(), 'button', 'time-take');
+      assert.ok(take, 'a time in which it is finished is offered: ' + dlg().textContent);
+      take.click(); await win.timers.advance(800);
+      assert.ok(Date.parse(field().value) <= next(20) + 6 * HOUR + 50 * 60000 && all(dlg())[0].indexOf(T('fin.window', { at: '', end: '' }).slice(0, 12)) === 0, field().value + all(dlg()));
+      // Only those that are ready: nobody is left who is not counted.
+      asked.length = 0;
+      const only = dlg().querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio' && i.value === 'ready')[0];
+      only.checked = true; only.dispatchEvent(mkEvent('change')); await win.timers.advance(500);
+      assert.ok(asked.length === 1 && /\?at=[^&]+&only_ready=1$/.test(asked[0]) && all(dlg())[0].indexOf(none) < 0, asked + all(dlg()));
+      await cancel();
+
+      // The window is too short at any time in it.
+      span(next(20), next(20) + 2 * HOUR);
+      js.forEach((j) => { j.cutover_plan = new Date(next(20)).toISOString(); }); w.changed();
+      await visit(win, '#/waves'); await visit(win, '#/waves/w-pilot'); await win.timers.advance(6000);
+      said = all(main());
+      assert.ok(said.length === 1 && said[0].indexOf(T('fin.late', { at: soon(next(23) + 600000), late: C.duration(4200) }) + ' ' + T('fin.short') + ' ' + took) === 0, said.join('|'));
+      assert.ok(main().querySelector('[data-finish]').getAttribute('data-late') === '4200' && main().querySelector('[data-wave-plan]'), 'under the plan');
+      // It runs, beyond the end of the window.
+      span(Date.now() - HOUR, Date.now() + HOUR);
+      js.forEach((j) => { delete j.cutover_plan; }); a.state = 'cutover'; w.changed();
+      await win.timers.advance(6000);
+      said = all(main());
+      assert.ok(said.length === 1 && said[0].indexOf(' ' + T('fin.runs') + ' ' + took) > 0 && said[0].indexOf(none) < 0, said.join('|'));
+      a.state = 'done'; w.changed(); await win.timers.advance(6000);
+      assert.deepStrictEqual(all(main()), [], 'it is over');
+
+      // A group: in tiers, one after the other; without a window, and in one that is too short.
+      const g = w.appGroups['web-farm'], gs = w.groupJobs('web-farm'), tiers = new Set(gs.map((j) => j.app_tier || 1)).size;
+      gs.forEach((j) => { j.wave = ''; j.state = 'synced'; j.source_after = 'keep'; delete j.cutover_plan; j.cutover_forecast = { seconds: 240, up_seconds: 600 }; });
+      delete g.cutover_plan; w.changed();
+      await visit(win, '#/groups/web-farm'); await win.timers.advance(6000);
+      assert.deepStrictEqual(all(main()), []);
+      r3k(main(), 'button', 'ag-plan').click(); await win.timers.advance(500);
+      await set(next(21));
+      const end = Math.ceil((next(21) + 240000 + tiers * 600000) / 300000) * 300000;
+      assert.deepStrictEqual(all(dlg()), [T('fin.at', { at: soon(end) })]);
+      await cancel();
+      r3k(main(), 'button', 'ag-cutover').click(); await win.timers.advance(900);
+      assert.ok(all(dlg()).length === 1 && all(dlg())[0].indexOf(T('fin.at', { at: '' }).slice(0, 12)) === 0, 'before it is ordered for now: ' + all(dlg()));
+      await cancel();
+      gs.forEach((j) => { j.wave = 'w-pilot'; }); span(next(21), next(21) + 5 * 60000);
+      g.cutover_plan = new Date(next(21)).toISOString(); w.changed(); await win.timers.advance(6000);
+      said = all(main());
+      assert.ok(said.length === 1 && said[0].indexOf(T('fin.lateOf', { at: soon(end), late: C.duration((end - next(21)) / 1000 - 300), wave: 'w-pilot' }) + ' ' + T('fin.shortGroup') + ' ' + win.HC.tn('fin.longest', 3, { names: gs.map((j) => j.name).sort().slice(0, 3).map((n) => n + ' (' + C.duration(840) + ')').join(', ') })) === 0, said.join('|'));
+      delete g.cutover_plan; w.changed();
+      await w.handle('/api/app-groups/web-farm/cutover', { method: 'POST', body: { confirm: 'web-farm' } }); w.changed(); await win.timers.advance(6000);
+      assert.ok(main().querySelector('.ag-progress [data-finish]'), 'while it runs: ' + main().textContent.slice(0, 900));
+      assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('scheduled jobs of a group (' + lang + '): the order for all of its machines names them with their machine; a manager of before is not asked', async () => {
+      const win = await bootDemo('?demo=1&scale=3000', lang), w = win.HC.app.demo.world;
+      const T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const close = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(50); };
+      const day = new Date(), now = day.getHours() * 60 + day.getMinutes();
+      const g = Object.keys(w.appGroups).filter((n) => { const d = w.groupJobs(n); return d.length > 3 && d.every((j) => j.state === 'synced' || j.state === 'ready'); })[0];
+      assert.ok(g, 'the demo has a group that can be cut over');
+      const js = w.groupJobs(g);
+      js.slice(0, 4).forEach((j, i) => { w.nodes[j.source_node].machine.scheduled = { zone: '+07:00', jobs: [{ name: 'job-' + i, times: [{ at: [(now + 5 + i) % 1440] }] }].concat(i ? [] : [{ name: 'SQL Server Agent', elsewhere: true }]) }; });
+      await visit(win, '#/groups/' + encodeURIComponent(g)); await win.timers.advance(500);
+      const asked = [], handle = w.handle;
+      w.handle = function (path, o) { if (/cutover-time/.test(path)) asked.push(path); return handle.call(this, path, o); };
+      r3k(main(), 'button', 'ag-cutover').click(); await win.timers.advance(900);
+      const due = dlg().querySelector('[data-due]'), own = dlg().querySelector('[data-own-times]');
+      assert.ok(due && due.textContent.indexOf('job-0') > 0 && due.textContent.indexOf(js[0].name) > 0 && due.textContent.indexOf(win.HC.tn('due.more', 1, { n: 1 })) > 0 && due.textContent.indexOf(T('due.nowDo')) > 0, due && due.textContent);
+      assert.ok(own.textContent === T('due.ownOn', { name: 'SQL Server Agent', names: js[0].name }) && asked.length === 1 && !/at=/.test(asked[0]), own.textContent + asked);
+      await close();
+      assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+      win.HC.app.caps.list = win.HC.app.caps.list.filter((x) => x !== 'cutover-time'); asked.length = 0;
+      r3k(main(), 'button', 'ag-cutover').click(); await win.timers.advance(900);
+      assert.ok(!asked.length && !dlg().querySelector('[data-due]'), String(asked));
+      await close();
+    });
     await test('plan held (' + lang + '): a planned cutover that would be refused is said long before its time: the machine needs somebody, with the reason and the way to settle it, and the plan stays', async () => {
       const win = await bootDemo('?demo=1&all=1', lang);
       const T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), w = win.HC.app.demo.world;
@@ -9645,6 +14566,10 @@ function stateWith(jobs, extraNodes) {
       k.unreadable = { bytes: 4096, at: new Date().toISOString(), detail: 'x', accepted: false };
       r = row(k); txt = await page(k);
       assert.ok(r.group === 'problem' && r.cause === 'plan-held' && txt.indexOf(T('story.planHeld.group', { group: 'held-shop' })) >= 0, 'with its group: ' + JSON.stringify([r.group, r.cause]));
+      assert.ok(main().querySelector('[data-unreadable-job]') && txt.indexOf(T('ms.dUnread')) < 0, 'what could not be read is said by its own box, not by the plan as well');
+      await visit(win, '#/'); await win.timers.advance(3000);
+      assert.ok(main().querySelectorAll('[data-item="' + k.id + '"]').every((c) => !/turn-card/.test(c.getAttribute('class')) || c.textContent.indexOf(T('ms.dUnread')) >= 0), 'on Today, without that box, the plan says it');
+      await page(k);
       settle(k).click(); await win.timers.advance(50);
       await press(T('act.save'));
       assert.ok(dlg() && dlg().open && win.document.body.textContent.indexOf(T('unr.refused')) >= 0, 'zeros are not taken for granted');
@@ -9682,17 +14607,27 @@ function stateWith(jobs, extraNodes) {
       d = await open(erp, 'cutover');
       let line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'sql-server')[0];
       // A Windows machine with the agent: the line points to the field below, where the same names are offered, none chosen for the person.
-      assert.ok(line && line.textContent === T('role.db.stopField', { what: 'SQL Server (default instance)', stop: 'SQLSERVERAGENT, MSSQLSERVER' }), 'the line: ' + (line && line.textContent));
+      assert.ok(line && line.textContent === T('role.db.stopField', { what: 'SQL Server (default instance)', stop: 'SQLSERVERAGENT, MSSQLSERVER' }) + T('role.stopThem'), 'the line: ' + (line && line.textContent));
       const offered = d.querySelector('[data-cut-stop-found]');
       assert.ok(offered && offered.getAttribute('data-cut-stop-found') === 'SQLSERVERAGENT,MSSQLSERVER', 'the services of the role are offered in the field');
       assert.ok(!d.querySelector('[data-role-dc]'), 'not a domain controller');
+      // One click has them stopped: both are in the field, and the line says what that does.
+      line.querySelector('[data-stop-them]').click();
+      assert.strictEqual(d.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'cut-stop-services')[0].value, 'SQLSERVERAGENT, MSSQLSERVER');
+      line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'sql-server')[0];
+      assert.strictEqual(line.textContent, T('role.db.willStop', { what: 'SQL Server (default instance)' }), 'nothing is left to do about it');
       await press(d, T('common.cancel'));
 
-      // A licence service: one line, no word about databases, and nothing to confirm.
+      // A licence service: one line, no word about databases, and nothing to confirm. When it is released on the
+      // source, by what is chosen for that.
       erp.guest_roles.roles.push({ kind: 'licence-service', name: 'FlexNet', evidence: 'program lmgrd' });
       d = await open(erp, 'cutover');
-      line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'licence-service')[0];
-      assert.ok(line && line.textContent === T('role.licence', { what: 'licence service (FlexNet)' }), 'the licence line: ' + (line && line.textContent));
+      for (const [after, when] of [['shutdown', T('role.licence.off', { keep: T('after.keep') })], ['keep', T('role.licence.runs')]]) {
+        const r = d.querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio' && i.value === after)[0];
+        r.checked = true; r.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+        line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'licence-service');
+        assert.ok(line.length === 1 && line[0].textContent === T('role.licence', { what: lang === 'th' ? T('ms.rlLicence', { name: 'FlexNet' }) : 'Licence service (FlexNet)' }) + ' ' + when, after + ', the licence line: ' + line.map((x) => x.textContent));
+      }
       await press(d, T('common.cancel'));
       erp.guest_roles.roles.pop();
       // Redis confirms from memory: stopping it is the advice, and pausing is said not to help.
@@ -9700,7 +14635,31 @@ function stateWith(jobs, extraNodes) {
       erp.guest_roles.roles = [{ kind: 'redis', evidence: 'running: redis-server', stop: ['redis.service'] }];
       d = await open(erp, 'cutover');
       line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'redis')[0];
-      assert.ok(line && line.textContent === T('role.mem.stopField', { what: 'Redis / Valkey', stop: 'redis.service' }), 'the line: ' + (line && line.textContent));
+      assert.ok(line && line.textContent === T('role.mem.stopField', { what: 'Redis / Valkey', stop: 'redis.service' }) + T('role.stopThem'), 'the line: ' + (line && line.textContent));
+      await press(d, T('common.cancel'));
+      // Databases that ask for more than a named service: one that no service starts, one that does not run, a standby, a node of a
+      // cluster, and tables that do not recover: those are dealt with when the service is named, or the source is off first.
+      const dbLine = async (role, what) => {
+        erp.guest_roles.roles = [Object.assign({ evidence: 'x' }, role)];
+        d = await open(erp, 'cutover');
+        line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === role.kind)[0];
+        assert.ok(line, what + ': no line');
+        return line.textContent;
+      };
+      const My = { what: 'MySQL / MariaDB', stop: 'MySQL80' };
+      assert.strictEqual(await dbLine({ kind: 'database', name: 'Firebird' }, 'by hand'), T('role.db.stopFieldNone', { what: 'Firebird' }));
+      await press(d, T('common.cancel'));
+      assert.strictEqual(await dbLine({ kind: 'mysql', stop: ['MySQL80'], state: 'stopped', old_tables: 7 }, 'stopped'), T('role.db.stopped', My));
+      await press(d, T('common.cancel'));
+      assert.strictEqual(await dbLine({ kind: 'mysql', stop: ['MySQL80'], partners: 'it takes the changes of another server', link: 'follows' }, 'standby'), T('role.rep.follows', My));
+      await press(d, T('common.cancel'));
+      assert.strictEqual(await dbLine({ kind: 'mysql', stop: ['MySQL80'], partners: 'it is a node of a Galera cluster', link: 'node' }, 'node'), T('role.rep.node', My));
+      await press(d, T('common.cancel'));
+      assert.strictEqual(await dbLine({ kind: 'mysql', stop: ['MySQL80'], old_tables: 7 }, 'MyISAM'), T('role.db.stopField', My) + (lang === 'en' ? '. ' : ' ') + T('role.db.old', { n: 7 }) + T('role.stopThem'));
+      const named = d.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'cut-stop-services')[0];
+      named.value = 'mysql80'; named.dispatchEvent(mkEvent('input'));
+      line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'mysql')[0];
+      assert.strictEqual(line.textContent, T('role.db.willStop', My), 'its service is named: nothing more to say of its tables');
       await press(d, T('common.cancel'));
       // SAP: its licence, whatever is chosen for the source.
       erp.guest_roles.roles = [{ kind: 'sap', name: 'C11', evidence: 'system id C11' }];
@@ -9714,7 +14673,30 @@ function stateWith(jobs, extraNodes) {
       d = await open(plain, 'cutover');
       line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'by-hand')[0];
       assert.ok(line && line.textContent === T('role.byHand', { what: 'container web (example/web:1): docker update --restart unless-stopped web' }), 'the line: ' + (line && line.textContent));
+      assert.ok(!r3k(d, 'input', 'cut-start-by-hand'), 'the new VM cannot start that: nothing to choose');
       await press(d, T('common.cancel'));
+      // Its services that are set to start by hand: the new VM starts them, unless somebody unticks the box or another machine takes over.
+      crm.by_hand = crm.by_hand.concat({ what: 'service Tomcat9 (java, port 8080)', fix: 'set its start type to automatic', service: 'Tomcat9' }, { what: 'service HotelLink', fix: 'set its start type to automatic', service: 'HotelLink' });
+      d = await open(plain, 'cutover');
+      const hand = () => r3k(d, 'input', 'cut-start-by-hand');
+      line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'by-hand')[0];
+      assert.ok(hand().checked && d.querySelector('[data-cut-by-hand]').textContent === T('cut.hand', { names: 'Tomcat9, HotelLink' }) + T('cut.handHint'), d.querySelector('[data-cut-by-hand]').textContent);
+      assert.strictEqual(line.textContent, T('role.byHand', { what: 'container web (example/web:1): docker update --restart unless-stopped web' }), 'what it does not start is said as before');
+      hand().checked = false; hand().dispatchEvent(mkEvent('change'));
+      const was = plain.state, order = w.action.bind(w), sent = [];
+      w.action = (id, action, arg) => { if (action === 'settings') sent.push(JSON.parse(arg)); return action === 'cutover' ? {} : order(id, action, arg); };
+      typeName(d, plain.name); await press(d, T('act.cutoverNow'));
+      w.action = order;
+      assert.ok(sent.length === 1 && sent[0].start_by_hand === false && plain.params.start_by_hand === 'off' && plain.state === was, 'sent with the order: ' + JSON.stringify(sent));
+      d = await open(plain, 'plan');
+      assert.ok(!hand().checked, 'as it was chosen, and offered with a plan too');
+      await press(d, T('common.cancel'));
+      crm.stand_ins = [{ kind: 'address', name: '', addrs: ['192.0.2.200'], with: ['crm-app2'] }];
+      d = await open(plain, 'cutover');
+      line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'by-hand')[0];
+      assert.ok(!hand() && line.textContent.indexOf('service HotelLink: set its start type') >= 0, 'another machine may do that work: a person decides: ' + line.textContent);
+      await press(d, T('common.cancel'));
+      delete crm.stand_ins; delete plain.params.start_by_hand;
       delete crm.by_hand;
       erp.guest_roles.roles = seeded;
       // DFS Replication: what counts is what its partners get after the final copy, not files that are open.
@@ -9722,7 +14704,7 @@ function stateWith(jobs, extraNodes) {
       erp.guest_roles.roles = [{ kind: 'dfs-replication', evidence: 'service DFSR', partners: 'the members of its replicated folders', stop: ['DFSR'] }];
       d = await open(erp, 'cutover');
       line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'dfs-replication')[0];
-      assert.ok(line && line.textContent === T('role.rep.stopField', { what: 'DFS Replication', stop: 'DFSR' }), 'the line: ' + (line && line.textContent));
+      assert.ok(line && line.textContent === T('role.rep.stopField', { what: 'DFS Replication', stop: 'DFSR' }) + T('role.stopThem'), 'the line: ' + (line && line.textContent));
       const svc = d.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'cut-stop-services')[0];
       svc.value = 'dfsr'; svc.dispatchEvent(mkEvent('input'));
       line = d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'dfs-replication')[0];
@@ -9747,7 +14729,21 @@ function stateWith(jobs, extraNodes) {
         pick('shutdown');
         assert.ok(state() === 'word' && says('role.dc.way.stop'), 'the way out is said: ' + box().textContent);
         name('MSSQLSERVER, ntds');
-        assert.ok(state() === 'safe' && says('role.dc.safe.stopped'), 'stopped, and it goes off: ' + box().textContent);
+        assert.ok(state() === 'safe' && says('role.dc.safe.stopped'), 'an older agent stops it before the copy: ' + box().textContent);
+        // An agent of today, whose directory service runs, or was stopped by a person: hcimig does not start it for the copy.
+        const again = async (knows, idle) => {
+          await press(d, T('common.cancel'));
+          if (knows) w.nodes[erp.source_node].knows = knows; else delete w.nodes[erp.source_node].knows;
+          if (idle) erp.guest_roles.roles[0].state = 'stopped'; else delete erp.guest_roles.roles[0].state;
+          w.changed(); await visit(win, '#/'); await win.timers.advance(16000);
+          d = await open(erp, 'cutover'); pick('shutdown'); name('MSSQLSERVER, ntds');
+        };
+        const today = ['services-back', 'service-names', 'net-shut', 'directory-last'];
+        await again(today);
+        assert.ok(state() === 'safe' && says('role.dc.safe.last') && !says('role.dc.stopped'), 'stopped once the copy has ended, and it goes off: ' + box().textContent);
+        await again(today, true);
+        assert.ok(state() === 'safe' && says('role.dc.safe.stopped') && says('role.dc.stopped'), 'stopped by hand before: ' + box().textContent);
+        await again();
         pick('keep'); assert.strictEqual(state(), 'word', 'stopped, but it stays on: not enough');
         await press(d, T('common.cancel'));
         assert.throws(() => w.action(erp.id, 'cutover'), /domain controller/, 'the manager refuses it as it is set up');
@@ -9788,16 +14784,29 @@ function stateWith(jobs, extraNodes) {
       rep.guest_roles = { at: new Date().toISOString(), from: 'source', roles: [{ kind: 'file-server', evidence: '3 shared folders, service LanmanServer', stop: ['LanmanServer'] }] };
       d = await open(rep, 'cutover');
       const files = () => d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'file-server')[0].textContent;
-      pick('keep'); assert.strictEqual(files(), T('role.files.open', { stop: 'LanmanServer' }));
+      pick('keep'); assert.strictEqual(files(), T('role.files.open', { stop: 'LanmanServer' }) + T('role.stopThem'));
       name('lanmanserver'); assert.strictEqual(files(), T('role.files.stopped'));
       name(''); pick('shutdown'); assert.strictEqual(files(), T('role.files.shut'));
       await press(d, T('common.cancel'));
       // Its network not to be shut (the machine's setting net_shut): going off saves nothing, only its stopped service does.
       rep.params = Object.assign({}, rep.params, { net_shut: 'off' }); rep.net_shut = false;
       d = await open(rep, 'cutover');
-      for (const a of ['keep', 'shutdown', 'disconnect']) { pick(a); assert.strictEqual(files(), T('role.files.stop', { stop: 'LanmanServer' }), a); }
+      for (const a of ['keep', 'shutdown', 'disconnect']) { pick(a); assert.strictEqual(files(), T('role.files.stop', { stop: 'LanmanServer' }) + T('role.stopThem'), a); }
       assert.ok(d.textContent.indexOf(T('cut.winNetShut')) < 0, 'nor is it in the list of steps');
       name('lanmanserver'); assert.strictEqual(files(), T('role.files.stopped'));
+      await press(d, T('common.cancel'));
+      // Nor where its agent says that it stays open (its disks come over the network).
+      delete rep.params.net_shut; rep.net_shut = true; w.nodes[rep.source_node].machine.net_stays = 'its disk PhysicalDrive2 is reached over the network (iSCSI)';
+      d = await open(rep, 'cutover');
+      pick('shutdown'); assert.strictEqual(files(), T('role.files.stop', { stop: 'LanmanServer' }) + T('role.stopThem'));
+      delete w.nodes[rep.source_node].machine.net_stays;
+      await press(d, T('common.cancel'));
+
+      // It runs virtual machines of its own: nothing that is chosen here stops them.
+      rep.guest_roles = { at: new Date().toISOString(), from: 'source', roles: [{ kind: 'vm-host', name: 'Hyper-V', evidence: '2 virtual machines run on it now' }] };
+      d = await open(rep, 'cutover');
+      const vms = () => d.querySelectorAll('p').filter((x) => x.getAttribute('data-role') === 'vm-host')[0].textContent;
+      for (const a of ['keep', 'shutdown', 'disconnect']) { pick(a); assert.strictEqual(vms(), T('role.vmHost', { what: 'Hyper-V host' }), a); }
       await press(d, T('common.cancel'));
 
       // A test start of a domain controller's copy: only with the word that it stays isolated.
@@ -9807,6 +14816,7 @@ function stateWith(jobs, extraNodes) {
       assert.throws(() => w.action(fs2.id, 'test-start'), /isolated/, 'the manager refuses it without the word');
       d = await open(fs2, 'test-start');
       assert.ok(d.querySelector('[data-test-dc]') && d.textContent.indexOf(T('test.dc')) >= 0, 'said in the dialog');
+      assert.ok(d.textContent.indexOf(T('test.l3')) < 0 && d.textContent.indexOf(T('test.room')) >= 0, 'not also a looser rule for its network');
       await press(d, T('act.testStart'));
       assert.ok(dlg() && dlg().open && !fs2.test, 'not without the word');
       box = d.querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'test-dc-isolated')[0];
@@ -9815,6 +14825,85 @@ function stateWith(jobs, extraNodes) {
       assert.ok(fs2.test, 'with the word the test copy is made');
     });
   }
+  for (const lang of ['en', 'th']) {
+    await test('who takes over (' + lang + '): the Cut over dialog says it in one line, that this is normal, and what to do first where there is something', async () => {
+      const win = await bootDemo('?demo=1&day=1', lang);
+      const w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), dlg = () => win.document.body.querySelector('dialog');
+      const j = Object.values(w.jobs).filter((x) => x.name === 'erp-db01')[0], m = w.nodes[j.source_node].machine, P = { with: 'erp-db02', name: 'ERPCL', addrs: '10.20.4.50' };
+      // rows: the lines of the dialog about it, by what is chosen for the source.
+      const rows = async (after) => {
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); w.changed(); await win.timers.advance(4000);
+        win.document.getElementById('main').querySelectorAll('button').filter((x) => (x.getAttribute('data-key') || '') === 'd-' + j.id + ':cutover')[0].click(); await win.timers.advance(50);
+        const r = dlg().querySelectorAll('input').filter((i) => i.getAttribute('type') === 'radio' && i.value === after)[0];
+        r.checked = true; r.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+        const out = dlg().querySelectorAll('p').filter((x) => /^stand-in-|^postgresql$|^drbd$/.test(x.getAttribute('data-role') || '')).map((x) => x.textContent), said = dlg().querySelector('[data-cut-roles]'), ask = said ? said.querySelectorAll('input').length : 0;
+        dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(2000);
+        assert.strictEqual(ask, 0, 'nothing to tick');
+        return out;
+      };
+      const say = (k, v) => T('role.stand.' + k, v || P), cl = say('cluster') + ' ' + say('move');
+      assert.deepStrictEqual(await rows('shutdown'), [cl], 'the demo has one');
+      assert.deepStrictEqual(await rows('disconnect'), [cl + ' ' + say('cut', { shut: T('after.shutdown'), cut: T('after.disconnect') })], 'off the network: why not');
+      m.stand_ins[0].addrs = [];
+      assert.deepStrictEqual(await rows('shutdown'), [say('cluster')], 'not in charge: nothing to do first');
+      Object.assign(m.stand_ins[0], { disks: true, addrs: ['10.20.4.50'] });
+      assert.deepStrictEqual(await rows('disconnect'), [say('disks')], 'shared disks');
+      m.stand_ins = [{ kind: 'address', name: '51', addrs: ['10.20.4.50'] }];
+      assert.deepStrictEqual(await rows('shutdown'), [say('address', { addrs: P.addrs, with: say('other') })], 'an address, and nobody known by name');
+      m.stand_ins = [{ kind: 'balance', name: 'web', with: ['web-2'], addrs: ['10.20.4.50'] }];
+      assert.deepStrictEqual(await rows('shutdown'), [say('balance', { addrs: P.addrs, with: 'web-2' })], 'network load balancing');
+      // A database whose second copy could take over: said with the database, once.
+      m.stand_ins = [];
+      j.guest_roles = { at: j.created, from: 'source', roles: [{ kind: 'postgresql', evidence: 'x', stop: ['postgresql.service'], partners: 'it sends its changes to another server', with: ['erp-db02'], takes_over: true }] };
+      const [line] = await rows('shutdown');
+      const end = (lang === 'en' ? 'postgresql.service. ' : 'postgresql.service ') + say('data') + T('role.stopThem');
+      assert.ok(line.slice(-end.length) === end && line.indexOf('erp-db02') > 0, 'said with the database: ' + line);
+      delete j.guest_roles;
+      assert.deepStrictEqual(await rows('shutdown'), [], 'any other machine: nothing');
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+      assert.deepStrictEqual(badText(win), []);
+    });
+  }
+  for (const lang of ['en', 'th']) await test('notifications (' + lang + '): LINE is added with its token and an id, at first told only what needs a person; the test does not say that it arrived; its count of the month and its refusals are on the row', async () => {
+    const win = await bootDemo('?demo=1&all=1', lang), T = (k, v) => win.HC.t(k, v), w = win.HC.app.demo.world;
+    const dlg = () => win.document.body.querySelector('dialog'), card = () => win.document.getElementById('main').querySelector('[data-notify-card]');
+    const key = (k, r) => (r || card()).querySelector('[data-key="' + k + '"]');
+    const type = (i, v) => { i.value = v; i.dispatchEvent(mkEvent('input')); };
+    const press = async (label) => { dlg().querySelectorAll('button').filter((b) => b.textContent === label)[0].click(); await win.timers.advance(1500); };
+    const me = 'U0123456789abcdef0123456789abcdef', group = 'Cfedcba9876543210fedcba9876543210', token = 'tok/EN+of-the-channel=';
+    await visit(win, '#/settings?g=tell'); await win.timers.advance(1500);
+    key('ntf-add-line').click(); await win.timers.advance(100);
+    const ticked = () => dlg().querySelectorAll('input[type=checkbox]').filter((b) => b.checked).map((b) => b.getAttribute('data-key'));
+    assert.deepStrictEqual(ticked(), ['ntf-ev-problem', 'ntf-ev-platform'], 'only what needs a person');
+    assert.ok(dlg().textContent.indexOf(T('nt.f.lineCount')) >= 0 && !key('ntf-url', dlg()) && !key('ntf-host', dlg()) && key('ntf-token', dlg()).getAttribute('type') === 'password');
+    // What is easily taken for the id is refused at once, in the reader's language, and nothing typed is lost.
+    type(key('ntf-name', dlg()), 'night shift'); type(key('ntf-token', dlg()), token); type(key('ntf-to', dlg()), 'somchai.k');
+    await press(T('hk.save'));
+    const toasts = () => win.document.getElementById('toasts').textContent;
+    assert.ok(toasts().indexOf(T('ms.lnNoId', { id: 'somchai.k' })) >= 0, toasts());
+    assert.ok(dlg() && key('ntf-token', dlg()).value === token, 'the form is open again as it was');
+    type(key('ntf-to', dlg()), me + ', ' + group);
+    await press(T('hk.save'));
+    const added = w.tell().dests.filter((d) => d.kind === 'line')[0], row = () => card().querySelector('[data-ntf="' + added.id + '"]').textContent;
+    assert.deepStrictEqual([added.events, added.to].map((x) => Array.from(x)), [['problem', 'platform'], [me, group]]);
+    assert.ok(row().indexOf('U0123…cdef, Cfedc…3210') >= 0 && row().indexOf(T('nt.never')) >= 0, row());
+    assert.ok(win.document.body.textContent.indexOf(token) < 0, 'the token is nowhere on the page');
+    // The test: taken is not arrived.
+    key('ntf-test-' + added.id).click(); await win.timers.advance(1500);
+    assert.ok(toasts().indexOf(T('nt.testLine', { name: 'night shift' })) >= 0 && toasts().indexOf(T('nt.testLineSub')) >= 0 && toasts().indexOf(T('nt.testOk', { name: 'night shift' })) < 0, toasts());
+    assert.ok(row().indexOf(T('nt.month', { used: 2, limit: 300 })) >= 0, 'LINE\'s count: ' + row());
+    // What LINE says no to is on the row in the reader's words; the count of another month is not shown.
+    added.last = { at: new Date(win.Date.now()).toISOString(), ok: false, kind: 'machine.failed', error: win.HC.i18n.dicts.en['ms.lnMonth'] };
+    added.month = { at: new Date(win.Date.now() - 40 * 86400e3).toISOString(), used: 300, limit: 300 };
+    win.HC.app.ntf = null; win.HC.appInternals.render(); await win.timers.advance(1500);
+    assert.ok(row().indexOf(T('ms.lnMonth')) >= 0 && row().indexOf(T('nt.month', { used: 300, limit: 300 })) < 0, row());
+    // A token that a restart lost is asked for.
+    added.has_secret = false; win.HC.app.ntf = null; win.HC.appInternals.render(); await win.timers.advance(1500);
+    assert.ok(row().indexOf(T('nt.tokenLost')) >= 0, row());
+    key('ntf-edit-' + added.id).click(); await win.timers.advance(100);
+    assert.ok(dlg().textContent.indexOf(T('nt.f.keep')) < 0, 'what is lost is not said to be kept');
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Array.from(win.HC.i18n.missing || []), []);
+  });
   await test('notifications: Settings lists who is told, adds a webhook and an email destination without ever showing an address or a secret again, sends a test, saves how often', async () => {
     const win = await bootDemo('?demo=1&all=1', 'en');
     const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v);
@@ -9833,7 +14922,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(/Last sent/.test(card().textContent), 'the last result of a destination');
     // A webhook: its address and its secret are typed once.
     key('ntf-add-webhook').click(); await win.timers.advance(100);
-    assert.ok(dlg().querySelector('[data-ntf-form="webhook"]') && dlg().querySelectorAll('input[type=checkbox]').length === 5, 'the form, with the five things to tell about');
+    assert.ok(dlg().querySelector('[data-ntf-form="webhook"]') && dlg().querySelectorAll('input[type=checkbox]').length === 6, 'the form, with the six things to tell about');
     type(key('ntf-name', dlg()), 'night shift');
     type(key('ntf-url', dlg()), 'https:' + '//chat.demo.invalid/services/T000/B000/SECRETTOKEN');
     type(key('ntf-secret', dlg()), 'the-shared-secret');
@@ -9845,7 +14934,7 @@ function stateWith(jobs, extraNodes) {
     const row = () => card().querySelector('[data-ntf="' + added.id + '"]');
     assert.ok(row() && /night shift/.test(row().textContent) && row().textContent.indexOf('…OKEN') >= 0, 'listed with its host and the last four characters: ' + row().textContent);
     assert.ok(main().textContent.indexOf('SECRETTOKEN') < 0 && main().textContent.indexOf('the-shared-secret') < 0, 'neither the address nor the secret is on the page');
-    assert.strictEqual(added.events.join(' '), 'cutover-done wave-done', 'what it is told about');
+    assert.strictEqual(added.events.join(' '), 'cutover-start cutover-done wave-done', 'what it is told about');
     assert.ok(row().textContent.indexOf(T('nt.cat.cutover-done')) >= 0 && row().textContent.indexOf(T('nt.never')) >= 0, 'its row says what and that nothing was sent yet');
     // A test message, and its result on the row.
     key('ntf-test-' + added.id).click(); await win.timers.advance(1500);
@@ -9857,6 +14946,18 @@ function stateWith(jobs, extraNodes) {
     const on = key('ntf-on', dlg()); on.checked = false; on.dispatchEvent(mkEvent('change'));
     await save();
     assert.ok(w.tell().dests[1].off && w.tell().dests[1].address_kept && row().textContent.indexOf(T('nt.off')) >= 0, 'switched off, address kept');
+    // One that was there before planned cutovers were told: its row says what it gets, and one tick adds them.
+    const old = w.tell().dests[0], oldRow = () => card().querySelector('[data-ntf="' + old.id + '"]').textContent;
+    assert.ok(oldRow().indexOf(T('nt.cat.all')) >= 0, 'everything: ' + oldRow());
+    old.events = ['problem', 'offline', 'platform', 'cutover-done', 'wave-done'];
+    await visit(win, '#/today'); win.HC.app.ntf = null; await visit(win, '#/settings?g=tell'); await win.timers.advance(800);
+    assert.ok(oldRow().indexOf(T('nt.cat.all')) < 0 && oldRow().indexOf(T('nt.cat.wave-done')) >= 0 && oldRow().indexOf(T('nt.cat.cutover-start')) < 0, 'not everything: ' + oldRow());
+    key('ntf-edit-' + old.id).click(); await win.timers.advance(100);
+    const start = key('ntf-ev-cutover-start', dlg());
+    assert.ok(!start.checked && key('ntf-ev-problem', dlg()).checked && dlg().textContent.indexOf(T('nt.catHint.cutover-start')) >= 0);
+    start.checked = true; start.dispatchEvent(mkEvent('change'));
+    await save();
+    assert.ok(w.tell().dests[0].events.length === 6 && oldRow().indexOf(T('nt.cat.all')) >= 0, 'everything again: ' + oldRow());
     // An email destination: a password is not sent over a plain connection.
     key('ntf-add-email').click(); await win.timers.advance(100);
     type(key('ntf-name', dlg()), 'ops mail'); type(key('ntf-host', dlg()), 'relay.example.invalid'); type(key('ntf-from', dlg()), 'hcimig@example.invalid'); type(key('ntf-to', dlg()), 'ops@example.invalid, night@example.invalid');
@@ -9866,9 +14967,11 @@ function stateWith(jobs, extraNodes) {
     assert.ok(card().querySelector('[data-ntf-kind="email"]').textContent.indexOf('relay.example.invalid:587') >= 0, 'the relay and its port');
     // How often: saved, shown again.
     const lim = card().querySelector('[data-fold="ntf-limits"]');
+    assert.ok(!/The default is/.test(lim.textContent), 'the values are the default ones: ' + lim.textContent);
     type(key('ntf-hour', lim), '12'); key('ntf-limits-save', lim).click(); await win.timers.advance(1500);
     assert.strictEqual(w.tell().settings.per_hour, 12);
     assert.strictEqual(key('ntf-hour', card()).value, '12', 'shown as saved');
+    assert.strictEqual(card().querySelector('[data-fold="ntf-limits"]').textContent.split('The default is 30.').length, 2, 'the default is named where another value is set');
     // Removing asks first.
     key('ntf-del-' + added.id).click(); await win.timers.advance(100);
     dlg().querySelectorAll('button').filter((b) => b.textContent === T('nt.removeDo'))[0].click(); await win.timers.advance(1500);
@@ -9898,7 +15001,8 @@ function stateWith(jobs, extraNodes) {
     assert.ok(/hcimig runs no scripts/.test(card().textContent), 'says what a hook is');
     // The manager's hook before the start.
     key('hook-set-global-before-start').click(); await win.timers.advance(100);
-    assert.ok(/right before hcimig starts the new VM/.test(dlg().textContent) && /An answer that is not 2xx always stops/.test(dlg().textContent), 'the dialog says when it is asked and what a refusal does');
+    assert.ok(/right before hcimig starts the new VM/.test(dlg().textContent) && /Any answer but 2xx: the new VM is not started/.test(dlg().textContent), 'the dialog says when it is asked and what a refusal does');
+    assert.ok(!dlg().querySelector('[data-seal]').open && key('hook-secret', dlg()), 'what few need is behind a fold');
     type(key('hook-url', dlg()), 'https:' + '//automation.demo.invalid/dns/switch/SECRETPATH');
     type(key('hook-secret', dlg()), 'hook-secret');
     await save();
@@ -9924,6 +15028,7 @@ function stateWith(jobs, extraNodes) {
     key('hook-off-wave-before-start', fold).click(); await win.timers.advance(1500);
     fold = main().querySelector('[data-fold="hooks-wave-w-pilot"]');
     assert.ok(point('before-start', fold).querySelector('[data-hook-state="none"]'), 'none here');
+    assert.strictEqual(point('before-start', fold).querySelector('[data-hook-state="none"]').textContent, 'No hook here, even if the manager has one', 'a wave is not told of itself');
     assert.ok(w.tell().hooks.waves['w-pilot']['before-start'].off, 'kept on the manager');
     // A machine of that wave: none applies; it takes its own.
     const j = Object.values(w.jobs).filter((x) => x.wave === 'w-pilot' && x.state !== 'done')[0];
@@ -10014,9 +15119,11 @@ function stateWith(jobs, extraNodes) {
     assert.ok(/From the list only/.test(txt()) && /Nothing was asked of any platform or machine\. Every machine is checked again, against the machine itself, when it is added\./.test(txt()), 'the basis');
     const machines = +main().querySelector('[data-plan-machines]').getAttribute('data-plan-machines');
     assert.strictEqual(machines, w.plans[id].meta.assessment.machines);
-    assert.ok(/1 template/.test(txt()) && /Run in the lab/.test(txt()) && /Not run yet/.test(txt()) && /from outside, nothing installed/.test(txt()) && /1 need the agent inside/.test(txt()), 'counts, proof and routes: ' + txt().slice(0, 900));
+    assert.ok(/1 template/.test(txt()) && /Run in the lab/.test(txt()) && /from outside, nothing installed/.test(txt()) && /1 needs the agent inside/.test(txt()), 'counts, proof and routes: ' + txt().slice(0, 900));
     assert.ok(main().querySelector('[data-plan-systems]').querySelectorAll('tr').length >= 4, 'by system');
     assert.ok(/raw device mapping \(RDM\)/.test(main().querySelector('[data-plan-flags]').textContent), 'what needs a second look');
+    const legend = main().querySelector('[data-plan-legend]').textContent, has = w.plans[id].meta.assessment.verdicts;
+    assert.deepStrictEqual(['tested', 'untested', 'as-is'].filter((v) => legend.indexOf(win.HC.t('pl.v.' + v + '.what')) >= 0), ['tested', 'untested', 'as-is'].filter((v) => has[v]), 'the words of the table that are in it are explained, no others');
     assert.ok(/What a list cannot say/.test(txt()) && /Whether its disks are encrypted/.test(txt()), 'what cannot be known');
     assert.ok(r3k(main(), 'button', 'plan-csv') && r3k(main(), 'button', 'plan-remove'), 'the CSV and Remove');
     // Matching: nothing until a connection is chosen; then the preview.
@@ -10030,6 +15137,8 @@ function stateWith(jobs, extraNodes) {
     const todo = +main().querySelector('[data-plan-todo]').getAttribute('data-plan-todo');
     assert.ok(todo > 0 && main().querySelectorAll('[data-plan-wave]').length >= 1 && /will be made/.test(txt()) && main().querySelectorAll('[data-plan-dest]').length === 1, 'what an apply would do');
     assert.ok(/old-fileserver/.test(txt()) && /no VM of this name/.test(txt()), 'the unmatched row with its reason');
+    const gets = main().querySelectorAll('[data-plan-addr]');
+    assert.ok(gets.length === 1 && gets[0].textContent === 'Address on the new VM: 192.168.40.47/24', 'the new address of the one that goes into another network: ' + gets.map((x) => x.textContent).join('|'));
     const jobsBefore = Object.keys(w.jobs).length, wavesBefore = Object.keys(w.waves || {}).length;
     // One state at a time.
     main().querySelectorAll('[data-plan-chip]').filter((c) => c.getAttribute('data-plan-chip') === 'unmatched')[0].click();
@@ -10041,15 +15150,27 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(Object.keys(w.jobs).length, jobsBefore, 'a preview adds nothing');
     assert.strictEqual(Object.keys(w.waves || {}).length, wavesBefore, 'a preview makes no wave');
     // Apply: asked first, in the preview's words; then done as it said.
-    const adds = states().filter((s) => s === 'add').length;
+    const adds = states().filter((s) => s === 'add').length, would = () => main().querySelector('[data-plan-todo]');
+    const changes = states().filter((s) => s === 'update').length, said = () => [would().textContent, r3k(main(), 'button', 'plan-apply').textContent];
+    assert.strictEqual(changes, 1);
+    assert.deepStrictEqual(said(), ['Applying adds ' + adds + ' machines. Applying changes one machine already added.', 'Apply: add ' + adds + ', change 1']);
+    // What it does not do is not said.
+    const upd = w.jobs[main().querySelectorAll('[data-plan-state="update"]')[0].querySelector('a').getAttribute('href').split('/').pop()], wasWave = upd.wave, preview = async () => { await visit(win, '#/add'); await visit(win, '#/add/list?list=' + id + '&conn=' + conn); await win.timers.advance(1500); };
+    upd.wave = w.plans[id].rows.filter((r) => r.name === upd.name)[0].wave; A.plan.pre = null; await preview();
+    assert.deepStrictEqual(said(), ['Applying adds ' + adds + ' machines.', 'Apply: add ' + adds]);
+    upd.wave = wasWave; A.plan.pre = null; await preview();
     r3k(main(), 'button', 'plan-apply').click(); await win.timers.advance(100);
     const dlg = win.document.body.querySelectorAll('dialog').slice(-1)[0];
     assert.ok(/Nothing is changed on the source machines/.test(dlg.textContent) && /will be made/.test(dlg.textContent) && /1 row is not applied/.test(dlg.textContent), dlg.textContent);
     lastBtn(win).click(); await win.timers.advance(1500);
     assert.ok(/The list was applied/.test(txt()) && main().querySelector('[data-plan-waves-made]'), 'said when done: ' + txt().slice(-600));
     assert.ok(w.waves['w-list-1'] && w.waves['w-list-2'], 'the waves the list names were made');
+    assert.ok(!would() && !main().querySelector('[data-plan-wave]') && !main().querySelector('[data-plan-dest]'), 'while it runs, the page does not say any more what applying would do');
     for (let i = 0; i < 14; i++) { w.tick(); await win.timers.advance(1000); }
+    assert.ok(main().querySelector('[data-plan-batch]').textContent.indexOf(adds + ' of ' + adds + ' added') === 0, 'all of them are counted: ' + main().querySelector('[data-plan-batch]').textContent);
+    assert.ok(!main().querySelector('[data-appeared]'), 'and not listed a second time as new on this page');
     assert.strictEqual(Object.keys(w.jobs).length, jobsBefore + adds, 'the machines the preview named were added, each once');
+    assert.strictEqual(Object.keys(w.jobs).filter((k) => ((w.jobs[k].new_addrs || [])[0] || {}).address === '192.168.40.47/24').length, 1, 'one of them with the address of the list');
     assert.strictEqual(main().querySelector('[data-plan-batch]').getAttribute('data-plan-batch'), 'done', 'the batch is followed to its end');
     assert.ok(states().indexOf('add') < 0 && states().indexOf('same') >= 0, 'the preview after it: nothing left to add: ' + states().join(','));
     assert.ok(!r3k(main(), 'button', 'plan-apply') && /Nothing to add or change/.test(txt()), 'nothing to apply twice');
@@ -10073,6 +15194,94 @@ function stateWith(jobs, extraNodes) {
     // The audit record names what was done with the list.
     const acts = w.audit.map((a) => a.action);
     assert.ok(acts.indexOf('plan.import') >= 0 && acts.indexOf('plan.apply') >= 0 && acts.indexOf('plan.remove') >= 0 && !acts.some((a) => /preview/.test(a)), 'audited: ' + acts.slice(0, 8).join(','));
+  });
+
+  await test('machines that are off, many at once: the batch and the list say how many stay off, with one box to start them; the list, the wave and the bulk actions show them', async () => {
+    const win = await bootDemo('?demo=1&scale=300', 'en');
+    const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), N = (k, n) => win.HC.tn(k, n, { n: n }), main = () => win.document.getElementById('main');
+    const vc = A.S.connections.filter((c) => c.kind === 'vsphere' && c.unlocked)[0].name;
+    const free = w.vmsOf(w.conns[vc], {}).vms.filter((v) => !v.added && !v.blocked);
+    const all = w.allVMs(w.conns[vc]); all.forEach((v) => { if (!v.added) v.power = 'poweredOn'; });
+    const dark = free.slice(0, 2).map((v) => v.ref); all.forEach((v) => { if (dark.indexOf(v.ref) >= 0) v.power = 'poweredOff'; });
+    let sent = null; const orig = A.demo.api;
+    A.demo.api = (p, o) => { if (/^\/api\/jobs\/batch(\?|$)|\/apply$/.test(p) && o && o.method === 'POST') sent = typeof o.body === 'string' ? JSON.parse(o.body) : o.body; return orig(p, o); };
+    const form = () => main().querySelector('[data-form="inv-setup"]'), offBox = () => main().querySelector('[data-inv-off]');
+    const setup = async (refs) => {
+      await visit(win, '#/'); await visit(win, '#/add/vmware'); await tab(win, vc); await win.timers.advance(1500);
+      const again = r3k(main(), 'button', 'inv-again') || r3k(main(), 'button', 'inv-back'); if (again) { again.click(); await win.timers.advance(600); }
+      const inv = () => main().querySelector('[data-inv="' + vc + '"]');
+      inv().querySelectorAll('input[data-vm-ref]').forEach((c) => { const want = refs.indexOf(c.getAttribute('data-vm-ref')) >= 0; if (!c.disabled && c.checked !== want) { c.checked = want; c.dispatchEvent(mkEvent('change')); } });
+      await win.timers.advance(50);
+      r3k(inv(), 'button', 'inv-setup').click(); await win.timers.advance(1500);
+      await pickWhere(win, form, 'inv', 'dest:' + w.realDests()[0]); await win.timers.advance(1500);
+    };
+    const shown = () => main().querySelectorAll('input[data-vm-ref]').filter((c) => !c.disabled).map((c) => c.getAttribute('data-vm-ref'));
+    await visit(win, '#/add/vmware'); await tab(win, vc); await win.timers.advance(1500);
+    const pageRefs = shown(); assert.ok(pageRefs.length >= 4, 'VMs to choose from');
+    all.forEach((v) => { if (!v.added) v.power = pageRefs.slice(0, 2).indexOf(v.ref) >= 0 ? 'poweredOff' : 'poweredOn'; });
+    await setup(pageRefs.slice(2, 3));
+    assert.ok(!offBox(), 'none is off: no box');
+    await setup(pageRefs.slice(0, 3));
+    assert.ok(offBox() && offBox().getAttribute('data-inv-off') === '2' && offBox().textContent.indexOf(N('inv.startOff', 2)) >= 0 && !offBox().querySelector('input').checked, 'two of three: ' + (offBox() || {}).textContent);
+    r3k(main(), 'button', 'inv-go').click(); await win.timers.advance(1200);
+    assert.ok(sent.setup.off_stays_off === true && sent.setup.start_destination === true, JSON.stringify(sent.setup));
+    for (let i = 0; i < 40 && main().querySelector('[data-batch="running"]'); i++) await win.timers.advance(1000, true);
+    const res = main().querySelector('[data-batch-left-off]');
+    assert.ok(res && res.textContent.indexOf(N('inv.leftOff', 2)) >= 0, 'the result says it: ' + (main().querySelector('[data-batch]') || {}).textContent);
+    // Ticked: they are started like the others.
+    all.forEach((v) => { if (v.ref === pageRefs[3]) v.power = 'poweredOff'; });
+    await setup(pageRefs.slice(3, 4));
+    const b1 = offBox().querySelector('input'); b1.checked = true; b1.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+    r3k(main(), 'button', 'inv-go').click(); await win.timers.advance(1200);
+    assert.ok(!('off_stays_off' in sent.setup) && sent.setup.start_destination === true, JSON.stringify(sent.setup));
+    for (let i = 0; i < 40 && main().querySelector('[data-batch="running"]'); i++) await win.timers.advance(1000, true);
+    const js = Object.values(w.jobs), dim = js.filter((x) => x.source_found_off);
+    assert.strictEqual(dim.length, 2, 'the two of the first batch');
+    // All machines: found with one press, and their setting changed together.
+    await visit(win, '#/machines?view=table'); await win.timers.advance(1500);
+    const chip = main().querySelector('[data-filter-only="left_off"]');
+    assert.ok(chip && chip.textContent.indexOf(T('fl.leftOff')) >= 0 && /2/.test(chip.textContent), 'the chip: ' + (chip || {}).textContent);
+    chip.click(); await win.timers.advance(1500);
+    assert.ok(/left_off=yes/.test(win.location.hash) && main().textContent.indexOf(T('fl.flag.left_off.yes')) >= 0 && !main().querySelector('[data-filter-only="left_off"]'), win.location.hash);
+    // A wave: one quiet line with the way to them; sources that are off are not "together on the network".
+    const wv = Object.keys(w.waves)[0]; w.jobs[dim[0].id].wave = wv; w.jobs[dim[0].id].source_after = 'keep'; w._rowsClean = false; w.changed();
+    await visit(win, '#/waves/' + encodeURIComponent(wv)); await win.timers.advance(1500);
+    const lo = main().querySelector('[data-wave-leave-off]');
+    assert.ok(lo && lo.textContent.indexOf(N('wv.leaveOff', 1)) >= 0 && lo.querySelector('a').getAttribute('href') === '#/waves/' + encodeURIComponent(wv) + '?left_off=yes', 'the wave: ' + (lo || {}).textContent);
+    assert.strictEqual(w.sourcesOf([dim[0]]).off, 1);
+    // Finished and left off: said so in the row, and no "not checked yet" where the old machines are shut down.
+    const f = w.jobs[dim[1].id]; f.vm = { id: 'x', name: f.name }; w.finishCutover(f); w._rowsClean = false; w.changed();
+    const row = w.machineRows().filter((r) => r.id === f.id)[0];
+    assert.ok(row.check === 'off' && row.left_off === true && row.old === 'off', JSON.stringify(row));
+    await visit(win, '#/machines?view=table&left_off=yes'); await win.timers.advance(1500);
+    assert.ok(main().textContent.indexOf(T('check.short.off')) >= 0, 'in the list: ' + main().textContent.slice(0, 900));
+    assert.deepStrictEqual(badText(win), []);
+  });
+
+  await test('machines that are off in a list: the preview marks them, one box starts their new VMs too, and nothing else of the set-up changes with it', async () => {
+    const win = await bootDemo('?demo=1', 'en');
+    const A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main'), N = (k, n) => win.HC.tn(k, n, { n: n });
+    win.FileReader = function () { this.readAsArrayBuffer = function (f) { this.result = f.buf; this.onload(); }; };
+    let sent = null; const orig = A.demo.api;
+    A.demo.api = (p, o) => { if (/\/apply$/.test(p)) sent = JSON.parse(JSON.stringify(o.body)); return orig(p, o); };
+    const conn = w.planSource().name, vms = w.allVMs(w.conns[conn]);
+    const load = async () => {
+      await visit(win, '#/add/list'); const i = r3k(main(), 'input', 'plan-file'); i.files = [{ name: 'estate.xlsx', size: 48211, buf: new ArrayBuffer(8) }]; i.dispatchEvent(mkEvent('change')); await win.timers.advance(1500);
+      const sel = r3k(main(), 'select', 'plan-conn'); sel.value = conn; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(1500);
+    };
+    vms.forEach((v) => { v.power = 'poweredOn'; });
+    await load();
+    assert.ok(!main().querySelector('[data-plan-off-n]') && !main().querySelector('[data-plan-off]'), 'none is off');
+    const adds = w.planOutcome(Object.values(w.plans)[0], { connection: conn, page_size: 500 }).all.filter((x) => x.state === 'add');
+    vms.forEach((v) => { if (v.ref === adds[0].ref) v.power = 'poweredOff'; });
+    await visit(win, '#/'); await visit(win, '#/add/list?list=' + Object.keys(w.plans)[0]); await win.timers.advance(1500);
+    const sel = r3k(main(), 'select', 'plan-conn'); if (sel.value !== conn) { sel.value = conn; sel.dispatchEvent(mkEvent('change')); await win.timers.advance(1500); }
+    const box = main().querySelector('[data-plan-off-n]');
+    assert.ok(box && box.textContent.indexOf(N('inv.startOff', 1)) >= 0 && main().querySelectorAll('[data-plan-off]').length === 1, 'marked, and one box: ' + (box || {}).textContent);
+    const apply = async () => { r3k(main(), 'button', 'plan-apply').click(); await win.timers.advance(100); lastBtn(win).click(); await win.timers.advance(1500); };
+    const i = box.querySelector('input'); i.checked = true; i.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+    await apply();
+    assert.deepStrictEqual(sent.setup, { freeze: true, start_destination: true, path: 'auto' }, 'the set-up of a list, without "off stays off": ' + JSON.stringify(sent));
   });
 
   await test('plan from a list: Thai has every text; an older manager is not offered it', async () => {
@@ -10102,6 +15311,259 @@ function stateWith(jobs, extraNodes) {
     inp.value = name; inp.dispatchEvent(mkEvent('input'));
     lastBtn(win).click(); await win.timers.advance(600);
   }
+  await test('a phone: every list fits the screen, its filters scroll away with the page, and a row says its state in full', async () => {
+    const css = fs.readFileSync(path.join(WEB, 'app.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    // What a style is at this width: the last rule for exactly this selector, in the blocks for it or for wider screens.
+    const at = (w) => {
+      const rules = {}, put = (text) => { for (const m of text.matchAll(/([^{}]+)\{([^{}]*)\}/g)) m[1].split(',').forEach((s) => { const k = s.trim().replace(/\s+/g, ' '); rules[k] = (rules[k] || '') + ';' + m[2]; }); };
+      const parts = css.split(/@media\s*/); put(parts[0]);
+      parts.slice(1).forEach((p) => {
+        const open = p.indexOf('{'), cond = p.slice(0, open).trim(); let depth = 1, i = open + 1;
+        for (; i < p.length && depth; i++) depth += p[i] === '{' ? 1 : p[i] === '}' ? -1 : 0;
+        const m = /^\(max-width: (\d+)px\)$/.exec(cond);
+        if (m && w <= +m[1]) put(p.slice(open + 1, i - 1));
+        put(p.slice(i));
+      });
+      return (sel, prop) => { const all = [...(rules[sel] || '').matchAll(new RegExp('(?:^|;)\\s*' + prop + ':\\s*([^;]+)', 'g'))]; return all.length ? all[all.length - 1][1].trim() : ''; };
+    };
+    const big = at(1180), phone = at(390);
+    assert.deepStrictEqual([big('.table-tools', 'position'), phone('.table-tools', 'position')], ['sticky', 'static'], 'the filters would cover the list');
+    assert.deepStrictEqual([big('.badge', 'white-space'), phone('.fl-table .badge', 'white-space')], ['nowrap', 'normal'], 'the state of a machine in full');
+    ['.dest-table thead', '.dest-row td:nth-child(n+3)', '.table-wrap.is-windowed .row-acts'].forEach((s) => assert.strictEqual(phone(s, 'display'), 'none', s));
+    assert.strictEqual(big('.table-wrap.is-windowed .row-acts', 'display'), 'flex', 'two buttons of a row stand side by side: every row is 64px high');
+    assert.deepStrictEqual([phone('.add-vms tbody tr', 'display'), phone('.add-vms tbody tr', 'flex-wrap'), phone('.audit-range', 'flex-wrap')], ['flex', 'wrap', 'wrap'], 'the VMs of a platform and the days of the record');
+  });
+
+  for (const lang of ['en', 'th']) await test('questions for many machines and of a hook: what is asked and what it means, once; no advice that is not for all of them (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1', lang), T = win.HC.t, main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelector('dialog');
+    const key = (k, r) => (r || main()).querySelectorAll('[data-key]').filter((b) => b.getAttribute('data-key') === k)[0];
+    await visit(win, '#/machines?view=table&group=ready'); await win.timers.advance(300);
+    main().querySelectorAll('input[data-pick]').slice(0, 2).forEach((c) => { c.checked = true; c.dispatchEvent(mkEvent('change')); });
+    key('fl-act-settings').click(); await win.timers.advance(50);
+    // Windows, Linux and VMs of a platform are among them: on is not what hcimig recommends for all.
+    assert.ok(dlg().textContent.indexOf(T('detail.freeze')) >= 0 && dlg().textContent.indexOf(T('setup.freeze')) < 0, dlg().textContent);
+    dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(100);
+    await visit(win, '#/settings?g=tell'); await win.timers.advance(1500);
+    key('hook-set-global-before-start').click(); await win.timers.advance(100);
+    assert.strictEqual(dlg().textContent.split('2xx').length, 2, 'what an answer means: ' + dlg().textContent);
+    dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(100);
+    // A Linux machine is cut over without a pause of its writes unless a person wants one: "(recommended): no" beside it was wrong.
+    const all = await bootDemo('?demo=1&all=1', lang), lx = Object.values(all.HC.app.demo.world.jobs).filter((j) => j.state === 'synced' && !j.freeze)[0];
+    await visit(all, '#/machine/' + lx.id); await all.timers.advance(1500);
+    const text = all.document.getElementById('main').querySelector('[data-settings="read"]').textContent;
+    assert.ok(text.indexOf(all.HC.t('detail.freeze')) >= 0 && text.indexOf(all.HC.t('setup.freeze')) < 0, text);
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing).concat(Object.keys(all.HC.i18n.missing)), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('add a machine: the head of a page and the text beside its form do not say the same (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&n=0', lang), w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
+    Object.keys(w.conns).forEach((k) => { delete w.conns[k]; }); w.changed();
+    const none = lang === 'th' ? /ไม่(ต้อง)?ติดตั้ง/g : /nothing[^.]{0,20} (installed|in the VMs)/gi, image = /boot image/g, panel = () => main().querySelector('.add-panel').textContent, count = (rx) => (panel().match(rx) || []).length;
+    for (const kind of ['vmware', 'nutanix', 'hyperv', 'hci', 'scp']) {
+      await visit(win, '#/add/' + kind); await win.timers.advance(1500);
+      assert.ok(main().querySelector('.add-panel'), kind);
+      assert.ok(count(none) <= 1 && count(/6\.11\.3/g) <= 1 && count(image) <= 1, kind + ': ' + [none, /6\.11\.3/g, image].map(count) + ' ' + panel().slice(0, 900));
+      assert.deepStrictEqual(badText(win), [], kind);
+    }
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('settings and the record of changes say each thing once, and the first thing of a card is what is set there (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1', lang), T = win.HC.t, main = () => win.document.getElementById('main'), times = (s, x) => (x || main()).textContent.split(s).length - 1;
+    const card = async (g, sel) => { await visit(win, '#/settings?g=' + g); await win.timers.advance(1500); return main().querySelector(sel); };
+    // Measurements of the hosts: the sum is on show, the hosts one by one are behind it.
+    const pace = await card('copy', '[data-host-pace]'), shut = pace.querySelectorAll('details');
+    assert.strictEqual(shut.length, 2, 'those held back, and all');
+    assert.ok(shut.every((d) => !d.hasAttribute('open')) && shut[0].querySelector('[data-pace-held]') && !/esx-/.test(pace.querySelector('[data-pace-sum]').textContent), 'closed: ' + pace.querySelector('[data-pace-sum]').textContent);
+    // The name of the group and who it is about stand above the card, not in it as well.
+    const people = await card('people', '[data-people]');
+    assert.ok(people && !people.querySelector('.set-card-head') && people.querySelectorAll('li').length > 0, 'the accounts: ' + people.textContent);
+    // What a backup holds: where a person takes it.
+    const bk = await card('house', '[data-backup-card]');
+    assert.ok(!bk.querySelector('.callout') && times(T('hk.bk.warnTitle')) === 0, 'not on the page');
+    bk.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'bk-get')[0].click(); await win.timers.advance(100);
+    const d = win.document.body.querySelector('dialog');
+    assert.ok(times(T('hk.bk.warnKept'), d) === 1 && times(T('hk.bk.warnTitle'), d) === 1, 'in the question: ' + d.textContent);
+    d.querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(100);
+    await visit(win, '#/audit'); await win.timers.advance(1500);
+    assert.strictEqual((main().textContent.match(lang === 'th' ? /ใหม่สุด|ล่าสุด/g : /newest/gi) || []).length, 1, 'which ones are shown, once');
+    // A machine is called by its name, never by the id it has inside; and found by it, also when it is gone.
+    const w = win.HC.app.demo.world, about = () => main().querySelectorAll('[data-audit]').map((r) => r.querySelector('a')).filter(Boolean), one = about()[0], id = one.getAttribute('title');
+    assert.ok(w.jobs[id] && one.textContent === w.jobs[id].name && one.getAttribute('href') === '#/machine/' + id && about().every((a) => a.textContent !== a.getAttribute('title')), one.textContent + ' ' + id);
+    const name = w.jobs[id].name; win.HC.app.demo.api('/api/jobs/' + id + '/delete', { method: 'POST' }); await win.timers.advance(1000); assert.ok(!w.jobs[id]);
+    const box = main().querySelectorAll('input').filter((i) => i.getAttribute('data-key') === 'au-target')[0];
+    box.value = name.toUpperCase(); box.dispatchEvent(mkEvent('input')); box.dispatchEvent(mkEvent('keydown', { key: 'Enter' })); await win.timers.advance(1500);
+    assert.deepStrictEqual(main().querySelectorAll('[data-audit]').map((r) => r.getAttribute('data-audit') + ' ' + r.querySelector('a').textContent), ['job.delete ' + name], 'its removal, by its name');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('set-up says each thing once, and of a source that is away what can start and when (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&all=1', lang), w = win.HC.app.demo.world, T = win.HC.t, tn = win.HC.tn, main = () => win.document.getElementById('main');
+    const node = (name) => Object.values(w.nodes).filter((x) => x.name === name)[0], after = () => main().querySelector('[data-after-save]').textContent, times = (s) => main().textContent.split(s).length - 1;
+    // One that reports in: its copy starts, and what is done to it is said once, where it is chosen.
+    await visit(win, '#/setup/' + node('mail-gw').id); await win.timers.advance(1500);
+    assert.strictEqual(after(), T('setup.afterAuto'));
+    ['setup.cutoverIntro', 'setup.afterIntro', 'setup.intro', 'tg.dsHint'].forEach((k) => assert.strictEqual(times(T(k)), 1, k + ': ' + times(T(k))));
+    assert.strictEqual(times(T('tg.hnHint')), 0, 'its networks are not known: one choice for all of its cards');
+    assert.ok(!/isn't touched|You can change this at cutover|ต้นทางไม่ถูกแตะ|เปลี่ยนได้ตอน Cutover/.test(main().textContent), 'nor the same in other words');
+    // With another one that waits to be set up ticked, too: only those that report in are offered.
+    const tick = async (name) => { const b = main().querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'setup-also-' + node(name).id)[0]; assert.ok(b, 'to tick: ' + name); b.checked = true; b.dispatchEvent(mkEvent('change')); await win.timers.advance(100); };
+    await tick('cctv-rec');
+    assert.strictEqual(after(), T('setup.afterAuto'));
+    await visit(win, '#/'); await visit(win, '#/setup/' + node('old-scanner').id); await win.timers.advance(1500);
+    assert.strictEqual(after(), T('setup.afterAuto.away', { name: 'old-scanner' }), 'one that is away: its copy starts by itself once it is back');
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('the start page: only what is urgent stands above what comes next, and nothing is said twice (' + lang + ')', async () => {
+    const T = (win, k, v) => win.HC.t(k, v), at = (win) => win.document.getElementById('main'), inLater = (win, x) => { const f = at(win).querySelector('[data-later]'); return !!(f && f.querySelector(x)); };
+    // A licence that ends in 20 days, no room at a destination, a record that missed blocks: one line. A sign-in, a cutover that did not start: open.
+    const win = await bootDemo('?demo=1&all=1&licence=20&record=wrong', lang), main = () => at(win), ww = win.HC.app.demo.world, synced = Object.values(ww.jobs).filter((j) => j.state === 'synced' && !j.record_wrong);
+    Object.values(ww.dests).filter((d) => d.driver === 'hci')[0].capacity_demo = { waiting: 40, fits: 12, note: '' };
+    Object.values(ww.jobs).filter((j) => j.record_wrong)[0].record_wrong.repaired = false;
+    synced[0].plan_missed = { at: new Date(ww.now - 5 * 3600000).toISOString(), why: 'its source is not reporting in', since: new Date(ww.now - 4 * 3600000).toISOString() };
+    Object.values(ww.conns).filter((c) => c.kind === 'vsphere').forEach((c) => { c.unlocked = false; });
+    ww._rowsClean = false; win.HC.app.summary = null; ww.changed(); await visit(win, '#/machines'); await visit(win, '#/'); await win.timers.advance(3000);
+    const later = main().querySelector('[data-later]'), n = +later.getAttribute('data-later');
+    assert.ok(n > 1 && later.querySelector('summary').textContent === win.HC.tn('today.later', n, { n: n }) && !later.querySelector('details').hasAttribute('open'), later.textContent.slice(0, 200));
+    assert.deepStrictEqual(['[data-licence-ends]', '[data-cap-note]', '[data-record-missed]', '[data-plan-notice]', '.signin-banner'].map((x) => [x, !!main().querySelector(x), inLater(win, x)].join(' ')),
+      ['[data-licence-ends] true true', '[data-cap-note] true true', '[data-record-missed] true true', '[data-plan-notice] true false', '.signin-banner true false']);
+    assert.strictEqual(later.querySelectorAll('.callout').length, n);
+    // One alone says itself; one that is over stands open.
+    const one = await bootDemo('?demo=1&all=1&licence=20', lang), over = await bootDemo('?demo=1&all=1&licence=-3', lang);
+    await one.timers.advance(1500); await over.timers.advance(1500);
+    one.HC.app.summary.notices = []; one.HC.appInternals.render(); await one.timers.advance(50);
+    const l1 = at(one).querySelector('[data-later]');
+    assert.ok(l1.getAttribute('data-later') === '1' && l1.textContent.split(l1.querySelector('summary').textContent.trim()).length === 2 && !l1.querySelector('.callout-title'), 'its title once: ' + l1.textContent);
+    assert.ok(at(over).querySelector('[data-licence-ends]') && !inLater(over, '[data-licence-ends]'), 'a licence that is over');
+    // What is one machine's alone stands on its card, not once more below; the tile of a machine that waits in line says what it waits for, its page also why.
+    const A = one.HC.app, w = A.demo.world, q = A.M.jobs.filter((x) => x.name === 'queue-db')[0], rule = T(one, 'story.queued.auto', { n: 1 });
+    const tile = at(one).querySelectorAll('.moving-row').filter((x) => x.querySelector('.moving-name').textContent === 'queue-db')[0].querySelector('.moving-text').textContent;
+    assert.ok(tile && tile.indexOf(q.job.queued_behind || 'web01') >= 0 && tile.indexOf(rule) < 0 && at(one).textContent.indexOf(rule) < 0, 'the tile: ' + tile);
+    // The same without the jobs (a large site, an account with a scope): in the reader's words, a machine that is tried again is not "stopped".
+    const lean = await bootDemo('?demo=1&all=1&lean=1', lang); await visit(lean, '#/machines'); await visit(lean, '#/'); await lean.timers.advance(2500);
+    const row = (n) => at(lean).querySelectorAll('[data-moving-row]').filter((x) => x.querySelector('.moving-name').textContent === n)[0], again = lean.HC.core.localTimes(lean.HC.core.managerText(Object.values(lean.HC.app.demo.world.jobs).filter((j) => j.name === 'branch-pos')[0].detail));
+    assert.ok(row('branch-pos').textContent === 'branch-pos' + T(lean, 'status.retrying') + again && row('hr-app').textContent === 'hr-app' + T(lean, 'status.vm-starting') && (lang === 'en' || !/[a-z]{4,} [a-z]{3,} [a-z]{3,}/.test(again)), row('branch-pos').textContent + ' / ' + row('hr-app').textContent);
+    // Its next try is said by the reader's clock, as on its page (lab, 2026-12-27: "at 13:47 UTC" at 20:38).
+    const lj = Object.values(lean.HC.app.demo.world.jobs).filter((j) => j.name === 'branch-pos')[0], next = new Date(Date.now() + 540000), hhmm = (h, m) => ('0' + h).slice(-2) + ':' + ('0' + m).slice(-2);
+    lj.retry_at = next.toISOString(); lj.detail = 'connection lost \u2014 trying again at ' + hhmm(next.getUTCHours(), next.getUTCMinutes()) + ' UTC (5 of 5)';
+    lean.HC.app.demo.world._rowsClean = false; lean.HC.app.demo.world.changed(); await visit(lean, '#/machines'); await visit(lean, '#/'); await lean.timers.advance(2500);
+    assert.ok(row('branch-pos').textContent.indexOf(hhmm(next.getHours(), next.getMinutes())) > 0, 'by the clock of the reader: ' + row('branch-pos').textContent);
+    await visit(one, '#/machine/' + q.id);
+    assert.ok(at(one).textContent.indexOf(rule) >= 0, 'its page');
+    Object.values(w.jobs).forEach((j) => { if (j.name !== 'erp-db01') delete w.jobs[j.id]; }); Object.values(w.nodes).forEach((x) => { if (x.role !== 'receiver' && x.name !== 'erp-db01') delete w.nodes[x.id]; });
+    w._rowsClean = false; w.changed(); await visit(one, '#/'); await one.timers.advance(3000);
+    assert.ok(at(one).querySelectorAll('article.turn-card').length === 1 && !at(one).querySelector('.queue-list'), 'one machine, ready: its card alone: ' + at(one).textContent.slice(0, 500));
+    // The last lane of the pipeline: its number at its head, and how many more there are.
+    const pl = await bootDemo('?demo=1&all=1', lang);
+    await visit(pl, '#/machines?view=lanes');
+    const lane = at(pl).querySelectorAll('.lane').slice(-1)[0], k = +lane.querySelector('.lane-count').textContent;
+    assert.ok(k > 4 && lane.querySelectorAll('.lane-done-list li').length === 4 && lane.querySelector('.lane-more').textContent === T(pl, 'lane.more', { n: k - 4 }) && lane.textContent.split(String(k)).length === 2, lane.textContent);
+    [win, one, over, pl].forEach((x) => { assert.deepStrictEqual(badText(x), []); assert.deepStrictEqual(Object.keys(x.HC.i18n.missing), []); });
+  });
+
+  for (const lang of ['en', 'th']) await test('the list: the filters of every day and what is set stand in sight, the others behind one button; machines in sync are offered the plan of their cutover first (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&scale=300', lang), T = win.HC.t, main = () => win.document.getElementById('main');
+    await visit(win, '#/machines?view=table'); await win.timers.advance(2500);
+    const seen = () => { const box = main().querySelector('.fl-filters'), rest = box.querySelector('.fl-rest'); return box.querySelectorAll('[data-filter-dim]').filter((b) => !rest.hidden || !rest.contains(b)).map((b) => b.getAttribute('data-filter-dim')); };
+    const more = () => main().querySelector('[data-filter-more]'), all = main().querySelectorAll('[data-filter-dim]').length;
+    assert.deepStrictEqual(seen(), ['destination', 'wave', 'connection']);
+    // How many are shown is said once something narrows the list.
+    const count = () => main().querySelector('.table-count').classList.contains('sr-only');
+    assert.ok(count(), 'the first chip has the number of all');
+    await visit(win, '#/machines?view=table&q=zzzz'); await win.timers.advance(1500);
+    assert.ok(count() && main().textContent.indexOf(T('table.noneTitle')) >= 0, 'that nothing matches is said once');
+    // The list changed since it was looked at: asked again with the new number, in the reader's words.
+    await visit(win, '#/machines?view=table&group=ready'); await win.timers.advance(1500);
+    const all1 = main().querySelector('[data-pick-all]'), F = win.HC.app.fleet; all1.checked = true; all1.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+    F.sel.expect = F.total + 1;
+    main().querySelector('[data-bulk]').querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'fl-act-pause')[0].click(); await win.timers.advance(50);
+    lastBtn(win).click(); await win.timers.advance(600);
+    const asks = win.document.body.querySelector('dialog');
+    assert.ok(asks.textContent.indexOf(T('fl.changed.title')) >= 0 && asks.textContent.indexOf(win.HC.tn('fl.changed.text', F.total, { n: F.total, was: F.total + 1 })) >= 0 && !/the filter matches/.test(asks.textContent), asks.textContent);
+    asks.querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(50);
+    await visit(win, '#/machines?view=table'); await win.timers.advance(1500);
+    assert.ok(all > 6 && +more().getAttribute('data-filter-more') >= all - 3 && more().getAttribute('aria-expanded') === 'false' && more().textContent === T('fl.moreFilters'), more().outerHTML);
+    more().click(); await win.timers.advance(50);
+    assert.ok(seen().length === all && more().getAttribute('aria-expanded') === 'true' && more().textContent === T('fl.fewerFilters'));
+    // One of them set: it stands in sight, also when the others are put away again.
+    main().querySelector('[data-filter-dim="platform"]').click(); await win.timers.advance(50);
+    main().querySelector('.fl-picker').querySelectorAll('button').filter((b) => b.getAttribute('data-filter-value') || /fl-v-/.test(b.getAttribute('data-key') || ''))[0].click(); await win.timers.advance(1500);
+    more().click(); await win.timers.advance(50);
+    assert.ok(!count() && main().querySelector('[data-filter-on="platform"]') && !main().querySelector('.fl-rest').contains(main().querySelector('[data-filter-on="platform"]')) && seen().length <= 3, seen().join());
+    // The bar of a selection: in sync, all of them: the plan first. One that is not among them: its copies first, as before.
+    const bar = () => main().querySelector('.bulk-bar').querySelectorAll('button').map((b) => (b.getAttribute('data-key') || '').replace('fl-act-', '')).slice(0, 3), pick = async (n) => { main().querySelectorAll('input[data-pick]').slice(0, n).forEach((c) => { if (!c.checked) { c.checked = true; c.dispatchEvent(mkEvent('change')); } }); await win.timers.advance(50); };
+    await visit(win, '#/machines?view=table&group=ready'); await win.timers.advance(1500); await pick(2);
+    assert.deepStrictEqual(bar(), ['plan-cutover', 'start', 'set-target']);
+    main().querySelector('[data-pick-all]').checked = true; main().querySelector('[data-pick-all]').dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+    assert.deepStrictEqual(bar(), ['plan-cutover', 'start', 'set-target'], 'all that match');
+    await visit(win, '#/machines?view=table&group=to-start'); await win.timers.advance(1500); await pick(2);
+    assert.deepStrictEqual(bar(), ['start', 'plan-cutover', 'set-target']);
+    assert.deepStrictEqual(badText(win), []); assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+  });
+
+  for (const lang of ['en', 'th']) await test('groups and waves say of the sources, the rules and the windows only what is so (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1&scale=300', lang), w = win.HC.app.demo.world, T = win.HC.t, tn = win.HC.tn, main = () => win.document.getElementById('main'), C = win.HC.core;
+    const last = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], shut = async () => { last().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(300); };
+    const srcs = (k, n) => tn('srcs.' + k, n, { n: n });
+    assert.strictEqual(C.sourcesSay({ keep: 4, disconnect: 0, shutdown: 0 }, 4), '', 'all stay on the network: the warning says it');
+    assert.strictEqual(C.sourcesSay({ keep: 4, disconnect: 0, shutdown: 0 }, 2), srcs('keep', 4));
+    assert.strictEqual(C.sourcesSay({ keep: 1, disconnect: 0, shutdown: 2 }, 1), srcs('keep', 1) + ', ' + srcs('shutdown', 2), 'no zeros');
+    // A group whose sources all stay: nothing about the order they go off in. One of them is shut down: said, on the page and in the dialog.
+    const open = async () => { await visit(win, '#/waves'); await visit(win, '#/groups/erp-shop'); await win.timers.advance(500); };
+    await open();
+    assert.ok(main().textContent.indexOf(T('ag.tiersHint')) >= 0 && main().textContent.indexOf(T('ag.tiersOff')) < 0, main().textContent);
+    const js = groupOf(w, 'erp-shop');
+    js[3].source_after = 'shutdown'; js[3].shutdown_source = true; w._rowsClean = false; w.changed(); await win.timers.advance(3000);
+    await open();
+    assert.ok(main().textContent.indexOf(T('ag.tiersOff')) >= 0, main().textContent);
+    r3k(main(), 'button', 'ag-cutover').click(); await win.timers.advance(300);
+    assert.ok(last().textContent.indexOf(T('ag.ask.cut1', { tiers: 3 })) >= 0 && last().querySelector('[data-group-sources]').textContent === T('ag.planSources', { what: srcs('keep', 3) + ', ' + srcs('shutdown', 1) }), last().textContent);
+    await shut();
+    // The mapping rules come before a place of the wave: said with a place, not where the rules decide anyway.
+    await visit(win, '#/waves/w-finance');
+    const facts = () => main().querySelector('.wv-facts').textContent;
+    assert.ok(facts().indexOf(T('wv.targetHint')) >= 0 && (facts().indexOf(T('wv.ruleWins')) >= 0) === (facts().indexOf(T('wv.targetRules')) < 0), facts());
+    await visit(win, '#/waves/w-retail');
+    assert.ok(facts().indexOf(T('wv.targetRules')) >= 0 && facts().indexOf(T('wv.ruleWins')) < 0, facts());
+    await visit(win, '#/waves/w-retail/edit'); await win.timers.advance(1000);
+    assert.ok(main().textContent.indexOf(T('wv.f.targetIntro')) >= 0 && main().textContent.indexOf(T('wv.ruleWins')) < 0);
+    await pickWhere(win, main, 'wv-tg', 'dest:*');
+    assert.ok(main().textContent.indexOf(T('wv.ruleWins')) >= 0, 'a place was chosen: the rules still come first');
+    // What moving the window does to the planned cutovers: said where some are planned, not in the form of a new wave.
+    const moves = () => [T('wv.f.windowIntro'), T('wv.f.windowMove')].map((s) => main().textContent.indexOf(s) >= 0), planned = [];
+    const one = Object.values(w.jobs).filter((j) => j.wave === 'w-retail' && j.state !== 'done')[0];
+    one.cutover_plan = w.waves['w-retail'].window_start; w._rowsClean = false; w.changed(); win.HC.app.wave = null;
+    for (const name of Object.keys(w.waves)) {
+      await visit(win, '#/waves/' + name + '/edit'); await win.timers.advance(1500);
+      planned.push(win.HC.app.wave.data.counts.planned > 0);
+      assert.deepStrictEqual(moves(), [true, planned[planned.length - 1]], name);
+    }
+    assert.ok(planned.includes(true) && planned.includes(false), JSON.stringify(planned));
+    await visit(win, '#/waves/new');
+    assert.deepStrictEqual(moves(), [true, false]);
+    // How many windows are open is said while one is.
+    await visit(win, '#/waves');
+    const sub = () => main().querySelector('.page-sub').textContent, n = Object.keys(w.waves).length;
+    assert.strictEqual(sub(), tn('wv.count', n, { n: n }) + ' · ' + tn('wv.openN', 1, { n: 1 }));
+    w.waves['w-pilot'].window_start = new Date(w.now + 9 * 3600000).toISOString(); w.waves['w-pilot'].window_end = new Date(w.now + 12 * 3600000).toISOString();
+    win.HC.app.waves = null; w._rowsClean = false; w.changed(); await visit(win, '#/'); await visit(win, '#/waves'); await win.timers.advance(1500);
+    assert.strictEqual(sub(), tn('wv.count', n, { n: n }));
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    // An account with a scope is not told that there are none: there are none it may see.
+    const ro = await bootDemo('?demo=1&scale=300&as=lek', lang), m2 = () => ro.document.getElementById('main');
+    ro.HC.app.demo.world.accounts.lek.scope.waves = []; ro.HC.app.waves = null;
+    await visit(ro, '#/groups');
+    assert.ok(m2().textContent.indexOf(T('ag.noneTitle')) >= 0, m2().textContent);
+    await visit(ro, '#/waves'); await ro.timers.advance(1500);
+    assert.ok(m2().textContent.indexOf(T('wv.noneTitle')) >= 0 && m2().textContent.indexOf(T('wv.emptyTextRo')) >= 0, m2().textContent);
+    assert.deepStrictEqual(Object.keys(ro.HC.i18n.missing), []);
+  });
+
   await test('application groups: they live with Waves; a group shows its tiers and what is missing; its cutover is one order, nothing starts before every machine is ready, then tier by tier', async () => {
     const win = await bootDemo('?demo=1&scale=3000', 'en');
     const A = win.HC.app, w = A.demo.world;
@@ -10114,11 +15576,11 @@ function stateWith(jobs, extraNodes) {
     await visit(win, '#/groups');
     assert.ok(win.document.body.querySelectorAll('a').some((a) => a.getAttribute('data-key') === 'nav-waves' && a.getAttribute('aria-current') === 'page'), 'Waves stays the place in the navigation');
     const rows = main().querySelectorAll('[data-group]');
-    assert.deepStrictEqual(rows.map((r) => r.getAttribute('data-group') + ':' + r.getAttribute('data-group-state')), ['crm-portal:copying', 'erp-shop:ready']);
+    assert.deepStrictEqual(rows.map((r) => r.getAttribute('data-group') + ':' + r.getAttribute('data-group-state')), ['crm-portal:copying', 'erp-shop:ready', 'hr-payroll:done', 'web-farm:ready']);
     // One machine of crm-portal still copies: said before anybody asks.
     await visit(win, '#/groups/crm-portal');
     assert.strictEqual(main().querySelector('[data-group-not-ready]').getAttribute('data-group-not-ready'), '1');
-    assert.ok(/a copy of it is running/.test(main().querySelector('[data-group-not-ready]').textContent), 'with the manager\'s reason');
+    assert.ok(/a copy is running/.test(main().querySelector('[data-group-not-ready]').textContent), 'with the manager\'s reason');
     assert.ok(r3k(main(), 'button', 'ag-cutover').disabled, 'no cutover while a machine is not ready');
     assert.deepStrictEqual(main().querySelectorAll('[data-tier]').map((x) => x.getAttribute('data-tier')), ['1', '2', '3']);
     // erp-shop: four machines in three tiers, ready.
@@ -10126,13 +15588,13 @@ function stateWith(jobs, extraNodes) {
     const js = groupOf(w, 'erp-shop');
     assert.deepStrictEqual(js.map((j) => j.app_tier), [1, 2, 2, 3]);
     assert.strictEqual(main().querySelectorAll('[data-member]').length, 4);
-    assert.ok(/app_group=erp-shop/.test(main().querySelector('[data-report="group"]').getAttribute('href')), 'the report of the group');
+    assert.strictEqual(r3k(main(), 'a', 'report').getAttribute('href'), '#/report?app_group=erp-shop', 'the report of the group');
     const cut = r3k(main(), 'button', 'ag-cutover');
     assert.ok(cut && !cut.disabled, 'the cutover is offered');
     cut.click(); await win.timers.advance(50);
     const d = win.document.body.querySelector('dialog');
-    assert.ok(/4 machines together/.test(d.textContent) && /reverse start order: tier 3 first/.test(d.textContent) && /No new VM is started until/.test(d.textContent), 'says what the order does: ' + d.textContent.slice(0, 300));
-    assert.ok(d.querySelector('[data-group-sources]'), 'and what happens to the sources');
+    assert.ok(/4 machines together/.test(d.textContent) && /No new VM is started until/.test(d.textContent), 'says what the order does: ' + d.textContent.slice(0, 300));
+    assert.ok(/4 sources stay on the network together/.test(d.textContent) && !d.querySelector('[data-group-sources]') && !/reverse start order/.test(d.textContent), 'and what happens to the sources, once: none of them goes off');
     assert.ok(lastBtn(win).disabled, 'the name of the group is typed first');
     await typeAndConfirm(win, 'erp-shop');
     assert.ok(js.every((j) => j.state === 'cutover'), 'every machine\'s final copy runs: ' + js.map((j) => j.state));
@@ -10167,6 +15629,185 @@ function stateWith(jobs, extraNodes) {
     assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
+  for (const lang of ['en', 'th']) {
+    await test('application groups (' + lang + '): machines that stand in for each other are cut over in parts, the rest by itself; or all at once, as the box says', async () => {
+      const win = await bootDemo('?demo=1&scale=3000', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      await visit(win, '#/groups/web-farm');
+      const js = groupOf(w, 'web-farm'), pair = js.slice(1), g = w.appGroups['web-farm'], one = pair[1], rest = [js[0].name, pair[0].name].sort().join(', ');
+      const ask = async () => { r3k(main(), 'button', 'ag-cutover').click(); await win.timers.advance(50); return win.document.body.querySelectorAll('dialog').slice(-1)[0]; };
+      const said = T('ag.parts', { first: one.name, later: rest });
+      let d = await ask(), box = d.querySelector('[data-group-parts]');
+      assert.ok(d.textContent.indexOf(T('ag.ask.cutParts', { name: 'web-farm', n: 3 })) >= 0 && box.textContent.indexOf(said + ' ' + T('ag.partsEach')) >= 0, 'who goes first: ' + box.textContent);
+      const tick = r3k(d, 'input', 'ag-at-once');
+      assert.ok(!tick.checked, 'one after the other, unless somebody chooses');
+      if (lang === 'th') {
+        tick.checked = true; tick.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+        assert.ok(box.textContent.indexOf(T('ag.partsOnce')) >= 0 && box.textContent.indexOf(said) < 0, box.textContent);
+        await typeAndConfirm(win, 'web-farm');
+        assert.deepStrictEqual(js.map((j) => j.state), ['cutover', 'cutover', 'cutover'], 'all at once');
+        assert.deepStrictEqual(badText(win), []);
+        return;
+      }
+      await typeAndConfirm(win, 'web-farm');
+      assert.deepStrictEqual(js.map((j) => j.state), ['synced', 'synced', 'cutover'], 'the first part');
+      assert.strictEqual(main().querySelector('[data-group-later]').textContent, T('ag.later', { names: rest }));
+      const run = async (until) => { for (let i = 0; i < 120 && !until(); i++) { w.tick(); await win.timers.advance(1000); } assert.ok(until(), String(until)); };
+      await run(() => g.plan_wait); await win.timers.advance(3000);
+      assert.ok(js[0].state === 'synced' && main().querySelector('[data-group-last]').textContent.indexOf(T('ag.last.part', { when: win.HC.core.when(g._cut.ended, Date.now()), names: rest })) >= 0, 'between the two: ' + main().querySelector('[data-group-last]').textContent);
+      const plan = main().querySelector('[data-group-plan]');
+      assert.ok(plan.textContent.indexOf(T('ag.ordered', { when: win.HC.core.when(g.cutover_plan, Date.now()) })) >= 0 && plan.textContent.indexOf(one.name + ', which stands in for ' + pair[0].name + ', is not checked yet') >= 0 && plan.querySelector('a').getAttribute('href') === '#/machine/' + one.id, 'what it waits for: ' + plan.textContent);
+      await visit(win, '#/groups');
+      assert.ok(main().querySelector('[data-group="web-farm"]').textContent.indexOf(T('ag.ordered', { when: win.HC.core.when(g.cutover_plan, Date.now()) })) >= 0, 'in the list');
+      await visit(win, '#/groups/web-farm');
+      await run(() => js.every((j) => j.state === 'done') && g._cut.phase === 'done');
+      assert.ok(js[0]._upAt > one._upAt && !g.cutover_plan, 'the rest followed by itself');
+      w.tick(); await win.timers.advance(6000);
+      assert.ok(main().querySelector('[data-group-last="done"]').textContent.indexOf(T('ag.last.done', { when: win.HC.core.when(g._cut.ended, Date.now()) })) >= 0 && main().querySelectorAll('[data-part="up"]').length === 3, 'the end: all three');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('application groups (' + lang + '): a planned cutover that did not start is on Today, in the lists and on each machine\'s page, until a person has seen it or it is planned again', async () => {
+      const win = await bootDemo('?demo=1&scale=3000', lang), w = win.HC.app.demo.world, C = win.HC.core, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const js = groupOf(w, 'crm-portal'), late = js.filter((j) => j.state === 'syncing')[0], one = js[0], g = w.appGroups['crm-portal'];
+      const page = async (j) => { await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500); return main(); };
+      const today = () => main().querySelectorAll('div').filter((x) => x.getAttribute('data-plan-notice') === 'missed')[0];
+      await visit(win, '#/waves'); win.HC.app.summary = null; win.HC.app.sumSig = '';
+      await visit(win, '#/'); await win.timers.advance(2500);
+      assert.ok(today() && today().getAttribute('data-n') === '4', 'each of its machines counts on Today');
+      let note = (await page(one)).querySelector('[data-plan-missed]');
+      [T('plan.missedGroupDo'), C.managerText('1 of its machines is not ready')].forEach((x) => assert.ok(note.textContent.indexOf(x) >= 0, note.textContent));
+      assert.strictEqual(note.querySelector('a').getAttribute('href'), '#/groups/crm-portal', 'where it is planned again');
+      note = (await page(late)).querySelector('[data-plan-missed]');
+      assert.ok(note.textContent.indexOf(C.managerText('a copy is running')) >= 0, 'the one that was not ready says why: ' + note.textContent);
+      await visit(win, '#/groups'); await win.timers.advance(1500);
+      const said = T('ag.planMissed', { why: C.managerText(g.plan_missed.why) });
+      assert.ok(main().querySelector('[data-group="crm-portal"]').textContent.indexOf(said) >= 0, 'in the list of groups');
+      await visit(win, '#/groups/crm-portal'); await win.timers.advance(1500);
+      assert.ok(main().querySelector('[data-group-plan-missed]').textContent.indexOf(said) >= 0, 'on its page');
+      r3k(main(), 'button', 'ag-plan-seen').click(); await win.timers.advance(1500);
+      assert.ok(!main().querySelector('[data-group-plan-missed]') && js.every((j) => !j.plan_missed), 'a person has seen it');
+      // Planned again: each of its machines has that time.
+      const counts = () => { w._rowsAt = 0; w._rowsClean = false; return w.summary(); }, ready = counts().groups.ready;
+      w.handle('/api/app-groups/crm-portal/plan', { method: 'POST', body: { at: new Date(Date.now() + 5 * 3600000).toISOString() } });
+      assert.deepStrictEqual([counts().plans.planned, counts().groups.ready], [4, ready - 3], 'they have a time, and nothing is asked of a person for them');
+      const m = await page(one);
+      assert.ok(m.querySelector('[data-plan]').textContent.indexOf(T('plan.noteGroup', { at: '|', group: 'crm-portal' }).split('|')[1]) >= 0, 'its page: ' + m.querySelector('[data-plan]').textContent);
+      assert.ok(m.querySelector('.machine-head').textContent.indexOf(T('status.planned')) >= 0, 'as one with a time of its own: ' + m.querySelector('.machine-head').textContent);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('a copy that stopped its VM for long (' + lang + '): the settings say why it is copied once a day, with one button for what was set before; without a schedule, that the last copy did it', async () => {
+      const win = await bootDemo('?demo=1&day=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const by = (name) => Object.values(w.jobs).filter((x) => x.name === name)[0], j = by('proxy01'), card = () => main().querySelector('.card-settings');
+      const secs = T('dur.s', { s: '4.2' }), was = win.HC.core.intervalText(30).toLowerCase(), daily = T('sched.daily', { took: secs, was });
+      const show = async (id) => { await visit(win, '#/machine/' + encodeURIComponent(id)); w._rowsClean = false; w.changed(); await win.timers.advance(4000); };
+      await show(j.id);
+      const note = card().querySelector('[data-daily]');
+      assert.ok(note.textContent.indexOf(win.HC.core.intervalText(1440)) === 0 && note.textContent.indexOf(daily) > 0, note.textContent);
+      assert.ok(main().querySelector('.next').textContent.indexOf('3:20') > 0 && card().textContent.indexOf('3:20') < 0, 'when the next one comes, in the first card only: ' + main().querySelector('.next').textContent);
+      r3k(card(), 'button', 'd-as-before').click(); await win.timers.advance(4000);
+      assert.ok(j.interval_min === 30 && j.daily.off && !card().querySelector('[data-daily]') && card().textContent.indexOf(win.HC.core.intervalText(30)) >= 0, 'as it was: ' + card().textContent);
+      // Only a person copies this one.
+      w.action(j.id, 'interval', '0'); await show(j.id);
+      assert.ok(card().querySelector('[data-stood]').textContent.indexOf(T('sched.stood', { took: secs })) > 0, card().textContent);
+      j.passes[j.passes.length - 1].stood = { made_ms: 300, gone_ms: 700 }; await show(j.id);
+      assert.ok(!card().querySelector('[data-stood]'), 'a short stop is not worth a word');
+      await show(by('erp-db01').id);
+      assert.ok(!card().querySelector('[data-stood]') && !card().querySelector('[data-daily]'), 'nor a machine of which nothing is known');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('a pair (' + lang + '): a machine whose partner is away for its cutover waits and starts by itself, or at once as the box says; a time near the partner\'s says so; a wave names who starts later', async () => {
+      const win = await bootDemo('?demo=1&day=1', lang), w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const by = (name) => Object.values(w.jobs).filter((x) => x.name === name)[0], j = by('erp-db01'), k = by('fin-hv'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      w.nodes[j.source_node].machine.stand_ins = [{ kind: 'address', name: '', with: ['fin-hv'], addrs: ['10.20.4.50'] }];
+      const show = async () => { await visit(win, '#/machine/' + encodeURIComponent(j.id)); w._rowsClean = false; w.changed(); await win.timers.advance(4000); };
+      const open = async (key) => { r3k(main(), 'button', key).click(); await win.timers.advance(50); return dlg().querySelector('[data-cut-pair]'); };
+      const cancel = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(500); };
+      const cut = 'd-' + j.id + ':cutover', why = win.HC.core.managerText('fin-hv, which stands in for erp-db01, needs a look after its cutover');
+      await show();
+      assert.ok(!(await open(cut)), 'nothing happens to the other one: nothing said');
+      await cancel();
+      // The other one is cut over and not checked: this one waits.
+      Object.assign(k, { state: 'done', check: { state: 'look', since: new Date().toISOString(), rows: [] } });
+      await show();
+      let box = await open(cut);
+      assert.ok(lang === 'en' || /[\u0e00-\u0e7f]/.test(why), 'in the language of the page: ' + why);
+      assert.ok(box.textContent.indexOf(T('cut.pair.waits', { why })) >= 0 && !r3k(box, 'input', 'cut-pair-off').checked, box.textContent);
+      await typeAndConfirm(win, 'erp-db01'); await show();
+      const note = () => main().querySelector('[data-plan-wait]');
+      assert.ok(j.state === 'synced' && note().textContent.indexOf(why) >= 0 && note().querySelector('a').getAttribute('href') === '#/machine/' + k.id, 'its page: why, and the way there: ' + note().textContent);
+      k.check.state = 'checked'; w.tick(); await win.timers.advance(500);
+      assert.ok(j.state === 'cutover' && !j.cutover_waits, 'the other one is checked: it starts by itself');
+      // Asked not to wait, from its page.
+      const back = () => { j.passes.pop(); j.progress = null; j.state = 'synced'; k.check.state = 'look'; };
+      back(); w.action(j.id, 'cutover'); await show();
+      box = await open('pair-off-' + j.id);
+      assert.ok(r3k(box, 'input', 'cut-pair-off').checked && box.textContent.indexOf(T('cut.pair.both', { why })) >= 0, 'chosen already: ' + box.textContent);
+      await typeAndConfirm(win, 'erp-db01'); await win.timers.advance(1000);
+      assert.ok(j.state === 'cutover' && j.params.pair_wait === 'off', 'it starts now');
+      // One that is not ready to start by itself: later, or without waiting.
+      back(); w.action(j.id, 'settings', { pair_wait: true }); j.state = 'failed'; await show();
+      box = await open(cut);
+      assert.ok(box.textContent.indexOf(T('cut.pair.later', { why })) >= 0, box.textContent);
+      await typeAndConfirm(win, 'erp-db01');
+      assert.ok(j.state === 'failed' && dlg() && dlg().textContent.indexOf(T('cut.pair.needed')) >= 0, 'says what is needed');
+      await cancel();
+      // Two plans at about one time.
+      Object.assign(k, { state: 'synced', cutover_plan: new Date(Date.now() + 26 * 3600000).toISOString() }); delete k.check; j.state = 'synced'; await show();
+      await open('d-' + j.id + ':plan');
+      const at = r3k(dlg(), 'input', 'plan-at'), when = async (h) => { const d = new Date(Date.now() + h * 3600000 - new Date().getTimezoneOffset() * 60000); at.value = d.toISOString().slice(0, 16); at.dispatchEvent(mkEvent('input')); await win.timers.advance(20); return dlg().querySelector('[data-cut-pair]'); };
+      assert.ok(!(await when(40)), 'far apart: nothing to say');
+      box = await when(26);
+      assert.ok(box && box.textContent.indexOf('fin-hv') >= 0 && box.textContent.indexOf(T('plan.pair', { name: '', at: '' }).slice(-20)) >= 0, 'the same night: ' + (box && box.textContent));
+      await cancel();
+      // What a wave's plan says.
+      const wv = Object.keys(w.waves || {})[0] || 'w-1';
+      w.waves = w.waves || {}; w.waves[wv] = w.waves[wv] || { name: wv, window_start: new Date(Date.now() + 3600000).toISOString(), window_end: new Date(Date.now() + 9 * 3600000).toISOString() };
+      j.wave = k.wave = wv;
+      win.HC.app.waveResult = w.waveAction(w.waves[wv], 'plan-cutover', {});
+      await visit(win, '#/waves/' + wv);
+      assert.strictEqual(main().querySelector('[data-wave-pairs]').textContent, win.HC.tn('wv.pairs', 1, { n: 1, names: 'erp-db01' }));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+  await test('the cutover of a group, a wave or a selection ordered from one of its machines names that machine and what ends', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&scale=3000', lang), w = win.HC.app.demo.world, T = win.HC.t;
+      const main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const j = groupOf(w, 'erp-shop')[0], wv = Object.keys(w.waves).filter((k) => Object.values(w.jobs).some((x) => x.wave === k && x.state === 'synced'))[0];
+      const line = async (key) => {
+        r3k(main(), 'button', key).click(); await win.timers.advance(600);
+        const n = dlg().querySelectorAll('.cut-here')[0], s = n ? n.textContent : null;
+        dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(300);
+        return s;
+      };
+      const says = T('cut.here.many', { name: j.name });
+      w.worksOn = undefined;
+      await visit(win, '#/groups/erp-shop');
+      assert.strictEqual(await line('ag-cutover'), '', 'from another computer');
+      w.worksOn = { job: j.id, name: j.name, group: 'erp-shop', wave: wv, after: 'shutdown' };
+      assert.strictEqual(await line('ag-cutover'), says);
+      assert.strictEqual(await line('ag-plan'), says);
+      w.worksOn.after = 'keep';
+      assert.strictEqual(await line('ag-cutover'), '', 'a source that is left as it is keeps its connection');
+      w.worksOn.after = 'disconnect';
+      await visit(win, '#/waves/' + encodeURIComponent(wv));
+      assert.strictEqual(await line('wv-plan'), says);
+      w.worksOn.wave = 'another'; w.worksOn.group = '';
+      assert.strictEqual(await line('wv-plan'), '', 'a machine of another wave');
+      // Chosen in the list of all machines: only where it is among them.
+      await visit(win, '#/machines?view=table&group=ready'); await win.timers.advance(300);
+      const pick = main().querySelectorAll('input[data-pick]').filter((c) => !c.disabled)[0];
+      pick.checked = true; pick.dispatchEvent(mkEvent('change'));
+      assert.strictEqual(await line('fl-act-plan-cutover'), '');
+      w.worksOn.job = Object.keys(win.HC.app.fleet.sel.ids)[0];
+      assert.strictEqual(await line('fl-act-plan-cutover'), says);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
   await test('application groups: a machine that fails holds the group with one reason on Today and on its page; "start the ones that are good" and "give up" are asked for and recorded (en, th)', async () => {
     for (const lang of ['en', 'th']) {
       const win = await bootDemo('?demo=1&scale=3000', lang);
@@ -10187,6 +15828,28 @@ function stateWith(jobs, extraNodes) {
       assert.ok(hold.textContent.indexOf(T('ag.heldNone')) >= 0, 'says that nothing was started');
       assert.ok(['ag-retry', 'ag-start-good', 'ag-give-up'].every((k) => r3k(hold, 'button', k)), 'the choices the manager gives');
       assert.ok(!js.some((j) => j.state === 'done'), 'nothing started');
+      assert.ok(r3k(hold, 'button', 'ag-retry').textContent === T('ag.do.retry') && hold.textContent.indexOf(T('ag.heldGoes', { ago: '|' }).split('|')[1]) < 0, 'what failed is tried again, and does not go on by itself');
+      // Nobody is signed in to the platform of its new VMs: it goes on by itself when somebody is.
+      const was = w.appGroups['erp-shop']._cut.hold;
+      w.appGroups['erp-shop']._cut.hold = Object.assign({}, was, { why: 'sign-in', choices: ['give-up'],
+        text: 'its new VM cannot be started now: sign in to hci1 again in the console: this manager does not have its password any more. No source of the group goes off before that; the cutover then goes on by itself' });
+      w.changed(); await win.timers.advance(3000);
+      const si = main().querySelector('[data-group-hold="sign-in"]');
+      assert.ok(si && !r3k(si, 'button', 'ag-retry') && r3k(si, 'button', 'ag-give-up') && si.textContent.indexOf(T('ms.gnSign', { why: T('ms.siAgain', { name: 'hci1' }) })) >= 0
+        && si.textContent.indexOf(T('ag.heldAgo', { ago: '' }).trim().slice(0, 8)) >= 0 && !/until you choose|จนกว่าคุณจะเลือก/.test(si.textContent), lang + ': ' + (si || main()).textContent);
+      // Those behind still copy: the hold ends with them, and the button says what it does. Only what becomes of them is said before "go on".
+      const ds = () => win.document.body.querySelector('dialog').textContent, one = (k, n) => win.HC.tn(k, 1, { names: n });
+      w.appGroups['erp-shop']._cut.hold = Object.assign({}, was, { why: 'too-long', job: '', name: '', text: 'not ready 30 min after the first machine was: ' + js[0].name });
+      js.forEach((j, i) => { j.state = i ? 'cutover' : 'syncing'; if (i) j.group_wait = { since: new Date().toISOString() }; else delete j.group_wait; });
+      w.changed(); await win.timers.advance(3000);
+      const tl = main().querySelector('[data-group-hold="too-long"]');
+      assert.ok(tl && r3k(tl, 'button', 'ag-retry').textContent === T('ag.do.wait') && tl.textContent.indexOf(T('ag.heldGoes', { ago: '|' }).split('|')[1]) >= 0, lang + ': ' + (tl || main()).textContent);
+      r3k(tl, 'button', 'ag-start-good').click(); await win.timers.advance(50);
+      assert.ok(ds().indexOf(one('ag.ask.out', js[0].name)) >= 0 && ds().indexOf(one('ag.ask.outRuns', js[0].name)) >= 0 && ds().indexOf(one('ag.ask.outRest', js[0].name)) < 0, lang + ': its own cutover goes on: ' + ds());
+      win.document.body.querySelector('dialog').querySelectorAll('button')[0].click(); await win.timers.advance(50);
+      js.forEach((j) => { j.state = 'cutover'; j.group_wait = { since: new Date().toISOString() }; });
+      bad.state = 'failed'; delete bad.group_wait; js[0].state = 'syncing'; delete js[0].group_wait;
+      w.appGroups['erp-shop']._cut.hold = was; w.changed();
       await visit(win, '#/');
       w.changed(); await win.timers.advance(1500);
       const today = main().querySelector('[data-today-groups-held="1"]');
@@ -10196,14 +15859,15 @@ function stateWith(jobs, extraNodes) {
       // Start the ones that are good: asked with the names left out.
       await visit(win, '#/groups/erp-shop');
       r3k(main(), 'button', 'ag-start-good').click(); await win.timers.advance(50);
-      assert.ok(win.document.body.querySelector('dialog').textContent.indexOf(bad.name) >= 0, 'the machine left out is named');
+      assert.ok(ds().indexOf(one('ag.ask.out', bad.name)) >= 0 && ds().indexOf(one('ag.ask.outRest', bad.name)) >= 0 && ds().indexOf(js[0].name) < 0, 'the machine left out is named, not one that still copies: ' + ds());
       lastBtn(win).click(); await win.timers.advance(600);
       assert.ok(!w.appGroups['erp-shop']._cut.hold, 'the hold is over');
       for (let i = 0; i < 120 && w.appGroups['erp-shop']._cut.phase !== 'done'; i++) { w.tick(); await win.timers.advance(1000); }
       await win.timers.advance(6000);
       assert.deepStrictEqual(js.map((j) => j.state), ['done', 'done', 'done', 'failed'], 'the good ones run, the other is left as it is');
       assert.ok(main().querySelector('[data-part="left-out"]'), 'said on its row');
-      assert.ok(/start the ones that are good, without/.test(main().querySelector('.ag-decisions').textContent), 'the choice is on the page as the manager recorded it');
+      assert.ok(main().querySelector('.ag-decisions').textContent.indexOf(win.HC.t('ms.whoAdmin') + ': ' + win.HC.t('ms.gdGood', { names: bad.name })) >= 0, 'the choice is on the page: ' + main().querySelector('.ag-decisions').textContent);
+      assert.ok(main().querySelector('.ag-decisions').textContent.indexOf(win.HC.core.when(Date.now(), Date.now()).slice(0, 5)) === 0 && !/Z /.test(main().querySelector('.ag-decisions').textContent), lang + ': with its time as every other: ' + main().querySelector('.ag-decisions').textContent);
       await visit(win, '#/');
       w.changed(); await win.timers.advance(1500);
       assert.ok(!main().querySelector('[data-today-groups-held]'), 'and Today is quiet again');
@@ -10216,8 +15880,10 @@ function stateWith(jobs, extraNodes) {
       w.tick(); await win.timers.advance(2000);
       r3k(main(), 'button', 'ag-give-up').click(); await win.timers.advance(50);
       assert.ok(win.document.body.querySelector('dialog').textContent.indexOf(T('ag.ask.giveUp2')) >= 0, 'says that the sources come back');
+      assert.strictEqual(win.document.body.querySelector('.dialog-actions').querySelectorAll('button')[0].textContent, T(lang === 'th' ? 'common.close' : 'common.cancel'), 'the two buttons do not begin with the same word');
       lastBtn(win).click(); await win.timers.advance(600);
-      assert.ok(main().querySelector('[data-group-last="given-up"]'), lang + ': given up, as a line');
+      const last = main().querySelector('[data-group-last="given-up"]');
+      assert.ok(last && last.textContent.split(T('ms.whoAdmin')).length === 2 && last.textContent.indexOf(T('ms.whoAdmin') + ': ' + T('ms.gdGiveUp')) >= 0, lang + ': given up, as a line, and by whom once: ' + (last || main()).textContent);
       const members = groupOf(w, 'crm-portal');
       assert.ok(members.every((j) => j.state === 'failed' && j.passes[j.passes.length - 1].given_up), 'no machine was started');
       await visit(win, '#/machine/' + members[0].id);
@@ -10226,6 +15892,207 @@ function stateWith(jobs, extraNodes) {
       assert.deepStrictEqual(badText(win), []);
       assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
     }
+  });
+
+  await test('application groups: a cutover is given up after its first machines were started: the dialog names them and asks for the group\'s name, they are powered off, the others are not started (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&scale=3000', lang);
+      const w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const js = groupOf(w, 'erp-shop'), cut = () => w.appGroups['erp-shop']._cut, ran = () => js.filter((j) => j.state === 'done');
+      await visit(win, '#/groups/erp-shop');
+      r3k(main(), 'button', 'ag-cutover').click(); await win.timers.advance(50);
+      await typeAndConfirm(win, 'erp-shop');
+      for (let i = 0; i < 120 && !ran().length; i++) { w.tick(); await win.timers.advance(1000); }
+      const started = ran().map((j) => j.name), rest = js.filter((j) => j.state !== 'done');
+      assert.ok(started.length && rest.length && cut().phase === 'starting', 'the first tier runs, the others wait: ' + started);
+      w.changed(); await win.timers.advance(1500);
+      assert.throws(() => w.groupsHandle('erp-shop', 'give-up', 'POST', {}), /To confirm, type: erp-shop/);
+      r3k(main(), 'button', 'ag-give-up').click(); await win.timers.advance(50);
+      const dlg = win.document.body.querySelector('dialog').textContent;
+      assert.ok(started.every((n) => dlg.indexOf(n) >= 0) && rest.every((j) => dlg.indexOf(j.name) < 0), lang + ': names the new VMs that go off, and only these: ' + dlg);
+      assert.ok(dlg.indexOf(T('ag.ask.undo2')) >= 0 && dlg.indexOf(T('ag.ask.giveUp1')) < 0, 'says what stays on them, and not that nothing was started');
+      await typeAndConfirm(win, 'erp-shop');
+      await win.timers.advance(600);
+      assert.ok(cut().phase === 'giving-up' && main().textContent.indexOf(T('ag.takingBack')) >= 0, lang + ': says what goes on now');
+      const says = main().querySelector('.page-head').textContent + main().querySelector('[data-group-cut]').textContent;
+      assert.ok(says.split(T('ag.state.giving-up')).length === 3 && says.indexOf(T('ag.state.cutting-over')) < 0 && says.toLowerCase().indexOf(T('ms.gwGave', { who: T('ms.whoAdmin') }).toLowerCase()) >= 0 && !main().querySelector('[data-finish]'), lang + ': it does not cut over any more: ' + says.slice(0, 700));
+      for (let i = 0; i < 20 && cut().phase !== 'given-up'; i++) { w.tick(); await win.timers.advance(1000); }
+      await win.timers.advance(6000);
+      assert.ok(js.every((j) => j.state === 'failed') && rest.every((j) => !j.back) && js.filter((j) => j.back).length === started.length, 'all are taken back');
+      assert.ok(main().querySelector('[data-group-last="given-up"]').textContent.indexOf(T('ag.last.taken-back', { when: '' }).slice(-20)) >= 0, lang + ': how it ended, as a line');
+      assert.strictEqual(main().querySelectorAll('[data-part="went-back"]').length, started.length);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  await test('application groups: a group that is cut over goes back as one: the question names what goes off, what comes back and what is left to a person, and asks for the group\'s name; then the page says how far it is and what is still to be done (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&scale=3000', lang);
+      const w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const js = groupOf(w, 'hr-payroll'), cut = () => w.appGroups['hr-payroll']._cut, before = Object.assign({}, cut().members);
+      const btn = () => r3k(main(), 'button', 'ag-go-back'), dlg = () => win.document.body.querySelector('dialog').textContent;
+      assert.deepStrictEqual(Array.from(js, (j) => j.state), ['done', 'done', 'done']);
+      js.forEach((j) => { j.source_after = 'shutdown'; w.nodes[j.source_node].vm_ref = 'vm-' + j.id; });
+      delete w.nodes[js[2].source_node].vm_ref; // its own agent shut this one down
+      w.changed();
+      // Not where nothing of a group runs on its new VM.
+      await visit(win, '#/groups/erp-shop');
+      assert.ok(!btn(), lang + ': nothing to go back from');
+      await visit(win, '#/groups/hr-payroll');
+      assert.ok(main().querySelector('[data-group-last="done"]') && !main().querySelector('[data-bring-back]'), lang + ': it is cut over, and nothing is left to do');
+      btn().click(); await win.timers.advance(50);
+      const said = dlg(), all = js.map((j) => j.name).sort().join(', ');
+      assert.ok(said.indexOf(T('ag.ask.goBack', { name: 'hr-payroll' })) >= 0 && said.indexOf(T('ag.ask.back1', { names: all })) >= 0 && said.indexOf(T('ag.ask.back2')) >= 0, lang + ': ' + said);
+      assert.ok(said.indexOf(T('ag.ask.undoHand', { names: js[2].name })) >= 0 && said.indexOf(T('ag.ask.back3')) >= 0 && said.indexOf(T('ag.ask.back4')) >= 0, lang + ': what is left to a person: ' + said);
+      ['ag.ask.backDc', 'ag.ask.undoStays', 'ag.ask.undoFirst', 'ag.ask.undoLicence'].forEach((k) => assert.ok(said.indexOf(T(k, { names: '|' }).split('|').sort((a, b) => b.length - a.length)[0]) < 0, lang + ': no line without a machine: ' + k));
+      await typeAndConfirm(win, 'hr-payroll');
+      await win.timers.advance(600);
+      const box = main().querySelector('[data-group-cut="going-back"]');
+      assert.ok(box && box.textContent.indexOf(T('ag.phase.going-back')) >= 0 && !btn() && !r3k(main(), 'button', 'ag-give-up'), lang + ': says what goes on now, once: ' + main().textContent.slice(0, 600));
+      assert.ok(box.textContent.indexOf(T('ag.state.cutting-over')) < 0, lang + ': it does not cut over');
+      for (let i = 0; i < 20 && cut().phase !== 'went-back'; i++) { w.tick(); await win.timers.advance(1000); }
+      await win.timers.advance(6000);
+      assert.ok(js.every((j) => win.HC.core.wentBack(j)), 'all went back');
+      assert.ok(js.every((j) => cut().members[j.id].up === before[j.id].up), 'what is known of the cutover stays');
+      assert.ok(main().querySelector('[data-group-last="went-back"]') && !btn(), lang + ': how it ended, as a line');
+      assert.ok(main().querySelector('.ag-decisions').textContent.indexOf(T('ms.gdGoBack')) >= 0, lang + ': who chose it: ' + main().querySelector('.ag-decisions').textContent);
+      assert.strictEqual(main().querySelector('[data-bring-back="1"]').textContent.trim(), win.HC.tn('ag.bringBack', 1, { names: js[2].name }));
+      assert.strictEqual(main().querySelectorAll('[data-part="went-back"]').length, 3);
+      await visit(win, '#/groups'); await win.timers.advance(600);
+      assert.ok(main().querySelector('[data-group="hr-payroll"]').textContent.indexOf(T('ag.state.went-back')) >= 0, lang + ': in the list');
+      // Its new VM may have replicated with others: another word is asked for.
+      const dc = groupOf(w, 'hr-payroll')[0];
+      dc.state = 'done'; delete dc.failed_step; delete dc.back; dc.guest_roles = { roles: [{ kind: 'domain-controller' }] };
+      w.changed(); await visit(win, '#/groups/hr-payroll'); await win.timers.advance(3000);
+      btn().click(); await win.timers.advance(50);
+      assert.ok(dlg().indexOf(T('ag.ask.backDc', { names: dc.name })) >= 0, lang + ': ' + dlg());
+      await typeAndConfirm(win, 'hr-payroll domain-controller');
+      await win.timers.advance(600);
+      assert.ok(cut().phase === 'going-back' && Object.keys(cut().members).length === 1, 'only the one that is on its new VM');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  await test('a reason stands once, with the machines it holds for: what a group waits for, and what an order for many was refused for; a machine that went back is called so in its group, and a way back that waits is not called a cutover (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&scale=3000', lang);
+      const w = win.HC.app.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const some = (n, name, reason) => Array.from({ length: n }, (_, i) => ({ id: 'j-' + name + i, name: name + i, reason }));
+      const li = (l, o) => win.HC.ui.refusals(l, o).querySelectorAll('li').map((x) => x.textContent), say = (s) => win.HC.core.managerText(s);
+      assert.deepStrictEqual(Array.from(li(some(2, 'a', 'one').concat(some(1, 'b', 'two'), some(1, 'c', 'one')))), ['a0, a1, c0: one', 'b0: two'], 'by reason, in the order they came');
+      assert.deepStrictEqual(Array.from(li([{ reason: 'the group has no machines' }])), [say('the group has no machines')], 'a reason that is of no machine');
+      const many = li(some(250, 'a', 'one').concat(some(1, 'b', 'two')));
+      assert.ok(many.length === 2 && many[0].indexOf(win.HC.tn('common.machines', 250, { n: 250 }) + ': onea0, a1') === 0 && /a199 \+50$/.test(many[0]) && many[1] === 'b0: two', 'many: how many, why, and then which: ' + many[0].slice(0, 80));
+      const box = win.HC.ui.refusals([{ id: 'gone', reason: 'no such machine' }, { id: 'j1', name: 'web', reason: 'x' }]);
+      assert.ok(box.getAttribute('data-refused') === '2' && box.querySelectorAll('a').map((a) => a.getAttribute('href')).join() === '#/machine/j1', 'a link only to a machine that is there');
+      // A group that went back: one reason for its three machines.
+      const js = groupOf(w, 'hr-payroll'), cut = () => w.appGroups['hr-payroll']._cut;
+      await visit(win, '#/groups/hr-payroll');
+      r3k(main(), 'button', 'ag-go-back').click(); await win.timers.advance(50);
+      await typeAndConfirm(win, 'hr-payroll'); await win.timers.advance(600);
+      cut().hold = { at: new Date().toISOString(), why: 'not-off', job: js[0].id, name: js[0].name, text: 'its new VM could not be powered off', choices: ['retry', 'start-good'] };
+      w.changed(); await win.timers.advance(1500);
+      const held = main().querySelector('[data-group-hold]').textContent;
+      assert.ok(cut().phase === 'going-back' && held.indexOf(T('ag.heldBack')) >= 0 && held.indexOf(T('ag.heldTitle')) < 0, lang + ': ' + held);
+      cut().hold = null; w.changed();
+      for (let i = 0; i < 20 && cut().phase !== 'went-back'; i++) { w.tick(); await win.timers.advance(1000); }
+      await win.timers.advance(6000);
+      const miss = main().querySelector('[data-group-not-ready]');
+      assert.ok(miss.getAttribute('data-group-not-ready') === '3' && miss.querySelectorAll('li').length === 1 && miss.querySelectorAll('li a').length === 3, lang + ': ' + miss.textContent);
+      const now = main().querySelectorAll('tr[data-member]').map((r) => r.querySelectorAll('td')[1].textContent);
+      assert.deepStrictEqual(Array.from(now), [1, 2, 3].map(() => T('status.wentBack')), lang + ': as in the list, and not "failed"');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  await test('machines that may be missing: a group and a wave name those that are connected to theirs and in none; one button adds them, and the list is there before a name is typed (en, th)', async () => {
+    for (const lang of ['en', 'th']) {
+      const win = await bootDemo('?demo=1&scale=3000', lang);
+      const w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelector('dialog'), boxes = () => dlg().querySelectorAll('input').filter((x) => /^ag-pick-/.test(x.getAttribute('data-key') || ''));
+      await visit(win, '#/groups/erp-shop');
+      assert.ok(!main().querySelector('[data-near]'), 'nobody is missing in this group');
+      await visit(win, '#/groups/crm-portal');
+      const near = Array.from(w.near['app_group crm-portal'], (b) => w.jobs[b.id]), text = main().querySelector('[data-near="2"]').textContent;
+      assert.ok(text.indexOf(near[0].name + ', ' + near[1].name) > 0 && text.indexOf(near[2].name) < 0, 'two are named, not the one that serves everybody: ' + text);
+      r3k(main(), 'button', 'near-add').click(); await win.timers.advance(50);
+      assert.deepStrictEqual(boxes().map((x) => x.checked), [true, true, false], 'the two are ticked');
+      const why = dlg().querySelector('[data-add-list]').textContent;
+      assert.ok((lang === 'en' ? /connects to \S+, port 3306.* connects to it, port 6379.*in the same way/ : /พอร์ต 3306.*พอร์ต 6379.*แบบเดียวกัน/).test(why), 'each with the connection that says so: ' + why);
+      // A name that is typed and taken back shows them again, as they were ticked.
+      const q = r3k(dlg(), 'input', 'ag-add-q');
+      for (const v of ['no-such-machine', '']) { q.value = v; q.dispatchEvent(mkEvent('input')); await win.timers.advance(1200); assert.strictEqual(boxes().filter((x) => x.checked).length, v ? 0 : 2); }
+      lastBtn(win).click(); await win.timers.advance(1500);
+      assert.deepStrictEqual(near.map((j) => j.app_group || ''), ['crm-portal', 'crm-portal', '']);
+      assert.ok(!main().querySelector('[data-near]'), 'nothing more to say');
+      // The one that serves everybody is in the list alone, not ticked.
+      r3k(main(), 'button', 'ag-add').click(); await win.timers.advance(50);
+      assert.deepStrictEqual(boxes().map((x) => x.checked), [false]);
+      dlg().querySelectorAll('button').slice(-2)[0].click(); await win.timers.advance(300);
+      assert.ok(!dlg(), 'left without adding it');
+      // A wave.
+      await visit(win, '#/waves/w-retail');
+      assert.ok(!main().querySelector('[data-near]'));
+      await visit(win, '#/waves/w-finance');
+      assert.ok(main().querySelector('[data-near="2"]'), 'the wave names two');
+      r3k(main(), 'button', 'near-add').click(); await win.timers.advance(50);
+      assert.deepStrictEqual(boxes().map((x) => x.checked), [true, true, false]);
+      const [one, two] = w.near['wave w-finance'].map((b) => w.jobs[b.id]);
+      const box = r3k(dlg(), 'input', 'ag-pick-' + two.id);
+      box.checked = false; box.dispatchEvent(mkEvent('change'));
+      lastBtn(win).click(); await win.timers.advance(1500);
+      assert.deepStrictEqual([one.wave, two.wave || ''], ['w-finance', ''], 'only the ticked one');
+      assert.ok(main().querySelector('[data-wave-result="add"]') && main().querySelector('[data-near="1"]'), 'said once, and the other is still named');
+      // A group that lost its machines: whom they were connected to is no help any more.
+      await visit(win, '#/groups/crm-portal');
+      Object.values(w.jobs).forEach((j) => { if (j.app_group === 'crm-portal') delete j.app_group; });
+      await visit(win, '#/groups'); w.changed(); await win.timers.advance(4000); await visit(win, '#/groups/crm-portal'); await win.timers.advance(4000);
+      r3k(main(), 'button', 'ag-add').click(); await win.timers.advance(50);
+      assert.deepStrictEqual(boxes().length, 0);
+      dlg().querySelectorAll('button').slice(-2)[0].click(); await win.timers.advance(300);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    }
+  });
+
+  for (const lang of ['en', 'th']) await test('a wave that takes only some of the machines of a network inside one host names it, and who is not in it (' + lang + ')', async () => {
+    const win = await bootDemo('?demo=1', lang), w = win.HC.app.demo.world, th = lang === 'th';
+    const main = () => win.document.getElementById('main'), dlg = () => win.document.querySelector('.dialog');
+    const lines = () => Array.from(main().querySelectorAll('[data-split-net]'));
+    const again = async () => { w.changed(); await win.timers.advance(6000); };
+    const [s] = w.splitNets('w-finance'), [one, two] = s.away.map((m) => w.jobs[m.id]);
+    // One of them is in the next wave: that is said, and the button is for the other one.
+    two.wave = 'w-retail';
+    w.together = () => ({ machines: [{ id: one.id, name: one.name, peer: s.here[0], port: 3306, with: 1, others: 0, suggested: true }] });
+    await visit(win, '#/waves/w-finance'); await win.timers.advance(1500);
+    assert.strictEqual(lines().length, 1);
+    assert.ok(lines()[0].textContent.startsWith(th ? 'เครือข่าย Finance-inside อยู่ภายใน host ' + s.host + ' เท่านั้น เวฟนี้มี ' + s.here[0] + ' แต่ไม่มี ' + one.name + ', ' + two.name + ' (เวฟ w-retail) '
+      : 'Network Finance-inside does not leave host ' + s.host + '. This wave has ' + s.here[0] + ', but not ' + one.name + ', ' + two.name + ' (wave w-retail): '), lines()[0].textContent);
+    assert.ok(!main().querySelector('[data-near]'), 'and it is not named a second time for its connections');
+    r3k(main(), 'button', 'wv-split-0').click(); await win.timers.advance(50);
+    const boxes = Array.from(dlg().querySelectorAll('input'));
+    assert.deepStrictEqual(boxes.map((x) => x.checked), [true]);
+    assert.ok(dlg().textContent.includes(th ? 'อยู่ในเครือข่าย Finance-inside ด้วย' : 'on network Finance-inside too'), dlg().textContent);
+    lastBtn(win).click(); await win.timers.advance(1500);
+    assert.strictEqual(one.wave, 'w-finance');
+    // The other wave's is still named, without a button: a person takes it out there.
+    await again();
+    assert.ok(lines()[0].textContent.includes(two.name) && !lines()[0].querySelector('button'), lines()[0].textContent);
+    two.wave = 'w-finance'; await again();
+    assert.strictEqual(lines().length, 0, 'all of them are in it');
+    // One that nobody has added, two networks at once, and more than three such lines.
+    const line = (n, away) => ({ host: 'esx-09', networks: n, here: ['web07'], away });
+    w.splitNets = () => [line(['a-inside', 'b-inside'], [{ name: 'dc07' }]), line(['c-inside'], [{ name: 'c1' }]), line(['d-inside'], ['1', '2', '3', '4', '5', '6', '7'].map((n) => ({ name: 'd' + n, id: 'j' + n, wave: 'w-2' }))), line(['e-inside'], [{ name: 'e1' }]), line(['f-inside'], [{ name: 'f1' }])];
+    await again();
+    const said = lines().map((x) => x.textContent);
+    assert.strictEqual(said.length, 3);
+    assert.ok(said[0].includes('a-inside, b-inside') && said[0].includes(th ? 'dc07 (ยังไม่ได้เพิ่ม)' : 'dc07 (not added yet)') && !main().querySelector('[data-split-net] button'), said[0]);
+    assert.ok(said[2].includes(th ? 'd5 (เวฟ w-2) +2' : 'd5 (wave w-2) +2') && said[2].endsWith(th ? 'อีก 2 เครือข่าย' : '2 more networks are split like this.') && !said[1].includes(th ? 'อีก' : 'more'), said[2]);
+    assert.deepStrictEqual(badText(win), []);
+    assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
   });
 
   await test('application groups: made and filled from the console; a machine\'s page names its group and its cutover dialog offers the group first; a rule can name one; scope and read-only', async () => {
@@ -10243,7 +16110,7 @@ function stateWith(jobs, extraNodes) {
     assert.strictEqual(win.location.hash, '#/groups/hr-suite');
     assert.ok(w.appGroups['hr-suite'] && w.appGroups['hr-suite'].note === 'payroll and its database');
     // Add two machines to tier 2 through the search.
-    const cand = Object.values(w.jobs).filter((j) => j.state === 'synced' && !j.app_group).slice(0, 2);
+    const cand = Object.values(w.jobs).filter((j) => j.state === 'synced' && !j.app_group && (w.nodes[j.source_node] || {}).online && (w.nodes[j.receiver] || {}).online).slice(0, 2);
     r3k(main(), 'button', 'ag-add').click(); await win.timers.advance(50);
     for (const j of cand) {
       setKey('ag-add-q', j.name); await win.timers.advance(1200);
@@ -10338,6 +16205,1020 @@ function stateWith(jobs, extraNodes) {
     assert.ok(rm().textContent.indexOf(ro.HC.t('machines.noCopies')) < 0, 'a lean console does not say that nothing copies');
   });
 
+  // The console of a manager has a machine's source and new VM from the machine's own answer only.
+  await test('a machine\'s page and its Cut over dialog say the same from the machine\'s own answer as from the whole state; the demo sends the manager\'s fields with it, and no more', async () => {
+    const tags = (f, type) => { const s = fs.readFileSync(path.join(__dirname, '..', f), 'utf8'), b = s.slice(s.indexOf('type ' + type + ' struct {')); return b.slice(0, b.indexOf('\n}')).match(/json:"[a-z_]+/g).map((x) => x.slice(6)); };
+    const said = async (query) => {
+      const win = await bootDemo(query, 'en'), w = win.HC.app.demo.world, main = () => win.document.getElementById('main'), out = {};
+      assert.deepStrictEqual(plain(w.JOB_NODE).sort(), tags('machines.go', 'nodeRow').concat(tags('server.go', 'jobNodeRow')).sort());
+      // A Linux with services to stop, a Windows whose agent waits with its update, what a removal left, VMs that are free to be picked.
+      for (const name of ['crm-app', 'erp-db01', 'hr-old', 'legacy-2008', 'dev-box', 'fin-hv']) {
+        const j = Object.values(w.jobs).filter((x) => x.name === name)[0];
+        await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(3000);
+        out[name] = main().textContent.replace(/\d+/g, '#');
+        const cut = main().querySelector('[data-key="d-' + j.id + ':cutover"]');
+        if (!cut) continue;
+        cut.click(); await win.timers.advance(500);
+        const d = win.document.body.querySelectorAll('dialog').slice(-1)[0];
+        out[name + ', cutover'] = d.textContent.replace(/\d+/g, '#');
+        d.querySelectorAll('button').filter((b) => b.textContent.trim() === win.HC.t('common.cancel'))[0].click(); await win.timers.advance(500);
+      }
+      return out;
+    };
+    const whole = await said('?demo=1&all=1'), own = await said('?demo=1&all=1&lean=1');
+    const about = { 'crm-app, cutover': /Services to stop/, 'erp-db01': /Update now/, 'hr-old': /Partly removed/, 'legacy-2008': /Or run this on/ };
+    Object.keys(about).forEach((k) => assert.ok(about[k].test(own[k]), k + ' shows what it is about: ' + own[k]));
+    Object.keys(whole).forEach((k) => assert.strictEqual(own[k], whole[k], k));
+  });
+
+  // The source of a machine that is cut over (manager/oldback.go, oldoff.go): what it does now, and the order to shut it down.
+  for (const lang of ['en', 'th']) {
+    await test('the source after the cutover (' + lang + '): what it does is one quiet line, it can be shut down from here, and one that runs again is what the page asks about', async () => {
+      const win = await bootDemo('?demo=1&all=1' + (lang === 'th' ? '&lean=1' : ''), lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), C = win.HC.core, main = () => win.document.getElementById('main'), text = () => main().textContent;
+      const job = (n) => Object.values(w.jobs).filter((x) => x.name === n)[0];
+      const open = async (j) => { w._rowsClean = false; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500); };
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const press = async (words) => { dlg().querySelectorAll('button').filter((b) => b.textContent.trim() === words)[0].click(); await win.timers.advance(1500); };
+      const btn = (j, a) => main().querySelector('[data-key="d-' + j.id + ':' + a + '"]'), line = () => main().querySelector('[data-old]');
+      // Left running: said once, offered quietly.
+      const kept = job('vm-archive');
+      await open(kept);
+      assert.ok(line() && line().getAttribute('data-old') === 'on' && line().textContent.indexOf(T('old.on')) >= 0, 'left running: ' + (line() || {}).textContent);
+      assert.ok(btn(kept, 'old-off') && !btn(kept, 'old-off').classList.contains('btn-primary'), 'can be shut down from here, and nothing asks for it');
+      kept.check = w.demoCheck(kept, { check: 'pending' }, w.now - 3600000);
+      await open(kept); btn(kept, 'old-off').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(T('old.do.backHand')) >= 0, 'one with the agent inside has to be switched on by hand: ' + dlg().textContent);
+      await press(T('common.cancel'));
+      kept.check.state = 'look'; await open(kept); btn(kept, 'old-off').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(T('old.do.look')) >= 0 && dlg().textContent.indexOf(T('old.do.unchecked')) < 0, 'it was checked, and something was found: ' + dlg().textContent);
+      await press(T('common.cancel')); kept.check.state = 'pending';
+      Object.assign(w.nodes[kept.source_node], { vm_ref: 'vm-2301', connection: Object.values(w.conns).filter((c) => c.kind === 'vsphere')[0].name });
+      await open(kept); btn(kept, 'old-off').click(); await win.timers.advance(100);
+      for (const k of ['old.do.unchecked', 'old.do.l1', 'old.do.back']) assert.ok(dlg().textContent.indexOf(T(k)) >= 0, k + ': ' + dlg().textContent);
+      await press(T('common.cancel'));
+      assert.ok(!kept.old_vm, 'nothing without a yes');
+      btn(kept, 'old-off').click(); await win.timers.advance(100); await press(T('act.oldOff'));
+      assert.ok(kept.old_vm.order && kept.old_vm.order.by === 'admin', 'ordered');
+      await open(kept);
+      assert.ok(line().getAttribute('data-old') === 'going' && line().textContent.indexOf(T('old.going.by', { by: 'admin', at: '|' }).split('|')[0]) >= 0 && !btn(kept, 'old-off'), 'said, and not offered twice: ' + line().textContent);
+      kept._oldAt = Date.now() - 1; w.tick(); await open(kept);
+      assert.ok(line().getAttribute('data-old') === 'off' && line().textContent.indexOf(T('old.shut.by', { by: 'admin', when: '|' }).split('|')[0]) >= 0, 'and who had it shut down: ' + line().textContent);
+      assert.ok(text().indexOf(T('back.was.shutdown')) >= 0 && text().indexOf(T('back.was.keep')) < 0, 'going back knows it');
+      // Off the network, and one that cannot be shut down from here: why, in the reader's words.
+      delete kept.old_vm; kept.source_by_cutover = 'net-off'; await open(kept);
+      assert.ok(line().textContent.indexOf(T('old.net-off')) >= 0 && btn(kept, 'old-off'), line().textContent);
+      const refused = w.oldRefused;
+      w.oldRefused = () => 'the connection that this source was read through was removed from hcimig: shut it down on its own platform';
+      await open(kept);
+      const why = line().querySelector('.server-text');
+      assert.ok(!btn(kept, 'old-off') && why && (lang === 'en' ? /connection that this source was read through/.test(why.textContent) : !/[a-z]{5,} [a-z]{2,} [a-z]{3,}/.test(why.textContent)), 'no button, and why: ' + (why || {}).textContent);
+      w.oldRefused = refused;
+      // It was off and runs again: that is what the page asks about, and the new VM is not in question.
+      const back = job('hv-test');
+      await open(back);
+      assert.ok(text().indexOf(T('story.old.on-again')) >= 0 && text().indexOf(T('story.old.todo')) >= 0 && text().indexOf(T('story.old.inUse')) >= 0, text().slice(0, 700));
+      assert.ok(btn(back, 'old-off').classList.contains('btn-primary') && btn(back, 'mark-checked') && !btn(back, 'mark-checked').classList.contains('btn-primary'), 'the way out is the button for it');
+      assert.ok(!line(), 'and it is not said twice');
+      assert.ok(text().indexOf(T('back.was.on')) >= 0, 'going back: it runs already');
+      const said = C.managerText(back.check.why); // with the reader's times on the page
+      assert.ok(text().indexOf(C.localTimes(said)) >= 0 && (lang === 'en' ? said === back.check.why : !/platform showed|shut it down/.test(said)), said);
+      btn(back, 'mark-checked').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(C.localTimes(T('mark.titleOld', { name: back.name }))) >= 0, 'it asks about the source: ' + dlg().textContent.slice(0, 300));
+      dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(200);
+      // No button for it: why, and what then, once.
+      w.oldRefused = () => 'hcimig was removed from the source at the cutover: shut it down on the machine itself, or on its platform';
+      await open(back);
+      const hand = C.managerText(w.oldRefused());
+      assert.ok(!btn(back, 'old-off') && !line() && text().split(hand).length === 2 && text().indexOf(T('story.old.todoHand', { why: hand })) >= 0, text().slice(0, 900));
+      w.oldRefused = refused; await open(back);
+      btn(back, 'old-off').click(); await win.timers.advance(100);
+      assert.ok(dlg().textContent.indexOf(T('old.do.unchecked')) < 0, 'nothing about a new VM that is not checked: ' + dlg().textContent);
+      await press(T('act.oldOff')); back._oldAt = win.Date.now() + 3600000; await open(back);
+      assert.ok(text().indexOf(T('story.old.going')) >= 0 && text().indexOf(T('story.old.on-again')) < 0 && text().indexOf(T('story.old.inUse')) < 0 && line().getAttribute('data-old') === 'going', 'ordered: nothing is left to do: ' + text().slice(0, 700));
+      back._oldAt = Date.now() - 1; w.tick(); await open(back);
+      assert.ok(back.check.state === 'checked' && text().indexOf(T('story.old.on-again')) < 0 && line().getAttribute('data-old') === 'off', 'off again: the check ends by itself');
+      // An order that did not work: the same place, its own words.
+      const no = 'the source could not be shut down: the hcimig on it does not report. What is written on it is not on the new VM: try again, or shut it down on its own platform';
+      back.old_vm = { failed: 'x' }; back.source_unsure = { found: 'not-shut-down', at: back.source_unsure.at, text: no };
+      back.check.state = 'look'; back.check.why = no; back.check.rows.forEach((r) => { if (r.key === 'source-off') { r.state = 'look'; r.text = no; } });
+      await open(back);
+      assert.ok(text().indexOf(T('story.old.not-shut-down')) >= 0 && btn(back, 'old-off') && text().indexOf(C.managerText(no)) >= 0, text().slice(0, 700));
+      if (lang === 'th') assert.ok(!/could not be|does not report|try again/.test(C.managerText(no)), C.managerText(no));
+      // One that was off before the cutover stays off when somebody goes back.
+      kept.source_by_cutover = 'was-off'; await open(kept);
+      assert.ok(text().indexOf(T('back.was.was-off')) >= 0, 'going back: it was off');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('the sources of many machines after their cutover (' + lang + '): a filter, one order for all of them, how many were off already; a wave says how many still run', async () => {
+      const win = await bootDemo('?demo=1&scale=300', lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), tn = (k, n) => win.HC.tn(k, n, { n: n }), main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], act = (k) => main().querySelector('[data-bulk]').querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'fl-act-' + k)[0];
+      const done = Object.values(w.jobs).filter((x) => x.state === 'done' && w.oldNow(x)).slice(0, 6);
+      assert.ok(done.length === 6, 'six finished machines in the demo');
+      Object.values(w.jobs).forEach((x) => { if (x.state === 'done') x.source_by_cutover = 'off'; });
+      done.slice(0, 5).forEach((x) => { x.source_by_cutover = ''; x.source_after = 'keep'; x.wave = 'w-pilot'; }); done[5].source_by_cutover = 'net-off';
+      done[0].check = w.demoCheck(done[0], { check: 'pending' }, w.now - 3600000);
+      w._rowsClean = false; w.changed();
+      await visit(win, '#/waves/w-pilot'); await win.timers.advance(2500);
+      const quiet = main().querySelector('[data-wave-old]');
+      assert.ok(quiet && quiet.getAttribute('data-wave-old') === '5' && quiet.textContent.indexOf(tn('wv.oldOn', 5)) >= 0, 'the wave says how many still run: ' + (quiet || {}).textContent);
+      assert.strictEqual(quiet.querySelector('a').getAttribute('href'), '#/waves/w-pilot?old=on');
+      await visit(win, '#/waves/w-pilot?old=on'); await win.timers.advance(1500);
+      assert.strictEqual(main().querySelector('[data-total]').getAttribute('data-total'), '5', 'and leads to them');
+      await visit(win, '#/machines?view=table&old=net-off'); await win.timers.advance(1500);
+      assert.ok(main().querySelector('[data-total]').getAttribute('data-total') === '1' && main().querySelector('[data-filter-on="old"]').textContent.indexOf(T('fl.old.net-off')) >= 0, 'the filter by what it does');
+      // Machines at work: the order is not offered for them.
+      await visit(win, '#/machines?view=table&group=ready'); await win.timers.advance(1500);
+      main().querySelectorAll('input[data-pick]').filter((c) => !c.disabled).slice(0, 2).forEach((c) => { c.checked = true; c.dispatchEvent(mkEvent('change')); });
+      assert.ok(!act('old-off'), 'not for machines that are not cut over');
+      await visit(win, '#/machines?view=table&old=on'); await win.timers.advance(1500);
+      main().querySelectorAll('input[data-pick]').filter((c) => !c.disabled).forEach((c) => { c.checked = true; c.dispatchEvent(mkEvent('change')); });
+      assert.ok(act('old-off') && !act('old-off').closest('.more-panel'), 'the one thing left to do is in sight');
+      done[1].old_vm = { order: { at: new Date().toISOString(), by: 'admin' } }; // by somebody else, meanwhile
+      act('old-off').click(); await win.timers.advance(100);
+      const d = dlg();
+      assert.ok(d.textContent.indexOf(tn('fl.ask.old-off', 5)) >= 0 && d.textContent.indexOf(T('fl.askIntro.old-off')) >= 0 && d.querySelector('[data-old-unchecked]').getAttribute('data-old-unchecked') === '1', d.textContent);
+      d.querySelectorAll('button').filter((b) => b.textContent.trim() === tn('fl.do.old-off', 5))[0].click(); await win.timers.advance(2500);
+      assert.ok(done.slice(0, 5).every((x) => x.old_vm.order || x.old_vm.shut_at) && !done[5].old_vm, 'ordered, and only for those');
+      const r = main().querySelector('[data-act-result="old-off"]');
+      assert.ok(r && r.querySelector('[data-old-said]').getAttribute('data-old-said') === '1' && r.textContent.indexOf(tn('fl.oldRes.same', 1)) >= 0, 'how many needed no order: ' + (r || {}).textContent);
+      done.forEach((x) => { if (x._oldAt) x._oldAt = Date.now() - 1; }); w.tick(); delete done[1].old_vm.order; done[1].old_vm.seen_off = new Date().toISOString(); w._rowsClean = false; w.changed();
+      await visit(win, '#/waves/w-pilot'); await win.timers.advance(2500);
+      assert.ok(!main().querySelector('[data-wave-old]'), 'all off: the wave says nothing');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+  await test('the source after the cutover, with an older manager: no line, no button, no filter', async () => {
+    const win = await bootDemo('?demo=1&all=1&old=1', 'en'), w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
+    const j = Object.values(w.jobs).filter((x) => x.name === 'vm-archive')[0];
+    await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+    assert.ok(main().textContent.length > 200 && !main().querySelector('[data-old]') && !main().querySelector('[data-key="d-' + j.id + ':old-off"]'));
+  });
+
+  // A source that is told to shut down has the time its system needs, and a person can end that.
+  for (const lang of ['en', 'th']) {
+    await test('a source that was told to shut down and is still on (' + lang + '): since when, what is waited for, and the order to cut its power, asked first; the final copy begins when it is off', async () => {
+      const win = await bootDemo('?demo=1&day=1' + (lang === 'th' ? '&lean=1' : ''), lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), C = win.HC.core;
+      const main = () => win.document.getElementById('main'), text = () => main().textContent;
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const j = Object.values(w.jobs).filter((x) => x.name === 'fin-hv')[0], src = w.nodes[j.source_node];
+      const open = async () => { w._rowsClean = false; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500); };
+      const note = () => main().querySelector('[data-off-wait]');
+      const cut = () => main().querySelector('[data-key="cut-power-' + j.id + '"]');
+      j.source_after = 'shutdown'; j.shutdown_source = true;
+      await open();
+      assert.ok(!note() && !cut(), 'nothing of it before a cutover');
+      w.action(j.id, 'cutover'); await open();
+      assert.ok(note() && note().getAttribute('data-off-wait') === 'final-copy', 'said while it shuts down');
+      assert.ok(text().indexOf(T('story.cutting.offFirst')) >= 0 && text().indexOf(T('prog.sourceOff')) >= 0 && text().indexOf(T('story.cutting.body')) < 0, 'what is waited for: ' + text().slice(0, 600));
+      // The minutes go on, and what the reader says of it is shown.
+      j.source_shutting.since = new Date(Date.now() - 23 * 60000).toISOString(); j.source_shutting.until = new Date(Date.now() + 3600000).toISOString(); j._offAt = Date.now() + 3600000;
+      await open();
+      const on = T('offw.on', { t: C.duration(23 * 60) }), updates = T('offw.updates', { when: C.when(src.machine.restart_wait_since, Date.now()) });
+      assert.ok(note().textContent.indexOf(on) >= 0, 'since when: ' + note().textContent);
+      assert.ok(note().textContent.indexOf(T('offw.works')) >= 0 && note().textContent.indexOf(updates) >= 0, 'it works, and on what: ' + note().textContent);
+      assert.ok(note().textContent.indexOf(T('offw.until', { at: '|' }).split('|')[0]) >= 0, 'and until when that is waited for');
+      j.source_shutting.works = false; await open();
+      assert.ok(note().textContent.indexOf(T('offw.works')) < 0 && note().textContent.indexOf(updates) < 0, 'nothing is claimed of a system that does not work');
+      // Its power is cut only on a person's word, and what that means is said first.
+      cut().click(); await win.timers.advance(50);
+      assert.ok(dlg().textContent.indexOf(T('offw.do.l1')) >= 0 && dlg().textContent.indexOf(T('offw.do.final-copy')) >= 0, dlg().textContent);
+      dlg().querySelectorAll('button').filter((b) => b.textContent.indexOf(T('common.cancel')) >= 0)[0].click(); await win.timers.advance(400);
+      assert.ok(!j.source_shutting.cut_ordered, 'not without a yes');
+      // After the final copy, and for a source that is started again, it means something else.
+      for (const then of ['new-vm', 'source']) {
+        j.source_shutting.then = then; await open(); cut().click(); await win.timers.advance(50);
+        assert.ok(dlg().textContent.indexOf(T('offw.do.' + then)) >= 0 && dlg().textContent.indexOf(T('offw.do.final-copy')) < 0, then + ': ' + dlg().textContent);
+        dlg().querySelectorAll('button').filter((b) => b.textContent.indexOf(T('common.cancel')) >= 0)[0].click(); await win.timers.advance(400);
+      }
+      j.source_shutting.then = 'final-copy'; j.source_shutting.cut_failed = 'the host does not answer'; await open();
+      assert.ok(note().textContent.indexOf(T('offw.cutFailed', { why: 'the host does not answer' })) >= 0 && cut(), 'it did not work: said, and offered again');
+      cut().click(); await win.timers.advance(50);
+      dlg().querySelectorAll('button').filter((b) => b.textContent.trim() === T('act.cutPower'))[0].click(); await win.timers.advance(1500);
+      assert.ok(j.source_shutting && j.source_shutting.cut_ordered && !j.source_shutting.cut_failed, 'ordered');
+      assert.ok(note().textContent.indexOf(T('offw.cutting', { at: '|' }).split('|')[0]) >= 0 && !cut(), 'said, and not offered twice: ' + note().textContent);
+      j._offAt = Date.now() - 1; w.tick(); await win.timers.advance(1500);
+      assert.ok(!note() && !j.source_shutting && j.source_power_cut && j.source_power_cut.why === 'ordered', 'off: the final copy goes on');
+      assert.ok(text().indexOf(T('story.cutting.body')) >= 0 && j.log.some((l) => /its power was cut .*, as a person ordered/.test(l)), 'and the record has how');
+      // What that means for the new VM is open in its report, until somebody looked.
+      j.progress.total_done = j.progress.total_size; w.tick(); j._finAt = Date.now() - 1; w.tick(); await win.timers.advance(1500);
+      assert.ok(j.state === 'done' && !j.log.some((l) => /source told to shut down|was shut down/.test(l)), 'cut over, and nowhere "shut down": ' + j.log.slice(-4).join(' | '));
+      await visit(win, '#/report?job=' + encodeURIComponent(j.id)); await win.timers.advance(1000);
+      const check = main().querySelector('[data-rp-point="powercut"]');
+      assert.ok(check && /VM/.test(check.textContent), 'open in its report: ' + text().slice(0, 600));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('before the cutover (' + lang + '): a Windows that waits for a restart, and a system that nobody can ask to shut down, are said where a person can still act', async () => {
+      const win = await bootDemo('?demo=1&day=1' + (lang === 'th' ? '&lean=1' : ''), lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), C = win.HC.core;
+      const main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0];
+      const j = Object.values(w.jobs).filter((x) => x.name === 'fin-hv')[0], m = w.nodes[j.source_node].machine;
+      const open = async () => { w._rowsClean = false; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500); };
+      const close = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent.indexOf(T('common.cancel')) >= 0)[0].click(); await win.timers.advance(400); };
+      const is = T('rwait.is', { when: C.when(m.restart_wait_since, Date.now()) });
+      await open();
+      let n = main().querySelector('[data-restart-wait]');
+      assert.ok(n && n.textContent.indexOf(is) >= 0 && n.textContent.indexOf(T('rwait.do')) >= 0 && n.textContent.indexOf(T('rwait.later')) >= 0, 'on its page, with what to do: ' + (n && n.textContent));
+      // In the dialogs, and no cutover waits for it.
+      for (const act of ['cutover', 'plan']) {
+        main().querySelector('[data-key="d-' + j.id + ':' + act + '"]').click(); await win.timers.advance(400);
+        n = dlg().querySelector('[data-restart-wait]');
+        assert.ok(n && n.textContent.indexOf(is) >= 0 && !/tone-bad/.test(n.getAttribute('class')), act + ': said in the dialog');
+        await close();
+      }
+      // It is gone with the restart.
+      const since = m.restart_wait_since; delete m.restart_wait_since; await open();
+      assert.ok(!main().querySelector('[data-restart-wait]'), 'gone after the restart');
+      m.restart_wait_since = since;
+      // One that is going off at this moment, and is started again after it, gets its restart now.
+      j.source_shutting = { since: new Date().toISOString(), heard: new Date().toISOString(), then: 'source', works: true }; await open();
+      assert.ok(!main().querySelector('[data-restart-wait]') && main().querySelector('[data-off-wait]'), 'not asked for while it goes off');
+      delete j.source_shutting;
+      // Its platform cannot ask it: said only where it is to be shut down.
+      m.shutdown_needs = 'integration service "Operating system shutdown"';
+      const ask = T('noask.hyperv', { what: m.shutdown_needs });
+      j.source_after = 'keep'; j.shutdown_source = false; await open();
+      assert.ok(!main().querySelector('[data-no-ask]'), 'a source that keeps running is not asked');
+      main().querySelector('[data-key="d-' + j.id + ':cutover"]').click(); await win.timers.advance(400);
+      const box = () => dlg().querySelectorAll('.callout').filter((x) => x.textContent.indexOf(ask) >= 0)[0];
+      assert.ok(box() && box().hidden, 'not said while it is to keep running');
+      const off = dlg().querySelectorAll('input').filter((i) => i.getAttribute('value') === 'shutdown' || i.value === 'shutdown')[0];
+      off.checked = true; off.dispatchEvent(mkEvent('change')); await win.timers.advance(50);
+      assert.ok(!box().hidden, 'said with the choice to shut it down');
+      await close();
+      j.source_after = 'shutdown'; j.shutdown_source = true; await open();
+      n = main().querySelector('[data-no-ask]');
+      assert.ok(n && n.textContent.indexOf(ask) >= 0, 'and on its page: ' + (n && n.textContent));
+      const vm = { what: 'VMware Tools' };
+      assert.ok(T('noask.vmware', vm).split('VMware Tools').length === 3 && !/\{/.test(T('noask.vmware', vm)), 'names what to start');
+      // Once it runs, neither is said: too late to do anything of it.
+      w.action(j.id, 'cutover'); await open();
+      assert.ok(!main().querySelector('[data-restart-wait]') && !main().querySelector('[data-no-ask]'), 'not during the cutover');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a new VM that starts with BIOS while its system starts with UEFI, or the other way round (' + lang + '): on the page, in both dialogs and in the wave, with what to do', async () => {
+      const win = await bootDemo('?demo=1&day=1' + (lang === 'th' ? '&lean=1' : ''), lang);
+      const A = win.HC.app, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], note = (x) => (x.querySelector('[data-other-start]') || { textContent: '' }).textContent;
+      const j = Object.values(w.jobs).filter((x) => x.name === 'fin-hv')[0];
+      const open = async () => { w._rowsClean = false; w.changed(); await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500); };
+      await open();
+      assert.ok(!main().querySelector('[data-other-start]'), 'nothing to say');
+      const all = (o, how, what) => { const s = note(o), is = T(how, { is: 'UEFI', needs: 'BIOS' }); return s.indexOf(is) >= 0 && s.indexOf(T('fwo.why')) >= 0 && s.indexOf(T(what, { needs: 'BIOS' })) >= 0; };
+      j.other_start = { vm: 'uefi', needs: 'bios' }; await open();
+      assert.ok(all(main(), 'fwo.vm', 'fwo.vm.do'), 'on its page: ' + note(main()));
+      for (const act of ['cutover', 'plan']) {
+        main().querySelector('[data-key="d-' + j.id + ':' + act + '"]').click(); await win.timers.advance(400);
+        assert.ok(all(dlg(), 'fwo.vm', 'fwo.vm.do'), act + ': ' + note(dlg()));
+        dlg().querySelectorAll('button').filter((b) => b.textContent.indexOf(T('common.cancel')) >= 0)[0].click(); await win.timers.advance(400);
+      }
+      j.other_start.physical = true; await open();
+      assert.ok(all(main(), 'fwo.hw', 'fwo.hw.bios'), 'a computer that takes it: ' + note(main()));
+      j.other_start = { vm: 'bios', needs: 'uefi', physical: true }; await open();
+      assert.ok(note(main()).indexOf(T('fwo.hw', { is: 'BIOS', needs: 'UEFI' })) >= 0 && note(main()).indexOf(T('fwo.hw.uefi')) >= 0, 'the other way round: ' + note(main()));
+      w.action(j.id, 'cutover'); await open();
+      assert.ok(!main().querySelector('[data-other-start]'), 'too late during the cutover');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a disk that was added to the source after the set-up (' + lang + '): both dialogs say that no copy has it and what to do, and so does the check after the cutover', async () => {
+      const win = await bootDemo('?demo=1&day=1' + (lang === 'th' ? '&lean=1' : ''), lang);
+      const A = win.HC.app, C = win.HC.core, w = A.demo.world, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], j = Object.values(w.jobs).filter((x) => x.name === 'fin-hv')[0];
+      const ask = w.cutoverCheck; let added;
+      w.cutoverCheck = function (x) { return Object.assign(ask.call(this, x), { disks_added: added }); };
+      const said = T('cut.added', { list: 'Hard disk 3 (500 GB)' }), how = T('cut.addedDo', { remove: T('act.remove') });
+      for (const act of ['cutover', 'plan']) {
+        for (added of [undefined, [{ name: 'Hard disk 3', bytes: 500 * 1073741824, added_later: true }]]) {
+          await visit(win, '#/'); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(1500);
+          main().querySelector('[data-key="d-' + j.id + ':' + act + '"]').click(); await win.timers.advance(400);
+          const n = dlg().querySelector('[data-cut-added]');
+          assert.ok(added ? n && n.textContent.indexOf(said) >= 0 && n.textContent.indexOf(how) >= 0 : !n, act + ': ' + (n && n.textContent));
+          dlg().querySelectorAll('button').filter((b) => b.textContent.indexOf(T('common.cancel')) >= 0)[0].click(); await win.timers.advance(400);
+        }
+      }
+      const row = 'not on the new VM: Hard disk 3 (500.0 GiB), added to the source after this machine was set up. Copy what is needed from there before the old machine is deleted';
+      assert.strictEqual(C.managerText(row), T('ms.adAdded', { list: 'Hard disk 3 (500.0 GiB)' }));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a wave and an application group name the machines that wait for a restart or cannot be asked to shut down (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&scale=3000', lang);
+      const w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
+      const line = (k) => main().querySelector('[data-put-right="' + k + '"]');
+      const js = Object.values(w.jobs), of = (f) => js.filter(f);
+      js.forEach((j) => { delete w.nodes[j.source_node].machine.restart_wait_since; delete w.nodes[j.source_node].machine.shutdown_needs; });
+      const wave = of((j) => j.wave === 'w-pilot' && j.state !== 'cutover' && j.state !== 'done'), grp = of((j) => j.app_group === 'erp-shop');
+      await visit(win, '#/waves/w-pilot'); await win.timers.advance(2500);
+      assert.ok(!line('restart_waits') && !line('shutdown_needs'), 'nothing to say');
+      wave.slice(0, 12).forEach((j) => { w.nodes[j.source_node].machine.restart_wait_since = '2026-12-06T02:00:00Z'; });
+      wave[0].source_after = 'shutdown'; w.nodes[wave[0].source_node].machine.shutdown_needs = 'VMware Tools';
+      wave[1].source_after = 'keep'; w.nodes[wave[1].source_node].machine.shutdown_needs = 'VMware Tools';
+      await visit(win, '#/waves'); await visit(win, '#/waves/w-pilot'); await win.timers.advance(2500);
+      const names = wave.slice(0, 12).map((j) => j.name).sort();
+      assert.ok(line('restart_waits').textContent.indexOf(win.HC.tn('right.restart_waits', 12, { n: 12, names: names.slice(0, 10).join(', ') + ' +2' })) >= 0, 'the names, and how many more: ' + line('restart_waits').textContent);
+      assert.ok(line('shutdown_needs').textContent.indexOf(win.HC.tn('right.shutdown_needs', 1, { n: 1, names: wave[0].name })) >= 0, 'only the one that is to be shut down: ' + line('shutdown_needs').textContent);
+      w.nodes[grp[0].source_node].machine.restart_wait_since = '2026-12-06T02:00:00Z';
+      await visit(win, '#/groups/erp-shop'); await win.timers.advance(1500);
+      assert.ok(line('restart_waits').textContent.indexOf(win.HC.tn('right.restart_waits', 1, { n: 1, names: grp[0].name })) >= 0, 'the group too');
+      wave[3].other_start = { vm: 'uefi', needs: 'bios' };
+      await visit(win, '#/waves'); await visit(win, '#/waves/w-pilot'); await win.timers.advance(2500);
+      assert.ok(line('other_start') && line('other_start').textContent === win.HC.tn('right.other_start', 1, { n: 1, names: wave[3].name }), 'a new VM that starts the other way: ' + (line('other_start') && line('other_start').textContent));
+      // What hangs on a machine and does not come along: the same line, on both pages; not of one that is cut over.
+      const key = [{ kind: 'licence-key', name: 'Sentinel HL (SafeNet Inc.)' }], over = of((j) => j.wave === 'w-pilot' && j.state === 'done')[0];
+      js.forEach((j) => { delete w.nodes[j.source_node].machine.attached; });
+      [wave[2], grp[0], over].filter(Boolean).forEach((j) => { w.nodes[j.source_node].machine.attached = key; });
+      for (const [to, j] of [['waves/w-pilot', wave[2]], ['groups/erp-shop', grp[0]]]) {
+        await visit(win, '#/' + to.split('/')[0]); await visit(win, '#/' + to); await win.timers.advance(2500);
+        assert.ok(line('attached') && line('attached').textContent === win.HC.tn('right.attached', 1, { n: 1, names: j.name }), to + ': ' + (line('attached') && line('attached').textContent));
+      }
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('machines of one computer name that come into one network: said on their pages and at their wave, not of one that is cut over (' + lang + ')', async () => {
+      const win = await bootDemo('?demo=1&scale=3000', lang), w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
+      const wave = Object.values(w.jobs).filter((j) => j.wave === 'w-pilot' && j.state === 'synced' && w.nodes[j.source_node].online), HQ = { network: 'Head office' };
+      const line = () => main().querySelector('[data-put-right="same_name"]'), note = () => main().querySelector('[data-same-name]');
+      const look = async (to) => { w.changed(); await visit(win, '#/waves'); await win.timers.advance(3000); await visit(win, '#/' + to); await win.timers.advance(3000); };
+      await look('waves/w-pilot');
+      assert.ok(wave.length >= 7 && !line(), 'nothing to say');
+      const called = (n) => wave.slice(0, n).forEach((j) => { w.nodes[j.source_node].machine.hostname = 'SERVER'; j.moves = HQ; });
+      called(2);
+      wave[2].moves = HQ; w.nodes[wave[3].source_node].machine.hostname = 'SERVER'; // another name; another network
+      await look('waves/w-pilot');
+      assert.strictEqual(line().textContent, win.HC.tn('right.same_name', 2, { n: 2, names: [wave[0].name, wave[1].name].sort().join(', ') }));
+      await look('machine/' + encodeURIComponent(wave[0].id));
+      assert.strictEqual(note().textContent, win.HC.tn('name.same', 1, { names: wave[1].name, host: 'SERVER', net: 'Head office' }));
+      called(7);
+      await look('machine/' + encodeURIComponent(wave[0].id));
+      const others = wave.slice(1, 7).map((j) => j.name).sort();
+      assert.strictEqual(note().textContent, win.HC.tn('name.same', 6, { names: others.slice(0, 5).join(', ') + ' +1', host: 'SERVER', net: 'Head office' }));
+      assert.deepStrictEqual(badText(win), []);
+      wave[0].state = 'done';
+      await look('machine/' + encodeURIComponent(wave[0].id));
+      assert.ok(!note(), 'after its cutover the report says it');
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a new VM at another site than its source (' + lang + '): what works with the machine gets slower, once in the check before starting and in both dialogs; nothing is held', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const C = win.HC.core, T = (k, v) => win.HC.t(k, v), w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelector('dialog'), j = Object.values(w.jobs).filter((x) => x.name === 'pos-db')[0];
+      const button = (k) => main().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === k)[0];
+      const open = async () => { await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000); };
+      const lines = j.log.map((l) => l.replace(/^.*?preflight: /, '')).filter((l) => l.indexOf('a ping from the source') === 0), says = C.managerText(lines[0]);
+      assert.ok(lines.length === 1 && says.indexOf('21 ms') > 0 && (lang === 'en' ? says === lines[0] : /^ping จาก/.test(says) && !/[a-z]{4,} [a-z]{3,} [a-z]{3,}/.test(says)), 'in the language of the page: ' + says);
+      Object.assign(j, { state: 'synced', detail: '', failed_step: undefined }); // its cutover is still to come
+      await open();
+      assert.strictEqual(main().querySelector('[data-preflight]').textContent.split(says).length, 2, 'once among what was checked before starting');
+      const notes = async () => {
+        const out = [];
+        for (const act of ['cutover', 'plan']) {
+          await open(); button('d-' + j.id + ':' + act).click(); await win.timers.advance(400);
+          out.push(dlg().querySelectorAll('[data-role="far"]').map((x) => x.textContent + (x.querySelector('input') ? ' (to tick)' : '')).join('|'));
+          dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400);
+        }
+        return out;
+      };
+      const want = T('role.far', { what: '21 ms', where: T('pre.title') });
+      assert.ok(want.indexOf('21 ms') > 0 && want.indexOf('"' + T('pre.title') + '"') > 0, 'how long, and where it says what to do: ' + want);
+      assert.deepStrictEqual(await notes(), [want, want], 'one line in each dialog');
+      assert.ok(w.cutoverCheck(j).can && !w.cutoverHold(j), 'nothing is held');
+      w.nodes[j.source_node].round_ms = 0.4;
+      assert.deepStrictEqual(await notes(), ['', ''], 'nothing of one that is near');
+    });
+
+    await test('a program that is set to one network card (' + lang + '): once in the check before starting with what to do on the new VM, and nowhere among what is to be arranged before the cutover', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const C = win.HC.core, w = win.HC.app.demo.world, main = () => win.document.getElementById('main'), dlg = () => win.document.body.querySelector('dialog');
+      const j = Object.values(w.jobs).filter((x) => x.name === 'reports')[0], what = 'PlantHistory\\Collector (Machines)';
+      const lines = j.log.map((l) => l.replace(/^.*?preflight: /, '')).filter((l) => l.indexOf(what) >= 0), says = C.managerText(lines[0]);
+      assert.ok(lines.length === 1 && says.indexOf(what) > 0 && (lang === 'en' ? says === lines[0] : /^โปรแกรมบนเครื่องนี้/.test(says) && !/[a-z]{4,} [a-z]{3,} [a-z]{3,}/.test(says)), 'in the language of the page: ' + says);
+      await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000);
+      assert.strictEqual(main().querySelector('[data-preflight]').textContent.split(says).length, 2, 'once among what was checked before starting');
+      assert.ok(!main().querySelector('[data-see-to]'), 'nothing to see to before the cutover');
+      main().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'd-' + j.id + ':plan')[0].click(); await win.timers.advance(400);
+      assert.ok(dlg().textContent.indexOf(what) < 0, 'the dialog does not ask for it');
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a program that PCs start from a share (' + lang + '): among the licences in the list and on the page, one line in both dialogs with what to do, a word at the test start; nothing is held', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, C = win.HC.core, T = (k, v) => win.HC.t(k, v), w = A.demo.world, main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelector('dialog'), j = Object.values(w.jobs).filter((x) => x.name === 'erp-db01')[0], m = w.nodes[j.source_node].machine;
+      const button = (k) => main().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === k)[0];
+      const open = async () => { await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000); };
+      const inDialog = async (act) => {
+        await open(); button('d-' + j.id + ':' + act).click(); await win.timers.advance(400);
+        const d = dlg(), out = { program: d.querySelectorAll('[data-role="program"]').map((x) => x.textContent + (x.querySelector('input') ? ' (to tick)' : '')), attached: d.querySelectorAll('[data-role="attached"]').length, all: d.textContent };
+        d.querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400);
+        return out;
+      };
+      assert.ok((await inDialog('test-start')).all.indexOf(T('test.reg')) < 0, 'nothing of registrations where no licence is known');
+      m.attached = [{ kind: 'program', name: 'Express', on: 'ExpressSoft, share ACC' }];
+      const what = 'Express (ExpressSoft, share ACC)', want = T('role.program', { what: what });
+      assert.ok(want.indexOf(what) > 0 && (lang === 'en' || /ผู้ผลิต/.test(want)), want);
+      for (const act of ['cutover', 'plan']) {
+        const d = await inDialog(act);
+        assert.deepStrictEqual([d.program, d.attached], [[want], 0], act + ': one line, and not among what does not come along');
+      }
+      assert.ok((await inDialog('test-start')).all.indexOf(T('test.reg')) > 0, 'a registration in the test is for the test VM');
+      const n = main().querySelector('[data-see-to]');
+      assert.ok(n && n.textContent.indexOf(T('see.page', { what: C.seeTo('licence (Express)') })) === 0 && n.textContent.indexOf(T('see.k.licence') + ' (Express)') > 0, 'on its page: ' + (n && n.textContent));
+      assert.ok(w.cutoverCheck(j).can && !w.cutoverHold(j), 'nothing is held');
+      const line = 'PCs work with a program that lies in a shared folder of this machine: ' + what + '. Its registration may be bound to this machine, and the new VM has another board, another processor and other disk serial numbers. Ask its maker before the cutover whether it may run on a virtual machine, and how it is registered there';
+      assert.ok(C.managerText(line).indexOf(what) > 0 && (lang === 'en' ? C.managerText(line) === line : /^PC ใช้โปรแกรม/.test(C.managerText(line))), 'the check before starting in the language of the page: ' + C.managerText(line));
+      await visit(win, '#/'); await visit(win, '#/machines?view=table&page_size=100'); await win.timers.advance(3000);
+      const row = main().querySelectorAll('[data-row]').filter((r) => r.getAttribute('data-row') === j.id)[0];
+      assert.ok(row && row.querySelector('[data-see]') && row.querySelector('[data-see]').textContent === T('see.row', { what: T('see.k.licence') }), 'its row: ' + (row && (row.querySelector('[data-see]') || {}).textContent));
+    });
+
+    await test('what stays behind (' + lang + '): a quiet line in the list and a button for these machines, one line on the page that leads to what to do, one in the dialogs; nothing to tick, nothing held, nothing once it is cut over', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, C = win.HC.core, T = (k, v) => win.HC.t(k, v), w = A.demo.world, main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelector('dialog'), jobs = Object.values(w.jobs), j = jobs.filter((x) => x.name === 'erp-db01')[0];
+      const what = w.nodes[j.source_node].machine.attached[0].name, button = (k) => main().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === k)[0];
+      const open = async (id) => { await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(id || j.id)); await win.timers.advance(4000); };
+      const rows = () => main().querySelectorAll('[data-row]').map((r) => [r.getAttribute('data-row'), (r.querySelector('[data-see]') || { textContent: '' }).textContent]);
+      const list = async (q) => { await visit(win, '#/'); await visit(win, '#/machines?view=table&page_size=100' + (q || '')); await win.timers.advance(3000); };
+      await list();
+      const said = rows().filter((r) => r[1]), kinds = said.map((r) => r[1]).sort();
+      assert.deepStrictEqual(kinds, ['licence-key', 'port', 'licence'].map((k) => T('see.row', { what: T('see.k.' + k) })).sort(), 'three machines of many say one thing each');
+      assert.ok(rows().length > 10 && said.some((r) => r[0] === j.id), 'and the others nothing');
+      const behind = main().querySelector('[data-filter-behind]');
+      assert.ok(behind && behind.getAttribute('data-filter-behind') === '3' && behind.textContent.indexOf(T('see.filter')) === 0, 'how many, with a button');
+      behind.click(); await win.timers.advance(3000);
+      assert.deepStrictEqual(rows().map((r) => r[0]).sort(), said.map((r) => r[0]).sort(), 'it shows exactly these');
+      assert.ok(!main().querySelector('[data-filter-behind]') && main().textContent.indexOf(T('fl.flag.attached.yes')) >= 0, 'as a filter like the others');
+      // On its page by name; what to do stands once, where everything of the check before starting stands.
+      await open();
+      let n = main().querySelector('[data-see-to]');
+      const shown = () => { let p = main().querySelector('[data-preflight]'); while (p && !p.getAttribute('data-panel')) p = p.parentNode; return !!p && !p.hidden; };
+      const does = C.managerText(j.log.map((l) => l.replace(/^.*?preflight: /, '')).filter((l) => l.indexOf('this machine has a licence key on USB') === 0)[0]);
+      assert.ok(n && n.textContent.indexOf(T('see.page', { what: T('see.k.licence-key') + ' ' + what })) === 0 && !shown(), 'what it is, and its name: ' + (n && n.textContent));
+      assert.ok(does.indexOf(what) > 0 && (lang === 'en' || /โหนด/.test(does)), 'in the language of the page: ' + does);
+      button('d-see-how').click(); await win.timers.advance(500);
+      n = main().querySelector('[data-preflight]');
+      assert.ok(shown() && n.textContent.split(does).length === 2, 'the line with what to do: ' + (n && n.textContent));
+      // In both dialogs: what stays behind, that the rest comes along, and what to do. No box, and the cutover is there to start.
+      for (const act of ['cutover', 'plan']) {
+        await open(); button('d-' + j.id + ':' + act).click(); await win.timers.advance(400);
+        const l = dlg().querySelectorAll('[data-role="attached"]');
+        assert.ok(l.length === 1 && l[0].textContent === T('role.attached.licence-key', { what: what }) && !l[0].querySelector('input'), act + ': ' + l.map((x) => x.textContent));
+        dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400);
+      }
+      assert.ok(w.cutoverCheck(j).can && !w.cutoverHold(j), 'nothing is held');
+      // Pulled out, or cut over: gone from all of it.
+      const had = w.nodes[j.source_node].machine.attached;
+      delete w.nodes[j.source_node].machine.attached; await open();
+      assert.ok(!main().querySelector('[data-see-to]'), 'gone with the key');
+      w.nodes[j.source_node].machine.attached = had;
+      w.action(j.id, 'cutover'); await open();
+      assert.ok(!main().querySelector('[data-see-to]'), 'not during the cutover');
+      await list('&attached=yes');
+      assert.ok(rows().length === 2 && !rows().some((r) => r[0] === j.id), 'nor in the list');
+      // A machine that is not set up yet: named on its page too, where the list leads to.
+      const free = Object.values(w.nodes).filter((x) => x.name === 'mail-gw')[0];
+      free.machine.attached = had; await open(free.id);
+      n = main().querySelector('[data-see-to]');
+      assert.ok(n && n.textContent === T('see.k.licence-key') + ' ' + what, 'before it is set up: ' + (n && n.textContent));
+      // Nothing of the kind anywhere: no button.
+      Object.values(w.nodes).forEach((x) => { if (x.machine) { delete x.machine.attached; delete x.machine.roles; } }); jobs.forEach((x) => { delete x.guest_roles; }); w.changed();
+      await list();
+      assert.ok(!main().querySelector('[data-filter-behind]') && !main().querySelector('[data-see]'), 'no such machine, no button');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a source on HCI keeps no MAC addresses (' + lang + '): in its settings, where the manager refuses it, there is nothing to tick, and it stands where to set them', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, w = A.demo.world, main = () => win.document.getElementById('main'), j = Object.values(w.jobs).filter((x) => x.name === 'fin-hv')[0];
+      const box = async () => {
+        await visit(win, '#/'); await win.timers.advance(16000); w.changed(); A.forms.jset = null;
+        await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000);
+        main().querySelectorAll('button').filter((b) => b.getAttribute('data-key') === 'd-jset')[0].click(); await win.timers.advance(400);
+        return main().querySelectorAll('input').filter((x) => x.getAttribute('data-key') === 'js-mac')[0];
+      };
+      const says = () => main().textContent.indexOf(win.HC.t('setup.macHci')) >= 0;
+      let b = await box();
+      assert.ok(b && !b.disabled && !says(), 'any other source');
+      w.hciSources = [{ id: 'hs-1', node_id: j.source_node, connection: 'x', url: 'https://192.0.2.1', vmid: '1', name: j.name, state: 'reported', macs: [], changes: [] }];
+      b = await box();
+      assert.ok(b && b.disabled && says(), 'a source on HCI');
+      j.keep_mac = true; b = await box();
+      assert.ok(b && !b.disabled && !says(), 'one that has it on already can switch it off');
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('the same hardware id (' + lang + '): proposed with one button where a licence is bound to it, on the page, in the dialog and before the new VM is made; the source has to go off then', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), w = A.demo.world, main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], jobs = Object.values(w.jobs), of = (n) => jobs.filter((x) => x.name === n)[0];
+      const button = (at, k) => at.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === k)[0], note = (at) => at.querySelector('[data-keep-uuid]');
+      const field = (k) => main().querySelectorAll('input').filter((x) => x.getAttribute('data-key') === k)[0];
+      const open = async (j) => { await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000); };
+      const press = async (j, act) => { button(main(), 'd-' + j.id + ':' + act).click(); await win.timers.advance(400); return dlg(); };
+      const cancel = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); };
+      const ID = '42302f7d-0b13-49a5-b3c1-aa5e1f3b0a77', bound = T('kid.licence', { what: 'FlexNet' }), choose = T('kid.runs') + ' ' + T('kid.choose', { shut: T('after.shutdown') });
+      const licensed = (j) => {
+        const m = w.nodes[j.source_node].machine;
+        m.hardware_id = { uuid: ID }; m.roles = [{ kind: 'licence-service', name: 'FlexNet', evidence: 'program lmgrd', hosts: [{ kind: 'vm', value: ID }] }];
+        j.guest_roles = { at: j.created, from: 'copied-disks', roles: m.roles };
+      };
+      const steps = () => dlg().querySelector('.cut-steps').querySelectorAll('li').map((x) => x.textContent);
+      const pick = async (v) => { const r = dlg().querySelectorAll('input').filter((x) => x.getAttribute('type') === 'radio' && x.value === v)[0]; r.checked = true; r.dispatchEvent({ type: 'change', target: r }); await win.timers.advance(200); };
+      // In the dialog, which stays open: why, the button, and then what the choice for the source has to be.
+      const k = of('fin-hv');
+      licensed(k); k.source_after = 'keep';
+      await open(k);
+      assert.ok(note(main()) && note(main()).textContent === bound + T('setup.keepUuid') && !main().querySelector('[data-see-to]') && !main().querySelector('[data-id-runs]'), 'on its page, once: ' + (note(main()) && note(main()).textContent));
+      let d = await press(k, 'cutover');
+      const idBox = () => d.querySelector('[data-cut-id]').textContent;
+      assert.ok(note(d) && note(d).textContent === bound + T('setup.keepUuid') && d.querySelectorAll('[data-keep-uuid]').length === 1 && !idBox(), 'in the dialog, once: ' + (note(d) && note(d).textContent) + ' / ' + idBox());
+      button(d, 'cut-keep-uuid').click(); await win.timers.advance(2000);
+      assert.ok(k.keep_uuid && dlg() === d && d.open && note(d).textContent === T('kid.on') && !note(d).querySelector('button'), 'done from the dialog: ' + note(d).textContent);
+      assert.ok(idBox() === choose && steps().indexOf(T('cut.keepUuid')) < 0, 'the source would run on: ' + idBox());
+      await pick('shutdown');
+      assert.ok(!idBox() && steps().indexOf(T('cut.keepUuid')) >= 0, 'shut down: ' + steps().join(' | '));
+      await cancel();
+      // On its page, with one button for that choice.
+      await open(k);
+      const runs = main().querySelector('[data-id-runs]');
+      assert.ok(!note(main()) && runs && runs.textContent === T('kid.runs') + T('after.shutdown'), 'on the page: ' + (runs && runs.textContent));
+      button(main(), 'd-id-shut').click(); await win.timers.advance(4000);
+      assert.ok(k.source_after === 'shutdown' && !main().querySelector('[data-id-runs]') && !note(main()), 'nothing is left to say');
+      // A test VM never has it.
+      await press(k, 'test-start');
+      assert.ok(dlg().textContent.indexOf(T('test.id')) >= 0, 'a test start says so');
+      await cancel();
+      // The new VM has one of its own all the same: why, in its settings.
+      k.uuid_left = 'refused'; await open(k);
+      assert.ok(main().querySelector('[data-uuid-left="refused"]') && main().querySelector('[data-uuid-left="refused"]').textContent === T('common.no') + '. ' + T('kid.left.refused'), 'the platform refused it');
+      delete k.uuid_left;
+      // Nobody else hears of it: a test start of a machine without such a licence.
+      const other = of('ticketing');
+      await open(other);
+      assert.ok(!note(main()) && !main().querySelector('[data-id-runs]') && !main().querySelector('[data-uuid-left]'), 'any other machine');
+      // Settings: SCP's new VM is there already, a person made it, or HCI until the cutover.
+      const box = async (j) => { A.forms.jset = null; await open(j); button(main(), 'd-jset').click(); await win.timers.advance(400); return field('js-uuid'); };
+      let b = await box(k);
+      assert.ok(b && !b.disabled && b.checked && main().textContent.indexOf(T('setup.keepUuidHci')) >= 0, 'on HCI, with the numbers of the disks');
+      const drv = w.dests[k.destination].driver;
+      w.dests[k.destination].driver = 'scp'; b = await box(k);
+      assert.ok(b && b.disabled && main().textContent.indexOf(T('setup.keepUuidLate')) >= 0, 'on SCP, whose new VM is made');
+      const vm = k.vm; delete k.vm; b = await box(k); k.vm = vm;
+      assert.ok(b && !b.disabled && main().textContent.indexOf(T('setup.keepUuidHint')) >= 0 && main().textContent.indexOf(T('setup.keepUuidHci')) < 0, 'on SCP before that: it has no word for a disk');
+      delete k.keep_uuid; await open(k);
+      assert.ok(note(main()) && note(main()).textContent === bound + ' ' + T('kid.late') && !note(main()).querySelector('button'), 'too late there: ' + (note(main()) && note(main()).textContent));
+      w.dests[k.destination].driver = drv;
+      const hand = of('crm-app'); licensed(hand);
+      assert.ok(!(await box(hand)), 'a VM that a person made has it from its platform');
+      await open(hand);
+      assert.ok(note(main()) && note(main()).textContent === bound + ' ' + T('kid.platform'), 'by hand: ' + (note(main()) && note(main()).textContent));
+      // Before the new VM is made: on the form in which the machine is set up.
+      const src = Object.values(w.nodes).filter((n) => n.kind === 'agent' && !n.job_id && n.machine && n.machine.platform === 'linux')[0] || Object.values(w.nodes).filter((n) => n.machine && !n.job_id && n.kind === 'agent')[0];
+      licensed({ source_node: src.id });
+      await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/setup/' + encodeURIComponent(src.id)); await win.timers.advance(4000);
+      assert.ok(note(main()) && note(main()).textContent === bound + T('setup.keepUuid') && !field('setup-uuid').checked, 'proposed there: ' + (note(main()) && note(main()).textContent));
+      button(main(), 'setup-keep-uuid').click(); await win.timers.advance(400);
+      assert.ok(note(main()).textContent === T('kid.on') && field('setup-uuid').checked && main().textContent.indexOf(choose) >= 0, 'and the source has to go off');
+      const off = main().querySelectorAll('input').filter((x) => x.getAttribute('type') === 'radio' && x.value === 'shutdown')[0];
+      off.checked = true; off.dispatchEvent({ type: 'change', target: off }); await win.timers.advance(400);
+      assert.ok(main().textContent.indexOf(choose) < 0, 'chosen');
+      button(main(), 'setup-submit').click(); await win.timers.advance(4000);
+      const made = Object.values(w.jobs).filter((x) => x.source_node === src.id)[0];
+      assert.ok(made && made.keep_uuid && made.source_after === 'shutdown', 'set up with it: ' + JSON.stringify(made && [made.keep_uuid, made.source_after]));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('the same MAC addresses (' + lang + '): proposed with one button where a licence knows the machine by them, on its page and in the dialog; a test start says that it never has them', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), w = A.demo.world, main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], jobs = Object.values(w.jobs), of = (n) => jobs.filter((x) => x.name === n)[0];
+      const button = (at, k) => at.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === k)[0], note = (at) => at.querySelector('[data-keep-mac]');
+      const open = async (j) => { await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000); };
+      const press = async (j, act) => { button(main(), 'd-' + j.id + ':' + act).click(); await win.timers.advance(400); return dlg(); };
+      const cancel = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); };
+      // The licence of a FlexNet server, bound to the address of a card: why, and the button that does it.
+      const lic = of('monitoring'), bound = T('kmac.licence', { what: 'FlexNet', card: 'ens192' });
+      await open(lic);
+      assert.ok(note(main()) && note(main()).textContent === bound + T('setup.keepMac') && !main().querySelector('[data-see-to]'), 'once, and not as a device too: ' + (note(main()) && note(main()).textContent));
+      button(main(), 'd-keep-mac').click(); await win.timers.advance(4000);
+      assert.ok(lic.keep_mac && !note(main()), 'set, and nothing is left to say');
+      // In the dialog, which stays open and then says that the new VM gets them.
+      const k = of('fin-hv');
+      w.nodes[k.source_node].machine.roles = [{ kind: 'licence-service', name: 'FlexNet', evidence: 'program lmgrd', hosts: [{ kind: 'mac', value: w.nodes[k.source_node].machine.nics[0].mac }] }];
+      k.guest_roles = { at: k.created, from: 'copied-disks', roles: w.nodes[k.source_node].machine.roles };
+      await open(k);
+      let d = await press(k, 'cutover');
+      assert.ok(note(d) && note(d).textContent.indexOf(T('kmac.licence', { what: 'FlexNet', card: w.nodes[k.source_node].machine.nics[0].name })) === 0 && d.querySelectorAll('[data-keep-mac]').length === 1, 'in the dialog, once: ' + d.querySelectorAll('[data-keep-mac]').map((x) => x.textContent));
+      button(d, 'cut-keep-mac').click(); await win.timers.advance(2000);
+      assert.ok(k.keep_mac && dlg() === d && d.open && note(d).textContent === T('kmac.on') && !note(d).querySelector('button'), 'done from the dialog: ' + note(d).textContent);
+      await cancel();
+      // What no setting cures: the licence is for another address, for the old machine or its platform, or for a key,
+      // or it is that of a Windows that activates others.
+      const check = w.cutoverCheck;
+      for (const b of ['mac', 'place', 'key', 'activation']) {
+        w.cutoverCheck = function (x) { const c = check.call(this, x); c.roles = [{ kind: 'licence-service', name: 'FlexNet', label: 'licence service (FlexNet)', evidence: 'x', bound: b, mac: '00:50:56:00:00:09', note: 'x' }]; return c; };
+        await open(k); d = await press(k, 'cutover');
+        const l = d.querySelectorAll('[data-role="licence-service"]');
+        assert.ok(l.length === 1 && l[0].textContent === T('role.licence.' + b, { what: 'FlexNet', mac: '00:50:56:00:00:09' }) && !note(d), b + ': ' + l.map((x) => x.textContent));
+        await cancel();
+      }
+      w.cutoverCheck = check;
+      // A test VM has addresses of its own: what comes of that, only where it matters.
+      const said = () => dlg().textContent.indexOf(T('test.mac')) >= 0;
+      await open(k); await press(k, 'test-start');
+      assert.ok(said() && dlg().textContent.indexOf(T('test.macKept')) >= 0, 'said for this machine');
+      await cancel();
+      const roles = k.guest_roles; delete k.guest_roles; k.keep_mac = false;
+      await open(k); await press(k, 'test-start');
+      assert.ok(!said(), 'and for no other');
+      await cancel();
+      // A new VM that a person made: there it is set on the platform.
+      const hand = of('crm-app'), nic = w.nodes[hand.source_node].machine.nics[0];
+      hand.guest_roles = { at: hand.created, from: 'copied-disks', roles: [Object.assign({}, roles.roles[0], { hosts: [{ kind: 'mac', value: nic.mac }] })] };
+      await open(hand); d = await press(hand, 'cutover');
+      assert.ok(note(d) && note(d).textContent === T('kmac.licence', { what: 'FlexNet', card: nic.name }) + ' ' + T('kmac.platform') && !note(d).querySelector('button'), 'by hand: ' + (note(d) && note(d).textContent));
+      await cancel();
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('an address from DHCP (' + lang + '): said before the cutover of a machine that others use, with the button that keeps it, on its page and in both dialogs; not at a test start', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), w = A.demo.world, main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], of = (n) => Object.values(w.jobs).filter((x) => x.name === n)[0];
+      const button = (at, k) => at.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === k)[0], note = (at) => at.querySelector('[data-keep-mac]');
+      const open = async (j) => { await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000); };
+      const press = async (j, act) => { button(main(), 'd-' + j.id + ':' + act).click(); await win.timers.advance(400); return dlg(); };
+      const cancel = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); };
+      const leased = (j, users) => { const n = w.nodes[j.source_node], c = n.machine.nics[0]; n.used_by = users; c.dhcp = c.addrs[0].split('/')[0]; return T('kmac.dhcp', { ip: c.dhcp }); };
+      const p = of('print-srv'), says = T('kmac.dhcp', { ip: w.nodes[p.source_node].machine.nics[0].dhcp });
+      await open(p);
+      assert.ok(/\d+\.\d+/.test(says) && note(main()) && note(main()).textContent === says + T('setup.keepMac'), 'on its page: ' + (note(main()) && note(main()).textContent));
+      button(main(), 'd-keep-mac').click(); await win.timers.advance(4000);
+      assert.ok(p.keep_mac && !note(main()), 'set, and nothing is left to say');
+      const k = of('fin-hv');
+      let is = leased(k, 4);
+      await open(k);
+      assert.ok(note(main()) && (await press(k, 'test-start')).textContent.indexOf(T('test.mac')) < 0, 'a test VM is on no network');
+      await cancel();
+      leased(k, 0);
+      await open(k);
+      assert.ok(!note(main()) && !note(await press(k, 'cutover')), 'nobody uses it: nothing is said');
+      await cancel();
+      is = leased(k, 4);
+      await open(k);
+      let d = await press(k, 'plan');
+      assert.ok(note(d) && note(d).textContent === is + T('setup.keepMac'), 'in the dialog for a planned one: ' + (note(d) && note(d).textContent));
+      await cancel();
+      d = await press(k, 'cutover');
+      assert.ok(note(d) && note(d).textContent === is + T('setup.keepMac') && d.querySelectorAll('[data-keep-mac]').length === 1, 'in the dialog, once: ' + (note(d) && note(d).textContent));
+      button(d, 'cut-keep-mac').click(); await win.timers.advance(2000);
+      assert.ok(k.keep_mac && dlg() === d && d.open && note(d).textContent === T('kmac.on') && !note(d).querySelector('button'), 'done from the dialog: ' + note(d).textContent);
+      await cancel();
+      // A new VM that a person made: there it is set on the platform.
+      const hand = of('crm-app');
+      is = leased(hand, 4);
+      await open(hand);
+      assert.ok(note(main()) && note(main()).textContent === is + ' ' + T('kmac.platform'), 'by hand: ' + (note(main()) && note(main()).textContent));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('addresses from DHCP in a wave and an application group (' + lang + '): one line, and one button for all of them', async () => {
+      const win = await bootDemo('?demo=1&scale=3000', lang);
+      const w = win.HC.app.demo.world, main = () => win.document.getElementById('main'), line = () => main().querySelector('[data-put-right="dhcp"]');
+      const js = Object.values(w.jobs), leased = (l) => l.forEach((j) => { const n = w.nodes[j.source_node], c = n.machine.nics[0]; n.used_by = 2; c.dhcp = c.addrs[0].split('/')[0]; });
+      const free = (j) => j.state !== 'cutover' && j.state !== 'done' && w.dests[j.destination].driver !== 'scp';
+      for (const [to, l] of [['waves/w-pilot', js.filter((j) => j.wave === 'w-pilot' && free(j)).slice(0, 12)], ['groups/erp-shop', js.filter((j) => j.app_group === 'erp-shop' && free(j)).slice(0, 1)]]) {
+        await visit(win, '#/' + to); await win.timers.advance(2500);
+        assert.ok(l.length && !line(), to + ': nothing to say');
+        leased(l);
+        await visit(win, '#/' + to.split('/')[0]); await win.timers.advance(9000); await visit(win, '#/' + to); await win.timers.advance(2500);
+        const names = l.map((j) => j.name).sort();
+        const says = win.HC.tn('right.dhcp', l.length, { n: l.length, names: names.slice(0, 10).join(', ') + (l.length > 10 ? ' +' + (l.length - 10) : '') });
+        assert.ok(line() && line().textContent === says + win.HC.t('setup.keepMac'), to + ': ' + (line() && line().textContent));
+        line().querySelector('button').click(); await win.timers.advance(3000);
+        assert.ok(l.every((j) => j.keep_mac) && !line(), to + ': all of them, and the line is gone: ' + (line() && line().textContent));
+      }
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+
+    await test('a router and the same MAC addresses (' + lang + '): the reason and the button stand in the notice that it is left as it is, and in no second place; its test start says that a test VM never has them', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang);
+      const A = win.HC.app, T = (k, v) => win.HC.t(k, v), w = A.demo.world, main = () => win.document.getElementById('main');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], of = (n) => Object.values(w.jobs).filter((x) => x.name === n)[0];
+      const button = (at, k) => at.querySelectorAll('button').filter((b) => b.getAttribute('data-key') === k)[0], note = (at) => at.querySelector('[data-keep-mac]');
+      const open = async (j) => { w.nodes[j.source_node].machine.os = 'pfSense 2.7.2'; await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000); };
+      const press = async (j, act) => { button(main(), 'd-' + j.id + ':' + act).click(); await win.timers.advance(400); return dlg(); };
+      const cancel = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); };
+      const k = of('fin-hv');
+      await open(k);
+      assert.ok(!note(main()), 'nothing was found on it: said in its check before starting only');
+      await press(k, 'test-start');
+      assert.ok(dlg().textContent.indexOf(T('test.mac')) >= 0 && dlg().textContent.indexOf(T('test.macKept')) < 0, 'the test start');
+      await cancel();
+      let d = await press(k, 'cutover');
+      const asis = d.querySelector('[data-cut-asis]');
+      assert.ok(asis && note(asis) && note(asis).textContent === T('kmac.any') + T('setup.keepMac') && d.querySelectorAll('[data-keep-mac]').length === 1, 'with the notice: ' + (asis && asis.textContent));
+      button(asis, 'cut-keep-mac').click(); await win.timers.advance(2000);
+      assert.ok(k.keep_mac && note(asis).textContent === T('kmac.on') && d.open, 'and its button: ' + note(asis).textContent);
+      await cancel();
+      // A new VM that a person made: there it is set on the platform.
+      const hand = of('crm-app');
+      await open(hand); d = await press(hand, 'cutover');
+      assert.ok(note(d) && note(d).textContent === T('kmac.any') + ' ' + T('kmac.platform') && !note(d).querySelector('button'), 'by hand: ' + (note(d) && note(d).textContent));
+      await cancel();
+      // Its settings name the card: said on its page, with the button.
+      const ahead = w.aheadOf;
+      w.aheadOf = function (j) { const x = ahead.call(this, j); if (j.id === hand.id) x.keep_mac_for = { why: 'system', what: 'config.boot', card: 'eth1', mac: '00:50:56:00:00:09', on: false, by: 'settings' }; return x; };
+      await open(hand);
+      assert.ok(note(main()) && note(main()).textContent === T('kmac.system', { what: 'config.boot', card: 'eth1' }) + T('setup.keepMac'), 'by name: ' + (note(main()) && note(main()).textContent));
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+
+  // manager/newaddr.go: a server that moves into another network needs another address there.
+  for (const lang of ['en', 'th']) {
+    await test('a machine that is ready and waits for a decision (' + lang + '): the list says it beside "ready", finds all of them with one press, and its wave counts them; not where a planned cutover says it, and not after the word', async () => {
+      const win = await bootDemo('?demo=1&scale=300', lang), T = (k, v) => win.HC.t(k, v), N = (k, n) => win.HC.tn(k, n, { n: n });
+      const w = win.HC.app.demo.world, main = () => win.document.getElementById('main');
+      const again = () => { w._rowsClean = false; w._rowsAt = 0; w.changed(); }; // the sample keeps its rows for a second
+      Object.values(w.jobs).forEach((x) => { if (x.unreadable) x.unreadable.accepted = true; });
+      again();
+      const j = Object.values(w.jobs).filter((x) => { const r = w.machineRows().filter((y) => y.id === x.id)[0]; return x.state === 'synced' && !x.paused && !x.cutover_plan && !x.app_group && r && r.group === 'ready' && !r.cause && !r.to_decide; })[0];
+      const wv = Object.keys(w.waves)[0]; j.wave = wv; j.unreadable = { bytes: 4096, at: new Date(win.Date.now()).toISOString(), final: false, detail: '4 KiB could not be read', accepted: false };
+      again();
+      const row = () => w.machineRows().filter((r) => r.id === j.id)[0];
+      assert.ok(row().to_decide === true && row().group === 'ready' && !row().cause, JSON.stringify(row()));
+      await visit(win, '#/machines?view=table&group=ready'); await win.timers.advance(1500);
+      const chip = main().querySelector('[data-filter-only="to_decide"]');
+      assert.ok(chip && chip.textContent.indexOf(T('fl.toDecide')) >= 0, 'the chip: ' + (chip || {}).textContent);
+      chip.click(); await win.timers.advance(1500);
+      const says = main().querySelector('[data-row="' + j.id + '"]').querySelector('[data-to-decide]');
+      assert.ok(/to_decide=yes/.test(win.location.hash) && says && says.textContent.indexOf(T('fl.flag.to_decide.yes')) >= 0, win.location.hash + ' ' + (says || {}).textContent);
+      assert.deepStrictEqual(badText(win), []);
+      // Its wave: one quiet line with the way to them.
+      await visit(win, '#/waves/' + encodeURIComponent(wv)); await win.timers.advance(1500);
+      const n = w.machineRows().filter((r) => r.wave === wv && r.to_decide).length, line = main().querySelector('[data-wave-to-decide]');
+      assert.ok(n >= 1 && line && line.textContent.indexOf(N('wv.toDecide', n)) >= 0 && line.querySelector('a').getAttribute('href') === '#/waves/' + encodeURIComponent(wv) + '?to_decide=yes', 'the wave: ' + (line || {}).textContent);
+      // Planned: the reason of the row says it, and it is not said twice.
+      j.cutover_plan = new Date(win.Date.now() + 8 * 3600000).toISOString(); w.planHeldLook(j); again();
+      assert.ok(!row().to_decide && row().cause === 'plan-held', 'planned: ' + row().to_decide + ' ' + row().cause);
+      delete j.cutover_plan; w.planHeldLook(j); j.unreadable.accepted = true; again();
+      assert.ok(!row().to_decide && !row().cause, 'after the word: ' + row().to_decide + ' ' + row().cause);
+    });
+  }
+  for (const lang of ['en', 'th']) {
+    await test('a source that keeps running beside a new VM with another address (' + lang + '): the dialog does not say that the cutover waits for its address', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const w = win.HC.app.demo.world, of = (n) => Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.name === n)[0], s = of('fin-hv');
+      const both = async () => {
+        await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(s.id)); await win.timers.advance(4000);
+        main().querySelector('[data-key="d-' + s.id + ':cutover"]').click(); await win.timers.advance(1500);
+        const d = win.document.body.querySelectorAll('dialog').slice(-1)[0], x = d.querySelectorAll('div').filter((y) => /cut-both/.test(y.className))[0], text = x.hidden ? '' : x.textContent;
+        d.close(); await win.timers.advance(500);
+        return text;
+      };
+      s.source_after = 'keep';
+      assert.ok((await both()).indexOf(T('cut.bothOn')) >= 0, 'with the address of the source it waits, and says so');
+      Object.assign(s, { moves: of('kiosk-api').moves, new_addrs: [{ address: '192.168.40.32/24' }] });
+      const other = await both();
+      assert.ok(other.indexOf(T('cut.bothOther')) >= 0 && other.indexOf(T('cut.bothOn')) < 0, 'with another address: ' + other);
+      win.close && win.close();
+    });
+  }
+  for (const lang of ['en', 'th']) {
+    await test('another address on the new VM (' + lang + '): it opens by itself where the new VM is on another network and says so, else it is one folded line; what is typed stays through an update; refused in the reader\'s language; kept, taken back, and said in the cutover and the test dialog; found in the list and in the wave', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main');
+      const w = A.demo.world, of = (n) => Object.keys(w.jobs).map((k) => w.jobs[k]).filter((x) => x.name === n)[0];
+      const fold = () => main().querySelectorAll('details').filter((d) => /^addr-/.test(d.getAttribute('data-fold') || ''))[0];
+      const input = (k) => fold().querySelector('input[data-key="d-addr-' + k + '-1"]'), press = async (k) => { fold().querySelector('button[data-key="d-addr-' + k + '"]').click(); await win.timers.advance(1500); };
+      const type = (k, v) => { const i = input(k); i.value = v; i.dispatchEvent(mkEvent('input')); };
+      const open = async (n) => { await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(of(n).id)); await win.timers.advance(4000); };
+      const plain = (j) => w.nodes[j.source_node].machine.nics[0].addrs[0].split('/')[0];
+      // An ordinary machine: one folded line, no word about networks.
+      await open('monitoring');
+      assert.ok(fold() && !fold().hasAttribute('open') && fold().querySelector('summary').textContent === T('addr.sum.same'), 'folded: ' + (fold() && fold().querySelector('summary').textContent));
+      assert.ok(!fold().querySelector('[data-addr-other]') && !fold().querySelector('[data-key="d-addr-keep"]'), 'nothing is asked');
+      // Into another network: open, with the one sentence, and both answers.
+      const j = of('branch-pos');
+      await open('branch-pos');
+      assert.ok(fold().hasAttribute('open') && fold().querySelector('summary').textContent === T('addr.sum.need'), 'it opens by itself');
+      assert.ok(fold().textContent.indexOf(T('addr.need', { net: '192.168.40.0/24', addrs: plain(j) })) >= 0 && fold().textContent.indexOf(T('addr.later')) >= 0, fold().textContent);
+      assert.ok(fold().querySelector('.addr-more').hidden, 'gateway and DNS are asked for with an address only');
+      // What is typed stays; a refusal is said here, in the reader's language.
+      type('new', '192.168.40.300/24');
+      assert.ok(!fold().querySelector('.addr-more').hidden && fold().textContent.indexOf(T('addr.gwHint', { router: '192.168.40.1' })) >= 0, 'with what an empty field means');
+      w.changed(); await win.timers.advance(4000);
+      assert.strictEqual(input('new').value, '192.168.40.300/24', 'kept through an update');
+      type('new', '192.168.41.20'); await press('save');
+      const no = fold().querySelector('[data-addr-refusal]');
+      assert.ok(no && no.textContent.indexOf(T('ms.naLen', { ip: '192.168.41.20', ex: '192.168.41.20/24' })) >= 0 && !j.new_addrs, 'refused: ' + (no && no.textContent));
+      type('new', '192.168.40.20'); type('dns', '192.168.40.53, 192.168.40.54'); await press('save');
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(j.new_addrs)), [{ address: '192.168.40.20/24', dns: ['192.168.40.53', '192.168.40.54'] }]);
+      assert.ok(!fold().hasAttribute('open') && fold().querySelector('summary').textContent === T('addr.sum.set', { addrs: '192.168.40.20/24' }), 'one line again: ' + fold().querySelector('summary').textContent);
+      assert.strictEqual(input('gw').value, '192.168.40.1', 'the router of that network, by itself');
+      await press('keep');
+      assert.ok(!j.new_addrs[0].address && fold().querySelector('summary').textContent === T('addr.sum.same') && !fold().querySelector('[data-addr-other]'), 'as on the source, and not asked again');
+      // In use, or on another network than it is on: said where it stands.
+      const k = of('kiosk-api'), views = w.addressesOf;
+      w.addressesOf = function (x) { const v = views.call(this, x); if (x.id === k.id) Object.assign(v[0], { taken_by: '00:50:56:cc:dd:09', older_image: true }); return v; };
+      await open('kiosk-api');
+      assert.ok(fold().querySelector('summary').textContent === T('addr.sum.taken', { addrs: '192.168.40.31/24' }) && fold().textContent.indexOf(T('addr.taken', { ip: '192.168.40.31', mac: '00:50:56:cc:dd:09' })) >= 0 && fold().textContent.indexOf(T('addr.older')) >= 0, fold().textContent);
+      w.addressesOf = views; w.changed(); await win.timers.advance(4000);
+      // The dialogs: what the new VM gets, and what a test cannot show.
+      const s = of('fin-hv'), dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], cancel = async () => { dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); };
+      const act = async (n, a) => { await open(n); main().querySelector('[data-key="d-' + of(n).id + ':' + a + '"]').click(); await win.timers.advance(1500); return dlg().textContent; };
+      Object.assign(s, { moves: k.moves, new_addrs: [{ address: '192.168.40.32/24' }] });
+      let d = await act('fin-hv', 'cutover');
+      assert.ok(d.indexOf(T('cc.addr.set', { new: '192.168.40.32/24', old: plain(s) })) >= 0, 'cutover: ' + d);
+      await cancel();
+      // It is known whom the machine connects to: that note names the address, and it stands there once.
+      s._worksWith = '203.0.113.9 (port 22, winscp)';
+      d = await act('fin-hv', 'cutover');
+      assert.ok(d.indexOf(T('role.new-address', { to: '192.168.40.32', what: s._worksWith })) >= 0 && !dlg().querySelector('[data-cc-addr]'), 'who has to allow it: ' + d);
+      await cancel(); delete s._worksWith;
+      d = await act('fin-hv', 'test-start');
+      assert.ok(d.indexOf(T('addr.test')) >= 0, 'test: ' + d);
+      await cancel();
+      delete s.new_addrs;
+      d = await act('fin-hv', 'cutover');
+      assert.ok(d.indexOf(T('addr.need', { net: '192.168.40.0/24', addrs: plain(s) })) >= 0 && d.indexOf(T('cc.addr.need', { title: T('addr.title'), where: T('detail.settings') })) >= 0, 'needed: ' + d);
+      await cancel();
+      d = await act('erp-db01', 'cutover');
+      assert.ok(!dlg().querySelector('[data-cc-addr]'), 'an ordinary machine: no word of it');
+      await cancel();
+      d = await act('erp-db01', 'test-start');
+      assert.ok(d.indexOf(T('addr.test')) < 0, 'nor there');
+      await cancel();
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+      // Of many machines, those that need one: in the list by a filter, in the wave by a line with the way to them.
+      const big = await bootDemo('?demo=1&scale=300', lang), bw = big.HC.app.demo.world, at = () => big.document.getElementById('main'), wv = Object.keys(bw.waves)[0];
+      const one = Object.values(bw.jobs).filter((x) => x.state === 'synced')[0];
+      Object.assign(one, { moves: k.moves, wave: wv }); bw._rowsClean = false; bw.changed();
+      await visit(big, '#/machines?view=table'); await big.timers.advance(1500);
+      const chip = at().querySelector('[data-filter-only="other_network"]');
+      assert.ok(chip && chip.textContent === T('fl.otherNet') + '1', 'the filter: ' + (chip && chip.textContent));
+      chip.click(); await big.timers.advance(1500);
+      assert.ok(/other_network=yes/.test(big.location.hash) && at().querySelectorAll('[data-row]').length === 1 && at().textContent.indexOf(one.name) >= 0, big.location.hash + ' ' + at().querySelectorAll('[data-row]').length);
+      await visit(big, '#/waves/' + encodeURIComponent(wv)); await big.timers.advance(1500);
+      // The same of one whose address another machine has there.
+      const two = Object.values(bw.jobs).filter((x) => x.state === 'synced' && x !== one)[0];
+      Object.assign(two, { wave: wv, addr_ahead: { taken: [{ ip: '192.0.2.10', mac: '00:50:56:cc:dd:09' }] } }); bw._rowsClean = false; bw.changed();
+      await big.timers.advance(1500);
+      const used = at().querySelector('[data-wave-addr-taken]');
+      assert.ok(used && used.textContent.indexOf(big.HC.tn('wv.addrTaken', 1, { n: 1 })) >= 0 && /address_taken=yes/.test(used.querySelector('a').getAttribute('href')), 'in use: ' + (used && used.textContent));
+      const line = at().querySelector('[data-wave-other-net]');
+      assert.ok(line && line.textContent.indexOf(big.HC.tn('wv.otherNet', 1, { n: 1 })) >= 0 && /other_network=yes/.test(line.querySelector('a').getAttribute('href')), 'the wave: ' + (line && line.textContent));
+      assert.deepStrictEqual(badText(big), []);
+      assert.deepStrictEqual(Object.keys(big.HC.i18n.missing), []);
+    });
+    await test('another address on the new VM (' + lang + '), what each case says: closed by a person it stays closed; a refusal keeps what was typed until it is typed again; DHCP, a tenant\'s subnet, two cards; after the cutover only what went wrong', async () => {
+      const win = await bootDemo('?demo=1&all=1', lang), A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), toasts = () => win.document.getElementById('toasts').textContent;
+      const w = A.demo.world, of = (n) => Object.values(w.jobs).filter((x) => x.name === n)[0], views = w.addressesOf;
+      const fold = () => main().querySelectorAll('details').filter((d) => /^addr-/.test(d.getAttribute('data-fold') || ''))[0], has = (k, v) => fold().textContent.indexOf(T(k, v)) >= 0;
+      const input = (k, n) => fold().querySelector('input[data-key="d-addr-' + k + '-' + (n || 1) + '"]'), type = (k, v) => { const i = input(k); i.value = v; i.dispatchEvent(mkEvent('input')); };
+      const press = async (k) => { fold().querySelector('button[data-key="d-addr-' + k + '"]').click(); await win.timers.advance(1500); }, update = async () => { w.changed(); await win.timers.advance(4000); };
+      const open = async (n) => { await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(of(n).id)); await win.timers.advance(4000); };
+      const refusal = () => fold().querySelector('[data-addr-refusal]');
+      // Closed by a person: it does not open again by itself.
+      const j = of('branch-pos');
+      await open('branch-pos');
+      const d = fold(); assert.ok(d.hasAttribute('open')); d.open = false; d.dispatchEvent(mkEvent('toggle')); j.name = 'branch-pos '; await update(); j.name = 'branch-pos'; await update();
+      assert.ok(!fold().hasAttribute('open'), 'closed, and it stays closed');
+      A.folds = {}; await open('branch-pos');
+      // Refused: what was typed is still there, and the refusal goes with the next word.
+      type('new', '192.168.41.20'); type('dns', '192.168.40.53'); input('new').dispatchEvent(mkEvent('keydown', { key: 'Enter' })); await win.timers.advance(1500);
+      assert.ok(refusal() && input('new').value === '192.168.41.20' && input('dns').value === '192.168.40.53' && !fold().querySelector('.addr-more').hidden, 'refused with Enter, and what was typed is there: ' + input('new').value);
+      type('new', '192.168.41.21'); j.name = 'branch-pos '; await update();
+      assert.ok(!refusal() && input('new').value === '192.168.41.21', 'typed again: no refusal beside it');
+      j.name = 'branch-pos';
+      // Another machine's form has its own.
+      await open('kiosk-api');
+      assert.strictEqual(input('new').value, '192.168.40.31/24', 'what was typed for another machine is not here');
+      await press('keep');
+      assert.ok(toasts().indexOf(T('addr.kept', { name: 'kiosk-api' })) >= 0 && toasts().indexOf(T('addr.saved', { name: 'kiosk-api' })) < 0, 'kept: ' + toasts());
+      // What the cards are: from DHCP, a subnet of a tenant, more than one. Nothing else changes, and the page follows.
+      let k = of('kiosk-api'); const show = async (v) => { w.addressesOf = function (x) { return x.id === k.id ? v : views.call(this, x); }; await update(); };
+      const src = ['203.0.113.7/24'], net = '192.168.40.0/24';
+      await show([{ card: 1, source: src, dhcp: true, network: net, router: '192.168.40.1' }]);
+      assert.ok(has('addr.srcDHCP', { addrs: '203.0.113.7' }) && has('addr.dnsDHCP') && !has('addr.dnsHint') && !has('addr.needDHCP'), 'DHCP: ' + fold().textContent);
+      await show([{ card: 1, source: src, other_network: true, may_ask_dhcp: true, network: net }]);
+      assert.ok(has('addr.need', { net: net, addrs: '203.0.113.7' }) && has('addr.needDHCP') && has('addr.gwNone') && !has('addr.srcDHCP', { addrs: '203.0.113.7' }), 'not known whether from DHCP: ' + fold().textContent);
+      assert.ok(!has('addr.card', { n: 1 }), 'one card: it has no number');
+      await show([{ card: 1, source: src, tenant: true, network: net }, { card: 2, source: ['203.0.113.77/24'], network: net }]);
+      assert.ok(has('addr.newTenant', { net: net }) && has('addr.newIn', { net: net }) && has('addr.card', { n: 1 }) && has('addr.card', { n: 2 }) && has('addr.src', { addrs: '203.0.113.77' }), 'two cards: ' + fold().textContent);
+      // The machine's default gateway stays at the card that has it: what the gateway of the other one is for.
+      await show([{ card: 1, source: src, network: net, router: '192.168.40.1' }, { card: 2, source: ['203.0.113.77/24'], address: '192.168.50.7/24', gateway: '192.168.50.1', gateway_card: 1 }]);
+      assert.ok(has('addr.gwHint', { router: '192.168.40.1' }) && has('addr.gwOwn', { n: 1 }) && !has('addr.gwNone'), 'one default gateway: ' + fold().textContent);
+      // After the cutover: read only; what stood in the way before it no longer counts, only that it was not set.
+      const no = { ip: '192.168.40.31' }, a1 = { card: 1, source: src, address: '192.168.40.31/24', network: net, taken_by: '00:50:56:cc:dd:09', outside: true };
+      await show([a1]);
+      assert.ok(has('addr.taken', { ip: no.ip, mac: a1.taken_by }) && has('addr.outside', { ip: no.ip, net: net }), 'before: ' + fold().textContent);
+      k.state = 'cutover'; await show([Object.assign({ set: true }, a1)]);
+      assert.ok(!input('new') && !fold().querySelector('button') && has('addr.new') && !fold().querySelector('[data-addr-note]') && fold().querySelector('summary').textContent === T('addr.sum.set', { addrs: '192.168.40.31/24' }), 'set: ' + fold().textContent);
+      await show([Object.assign({ not_set: 'the adaptation did not change this system' }, a1, { taken_by: undefined, outside: undefined })]);
+      assert.ok(has('addr.notSet', { ip: no.ip, why: win.HC.core.managerText('the adaptation did not change this system') }) && fold().querySelector('summary').textContent === T('addr.sum.notSet', { addrs: '192.168.40.31/24' }), 'not set: ' + fold().textContent);
+      // A person set it there, as the new system reports: nothing is left to do.
+      const chk = k.check; k.check = { state: 'checked', rows: [{ key: 'cards', state: 'checked', text: 'x' }] };
+      await show([Object.assign({ not_set: 'the adaptation did not change this system' }, a1, { taken_by: undefined, outside: undefined })]);
+      assert.ok(fold().querySelector('summary').textContent === T('addr.sum.set', { addrs: '192.168.40.31/24' }) && !fold().querySelector('[data-addr-note]'), 'set by hand: ' + fold().textContent);
+      if (chk) k.check = chk; else delete k.check;
+      await show([{ card: 1, source: src, address: '192.168.40.31/24', gateway: '192.168.40.1', set: true }, { card: 2, source: src, address: '192.168.50.7/24', gateway: '192.168.50.1', gateway_card: 1, set: true }]);
+      assert.ok(fold().textContent.indexOf('192.168.40.1') >= 0 && has('addr.gwCard', { n: 1 }) && fold().textContent.indexOf('192.168.50.1') < 0, 'the second card has no default gateway: ' + fold().textContent);
+      await show([{ card: 1, source: src, network: net }]);
+      assert.ok(!fold(), 'nothing was chosen: no line');
+      // The cutover dialog: a machine whose source named no address; and what is in the way is said although the address is named already.
+      k = of('fin-hv'); await open('fin-hv');
+      const dlg = () => win.document.body.querySelectorAll('dialog').slice(-1)[0], works = '203.0.113.9 (port 22, winscp)';
+      const cut = async (v) => { await show(v); main().querySelector('[data-key="d-' + k.id + ':cutover"]').click(); await win.timers.advance(1500); const x = dlg().textContent; dlg().querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); return x; };
+      k.new_addrs = [{ address: '192.168.40.31/24' }];
+      let x = await cut([{ card: 1, address: '192.168.40.31/24' }]);
+      assert.ok(x.indexOf(T('cc.addr.only', { new: '192.168.40.31/24' })) >= 0, 'without the source\'s: ' + x);
+      k._worksWith = works; x = await cut([{ card: 1, source: src, address: '192.168.40.31/24', taken_by: '00:50:56:cc:dd:09' }]);
+      assert.ok(x.indexOf(T('role.new-address', { to: no.ip, what: works })) >= 0 && x.indexOf(T('addr.taken', { ip: no.ip, mac: '00:50:56:cc:dd:09' })) >= 0, 'in use: ' + x);
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+    await test('one address of several (' + lang + '): in a tenant\'s subnet a card gets one, said where the subnet is chosen, in the check before starting and in the cutover dialog, with those that go; which one stays can be chosen', async () => {
+      const win = await bootDemo('?demo=1&all=1&scp=1', lang), A = win.HC.app, T = (k, v) => win.HC.t(k, v), main = () => win.document.getElementById('main'), toasts = () => win.document.getElementById('toasts').textContent;
+      const w = A.demo.world, j = Object.values(w.jobs).filter((x) => x.state === 'synced' && x.target && x.target.tenant_name === 'finance')[0], nic = w.nodes[j.source_node].machine.nics[0], ips = nic.addrs.map((a) => a.split('/')[0]), all = ips.join(', ');
+      const fold = () => main().querySelectorAll('details').filter((d) => /^addr-/.test(d.getAttribute('data-fold') || ''))[0], sum = () => fold().querySelector('summary').textContent, has = (k, v) => fold().textContent.indexOf(T(k, v)) >= 0;
+      const gone = (l) => fold().textContent.indexOf(win.HC.tn('addr.gone', l.length, { addrs: l.join(', ') })) >= 0;
+      const said = () => (main().querySelector('[data-preflight]') || {}).textContent || '', says = (...k) => k.every((x) => said().indexOf(T(...x)) >= 0);
+      const press = async (k) => { fold().querySelector('button[data-key="d-addr-' + k + '"]').click(); await win.timers.advance(3000); };
+      const give = async (v) => { const i = fold().querySelector('input[data-key="d-addr-new-1"]'); i.value = v; i.dispatchEvent(mkEvent('input')); await press('save'); };
+      const open = async () => { await visit(win, '#/'); await win.timers.advance(16000); w.changed(); await visit(win, '#/machine/' + encodeURIComponent(j.id)); await win.timers.advance(4000); };
+      const dialog = async () => {
+        main().querySelector('[data-key="d-' + j.id + ':cutover"]').click(); await win.timers.advance(1500);
+        const d = win.document.body.querySelectorAll('dialog').slice(-1)[0], x = d.textContent;
+        d.querySelectorAll('button').filter((b) => b.textContent === T('common.cancel'))[0].click(); await win.timers.advance(400); return x;
+      };
+      assert.strictEqual(ips.length, 3);
+      // An address of the subnet was chosen: the three of the source go.
+      await open();
+      assert.ok(says(['ms.pfOne', { card: nic.name, ip: '198.51.100.24' }], ['ms.pfOneTell', { addrs: all }]) && !says(['ms.pfOneStay']), 'the check: ' + said());
+      assert.ok(sum() === T('addr.sum.set', { addrs: '198.51.100.24/25' }) && has('addr.newTenant', { net: '198.51.100.0/25' }) && gone(ips), sum() + ': ' + fold().textContent);
+      assert.ok((await dialog()).indexOf(T('cc.addr.set', { new: '198.51.100.24/25', old: all })) >= 0, 'the dialog names them, although whom it connects to names the new one');
+      // SCP chooses.
+      assert.strictEqual(fold().querySelector('[data-key="d-addr-keep"]').textContent, T('addr.scp'), 'the source\'s cannot be kept there');
+      await press('keep');
+      assert.ok(toasts().indexOf(T('addr.keptScp', { name: j.name })) >= 0 && sum() === T('addr.sum.scp') && gone(ips), sum() + ': ' + toasts());
+      assert.ok(says(['ms.pfOneAny', { card: nic.name }], ['ms.pfOneEnter', { addrs: all }]), 'the check: ' + said());
+      const other = ' ' + T('cc.addr.need', { title: T('addr.title'), where: T('detail.settings') });
+      assert.ok((await dialog()).indexOf(T('cc.addr.scp', { old: all }) + other) >= 0, 'SCP chooses');
+      // The subnet has the source's range: its first address stays, or the one that is entered.
+      nic.addrs = ['198.51.100.30/25', '198.51.100.31/25']; w.sayNets(j); await open();
+      assert.ok(sum() === T('addr.sum.set', { addrs: '198.51.100.30' }) && has('addr.newKeeps', { net: '198.51.100.0/25', ip: '198.51.100.30' }) && gone(['198.51.100.31']), sum() + ': ' + fold().textContent);
+      assert.ok(says(['ms.pfOne', { card: nic.name, ip: '198.51.100.30' }], ['ms.pfOneTell', { addrs: '198.51.100.31' }], ['ms.pfOneStay']), 'the check: ' + said());
+      assert.ok((await dialog()).indexOf(T('cc.addr.one', { ip: '198.51.100.30', gone: '198.51.100.31' })) >= 0, 'one stays');
+      await give('198.51.100.31');
+      assert.ok(j.target.cards[0].ip === '198.51.100.31' && gone(['198.51.100.30']) && says(['ms.pfOne', { card: nic.name, ip: '198.51.100.31' }], ['ms.pfOneTell', { addrs: '198.51.100.30' }]), 'the other one: ' + said());
+      assert.strictEqual(fold().querySelector('[data-key="d-addr-keep"]').textContent, T('addr.keep'));
+      await press('keep');
+      // One address that stays: as on the source, and no word of it. One that does not: which.
+      nic.addrs = ['198.51.100.30/25']; w.sayNets(j); await open();
+      assert.ok(sum() === T('addr.sum.same') && !fold().querySelector('[data-addr-gone]') && said().indexOf(nic.name) < 0, sum() + ': ' + said());
+      assert.ok((await dialog()).indexOf('198.51.100.30') < 0);
+      nic.addrs = ['192.0.2.30/24']; w.sayNets(j); await open();
+      assert.ok(sum() === T('addr.sum.scp') && gone(['192.0.2.30']) && said().indexOf(nic.name) < 0, sum() + ': ' + said());
+      assert.ok((await dialog()).indexOf(T('cc.addr.scp', { old: '192.0.2.30' }) + other) >= 0);
+      // Where the subnet is chosen: of a card with several, not of one with others in VLANs of their own.
+      const line = () => main().querySelectorAll('[data-one-addr]').map((x) => x.textContent).join('|'), change = async () => { byk(main(), 'button', 'd-retarget').click(); await win.timers.advance(2500); };
+      const pick = async (v) => { const x = byk(main(), 'select', 'rt-net-*'); x.value = v; x.dispatchEvent(mkEvent('change')); await win.timers.advance(100); };
+      nic.addrs = ['192.0.2.30/24', '192.0.2.31/24', '169.254.7.7/16', 'fe80::1/64']; j.vm = null; j.state = 'new'; await open(); await change();
+      const few = T('tg.oneAddr.page', { card: nic.name, n: 2, addrs: '192.0.2.30, 192.0.2.31' });
+      assert.ok(line().indexOf(few) >= 0, 'where it is chosen: ' + line());
+      await pick(''); assert.ok(!line(), 'no subnet, no line: ' + line());
+      await pick('vpc:sub-fin-2'); assert.ok(line().indexOf(few) >= 0, 'at once: ' + line());
+      byk(main(), 'button', 'rt-cancel').click(); await win.timers.advance(400);
+      nic.within = { tagged: '20', on: { '192.0.2.31': 20 } }; await open(); await change();
+      assert.ok(byk(main(), 'select', 'rt-net-*') && !line(), 'one of its own: ' + line());
+      assert.deepStrictEqual(badText(win), []);
+      assert.deepStrictEqual(Object.keys(win.HC.i18n.missing), []);
+    });
+  }
+
   await test('page shell: no inline code, scripts and styles from the manager only', () => {
     const html = fs.readFileSync(path.join(WEB, 'index.html'), 'utf8');
     assert.ok(!/<script>|<style|\sstyle=|\son\w+=/i.test(html));
@@ -10349,6 +17230,7 @@ function stateWith(jobs, extraNodes) {
     assert.ok(!/@import|url\(http/.test(fs.readFileSync(path.join(WEB, 'app.css'), 'utf8')), 'no external CSS');
   });
 
+  running = '';
   console.log(results.join('\n'));
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

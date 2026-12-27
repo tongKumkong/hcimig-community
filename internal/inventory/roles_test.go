@@ -198,6 +198,25 @@ func TestAnOldWindowsBoundToItsMachineIsNamed(t *testing.T) {
 	}
 }
 
+// A later Windows that a maker sold with a machine runs on: its licence stays with that
+// machine, which is said quietly, and of a server what may cover it.
+func TestAMakersWindowsIsNamed(t *testing.T) {
+	for pt, hosts := range map[string]bool{"WinNT": false, "": false, "ServerNT": true, "LanmanNT": true} {
+		n := (GuestFacts{ProductType: pt, OEM: true}).Notes()
+		if len(n) != 1 || n[0].Key != NoteOEM || !n[0].Quiet || !strings.Contains(n[0].Text, "stays with that machine") || strings.Contains(n[0].Text, "licences for the hosts") != hosts {
+			t.Errorf("%q: %+v", pt, n)
+		}
+	}
+}
+
+// A Linux that is used with keys only: a quiet note, with what to do while it still runs.
+func TestALinuxWithoutAPasswordIsNamed(t *testing.T) {
+	n := GuestFacts{NoPassword: true}.Notes()
+	if len(n) != 1 || !n[0].Quiet || !strings.Contains(n[0].Text, "on the source before the cutover") {
+		t.Errorf("%+v", n)
+	}
+}
+
 // A Linux made for a newer CPU than its new VM has: a note with the way out,
 // and which models have what its programs ask for.
 func TestCPUModelTooOldIsNamedWithTheWayOut(t *testing.T) {
@@ -213,10 +232,10 @@ func TestCPUModelTooOldIsNamedWithTheWayOut(t *testing.T) {
 	}
 }
 
-// A Windows that must not start without its own hypervisor is named before the
-// cutover: on the new VM it cannot have it.
+// Of a Windows that must not start without its own hypervisor it is said before the
+// cutover what it does without on the new VM, and how to keep that.
 func TestAWindowsThatMustHaveItsHypervisor(t *testing.T) {
-	if n := (GuestFacts{VBSMust: true}).Notes(); len(n) != 1 || n[0].Running || !strings.Contains(n[0].Text, "Mandatory") || !strings.Contains(n[0].Text, "set that value to 0 on the source") {
+	if n := (GuestFacts{VBSMust: true}).Notes(); len(n) != 1 || n[0].Running || !strings.Contains(n[0].Text, "Mandatory") || !strings.Contains(n[0].Text, "to 0 on the new VM") {
 		t.Errorf("%+v", n)
 	}
 }
@@ -283,6 +302,13 @@ func TestLicenceServices(t *testing.T) {
 		{GuestFacts{ProductType: "ServerNT", Procs: []string{"lmgrd"}}, "FlexNet", "program lmgrd"},
 		{GuestFacts{Units: []string{"hasplmd.service", "hasplmd.service", "flexlm-cad.service"}, Procs: []string{"hasplmd_x86_64"}}, "Sentinel, FlexNet", "service hasplmd, program hasplmd_x86_64, service flexlm-cad"},
 		{GuestFacts{Units: []string{"postgresql.service"}}, "", ""},
+		// By what they are called (LicenceService, LicenceUnit): the name that a person
+		// knows, and the service's own beside it.
+		{GuestFacts{ProductType: "WinNT", Licences: map[string]string{"SWLic (2024)": "SolidWorks Licensing Service", "AcmeFlex": "FlexNet"}}, "FlexNet, SolidWorks Licensing Service", "service AcmeFlex, service SWLic 2024"},
+		// One that starts when somebody needs it is stopped most of the time; the
+		// program of a known product that is stopped hands out nothing.
+		{GuestFacts{ProductType: "WinNT", Licences: map[string]string{"SWLic": "SolidWorks Licensing Service", "AcmeFlex": "FlexNet"}, Stopped: []string{"SWLic", "AcmeFlex"}}, "SolidWorks Licensing Service", "service SWLic"},
+		{GuestFacts{Units: []string{"acme-license-server.service", "lmgrd.service", "sshd.service"}}, "FlexNet, acme-license-server", "service lmgrd, service acme-license-server"},
 	} {
 		var got Role
 		n := 0
@@ -301,7 +327,23 @@ func TestLicenceServices(t *testing.T) {
 			t.Errorf("service %q must be read", n)
 		}
 	}
-	for _, n := range []string{"hasplmd.service", "lmgrd", "flexnet-siemens.service", "codemeter.service"} {
+	hosts := []LicenceHost{{Kind: LicenceMAC, Value: "00:11:22:aa:bb:cc"}}
+	if r := (GuestFacts{Units: []string{"lmgrd"}, LicenceHosts: hosts}).Roles(); len(r) != 1 || !reflect.DeepEqual(r[0].Hosts, hosts) {
+		t.Errorf("what the licence is bound to: %+v", r)
+	}
+	// What the file says is FlexNet's: another service beside it stays a line of its own.
+	if r := (GuestFacts{Units: []string{"lmgrd", "hasplmd"}, LicenceHosts: hosts}).Roles(); len(r) != 2 || r[0].Name != "FlexNet" || r[0].Evidence != "service lmgrd" || r[1].Name != "Sentinel" || r[1].Hosts != nil || r[1].Evidence != "service hasplmd" {
+		t.Errorf("FlexNet beside another: %+v", r)
+	}
+	if r := (GuestFacts{Units: []string{"mariadb"}, LicenceHosts: hosts}).Roles(); len(r) != 1 || r[0].Kind != RoleMySQL {
+		t.Errorf("a licence file without a service that reads it: %+v", r)
+	}
+	for names, want := range map[string]bool{"Sentinel": true, "Sentinel, CodeMeter": true, "Acme Dongle Server": true, "FlexNet": false, "Sentinel, SolidWorks Licensing Service": false, "": false} {
+		if KeyLicence(names) != want {
+			t.Errorf("KeyLicence(%q) is %v", names, !want)
+		}
+	}
+	for _, n := range []string{"hasplmd.service", "lmgrd", "flexnet-siemens.service", "codemeter.service", "acme-license-server.service"} {
 		if !InterestingUnit(n) {
 			t.Errorf("unit %q must be read", n)
 		}
@@ -328,16 +370,23 @@ func TestRolesThatHavePartners(t *testing.T) {
 	if r := (GuestFacts{Procs: []string{"etcd"}}).Roles(); len(r) != 1 || r[0].Kind != RoleEtcd || r[0].Partners == "" {
 		t.Errorf("etcd: %+v", r)
 	}
-	for line, want := range map[string]bool{
-		"postgres: walsender repl 192.0.2.9(40044) streaming 0/3000148":          true,
-		"postgres: wal sender process repl 192.0.2.9(40044) streaming 0/3000148": true,
-		"postgres: 15/main: walreceiver streaming 0/3000148":                     true,
-		"postgres: checkpointer ":                                                false,
-		"postgres: app shop 192.0.2.7(50122) idle":                               false,
-		"/usr/lib/postgresql/15/bin/postgres -D /var/lib/pgsql":                  false,
+	for line, want := range map[string]string{
+		"postgres: walsender repl 192.0.2.9(40044) streaming 0/3000148":           "sends",
+		"postgres: wal sender process repl 192.0.2.9(40044) streaming 0/3000148":  "sends",
+		"postgres: 15/main: walreceiver streaming 0/3000148":                      LinkFollows,
+		"postgres: logical replication worker for subscription 16394":             LinkSubscribes,
+		"postgres: 16/main: logical replication apply worker for subscription 16": LinkSubscribes,
+		"postgres: logical replication launcher":                                  "",
+		"postgres: checkpointer ":                                                 "",
+		"postgres: app shop 192.0.2.7(50122) idle":                                "",
+		"/usr/lib/postgresql/15/bin/postgres -D /var/lib/pgsql":                   "",
 	} {
-		if kind, why := PartnerProc(line); (kind == RolePostgres && why != "") != want {
-			t.Errorf("%q: %q, %q", line, kind, why)
+		link, why := PartnerProc(line)
+		if link == "" && why != "" {
+			link = "sends"
+		}
+		if link != want || (why == "") != (want == "") {
+			t.Errorf("%q: %q, %q", line, link, why)
 		}
 	}
 	r = GuestFacts{Units: []string{"postgresql.service", "mongod.service"}, Partners: map[string]string{RolePostgres: "it sends its changes to another server"}}.Roles()
@@ -364,5 +413,87 @@ func TestWindowsServicesThatOthersDependOn(t *testing.T) {
 		if InterestingService(n) != want {
 			t.Errorf("%s: %v", n, !want)
 		}
+	}
+}
+
+// A machine that runs virtual machines of its own: with what, and how many. What
+// only sounds like one is none.
+func TestAMachineThatRunsVirtualMachines(t *testing.T) {
+	for _, c := range []struct {
+		os    string
+		procs string
+		want  string
+	}{
+		{"windows", "System vmms vmwp vmwp vmcompute svchost", "Hyper-V host: 2 virtual machines run on it now"},
+		{"windows", "vmware-vmx vmware", "VMware host: 1 virtual machine runs on it now"},
+		{"windows", "VirtualBox VBoxSVC VirtualBoxVM", "VirtualBox host: 1 virtual machine runs on it now"},
+		{"windows", "qemu-system-x86_64 vmms vmcompute", ""},
+		{"linux", "kvm kvm kvm pvedaemon", "KVM host: 3 virtual machines run on it now"},
+		{"linux", "qemu-system-x86 libvirtd kvm-nx-lpage-re", "KVM host: 1 virtual machine runs on it now"},
+		{"linux", "qemu-kvm VBoxHeadless VBoxHeadless", "VirtualBox host: 2 virtual machines run on it now"},
+		{"linux", "qemu-ga vmtoolsd kvm-pit/812 vmwp", ""},
+	} {
+		var f GuestFacts
+		f.VMHost, f.VMs = VMHostOf(c.os, strings.Fields(c.procs))
+		got := ""
+		for _, r := range f.Roles() {
+			if r.Kind != RoleVMHost || len(r.Stop) > 0 {
+				t.Errorf("%s: %+v", c.procs, r)
+			}
+			got += RoleLabel(r) + ": " + r.Evidence
+		}
+		if got != c.want {
+			t.Errorf("%s, %s: %q, want %q", c.os, c.procs, got, c.want)
+		}
+	}
+}
+
+// A database server on Windows is known by the program its service starts, whatever
+// the service is called; each kind is one role with all its services.
+func TestDatabaseServersOnWindows(t *testing.T) {
+	for image, want := range map[string]string{
+		`"C:\Program Files\MySQL\MySQL Server 5.6\bin\mysqld.exe" --defaults-file="C:\ProgramData\MySQL\my.ini" MySQL56_JHCIS`: RoleMySQL,
+		`C:\Program Files\MySQL\bin\mysqld-nt MySQL`:                                                          "", // no .exe: Windows starts it, nobody writes it so
+		`C:/xampp/mysql/bin/mysqld.exe --defaults-file=c:/xampp/mysql/bin/my.ini mysql`:                       RoleMySQL,
+		`C:\AppServ\MySQL\bin\mysqld-nt.exe`:                                                                  RoleMySQL,
+		`C:\Tools\mysqldump.exe --all-databases`:                                                              "",
+		`"C:/Program Files/PostgreSQL/9.2/bin/pg_ctl.exe" runservice -N "postgresql-x64-9.2" -D "C:/data" -w`: RolePostgres,
+		`c:\oracle\product\11.2.0\dbhome_1\bin\ORACLE.EXE ORCL`:                                               RoleOracle,
+		`C:\Program Files\Firebird\Firebird_3_0\fbguard.exe -s`:                                               RoleDatabase + "/FIREBIRD",
+		`"C:\Program Files\SQL Anywhere 12\bin64\dbsrv12.exe" -hvSQLANYs_pos`:                                 RoleDatabase + "/SQL ANYWHERE",
+		`"C:\Program Files\Microsoft SQL Server\MSSQL15.MSSQLSERVER\MSSQL\Binn\sqlservr.exe" -sMSSQLSERVER`:   "", // known by its service
+		`%SystemRoot%\system32\svchost.exe -k netsvcs`:                                                        "",
+		`\SystemRoot\System32\drivers\afd.sys`:                                                                "",
+		"":                                                                                                    "",
+	} {
+		if got := EngineOf(ImageProgram(image)); got != want {
+			t.Errorf("%s: %q", image, got)
+		}
+	}
+	f := GuestFacts{ProductType: "WinNT", Procs: []string{"hasplms"}, Engines: []Engine{{Program: "mysqld", Service: "MySQL56_JHCIS"}, {Program: "mysqld", Service: "MySQL old", Stopped: true},
+		{Program: "pg_ctl", Service: "postgresql-x64-9.2", Stopped: true}, {Program: "fbguard", Service: "FirebirdGuardian"}, {Program: "fbserver", Service: "FirebirdServer"}, {Program: "dbeng9"}, {Program: "mongod"}}, OldTables: 3, OldTablesSize: 5 << 20}
+	var got []string
+	for _, r := range f.Roles() {
+		if r.Kind == RoleLicence {
+			continue
+		}
+		got = append(got, RoleLabel(r)+" | "+r.State+" | "+strings.Join(r.Stop, ", ")+" | "+r.Evidence)
+		if (r.OldTables == 3) != (r.Kind == RoleMySQL) {
+			t.Errorf("tables that do not recover: %+v", r)
+		}
+	}
+	want := []string{
+		"PostgreSQL | stopped | postgresql-x64-9.2 | service postgresql-x64-9.2, program pg_ctl",
+		"MySQL / MariaDB | running | MySQL56_JHCIS, MySQL old | service MySQL56_JHCIS, program mysqld; service MySQL old, program mysqld",
+		"MongoDB | running |  | program mongod, in no service",
+		"Firebird | running | FirebirdGuardian, FirebirdServer | service FirebirdGuardian, program fbguard; service FirebirdServer, program fbserver",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("roles:\n%s", strings.Join(got, "\n"))
+	}
+	// Linux: a unit whose name is its owner's.
+	f = GuestFacts{Units: []string{"mariadb"}, Procs: []string{"mariadbd", "postgres"}, Engines: []Engine{{Program: "mariadbd", Service: "mariadb.service"}, {Program: "postgres", Service: "his-db.service"}}}
+	if r := f.Roles(); len(r) != 2 || strings.Join(r[0].Stop, ",") != "his-db.service" || strings.Join(r[1].Stop, ",") != "mariadb" || r[0].State != "" {
+		t.Errorf("Linux units: %+v", r)
 	}
 }

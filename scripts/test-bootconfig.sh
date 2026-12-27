@@ -13,7 +13,9 @@
 #   the plain release image;
 # - a manager address that is not a host name, an IPv4 address or an IPv6
 #   address in brackets with a port is refused at the start, plainly, and
-#   nothing runs by itself; the console menu never runs it as a command.
+#   nothing runs by itself; the console menu never runs it as a command;
+# - a disk on USB of a new machine is left alone until a person chooses it on
+#   the console menu.
 # Runs in a container without network. Block devices, blkid and mount are
 # stand-ins: which device a real machine lists and in what order is only
 # seen on a real boot (the emulator cases and the lab).
@@ -153,6 +155,26 @@ got=$( ( source "$MENU" >/dev/null 2>&1; cfg=/tmp/menu/cfg.json; tcp_open() { ec
 is "$(cat /tmp/menu/asked 2>/dev/null)|$got" "10.0.0.5|8443|10.0.0.5:8443" "menu: the manager's host and port are tested"
 ( source "$MENU" >/dev/null 2>&1; tcp_open '127.0.0.1/1;touch proof8;' 1 ) >/dev/null 2>&1
 [ ! -e /tmp/menu/proof8 ] && ok "menu: tcp_open takes host and port as data" || fail "menu: tcp_open ran its argument"
+# Where a card is plugged in: a switch says it. Another machine on the same virtual switch
+# (one that calls itself a station) is not it, also when it is heard first or last.
+mkdir -p /tmp/lldp; PATH=/tmp/lldp:$PATH
+said() { # NAME PORT VLAN STATION BRIDGE [VIA]
+  printf 'lldp.eth0.via=%s\nlldp.eth0.rid=1\nlldp.eth0.chassis.name=%s\nlldp.eth0.chassis.mgmt-ip=192.0.2.2\n' "${6:-LLDP}" "$1"
+  [ -z "$5" ] || printf 'lldp.eth0.chassis.Bridge.enabled=%s\nlldp.eth0.chassis.Router.enabled=off\n' "$5"
+  [ -z "$4" ] || printf 'lldp.eth0.chassis.Station.enabled=%s\n' "$4"
+  [ -z "$2" ] || printf 'lldp.eth0.port.ifname=%s\n' "$2"
+  printf 'lldp.eth0.port.descr=uplink = 1\n'
+  [ -z "$3" ] || printf 'lldp.eth0.vlan.vlan-id=%s\n' "$3"
+}
+heard() { cat > /tmp/lldp/said; printf '#!/bin/sh\ncat /tmp/lldp/said\n' > /tmp/lldp/lldpcli; chmod +x /tmp/lldp/lldpcli; ( source "$MENU" >/dev/null 2>&1; lldp_of eth0 ); }
+is "$(said SW1 Gi1/0/12 20 '' on | heard)" "SW1 port Gi1/0/12 vlan 20" "switch port: name, port and VLAN"
+is "$(said localhost '' '' on off | heard)" "" "switch port: another machine on the virtual switch is none"
+is "$( (said localhost '' '' on off; said SW1 Gi1/0/12 20 '' on; said vm2 eth0 '' on off) | heard)" "SW1 port Gi1/0/12 vlan 20" "switch port: found among such machines"
+is "$(said plain 7 '' '' '' | heard)" "plain port 7" "switch port: one that says nothing of what it is counts"
+is "$(said esx1 vmnic2 '' on on | heard)" "esx1 port vmnic2" "switch port: a host that bridges is one"
+is "$(said SW-C.example Gi0/3 '' '' on CDPv2 | heard)" "SW-C.example port Gi0/3" "switch port: heard by CDP"
+is "$(said SW1 '' '' '' on | heard)" "SW1 port uplink = 1" "switch port: without a name, by its description"
+is "$( (source "$MENU" >/dev/null 2>&1; cols() { echo 80; }; echo "11:22:33 $(printf 'word%.0s ' $(seq 1 30))" | under | awk '{ if (length($0) > 78) long++ } NR == 2 { at = match($0, /[^ ]/) } END { print NR, long + 0, at }') )" "3 0 12" "log: long lines go on under their own words"
 # Typed on the console (key 3): a bad address is not saved; a good one is.
 jq -cn '{manager:"https://10.0.0.5:8443"}' > /tmp/menu/cfg.json
 ( source "$MENU" >/dev/null 2>&1; cfg=/tmp/menu/cfg.json; mode=shell; title() { :; }; pause() { :; }
@@ -161,6 +183,25 @@ is "$(jq -r .manager /tmp/menu/cfg.json)" "https://10.0.0.5:8443" "menu: a typed
 ( source "$MENU" >/dev/null 2>&1; cfg=/tmp/menu/cfg.json; mode=shell; title() { :; }; pause() { :; }
   printf '%s\n\n' 'https://mgr-2.example.com:8443#sha256=cc' | set_manager ) >/dev/null 2>&1
 is "$(jq -r .manager /tmp/menu/cfg.json)" "https://mgr-2.example.com:8443#sha256=cc" "menu: a typed host name is saved"
+# type3 TYPED [SECRET]: key 3 on a machine whose manager has a name, an IP and a public address.
+type3() {
+  jq -cn '{manager:"https://hcimig.example.com:9443#sha256=aa",manager_ip:"https://10.0.0.5:9443#sha256=aa",manager_public:"https://mgr.example.com:443#sha256=aa",manager_local:"https://hcimig.example.com:9443#sha256=aa",enroll:"k1"}' > /tmp/menu/cfg.json
+  ( source "$MENU" >/dev/null 2>&1; cfg=/tmp/menu/cfg.json; mode=shell; title() { :; }; pause() { :; }
+    printf '%s\n%s\n' "$1" "${2:-}" | set_manager ) >/dev/null 2>&1
+  jq -r '[.manager,.manager_ip,.manager_public,.manager_local,.enroll]|map(. // "")|join("|")' /tmp/menu/cfg.json
+}
+rest="https://10.0.0.5:9443#sha256=aa|https://mgr.example.com:443#sha256=aa|"
+is "$(type3 10.0.0.9)" "https://10.0.0.9:9443#sha256=aa|$rest|k1" "menu: the manager's new address alone is enough: its port and its key stay"
+is "$(type3 https://10.0.0.9/)" "https://10.0.0.9:9443#sha256=aa|$rest|k1" "menu: also typed as a URL"
+is "$(type3 10.0.0.9:443)" "https://10.0.0.9:443#sha256=aa|$rest|k1" "menu: with a port of its own"
+is "$(type3 '[fd00::9]')" "https://[fd00::9]:9443#sha256=aa|$rest|k1" "menu: an IPv6 address alone"
+is "$(type3 'https://10.0.0.9:8443#sha256=aa' k2)" "https://10.0.0.9:8443#sha256=aa|$rest|k2" "menu: the same manager by its whole URL, with a new secret"
+is "$(type3 'https://10.0.0.7:8443#sha256=bb' k3)" "https://10.0.0.7:8443#sha256=bb||||k3" "menu: another manager: nothing of the one before is left"
+# The code is asked for only where it can be needed: not of a machine that this manager let in.
+is "$(type3 10.0.0.9 k2)" "https://10.0.0.9:9443#sha256=aa|$rest|k2" "menu: a machine that was never let in is asked for the code"
+is "$(NODE=app01 type3 10.0.0.9 k2)" "https://10.0.0.9:9443#sha256=aa|$rest|k1" "menu: one that was let in is not"
+is "$(NODE=app01 type3 'https://10.0.0.7:8443#sha256=bb' k3)" "https://10.0.0.7:8443#sha256=bb||||k3" "menu: for another manager it is"
+is "$(type3 'fd00::9')" "https://hcimig.example.com:9443#sha256=aa|https://10.0.0.5:9443#sha256=aa|https://mgr.example.com:443#sha256=aa|https://hcimig.example.com:9443#sha256=aa|k1" "menu: what is no address changes nothing"
 cd / || exit 1
 
 # The address rule itself.
@@ -182,6 +223,13 @@ reset; dev sr0 ata; dev vda virtio; vol sr0 iso9660 '{"mode":"receiver","manager
 medium sr0; run
 is "$(mode)|$(get manager)|$(get enroll)|$(get manager_public)" "receiver|https://10.0.0.5:8443#sha256=aa|k|https://mgr.example.com:443#sha256=aa" "new VM: CD settings, public address included"
 [ -e /run/hcimig/config-error ] && fail "new VM: refused" || ok "new VM: nothing refused"
+# The image of a manager with a name holds its IP too.
+reset; dev sr0 ata; dev vda virtio; vol sr0 iso9660 '{"mode":"receiver","manager":"https://hcimig.example.com:8443#sha256=aa","enroll":"k","manager_ip":"https://10.0.0.5:8443#sha256=aa"}'
+medium sr0; run
+is "$(get manager)|$(get manager_ip)" "https://hcimig.example.com:8443#sha256=aa|https://10.0.0.5:8443#sha256=aa" "new VM: the manager by its name and by its IP"
+reset; dev sr0 ata; dev vda virtio; vol sr0 iso9660 '{"mode":"receiver","manager":"https://hcimig.example.com:8443","manager_ip":"https://10.0.0.5:1;id"}'
+medium sr0; run
+[ -e /run/hcimig/config-error ] && ok "new VM: an IP of the manager that is none is refused" || fail "new VM: a bad manager_ip was taken"
 # The manager's own image (hcimig iso ... mode=manager).
 reset; dev sr0 ata; dev vda virtio; vol sr0 iso9660 '{"mode":"manager","admin_token":"t0k"}'; medium sr0; run
 is "$(mode)|$(get admin_token)" "manager|t0k" "manager's own image"
@@ -237,6 +285,73 @@ out=$(shown receiver ""); grep -q 'whose disks may be lost, switch the BIOS to A
 [ -z "$(sed 's/\x1b\[[0-9;]*m//g' <<<"$out" | grep 'RST\|AHCI' | awk 'length > 80')" ] && ok "within 80 columns" || fail "too wide: $out"
 echo 0 > "$S/bus/pci/drivers/ahci/0000:00:17.0/remapped_nvme"
 grep -q 'Intel RST' <<<"$(shown source "")" && fail "Intel RST named where nothing is hidden" || ok "a controller that hides nothing: not a word"
+
+# --- a new machine with somebody's disk on USB --------------------------
+reset; dev sda ata; dev sdb usb; rm -f /run/hcimig/config-error; export HCIMIG_SYSBLOCK=$SB
+C=/run/hcimig/usb-disks; at=$(readlink -f "$SB/sdb"); two=$'sda 931.5G disk 0 0\nsdb 3.6T disk 0 0\n'
+out=$(shown receiver "$two")
+grep -q 'sda 931.5G .*will be OVERWRITTEN' <<<"$out" && ! grep 'OVERWRITTEN' <<<"$out" | grep -q sdb && grep -q 'on USB, left alone: sdb 3.6T' <<<"$out" && grep -q 'Use a disk on USB' <<<"$out" \
+  && ok "a disk on USB is not among those that are overwritten, and can be chosen" || fail "disk on USB: $out"
+grep -q '^TAG=NO DISK FOR THE COPY$' <<<"$(shown receiver $'sdb 3.6T disk 0 0\n')" && ok "no disk but on USB: said, with the key to press" || fail "only a disk on USB: $(shown receiver $'sdb 3.6T disk 0 0\n')"
+out=$(shown source "$two")
+grep -q 'sda 931.5G   sdb 3.6T .*read only' <<<"$out" && ! grep -q 'Use a disk on USB' <<<"$out" && ok "a source is only read: all its disks on one line" || fail "a source with a disk on USB: $out"
+# probe-guest closes a source's disks for writing before it reads them: lsblk shows them as read-only from then on.
+out=$(shown source $'sda 931.5G disk 0 1\n')
+grep -q 'sda 931.5G .*read only' <<<"$out" && ok "a source's disks are on its screen also when they are closed for writing" || fail "a source whose disks are closed for writing: $out"
+grep -q 'sda' <<<"$(shown receiver $'sda 931.5G disk 0 1\n')" && fail "a destination names a disk that cannot be written" || ok "a disk that cannot be written is none for a copy"
+# --- a new VM that does not start: its disks are only read --------------
+# said MODE LOG: the screen of a VM that is on its network, with what its service wrote
+said() {
+  local wrote=$2; echo "$1" > /run/hcimig/mode
+  ( source "$MENU" >/dev/null 2>&1; cfg=/tmp/menu/cfg.json; lsblk() { printf 'vda 60G disk 0 1\nvdb 60G disk 0 0\n'; }; journalctl() { echo "$2" > /tmp/menu/unit; printf '%s\n' "$wrote"; }
+    gather; NIC_COUNT=1 LINK_UP=1 HAVE_IP=${IP-1} GW="" MGR=192.0.2.9:8443 MGR_OK=${REACHED-1} SVC=active; HCIMIG_MENU_GRACE=0 verdict; draw ) 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g'
+}
+asked=$'role: asking the manager what this machine is. Nothing is written to its disks before it answers'
+for l in "$asked" "$asked"$'\nrole: waiting: the manager cannot be reached yet (timeout); asking again'; do
+  out=$(said receiver "$l"); grep -q 'not touched before the manager answers' <<<"$out" && ! grep -q OVERWRITTEN <<<"$out" && ok "nobody is told that disks are overwritten before the manager has answered" || fail "before the answer: $out"
+done
+grep -q 'vdb 60G .*will be OVERWRITTEN' <<<"$(said receiver "$asked"$'\nrole: the manager says this is a new VM (DESTINATION)\nenrolled with the manager as "x"')" && ok "a new VM says it after the answer" || fail "a new VM after the answer"
+# --- a new VM on a network without DHCP: it takes an address by itself (hcimig role) ---
+none="$asked"$'\nrole: waiting for an address: other machines have every address of 198.51.100.200-198.51.100.201/24. This one takes the next that is free.'
+out=$(IP=0 said receiver "$none"); grep -q 'NO IP ADDRESS' <<<"$out" && grep -q '^ *Other machines have every address of' <<<"$out" && ! grep -q 'Press 1 to ask again' <<<"$out" && ok "no address is left: the screen says so" || fail "no address is left: $out"
+out=$(REACHED=0 said receiver "$none"); grep -q 'MANAGER UNREACHABLE' <<<"$out" && grep -q '^ *Other machines have every address of' <<<"$out" && ok "also where the other card has one" || fail "no address is left, the other card has one: $out"
+none="$none"$'\nrole: took the address 198.51.100.200/24 for the network card eth0, which got none from DHCP'
+out=$(REACHED=0 said receiver "$none"); grep -q 'every address of' <<<"$out" && fail "it has an address: $out" || { grep -q 'Press 4 to test the path' <<<"$out" && ok "it has one: what else can be wrong" || fail "it has an address: $out"; }
+grep -q 'Press 1 to ask again' <<<"$(IP=0 said receiver "$asked")" && ok "a network where no address was given to it: what a person can do" || fail "without a range"
+out=$(said receiver "$asked"$'\nrole: the manager says this is a new VM (DESTINATION)\nrole: waiting for an address: looking for a free one of 198.51.100.200-198.51.100.201/24, because the network card eth1 got none from DHCP')
+grep -q 'has not said what this VM is' <<<"$out" && fail "the manager has answered: $out" || ok "an address that is still looked for after the answer: nobody is told that the manager has said nothing"
+reading=$'look: reading the disks of this VM. Nothing is written to them'
+out=$(said look "$reading")
+grep -q 'NEW VM (its disks are only read)' <<<"$out" && grep -q ' READING .*to see why this VM does not start' <<<"$out" && grep -q 'vda 60G   vdb 60G .*only read, nothing is changed' <<<"$out" && ! grep -qi 'overwritten\|7443\|Copy this' <<<"$out" && [ "$(cat /tmp/menu/unit)" = hcimig-look ] \
+  && ok "the screen of a look: what it does, and that nothing is written" || fail "a look: $out"
+echo '{"role":"look","look":{"job":"j"}}' > /run/hcimig/look.json
+over=$'look: done: the manager has what was found\nlook: waiting: it gets its own disk back. Nothing is done here'
+grep -q ' DONE .*in the web console' <<<"$(said look "$over")" && grep -q 'gets its own disk back by itself' <<<"$(said look "$over")" && ok "the disks are read: said, and what comes next" || fail "a look that is over: $(said look "$over")"
+echo '{"role":"look","look":{"job":"j","hand":true}}' > /run/hcimig/look.json
+grep -q 'Take this boot image out and start the machine from its own disk' <<<"$(said look "$over")" && ok "a machine that a person started from the image: what the person does next" || fail "by hand: $(said look "$over")"
+out=$(said look "$reading"$'\nlook: waiting: a person ended it. Nothing is done here'); grep -q ' WAITING .*Nothing more is done here' <<<"$out" && grep -q 'a person ended it' <<<"$out" && ok "a look that was ended: the reason" || fail "ended: $out"
+rm -f /run/hcimig/look.json
+# choose TYPED...: what is typed on that screen; the list of chosen disks, and whether the service was restarted
+choose() {
+  rm -f "$C" /tmp/menu/restarted
+  ( source "$MENU" >/dev/null 2>&1; cfg=/tmp/menu/cfg.json; mode=receiver; ACT=${ACT:-}; title() { :; }; pause() { :; }; lsblk() { printf '%s' "$two"; }
+    systemctl() { echo "$*" > /tmp/menu/restarted; }; DISKS="sda 931.5G   " USB="sdb 3.6T   "; printf '%s\n' "$@" | use_usb ) >/dev/null 2>&1
+  echo "$(cat "$C" 2>/dev/null)|$(cat /tmp/menu/restarted 2>/dev/null)"
+}
+is "$(choose sda y)" "|" "a disk that is not on USB cannot be typed there"
+is "$(choose sdb n)" "|" "no answer but yes chooses a disk"
+is "$(ACT=copying choose sdb y)" "|" "not while a copy runs"
+is "$(choose /dev/sdb y)" "$at|restart hcimig-receiver" "the chosen disk is kept by its place, and the service starts again with it"
+out=$(shown receiver "$two")
+grep -q 'sda 931.5G   sdb 3.6T .*will be OVERWRITTEN' <<<"$out" && ! grep -q 'left alone' <<<"$out" && ok "then it is one of the disks that are overwritten" || fail "chosen disk on USB: $out"
+# The service hands over what was chosen, and nothing when nothing was.
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > /tmp/menu/args\n' > /usr/bin/hcimig; chmod +x /usr/bin/hcimig
+for x in swapoff vgchange mdadm systemd-run; do printf '#!/bin/sh\nexit 0\n' > /tmp/bin/$x; chmod +x /tmp/bin/$x; done
+echo '{}' > /run/hcimig/config.json
+PATH=/tmp/bin:$PATH bash "$L/run-receiver" >/dev/null 2>&1
+is "$(grep -A1 -xF -- --usb-disk /tmp/menu/args | tail -n 1)" "$at" "the service gives the chosen disk to the program"
+rm -f "$C"; PATH=/tmp/bin:$PATH bash "$L/run-receiver" >/dev/null 2>&1
+is "$(grep -c usb /tmp/menu/args)|$(grep -cxF -- --all-disks /tmp/menu/args)" "0|1" "and none when nothing was chosen"
 
 echo
 [ "$FAILS" = 0 ] && echo "all checks passed" || echo "$FAILS check(s) failed"

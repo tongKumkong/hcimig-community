@@ -74,8 +74,7 @@ func TestHypervPassEndToEnd(t *testing.T) {
 			"nics":     map[string]interface{}{"name": "Network Adapter", "mac": "00155D000001", "switch": "LAN"}},
 		"checkpoint":        map[string]interface{}{"checkpoint_id": cp, "checkpoint_type": "Production", "drives": []interface{}{drv(avhdx, disk)}},
 		"remove-checkpoint": map[string]interface{}{"removed": true},
-		"status": []interface{}{ // before the copy: is it off? Then twice for the merge
-			map[string]interface{}{"state": "Running", "status": "Operating normally", "drives": []interface{}{drv(disk, "")}},
+		"status": []interface{}{ // twice for the merge
 			map[string]interface{}{"state": "Running", "status": "Merging disks", "drives": []interface{}{drv(avhdx, disk)}, "checkpoints": []interface{}{map[string]interface{}{"id": cp}}},
 			map[string]interface{}{"state": "Running", "status": "Operating normally", "drives": []interface{}{drv(disk, "")}},
 		},
@@ -121,7 +120,7 @@ func TestHypervPassEndToEnd(t *testing.T) {
 	if len(res.Disks) != 1 || res.Disks[0].Unallocated == 0 {
 		t.Fatalf("allocation hints not used: %+v", res.Disks)
 	}
-	if ops := strings.Join(calls, " "); ops != "list status inventory checkpoint remove-checkpoint status status" {
+	if ops := strings.Join(calls, " "); ops != "list inventory checkpoint remove-checkpoint status status" {
 		t.Fatalf("PowerShell operations: %s", ops)
 	}
 	var steps []string

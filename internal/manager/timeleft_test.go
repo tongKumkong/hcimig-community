@@ -87,6 +87,11 @@ func TestTimeLeftIsNoGuess(t *testing.T) {
 	if got := j.leftS(now); got != 1200 { // 94 GB at 0.1 GB/s are 940 s, said as 20 minutes
 		t.Fatalf("%d s", got)
 	}
+	// Its source reports in, with the same numbers: a copy that stands still says no time.
+	if j.Heard = (&PassHeard{SourceAt: now}); j.leftS(now) != 0 {
+		t.Fatalf("%d s although it stands still", j.leftS(now))
+	}
+	j.Heard = nil
 	if got := j.leftS(now.Add(61 * time.Second)); got != 0 {
 		t.Fatalf("%d s although nothing was heard for a minute", got)
 	}

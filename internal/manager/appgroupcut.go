@@ -41,7 +41,8 @@ package manager
 //     up (memberUp), with a time limit after which the group is held and
 //     says which machine it waits for.
 //
-// From step 6 on there is no way back by hcimig, as after any cutover.
+// The cutover can be given up until the last tier is up. From step 6 on that
+// also powers off the new VMs that were started (groupback.go).
 //
 // The state is on the manager's disk (AppGroup.Cut, Job.GroupWait): after
 // a restart the group goes on where it was, or is held; it never starts a
@@ -57,6 +58,7 @@ import (
 	"time"
 
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -115,6 +117,8 @@ type GroupWait struct {
 	// that was an order to shut down or to go off the network.
 	ToldSet bool `json:"told_set,omitempty"`
 	Told    bool `json:"told,omitempty"`
+	// Off: the source said that it goes off.
+	Off bool `json:"off,omitempty"`
 	// Starting: the start of the new VM is under way.
 	Starting bool `json:"starting,omitempty"`
 }
@@ -126,13 +130,21 @@ type GroupCut struct {
 	By    string    `json:"by,omitempty"`
 	// Phase: copies-before | final-copies | waiting | sources-off |
 	// starting | giving-up, and when it is over: done | given-up |
-	// not-started. Tier: the tier being worked on in that phase.
+	// not-started. After that a person can send the group back: going-back,
+	// then went-back. Tier: the tier being worked on in that phase.
 	Phase     string     `json:"phase"`
 	Tier      int        `json:"tier,omitempty"`
 	Tiers     int        `json:"tiers"`
 	TierSince *time.Time `json:"tier_since,omitempty"`
 	// Members: the machines that take part, by job id.
 	Members map[string]*GroupMember `json:"members"`
+	// Later: the names of the machines that follow in a cutover of their own when
+	// these are checked, because some of the two stand in for each other
+	// (groupParts). Of such a next part, Before: the machines of the parts before
+	// it; First: when the first one began.
+	Later  []string                `json:"later,omitempty"`
+	Before map[string]*GroupMember `json:"before,omitempty"`
+	First  *time.Time              `json:"first,omitempty"`
 	// Hold: the cutover waits for a person (nil: it goes on by itself).
 	Hold *GroupHold `json:"hold,omitempty"`
 	// FirstReady: when the first machine was ready and began to wait.
@@ -140,6 +152,10 @@ type GroupCut struct {
 	Ended      *time.Time `json:"ended,omitempty"`
 	// Why: why it ended without the cutover (not-started, given-up).
 	Why string `json:"why,omitempty"`
+	// BackAsked, BackBy: when it was sent back to its sources after this
+	// cutover, and by whom (groupGoBack).
+	BackAsked *time.Time `json:"back_asked,omitempty"`
+	BackBy    string     `json:"back_by,omitempty"`
 	// Decisions: what people chose while it was held, for the report.
 	Decisions []string `json:"decisions,omitempty"`
 	// Holds: every time it was held, and until when (the report).
@@ -167,10 +183,28 @@ func (c *GroupCut) unhold() {
 
 func (c *GroupCut) active() bool { return c != nil && c.Ended == nil }
 
+// begun: when the cutover began, with its first part.
+func (c *GroupCut) begun() time.Time {
+	if c.First != nil {
+		return *c.First
+	}
+	return c.Asked
+}
+
+// member: what is known of a machine in the cutover, nil when it had no part in it.
+func (c *GroupCut) member(id string) *GroupMember {
+	if mem := c.Members[id]; mem != nil {
+		return mem
+	}
+	return c.Before[id]
+}
+
 // GroupMember is one machine's part in a group's cutover.
 type GroupMember struct {
 	Name string `json:"name"`
 	Tier int    `json:"tier"`
+	// Covered: a machine that stands in for it does the work while it is off.
+	Covered bool `json:"covered,omitempty"`
 	// Out: why it no longer takes part ("" = it does).
 	Out string `json:"left_out,omitempty"`
 	// Err: its cutover could not be started (in words).
@@ -195,13 +229,14 @@ type GroupMember struct {
 	MomentHow  string     `json:"moment_how,omitempty"`
 	MomentLate bool       `json:"moment_late,omitempty"`
 	// MomentAtEnd: it comes at the end of its final copy (a running Linux
-	// machine, onemoment.go).
+	// machine, or volumes of a Windows one without a shadow copy, onemoment.go).
 	MomentAtEnd bool `json:"moment_at_end,omitempty"`
 	// Ahead: its final copy was started before its tier's turn; Turn: when
-	// that came; TurnHeard: the number of the copy whose agent said that it
-	// heard so (groupahead.go).
+	// that came; TurnWaits, TurnHeard: the number of the copy whose agent said
+	// that it has sent the disks and waits, and that it heard so (groupahead.go).
 	Ahead      bool       `json:"ahead,omitempty"`
 	Turn       *time.Time `json:"turn,omitempty"`
+	TurnWaits  int        `json:"turn_waits_pass,omitempty"`
 	TurnHeard  int        `json:"turn_heard_pass,omitempty"`
 	turnSent   time.Time
 	OffAsked   *time.Time `json:"off_asked,omitempty"` // step 6: the source was told
@@ -211,11 +246,20 @@ type GroupMember struct {
 	UpHow      string     `json:"up_how,omitempty"`
 	// Skip: a person chose to go on without waiting for this machine.
 	Skip bool `json:"skip,omitempty"`
-	// Giving up: GaveUp: its own part is undone; Released: its source may
+	// Giving up or going back: GaveUp: its own part is undone; Released: its source may
 	// be brought back; BackAsked, BackAt: when that was ordered and when
 	// its reader answered.
-	GaveUp    bool       `json:"gave_up,omitempty"`
-	Released  bool       `json:"released,omitempty"`
+	GaveUp   bool `json:"gave_up,omitempty"`
+	Released bool `json:"released,omitempty"`
+	// VMOff: its new VM had been started and was powered off (groupback.go);
+	// the tries at that, not kept: how many and the last one, why it failed,
+	// whether its platform can be told nothing, and that a person has seen to it.
+	VMOff     *WentBack `json:"vm_off,omitempty"`
+	offTries  int
+	offAsked  time.Time
+	offWhy    string
+	offAway   bool
+	offSaid   bool
 	BackAsked *time.Time `json:"back_asked,omitempty"`
 	BackAt    *time.Time `json:"back_at,omitempty"`
 	// Held: another program is at work on its source (its reader's words):
@@ -238,12 +282,16 @@ type GroupHold struct {
 	At time.Time `json:"at"`
 	// Why: member-failed | too-long | source-held | start-failed | not-up |
 	// went-back (a person took a started machine back to its source) |
+	// not-off (given up, and a new VM could not be powered off) |
 	// copy-failed (a copy before the cutover failed: step 2) | copy-stuck
-	// (one cannot reach its new VM and made no progress for the hold time).
+	// (one cannot reach its new VM and made no progress for the hold time) |
+	// sign-in (the platform of a new VM needs a sign-in, or its certificate looked at).
 	Why  string `json:"why"`
 	Job  string `json:"job"`
 	Name string `json:"name"`
 	Text string `json:"text"`
+	// Card: with why sign-in, the connection on whose card a person settles it.
+	Card string `json:"card,omitempty"`
 	// Choices: of retry, start-good, give-up.
 	Choices []string `json:"choices"`
 }
@@ -262,6 +310,10 @@ type groupCutView struct {
 	Ended     *time.Time `json:"ended"`
 	Why       string     `json:"why"`
 	Decisions []string   `json:"decisions"`
+	BackAsked *time.Time `json:"back_asked,omitempty"`
+	BackBy    string     `json:"back_by,omitempty"`
+	// Later: the machines that follow in the next part (GroupCut.Later).
+	Later []string `json:"later,omitempty"`
 	// Holds: every time it was held, and until when.
 	Holds []GroupHoldSpan `json:"holds,omitempty"`
 	// Machines that take part, are ready (wait, not started), are started,
@@ -279,11 +331,41 @@ type groupCutView struct {
 	// that failed and why, a source whose writes are paused since when
 	// (groupCutNotes).
 	Notes []string `json:"notes"`
+	// GiveUp: what giving up would take back now, from the moment when the
+	// sources are told to go off (null before that: nothing was started).
+	GiveUp *groupUndo `json:"give_up"`
+	// LeaveOut: while it is held before any new VM is started: what "start the
+	// ones that are good" leaves out.
+	LeaveOut *groupLeave `json:"leave_out,omitempty"`
+}
+
+// groupLeave: machines by name; Runs: of these, whose own cutover still runs and
+// goes on by itself.
+type groupLeave struct {
+	Names []string `json:"names"`
+	Runs  []string `json:"runs"`
+}
+
+// groupCutOf: g's cutover as the API shows it. m.mu held.
+func (m *Manager) groupCutOf(g *AppGroup) *groupCutView {
+	v := g.Cut.view(m)
+	v.GiveUp = m.groupUndoes(g)
+	if ids := m.groupLeaves(g.Cut); len(ids) > 0 {
+		v.LeaveOut = &groupLeave{Names: []string{}, Runs: []string{}}
+		for _, id := range ids {
+			j := m.Jobs[id]
+			v.LeaveOut.Names = append(v.LeaveOut.Names, j.Name)
+			if g.Cut.Phase != "copies-before" && !memberFailed(g.Cut.Members[id], j) {
+				v.LeaveOut.Runs = append(v.LeaveOut.Runs, j.Name)
+			}
+		}
+	}
+	return v
 }
 
 // view: m.mu held.
 func (c *GroupCut) view(m *Manager) *groupCutView {
-	v := &groupCutView{ID: c.ID, Asked: c.Asked, By: c.By, Phase: c.Phase, Active: c.active(), Tier: c.Tier, Tiers: c.Tiers, Hold: c.Hold, Ended: c.Ended, Why: c.Why,
+	v := &groupCutView{ID: c.ID, Asked: c.Asked, By: c.By, Phase: c.Phase, Active: c.active(), Tier: c.Tier, Tiers: c.Tiers, Hold: c.Hold, Ended: c.Ended, Why: c.Why, Later: c.Later, BackAsked: c.BackAsked, BackBy: c.BackBy,
 		Decisions: append([]string{}, c.Decisions...), Holds: c.Holds, Notes: m.groupCutNotes(c)}
 	for id, mem := range c.Members {
 		if mem.Out != "" {
@@ -327,6 +409,9 @@ func (m *Manager) groupCutNotes(c *GroupCut) []string {
 		if mem.MomentLate && mem.Moment == nil && mem.Tier > 1 {
 			out = append(out, momentLateText(j, mem))
 		}
+		if c.Phase == "final-copies" && !c.turnsBegan() && m.stillSends(j, mem, time.Now()) {
+			out = append(out, j.Name+": its final copy still sends what was written since the last one. No source of the group is paused or shut down before that is done")
+		}
 		if j.WritesPaused != nil {
 			out = append(out, j.Name+": "+pausedSinceText(*j.WritesPaused))
 		} else if j.SrcPaused {
@@ -335,11 +420,7 @@ func (m *Manager) groupCutNotes(c *GroupCut) []string {
 			out = append(out, j.Name+": "+netShutText(*j.SrcNetShut))
 		}
 		if j.LinkTrouble != nil && (j.State == "syncing" || j.State == "cutover") && !mem.GaveUp {
-			what := "its final copy"
-			if mem.FinalAsked == nil {
-				what = "its copy before the cutover"
-			}
-			out = append(out, j.Name+": "+m.linkTroubleText(j, what))
+			out = append(out, j.Name+": "+m.linkTroubleText(j, mem.FinalAsked != nil))
 		}
 		if j.State != "failed" || mem.GaveUp {
 			continue
@@ -360,12 +441,12 @@ func (m *Manager) groupCutNotes(c *GroupCut) []string {
 // memberStatus: where a machine stands in its group's cutover: left-out |
 // waiting | copy-before | final-copy | ready | source-told | starting |
 // started | up | failed | given-up | went-back (a person went back after
-// its cutover).
+// its cutover, or gave the group's up after its new VM was started).
 func memberStatus(c *GroupCut, mem *GroupMember, j *Job) string {
 	switch {
 	case mem.Out != "":
 		return "left-out"
-	case j.Back != nil && !j.Back.At.Before(c.Asked) && j.State != "done":
+	case mem.VMOff != nil && j.State == "done" || j.Back != nil && !j.Back.At.Before(c.begun()) && j.State != "done":
 		return "went-back"
 	case mem.GaveUp || c.Phase == "given-up" || c.Phase == "not-started":
 		if c.Phase == "not-started" {
@@ -380,8 +461,8 @@ func memberStatus(c *GroupCut, mem *GroupMember, j *Job) string {
 		return "failed"
 	case j.GroupWait != nil && j.GroupWait.Starting:
 		return "starting"
-	case j.GroupWait != nil && j.GroupWait.ToldSet:
-		return "source-told"
+	case j.GroupWait != nil && j.GroupWait.ToldSet && (j.GroupWait.Told || j.SrcOffFinal != "" && j.SrcStarted == nil):
+		return "source-told" // not one that is left running: nothing was said to it
 	case j.GroupWait != nil:
 		return "ready"
 	case mem.StartAsked != nil:
@@ -404,7 +485,20 @@ func (m *Manager) memberWaits(c *GroupCut, mem *GroupMember, j *Job) string {
 	case mem.CopyAsked != nil && !mem.CaughtUp:
 		return truncRunes(j.Detail, 300) // startPass: why the copy has not begun
 	}
+	if m.platLocked(j) != "" {
+		return "" // the group is held for it, and that says so
+	}
+	return m.destWaits(j)
+}
+
+// destWaits: why j's source should not go off yet for the sake of its destination: the new
+// VM still reads its new disks through (newdisks.go), or the platform begins no orders
+// (notbegun.go) or gives no answer (platanswer.go). m.mu held.
+func (m *Manager) destWaits(j *Job) string {
 	why, _ := m.disksWait(j)
+	if why == "" {
+		why = m.ordersWait(j)
+	}
 	return why
 }
 
@@ -461,12 +555,15 @@ func (m *Manager) groupWait(g *AppGroup, j *Job, scpErr error, scpTook time.Dura
 	if !w.Switched {
 		where = "its new VM is not switched to its own disk yet"
 	}
-	j.Detail = fmt.Sprintf("ready: %s; it waits for the other machines of application group %s", where, g.Name)
+	j.Detail = "ready: its new VM is ready but not started; it waits for the other machines of application group " + g.Name
+	if !w.Switched {
+		j.Detail = "ready: its new VM is not switched to its own disk yet; it waits for the other machines of application group " + g.Name
+	}
 	src := servicesOut(j)
 	switch {
 	case j.SrcOnForFinal: // it works on until the group's sources are told
 	case j.SrcOffFirst:
-		src = "the source, shut down before the final copy, stays off"
+		src = "the source, " + j.switchedOff() + " before the final copy, stays off"
 	case j.SrcNetOffFirst:
 		src = "the source, taken off the network before the final copy, stays so"
 	}
@@ -527,12 +624,15 @@ func (m *Manager) groupRefuses(j *Job, action, arg string) error {
 		return nil
 	}
 	switch action {
-	case "rename", "test-end":
+	case "rename", "test-end", "cut-power":
 		return nil
 	case "boot", "source-off", "connect-cards":
 		if j.GroupWait == nil && mem.StartAsked != nil && (j.SourceHold != nil || j.State == "failed") {
 			return nil
 		}
+	}
+	if g.Cut.undoing() {
+		return fmt.Errorf("application group %s goes back to its sources, and this machine with it: wait until that is over (the group's page says how far it is)", g.Name)
 	}
 	return fmt.Errorf("the cutover of application group %s is running, and this machine is part of it. Use the group's page: try again, start the ones that are good, or give up", g.Name)
 }
@@ -550,10 +650,11 @@ func (m *Manager) groupKeepsCopies(j *Job) bool {
 }
 
 // groupKeepsSourceOff: a source that was shut down or disconnected for a
-// group cutover that is not decided yet stays so (srcBackOnTick). m.mu held.
+// group cutover that is not decided yet stays so (srcBackDue); not that of a
+// machine that a person went back from. m.mu held.
 func (m *Manager) groupKeepsSourceOff(j *Job) bool {
 	g := m.AppGroups[j.AppGroup]
-	if g == nil || !g.Cut.active() {
+	if g == nil || !g.Cut.active() || wentBackNow(j) && !g.Cut.undoing() {
 		return false
 	}
 	mem := g.Cut.Members[j.ID]
@@ -574,6 +675,7 @@ func (m *Manager) groupSourceBack(j *Job, e *trace.Event) {
 	if mem := g.Cut.Members[j.ID]; mem != nil && mem.BackAsked != nil && mem.BackAt == nil {
 		now := time.Now()
 		mem.BackAt = &now
+		m.groupStep(g)
 	}
 }
 
@@ -583,6 +685,9 @@ func (m *Manager) groupSourceBack(j *Job, e *trace.Event) {
 // toDecide: what no final copy of j is made for before a person has decided
 // about it ("" = nothing). m.mu held.
 func (m *Manager) toDecide(j *Job) string {
+	if m.srcPutBack(j) {
+		return putBackSaid(m.Nodes[j.SourceNode])
+	}
 	if j.Unreadable != nil && !j.Unreadable.Accepted {
 		return "parts of its source could not be read: decide that on the machine's page first"
 	}
@@ -611,8 +716,14 @@ func (m *Manager) groupNotReady(g *AppGroup, js []*Job) []groupRefusal {
 			why = m.claimText(j)
 		case j.Stopping != nil:
 			why = "a copy is being stopped"
+		case wentBackNow(j) && j.Back.Reimaged != nil:
+			why = "a person went back from its cutover: run a copy first"
+		case wentBackNow(j): // its line is a story of its own, on its page
+			why = "a person went back from its cutover: start its new VM from the boot image again on its page, then copy"
 		case !good:
 			why = "it has no good copy yet"
+		case j.State == "failed" && j.FailedStep == "group.give-up": // its line says that and what became of its source, on its page
+			why = "the group's last cutover was given up: run a copy first"
 		case j.State == "failed":
 			why = "its last copy or cutover failed (" + truncRunes(j.Detail, 160) + "): run a copy first"
 		case decide != "":
@@ -620,7 +731,9 @@ func (m *Manager) groupNotReady(g *AppGroup, js []*Job) []groupRefusal {
 		case j.Test != nil:
 			why = "it has a test VM: end the test first"
 		default:
-			why, _, _ = m.cutoverNotNow(j)
+			if why, _, _ = m.cutoverNotNow(j); why == "" {
+				why, _ = m.waitsBefore(j)
+			}
 		}
 		if why != "" {
 			out = append(out, groupRefusal{ID: j.ID, Name: j.Name, Reason: why})
@@ -637,10 +750,11 @@ func (m *Manager) groupNotReady(g *AppGroup, js []*Job) []groupRefusal {
 
 // startGroupCutover starts the cutover of a group, or refuses it with the
 // list of what is missing: nothing is changed unless every machine is
-// ready. m.mu held.
-func (m *Manager) startGroupCutover(g *AppGroup, by string) ([]groupRefusal, error) {
+// ready. Where machines of it stand in for each other it is the first part
+// that starts (groupParts). planned: nobody is there. m.mu held.
+func (m *Manager) startGroupCutover(g *AppGroup, by string, planned bool) ([]groupRefusal, error) {
 	if g.Cut.active() {
-		return nil, errors.New("this group is cutting over already")
+		return nil, g.Cut.busy()
 	}
 	js := m.groupJobs(g.Name)
 	if miss := m.groupNotReady(g, js); len(miss) > 0 {
@@ -649,19 +763,27 @@ func (m *Manager) startGroupCutover(g *AppGroup, by string) ([]groupRefusal, err
 		}
 		return miss, fmt.Errorf("the cutover of application group %s was not started: %d of its machines %s not ready. Nothing was changed", g.Name, len(miss), map[bool]string{true: "is", false: "are"}[len(miss) == 1])
 	}
-	now := time.Now()
-	c := &GroupCut{ID: fmt.Sprintf("%s-%d", g.Name, now.UnixNano()), Asked: now.UTC(), By: by, Phase: "copies-before", Members: map[string]*GroupMember{}}
-	for _, j := range js {
-		if j.State == "done" {
-			continue
+	defer m.keepPairs()()
+	first, later := m.groupParts(js, false)
+	for _, j := range first {
+		if w := m.pairWaits(j, planned); w != nil {
+			return nil, errPairWait{w}
 		}
+	}
+	now := time.Now()
+	c := &GroupCut{ID: fmt.Sprintf("%s-%d", g.Name, now.UnixNano()), Asked: now.UTC(), By: by, Phase: "copies-before", Members: map[string]*GroupMember{}, Later: jobNames(later)}
+	if last := g.Cut; last != nil && (len(last.Later) > 0 || last.Phase != "done") {
+		m.groupGoesOn(c, last)
+	}
+	for _, j := range first {
 		t := tierOf(j)
-		c.Members[j.ID] = &GroupMember{Name: j.Name, Tier: t}
+		c.Members[j.ID] = &GroupMember{Name: j.Name, Tier: t, Covered: m.covered(j, first)}
 		if t > c.Tiers {
 			c.Tiers = t
 		}
 	}
-	g.Cut, g.PlanMissed = c, nil
+	g.Cut = c
+	m.groupMissedOver(g)
 	m.groupDropOwnPlans(g, js, "the cutover of its application group "+g.Name+" starts")
 	sources := map[string]int{}
 	for id := range c.Members {
@@ -676,8 +798,35 @@ func (m *Manager) startGroupCutover(g *AppGroup, by string) ([]groupRefusal, err
 	}
 	m.tr.Event(trace.Info, "group.cutover", fmt.Sprintf("application group %s: cutover started by %s (%d machines, %d tiers; sources: %d left as they are, %d disconnected, %d shut down)",
 		g.Name, by, len(c.Members), c.Tiers, sources["keep"], sources["disconnect"], sources["shutdown"]), trace.F{"app_group": g.Name, "run": c.ID})
+	if len(later) > 0 {
+		m.groupLog(g, trace.Info, trace.PhStart, "some of its machines stand in for each other: this is the first part of the cutover. "+andList(c.Later)+" follow by themselves when these are checked: "+andList(jobNames(first)), nil)
+	}
 	m.groupStep(g)
 	return nil, nil
+}
+
+// groupGoesOn: c is the next part of a cutover whose first part is done: it keeps what is
+// known of that one. m.mu held.
+func (m *Manager) groupGoesOn(c, last *GroupCut) {
+	before := map[string]*GroupMember{}
+	for _, part := range []map[string]*GroupMember{last.Before, last.Members} {
+		for id, mem := range part {
+			if j := m.Jobs[id]; j != nil && j.State == "done" {
+				before[id] = mem
+			}
+		}
+	}
+	if len(before) > 0 {
+		at := last.begun()
+		c.First, c.Before = &at, before
+		c.Decisions, c.Holds = append([]string(nil), last.Decisions...), append([]GroupHoldSpan(nil), last.Holds...)
+	}
+}
+
+// rest: what is planned for g is the rest of its last cutover, whose first part is done:
+// it is due since that one began (groupWaits).
+func (g *AppGroup) rest() bool {
+	return g.Plan != nil && g.Cut != nil && len(g.Cut.Later) > 0 && g.Plan.Equal(g.Cut.begun())
 }
 
 // ---------------------------------------------------------------------------
@@ -725,15 +874,21 @@ func (m *Manager) groupPlanDue(g *AppGroup, now time.Time) bool {
 	// cutovers that are left in it wait, a group's as a machine's own
 	// (cutoverPlanTick). A person can still cut the group over now.
 	why := m.groupWaveHeld(g)
+	g.PlanWaitFor = nil
 	var miss []groupRefusal
 	if why == "" {
 		var err error
-		if miss, err = m.startGroupCutover(g, "its planned time"); err == nil {
-			g.Plan, g.PlanWait = nil, ""
+		if miss, err = m.startGroupCutover(g, orText(g.PlanBy, "its planned time"), true); err == nil {
+			g.planFor(nil)
+			m.groupCutoverBy(g, orText(g.CutoverBy, "planned"))
 			m.save()
 			return true
 		}
-		why = err.Error()
+		w := errPairWait{}
+		if errors.As(err, &w) && g.PlanUntil == nil {
+			g.PlanUntil = m.groupUntil(g, at)
+		}
+		why, g.PlanWaitFor = err.Error(), w.PairWait
 	}
 	if len(miss) > 0 {
 		names := []string{}
@@ -744,27 +899,103 @@ func (m *Manager) groupPlanDue(g *AppGroup, now time.Time) bool {
 			}
 			names = append(names, r.Name+": "+r.Reason)
 		}
-		why = fmt.Sprintf("%d of its machines %s not ready (%s)", len(miss), map[bool]string{true: "is", false: "are"}[len(miss) == 1], strings.Join(names, "; "))
+		why = notReadyWords(len(miss)) + " (" + strings.Join(names, "; ") + ")"
 	}
 	for _, j := range m.groupJobs(g.Name) {
 		m.trySooner(j)
 		m.readOnceMore(j, at)
 	}
-	if now.After(at.Add(cutoverPlanGrace)) {
-		g.Plan, g.PlanWait = nil, ""
+	until := at.Add(cutoverPlanGrace)
+	if g.PlanUntil != nil && g.PlanUntil.After(until) {
+		until = *g.PlanUntil
+	}
+	if over := m.groupWindowOver(g, at, now); over != "" || now.After(until) {
+		if over != "" {
+			why += "; " + over
+		}
+		what := "the cutover planned for " + at.Format("2006-01-02 15:04 MST")
+		if g.PlanBy != "" {
+			what = "the cutover ordered at " + clockAt(at)
+		}
+		if g.rest() {
+			what = "the rest of its cutover (" + andList(g.Cut.Later) + ")"
+		}
+		g.planFor(nil)
 		g.PlanMissed = &PlanMiss{At: at, Why: why, When: now.UTC()}
-		m.tr.Event(trace.Warn, "group.cutover", fmt.Sprintf("application group %s: the cutover planned for %s was not started within %s: %s. Nothing was changed. Plan it again, or cut the group over now",
-			g.Name, at.Format("2006-01-02 15:04 MST"), durWords(cutoverPlanGrace.Seconds(), nil), why), trace.F{"app_group": g.Name, "at": at, "why": why})
+		m.groupMissed(g, miss)
+		m.tr.Event(trace.Warn, "group.cutover", fmt.Sprintf("application group %s: %s was not started in time: %s. Nothing was changed on these machines. Plan it again, or cut the group over now",
+			g.Name, what, why), trace.F{"app_group": g.Name, "at": at, "why": why})
 		m.save()
 		return false
 	}
 	if why != g.PlanWait {
 		g.PlanWait = why
 		m.tr.Event(trace.Warn, "group.cutover", fmt.Sprintf("application group %s: its planned cutover waits: %s. It starts by itself as soon as that is over, until %s",
-			g.Name, why, at.Add(cutoverPlanGrace).Format("15:04 MST")), trace.F{"app_group": g.Name, "at": at, "why": why})
+			g.Name, why, until.Format("15:04 MST")), trace.F{"app_group": g.Name, "at": at, "why": why})
 		m.save()
 	}
 	return false
+}
+
+// groupPlanOf: when the application group of j is to cut over, and j with it (nil: no time
+// is set, j has one of its own, or its cutover runs or is over). m.mu held.
+func (m *Manager) groupPlanOf(j *Job) *time.Time {
+	if j.CutoverPlan != nil || j.State == "done" || j.State == "cutover" || j.ThenCutover {
+		return nil
+	}
+	return m.plannedAt(j)
+}
+
+func notReadyWords(n int) string {
+	return fmt.Sprintf("%d of its machines %s not ready", n, map[bool]string{true: "is", false: "are"}[n == 1])
+}
+
+// groupMissed: the planned cutover of g did not start (g.PlanMissed), and so it did not for
+// each of its machines that are still to cut over: the lists, the counts of Today and of a
+// wave and the messages take it from there, as for a machine with a time of its own. Each says
+// what is so of itself (miss: those that were not ready): an account that sees one machine of
+// a group need not see the others. m.mu held.
+func (m *Manager) groupMissed(g *AppGroup, miss []groupRefusal) {
+	pm, own := *g.PlanMissed, map[string]string{}
+	pm.Group, pm.Why = g.Name, "the group's page says why"
+	if len(miss) > 0 {
+		pm.Why = notReadyWords(len(miss))
+	}
+	for _, r := range miss {
+		own[r.ID] = r.Reason
+	}
+	for _, j := range m.groupOpen(g) {
+		mine := pm
+		mine.Why = orText(own[j.ID], pm.Why)
+		j.PlanMissed = &mine
+		j.logStep(trace.Warn, "cutover.plan", trace.PhFail, fmt.Sprintf("the cutover of %s with its application group %s was not started: %s. Nothing was changed. Plan the group again, or cut it over now",
+			pm.At.Format("2006-01-02 15:04 MST"), g.Name, mine.Why), trace.F{"at": pm.At, "why": mine.Why, "app_group": g.Name})
+	}
+}
+
+// groupMissedOver: the group is planned again, its cutover starts, or a person has seen
+// that it did not. m.mu held.
+func (m *Manager) groupMissedOver(g *AppGroup) {
+	if g.PlanMissed == nil {
+		return
+	}
+	g.PlanMissed = nil
+	for _, j := range m.groupJobs(g.Name) {
+		if j.PlanMissed != nil && j.PlanMissed.Group != "" {
+			j.PlanMissed = nil
+		}
+	}
+}
+
+// groupWindowOver: the window that from lies in, of the wave of one of the machines of g
+// that are still to cut over, is over: in words, "" when none is. m.mu held.
+func (m *Manager) groupWindowOver(g *AppGroup, from, now time.Time) string {
+	for _, j := range m.groupJobs(g.Name) {
+		if j.State != "done" && m.windowPassed(j, from, now) {
+			return "the cutover window of wave " + j.Wave + " is over"
+		}
+	}
+	return ""
 }
 
 // groupWaveHeld: why the planned cutover of a group waits for the wave of
@@ -795,6 +1026,29 @@ func (m *Manager) groupTierJobs(c *GroupCut, tier int) (ids []string) {
 	}
 	sort.Slice(ids, func(a, b int) bool { return c.Members[ids[a]].Name+ids[a] < c.Members[ids[b]].Name+ids[b] })
 	return ids
+}
+
+// tookOff: the machines whose new VMs had been started and were powered off again when
+// the cutover was given up.
+func (c *GroupCut) tookOff() (names []string) {
+	for _, mem := range c.Members {
+		if mem.VMOff != nil {
+			names = append(names, mem.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// skipped: the machines whose new VMs were started and which a person chose not to wait for.
+func (c *GroupCut) skipped() (names []string) {
+	for _, mem := range c.Members {
+		if mem.Skip && mem.Out == "" {
+			names = append(names, mem.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // groupActive: the machines that take part, by tier and name. m.mu held.
@@ -853,11 +1107,16 @@ func (m *Manager) groupStep(g *AppGroup) {
 				m.groupFinalCopies(g)
 			case "waiting":
 				m.groupWaiting(g)
-			case "sources-off":
-				m.groupSourcesOff(g)
-			case "starting":
-				m.groupStarting(g)
-			case "giving-up":
+			case "sources-off", "starting":
+				if m.groupTellLost(g) {
+					break // it is not known yet whether a source has its order
+				}
+				if c.Phase == "starting" {
+					m.groupStarting(g)
+				} else {
+					m.groupSourcesOff(g)
+				}
+			case "giving-up", "going-back":
 				m.groupGivingUp(g)
 			}
 		}
@@ -971,7 +1230,7 @@ func (m *Manager) groupCopiesBefore(g *AppGroup) {
 		case j.State == "syncing" || copyStands(j) || j.State == "failed" && j.RetryAt != nil:
 			all = false // (one that waits is started by what it waits for)
 		case j.State == "synced" && p != nil && p.RecordMissed > 0:
-			m.groupNotStarted(g, fmt.Sprintf("the copy before it found blocks on %s that the source's record of changes had missed (they are repaired): the final copy of that machine would now compare everything %s. Start the group's cutover again to go ahead that way", j.Name, finalCopyHold(j, m.Nodes[j.SourceNode])))
+			m.groupNotStarted(g, fmt.Sprintf("the copy before it repaired blocks of %s that the source's record of changes had missed, so its final copy would now compare the whole disks %s. To go ahead that way, start the group's cutover again", j.Name, m.finalHeld(j)))
 			return
 		case j.State == "synced" && p != nil && m.lastLeftNoRecord(j):
 			mem.CopyAsked = nil // one more copy, which mostly leaves a record (norecord.go)
@@ -991,17 +1250,21 @@ func (m *Manager) groupCopiesBefore(g *AppGroup) {
 		m.groupNotStarted(g, "none of its machines is left in hcimig")
 		return
 	}
-	disks := ""
+	if m.groupSignIn(g) { // known before a final copy: nobody may be looking at the group's page
+		return
+	}
+	waits := ""
 	for _, id := range m.groupActive(c) {
-		// The others' sources would stand still while one new VM reads
-		// its new disks through (newdisks.go).
-		if why, _ := m.disksWait(m.Jobs[id]); why != "" {
-			all, disks = false, fmt.Sprintf(" (%s: %s)", m.Jobs[id].Name, why)
+		// The others' sources would stand still meanwhile.
+		if why := m.destWaits(m.Jobs[id]); why != "" {
+			all, waits = false, fmt.Sprintf(" (%s: %s)", m.Jobs[id].Name, why)
+		} else if !m.platAnswered(m.Jobs[id]) {
+			all = false // its platform is being asked (platanswer.go)
 		}
 	}
 	if !all {
 		if now.Sub(c.Asked) > groupCopiesBeforeMax {
-			m.groupNotStarted(g, fmt.Sprintf("the copies before it did not finish within %s%s", durWords(groupCopiesBeforeMax.Seconds(), nil), disks))
+			m.groupNotStarted(g, fmt.Sprintf("the copies before it did not finish within %s%s", durWords(groupCopiesBeforeMax.Seconds(), nil), waits))
 		}
 		return
 	}
@@ -1010,7 +1273,7 @@ func (m *Manager) groupCopiesBefore(g *AppGroup) {
 			m.groupNotStarted(g, "the copies before it were not finished in time: the cutover window of wave "+j.Wave+" is over")
 			return
 		} else if why := m.longFinal(j); why != "" {
-			m.groupNotStarted(g, "on "+j.Name+" "+why+". To go ahead that way, start the group's cutover again")
+			m.groupNotStarted(g, "on "+j.Name+": "+why+". To go ahead that way, start the group's cutover again")
 			return
 		}
 	}
@@ -1061,6 +1324,8 @@ func (m *Manager) groupCopyFirst(g *AppGroup, j *Job, mem *GroupMember, n roundN
 	switch {
 	case compare:
 		what = m.notTrustedWhy(j) + ": the whole disk is compared first"
+	case n.disks:
+		what = "no copy has " + strings.Join(j.DisksToCome, ", ") + " yet: it is copied first"
 	case n.no > 1:
 		what = fmt.Sprintf("what the source wrote in the %s since its last copy began%s is copied as well (round %d)", roundMin(n.since), leftWords(n.left), n.no)
 	}
@@ -1099,11 +1364,11 @@ func (m *Manager) groupFreshAgain(g *AppGroup, now time.Time) bool {
 // machine's own Cut over would, and its end waits for the group
 // (groupHolding). m.mu held.
 func (m *Manager) groupStartFinal(g *AppGroup, j *Job, mem *GroupMember) {
-	now := time.Now()
+	now, c := time.Now(), g.Cut
+	mem.Ahead = c.Phase == "final-copies" && (mem.Tier < c.Tier || !c.turnsBegan() && len(m.groupActive(c)) > 1 && m.canRunAhead(j))
 	mem.FinalAsked, mem.Err = &now, ""
 	mem.Moment, mem.MomentHow, mem.MomentLate, mem.MomentAtEnd = nil, "", false, false
-	mem.Ahead = g.Cut.Phase == "final-copies" && mem.Tier < g.Cut.Tier
-	mem.Turn, mem.TurnHeard, mem.turnSent = nil, 0, time.Time{}
+	mem.Turn, mem.TurnWaits, mem.TurnHeard, mem.turnSent = nil, 0, 0, time.Time{}
 	m.cancelRetry(j, "the cutover of its application group")
 	err := cutoverCanStart(j)
 	if err == nil {
@@ -1164,8 +1429,8 @@ func (m *Manager) momentTaken(g *AppGroup, j *Job, mem *GroupMember, now time.Ti
 	case wait <= 0 || now.Sub(from) >= wait:
 		mem.MomentLate = true
 		if mem.Tier > 1 { // no tier is behind the first
-			j.logStep(trace.Warn, "group.moment", trace.PhSkip, fmt.Sprintf("its source did not say within %s that the final copy's moment was taken (its writes paused, its shadow copy or snapshot made): the final copies of the tier behind it in application group %s start without that word",
-				wait, g.Name), trace.F{"app_group": g.Name, "tier": mem.Tier})
+			j.logStep(trace.Warn, "group.moment", trace.PhSkip, fmt.Sprintf("its source did not report the point in time of its final copy within %s (its writes paused, its shadow copy or snapshot made): the final copies of tier %d of application group %s start without it",
+				durWords(wait.Seconds(), nil), mem.Tier-1, g.Name), trace.F{"app_group": g.Name, "tier": mem.Tier})
 			m.groupLog(g, trace.Warn, trace.PhSkip, momentLateText(j, mem), trace.F{"job": j.ID, "tier": mem.Tier})
 		}
 		return true
@@ -1192,7 +1457,7 @@ func finalBegan(j *Job) time.Time {
 
 // momentLateText: what the group says of a machine whose moment is not known.
 func momentLateText(j *Job, mem *GroupMember) string {
-	return fmt.Sprintf("%s: its source did not say within %s when its final copy's moment was, and the final copies of tier %d and below started without that word: its copy can be newer than theirs. Look whether it knows records that they do not", j.Name, momentWaitOf(mem), mem.Tier-1)
+	return fmt.Sprintf("%s: its source did not report the point in time of its final copy within %s, so the final copies of tier %d and below were started without it. Its data can be newer than theirs: check whether it has records that they do not", j.Name, durWords(momentWaitOf(mem).Seconds(), nil), mem.Tier-1)
 }
 
 // groupMoment takes the moment of a member's final copy (moments.go). m.mu
@@ -1207,7 +1472,7 @@ func (m *Manager) groupMoment(j *Job, at time.Time, how string) {
 		return
 	}
 	mem.Moment, mem.MomentHow = &at, how
-	j.logStep(trace.Info, "group.moment", trace.PhOK, fmt.Sprintf("tier %d of application group %s: the moment of this machine's final copy is %s (%s)", mem.Tier, g.Name, clockAtMS(at), how),
+	j.logStep(trace.Info, "group.moment", trace.PhOK, fmt.Sprintf("tier %d of application group %s: this machine's final copy holds its data as of %s (%s)", mem.Tier, g.Name, clockAtMS(at), how),
 		trace.F{"app_group": g.Name, "tier": mem.Tier, "at": at, "how": how})
 	m.groupPoke(j)
 }
@@ -1234,7 +1499,7 @@ func (m *Manager) tierMoments(c *GroupCut, tier int) string {
 			l = append(l, mem.Name+": not reported in time")
 		default:
 			if j := m.Jobs[id]; j != nil && (j.SrcOffFirst || j.SrcNetOffFirst) {
-				l = append(l, mem.Name+": "+map[bool]string{true: "shut down", false: "off the network"}[j.SrcOffFirst]+" before its final copy")
+				l = append(l, mem.Name+": "+map[bool]string{true: j.switchedOff(), false: "off the network"}[j.SrcOffFirst]+" before its final copy")
 			}
 		}
 	}
@@ -1253,6 +1518,10 @@ func (m *Manager) groupFinalCopies(g *AppGroup) {
 		return
 	}
 	now := time.Now()
+	if m.groupSends(g, now) {
+		m.groupCheckHold(g) // one of them may not have started
+		return
+	}
 	// When the last final copy from each source host was started.
 	last := map[string]time.Time{}
 	for id, mem := range c.Members {
@@ -1285,13 +1554,6 @@ func (m *Manager) groupFinalCopies(g *AppGroup) {
 			settled = false
 		}
 	}
-	for t := c.Tier - 1; t >= 1; t-- {
-		for _, id := range m.groupTierJobs(c, t) {
-			if j, mem := m.Jobs[id], c.Members[id]; mem.FinalAsked == nil && m.canRunAhead(j) {
-				start(j, mem)
-			}
-		}
-	}
 	if m.groupCheckHold(g) {
 		return
 	}
@@ -1301,9 +1563,9 @@ func (m *Manager) groupFinalCopies(g *AppGroup) {
 			moments = " (" + moments + ")"
 		}
 		if c.Tier > 1 {
-			m.groupLog(g, trace.Info, trace.PhOK, fmt.Sprintf("tier %d: the moments of its final copies are taken%s and its sources are as chosen; it is tier %d's turn", c.Tier, moments, c.Tier-1), nil)
+			m.groupLog(g, trace.Info, trace.PhOK, fmt.Sprintf("tier %d: its final copies have their point in time%s and its sources are as chosen; tier %d is next", c.Tier, moments, c.Tier-1), nil)
 		} else if moments != "" {
-			m.groupLog(g, trace.Info, trace.PhOK, "tier 1: the moments of its final copies are taken"+moments, nil)
+			m.groupLog(g, trace.Info, trace.PhOK, "tier 1: its final copies have their point in time"+moments, nil)
 		}
 		m.groupSetTier(c, "final-copies", c.Tier-1)
 	}
@@ -1325,11 +1587,29 @@ func (m *Manager) groupWaiting(g *AppGroup) {
 			return
 		}
 	}
+	if m.groupSignIn(g) {
+		return
+	}
 	if m.groupServicesFresh(c, ids) {
 		return // the answers are on their way
 	}
 	m.groupSetTier(c, "sources-off", c.Tiers)
 	m.groupLog(g, trace.Info, trace.PhOK, fmt.Sprintf("every machine is ready (%d): the sources are told what was chosen for them, tier %d first, then the new VMs are started from tier 1", len(ids), c.Tiers), nil)
+}
+
+// groupNoSignIn: the first of ids whose platform cannot be asked to start its new VM, as
+// while nobody is signed in to it (the manager was restarted, and keeps no password). The
+// sources of the group would go off, and nothing would take over. m.mu held.
+func (m *Manager) groupNoSignIn(ids []string) (*Job, string) {
+	for _, id := range ids {
+		if why := m.platLocked(m.Jobs[id]); why != "" {
+			return m.Jobs[id], why
+		}
+		if _, err := m.starterOf(m.Jobs[id]); err != nil {
+			return m.Jobs[id], err.Error()
+		}
+	}
+	return nil, ""
 }
 
 // groupServicesFresh asks the sources whose services were stopped, all at
@@ -1401,21 +1681,44 @@ func (m *Manager) groupCheckHold(g *AppGroup) bool {
 	return false
 }
 
-// choiceWords: the names of a held cutover's choices on the group's page.
-func choiceWords(choices []string) string {
+// holdWaits: what the cutover is held for still works by itself, and the hold ends with
+// it: to try again is to wait longer.
+func holdWaits(why string) bool { return why == "too-long" || why == "copy-stuck" || why == "not-up" }
+
+// choiceWords: a held cutover's choices, as the buttons on the group's page are called.
+func (c *GroupCut) choiceWords(why string, choices []string) string {
 	var out []string
-	for _, c := range choices {
-		switch c {
-		case "retry":
-			c = "Try again"
-		case "start-good":
-			c = "Start the ones that are good (or go on without waiting)"
-		case "give-up":
-			c = "Give up this cutover"
+	for _, x := range choices {
+		switch {
+		case x == "retry" && holdWaits(why):
+			x = "Wait longer"
+		case x == "retry":
+			x = "Try again"
+		case x == "start-good" && c.Phase == "starting":
+			x = "Go on without waiting for it"
+		case x == "start-good" && why == "not-off":
+			x = "Go on without it"
+		case x == "start-good":
+			x = "Start the ones that are good"
+		case x == "give-up":
+			x = "Give up this cutover"
 		}
-		out = append(out, c)
+		out = append(out, x)
 	}
 	return strings.Join(out, ", ")
+}
+
+// groupSignIn holds the group when the platform of one of its new VMs needs a person first. m.mu held.
+func (m *Manager) groupSignIn(g *AppGroup) bool {
+	j, why := m.groupNoSignIn(m.groupActive(g.Cut))
+	if j == nil {
+		return false
+	}
+	m.groupHold(g, "sign-in", j, "its new VM cannot be started now: "+why+". No source of the group goes off before that; the cutover then goes on by itself", []string{"give-up"})
+	if c := m.connOf(j); c != nil {
+		g.Cut.Hold.Card = c.Name
+	}
+	return true
 }
 
 // groupHold holds the cutover for a person. m.mu held.
@@ -1433,9 +1736,9 @@ func (m *Manager) groupHold(g *AppGroup, why string, j *Job, text string, choice
 	if j != nil {
 		who = j.Name + ": "
 	}
-	started := 0
-	for _, mem := range c.Members {
-		if mem.StartAsked != nil {
+	started := 0 // not the one that is held in its start: it does not run
+	for id, mem := range c.Members {
+		if o := m.Jobs[id]; mem.Started != nil || o != nil && o.State == "done" {
 			started++
 		}
 	}
@@ -1443,8 +1746,20 @@ func (m *Manager) groupHold(g *AppGroup, why string, j *Job, text string, choice
 	if started > 0 {
 		state = fmt.Sprintf("New VMs of the group started so far: %d. The others wait", started)
 	}
-	msg := fmt.Sprintf("the cutover waits for a person: %s%s. %s. Choose on the group's page: %s", who, text, state, choiceWords(choices))
+	do := ". Choose on the group's page: " + c.choiceWords(why, choices)
+	switch why {
+	case "not-off": // the text says that no source comes back before
+		state, do = strings.TrimPrefix(do, ". "), ""
+	case "sign-in":
+		do = "" // the text says it
+	}
+	msg := fmt.Sprintf("the cutover waits for a person: %s%s. %s%s", who, text, state, do)
 	m.groupLog(g, trace.Warn, trace.PhFail, msg, trace.F{"why": why, "job": h.Job})
+	switch why {
+	case "too-long", "copy-stuck", "not-up", "not-off", "sign-in": // the others are told with the machine's own row
+		m.notifyPush(notifyEvent{Kind: "group.held", Category: "problem", At: h.At, Group: g.Name,
+			Text: fmt.Sprintf("Application group %s: its cutover waits for you: %s%s. %s%s", g.Name, who, text, state, do)})
+	}
 	for _, id := range m.groupActive(c) {
 		if o := m.Jobs[id]; o.GroupWait != nil || o == j {
 			o.logStep(trace.Warn, "group.hold", trace.PhFail, fmt.Sprintf("the cutover of application group %s waits for a person: %s%s. %s", g.Name, who, text, state), trace.F{"app_group": g.Name, "why": why})
@@ -1468,6 +1783,17 @@ func (m *Manager) groupHeld(g *AppGroup) {
 			if m.Jobs[id].GroupWait == nil {
 				clear = false
 			}
+		}
+	case "sign-in":
+		j, why := m.groupNoSignIn(m.groupActive(c))
+		clear = j == nil
+		if c.Phase == "copies-before" && m.now().Sub(c.Asked) > groupCopiesBeforeMax {
+			// Nobody expects a cutover any more that began when somebody signed in for another reason.
+			if j != nil {
+				why = " (" + j.Name + ": " + why + ")"
+			}
+			m.groupNotStarted(g, "it had to wait for a sign-in and did not begin within "+durWords(groupCopiesBeforeMax.Seconds(), nil)+why)
+			return
 		}
 	case "copy-failed", "copy-stuck":
 		// Over when a person answers (retry, start-good, give-up), when
@@ -1499,6 +1825,12 @@ func (m *Manager) groupHeld(g *AppGroup) {
 			clear = true
 		} else if up, _ := m.memberUp(g, j, mem, time.Now()); up {
 			clear = true
+		}
+	case "not-off":
+		j, mem := m.Jobs[h.Job], c.Members[h.Job]
+		clear = j == nil || mem == nil || mem.Out != "" || mem.VMOff != nil || j.busy == "" && !groupMayRun(j)
+		if !clear && j.busy == "" {
+			m.groupMemberOff(g, j, mem, groupOffHeld)
 		}
 	}
 	if clear {
@@ -1538,14 +1870,20 @@ func (m *Manager) groupSourcesOff(g *AppGroup) {
 			continue
 		}
 		if !w.ToldSet {
-			w.Told, w.ToldSet = m.sourceOff(j, m.Nodes[j.SourceNode]), true
+			if w.ToldSet = true; m.servicesBar(j) != "" {
+				// The services stopped for its final copy were started again while the tiers
+				// before it went off: it is the machine in use, and its new VM is not started
+				// from that copy (servicesStop).
+				continue
+			}
+			w.Told = m.sourceOff(j, m.Nodes[j.SourceNode])
 			mem.OffAsked = &now
 			if w.Told {
 				through = false
 			}
 			continue
 		}
-		if w.Told && j.CutSrc != "" && j.srcOffAt.IsZero() && mem.OffAsked != nil && now.Sub(*mem.OffAsked) < m.offWaitFor(j) && m.srcSignsOf(j, now).gone.IsZero() {
+		if m.groupWordAwaited(j, mem, now) {
 			through = false
 		}
 	}
@@ -1556,6 +1894,40 @@ func (m *Manager) groupSourcesOff(g *AppGroup) {
 	}
 }
 
+// groupTellLost: this manager was started again while the sources of g were told to go off or
+// after that. What is known of a source that said so is in its GroupWait. Another one that
+// still reports is told again by itself (toldLost): its order may have been lost with this
+// manager's memory, and its new VM would come up beside it. Reports whether that is still open:
+// a source that went off is silent, and for as long as one may take to find this manager
+// again nothing says which of the two it is. One that is in use again (usedAgain) is left on:
+// its new VM is not started beside it. m.mu held.
+func (m *Manager) groupTellLost(g *AppGroup) (open bool) {
+	now := time.Now()
+	for _, id := range m.groupActive(g.Cut) {
+		j, mem := m.Jobs[id], g.Cut.Members[id]
+		w, src := j.GroupWait, m.Nodes[j.SourceNode]
+		if w == nil || !w.Told || w.Off || w.Starting || mem.StartAsked != nil || src == nil || j.CutSrc == "" || !j.srcToldAt.IsZero() || !j.srcOffAt.IsZero() {
+			continue
+		}
+		if m.toldLost(j, now) {
+			if m.servicesBar(j) != "" {
+				w.Told, j.CutSrc = false, "" // it did not go off, and is not told to: groupBehind says why
+				m.save()
+				continue
+			}
+			if m.usedAgain(j, finalFrom(j)) {
+				continue
+			}
+			j.logStep(trace.Info, "power.source-off", trace.PhStart, "the manager was started again after the source was told to go off, and the hcimig that was told still reports: it is told again", trace.F{"app_group": g.Name})
+			w.Told = m.sourceOff(j, src)
+			mem.OffAsked = &now
+		} else if now.Before(m.upSince.Add(offOrderTime + srcHeardWait)) {
+			open = true
+		}
+	}
+	return open
+}
+
 func tierWait(g *AppGroup) time.Duration {
 	if g.TierWaitSec > 0 {
 		return time.Duration(g.TierWaitSec) * time.Second
@@ -1563,11 +1935,56 @@ func tierWait(g *AppGroup) time.Duration {
 	return groupTierWait
 }
 
+// reportsUp: the new VM of j says itself when its system is up, also where the platform's
+// tools do not: the program that reports from its first start was put into it, its code
+// stands, and the boot image reached this manager from the network in which the system
+// comes up. While that is missing it is not up, however long its VM has been running. The
+// next tier was started two minutes after a database that stood still at its start, because
+// "nothing on this destination says when its system is up" (the lab, 27 December). m.mu held.
+func (m *Manager) reportsUp(j *Job) bool {
+	n := m.Nodes[j.Receiver]
+	if j.Check == nil || j.NewLook == nil || !j.NewLook.Placed || j.ToolsKey == nil || n == nil || n.Remote == "" || j.VMCardsOff != nil || m.elsewhere(j) != "" {
+		return false
+	}
+	ips := m.renewed(j, m.cutIPs(j))
+	for _, a := range ips {
+		if ip := inventory.PlainAddr(a); m.fromNet(j, ip) || m.leaseEnds(j, ip) || m.leaseWord(j, ip) != "" {
+			return true // on that network, or it asks there for an address of its own
+		}
+	}
+	return len(ips) == 0
+}
+
+// notSaidUp: what is waited for of a machine whose system has not said that it started,
+// where something can say it; "" otherwise. m.mu held.
+func (m *Manager) notSaidUp(j *Job) string {
+	switch r := j.Check.row(rowUp); {
+	case j.Tools == "running" || r != nil && r.State == rowChecked || j.Check != nil && j.Check.Person != nil:
+		return ""
+	case j.Tools == "waiting":
+		return "its system has not said that it started (the platform's guest tools do not answer yet): look at its console"
+	case m.reportsUp(j):
+		return "its system has not said that it started (it reports from its first start itself): look at its console"
+	}
+	return ""
+}
+
+// saysOfStart: the finding that Why names is about the start of the new VM or of its system.
+func (c *AfterCheck) saysOfStart() bool {
+	for _, k := range []string{rowStarted, rowUp} {
+		if r := c.row(k); r != nil && r.State == rowLook && r.Text == c.Why {
+			return true
+		}
+	}
+	return false
+}
+
 // memberUp is the one place that decides "this machine of a group is up",
 // so that the next tier may start: the new VM was started and, where the
 // platform reports its guest tools from inside the VM, they answer (the
-// system has started); where nothing can say that, the tier's set wait has
-// passed and the platform says the VM runs. In both cases the ports that
+// system has started); where they do not, its system said so itself
+// (reportsUp); where nothing can say that, the tier's set wait has
+// passed and the platform says the VM runs. In every case the ports that
 // accepted connections before the cutover accept them again: the tools
 // answer before a database does (AfterCheck.Waits). A machine whose
 // new VM is left off by choice, or is started by a person (a destination
@@ -1579,15 +1996,22 @@ func (m *Manager) memberUp(g *AppGroup, j *Job, mem *GroupMember, now time.Time)
 	}
 	if !j.StartDest {
 		mem.UpHow = "left off, as chosen"
+		if j.FoundOff != nil {
+			mem.UpHow = "left off, as its source is"
+		}
 		return true, ""
 	}
 	// The check after the cutover is the first word (aftercheckrun.go): a
-	// machine that needs a look is not up, one that is checked is.
+	// machine that needs a look is not up, one that is checked is. One that
+	// needs it for what nobody waits for is up when its system is.
 	if c := j.Check; c != nil {
-		switch c.State {
-		case checkLook:
+		switch {
+		case c.State == checkLook && !c.wayOnly():
+			if w := m.notSaidUp(j); w != "" && !c.saysOfStart() {
+				return false, w // before a finding that has nothing to do with it: a group was held for "Read the adaptation's warnings" while its machine hung in its start (lab, 2026-12-27)
+			}
 			return false, "its check after the cutover needs a look: " + truncRunes(c.Why, 300)
-		case checkOK:
+		case c.isUp():
 			if j.Tools != "running" {
 				mem.UpHow = "its system is up, as the check after its cutover found"
 				if r := c.row(rowUp); r != nil {
@@ -1596,23 +2020,23 @@ func (m *Manager) memberUp(g *AppGroup, j *Job, mem *GroupMember, now time.Time)
 				return true, ""
 			}
 		}
-		if r := c.row(rowUp); c.Waits != "" && r != nil && r.State == rowChecked {
-			return false, c.Waits
+		if r, w := c.row(rowUp), c.waits(); w != "" && r != nil && r.State == rowChecked {
+			return false, w
 		}
 	}
-	switch j.Tools {
-	case "running":
+	if j.Tools == "running" {
 		mem.UpHow = "its system started (the platform's guest tools answer)"
 		return true, ""
-	case "waiting":
-		return false, "its system has not said that it started (the platform's guest tools do not answer yet): look at its console"
+	}
+	if w := m.notSaidUp(j); w != "" {
+		return false, w
 	}
 	since := now
 	if mem.Started != nil {
 		since = *mem.Started
 	}
 	if w := tierWait(g); now.Sub(since) < w {
-		return false, fmt.Sprintf("it is given %s to start (nothing on this destination says when its system is up)", w)
+		return false, fmt.Sprintf("it is given %s to start (nothing on this destination says when its system is up)", durWords(w.Seconds(), nil))
 	}
 	drv, err := m.driverFor(j)
 	if err != nil || drv.Manual() || j.VM == nil {
@@ -1697,11 +2121,11 @@ func (m *Manager) groupStarting(g *AppGroup) {
 			}
 			allUp = false
 			if now.Sub(*mem.Started) > groupTierLimit {
-				m.groupHold(g, "not-up", j, fmt.Sprintf("its new VM was started %s ago and is not up yet: %s. The machines after it were not started", durWords(groupTierLimit.Seconds(), nil), waitFor), []string{"retry", "start-good"})
+				m.groupHold(g, "not-up", j, fmt.Sprintf("its new VM was started %s ago and is not ready yet: %s. The machines after it were not started", durWords(groupTierLimit.Seconds(), nil), waitFor), []string{"retry", "start-good", "give-up"})
 				return
 			}
 		case j.SourceHold != nil && j.SourceHold.Why == "ran":
-			m.groupHold(g, "source-held", j, "its new VM was not started: its source was started after the final copy, not by hcimig ("+ranWords(j.SrcStarted)+"; see the machine's page). The machines after it wait", []string{"start-good"})
+			m.groupHold(g, "source-held", j, "its new VM was not started: its source was started after the final copy, not by hcimig ("+ranWords(j.SrcStarted)+"; see the machine's page). The machines after it wait", []string{"start-good", "give-up"})
 			return
 		case j.SourceHold != nil:
 			what := "its new VM was not started: its source is not confirmed off (see the machine's page). It starts by itself when the source is off"
@@ -1714,19 +2138,19 @@ func (m *Manager) groupStarting(g *AppGroup) {
 			if j.SourceHold.TooLate != nil {
 				what = "its source worked on for too long after the final copy, so its new VM does not go on by itself: decide on the machine's page"
 			}
-			m.groupHold(g, "source-held", j, what+". The machines after it wait", []string{"start-good"})
+			m.groupHold(g, "source-held", j, what+". The machines after it wait", []string{"start-good", "give-up"})
 			return
 		case j.Back != nil && j.FailedStep == stepGoBack:
 			// Not a start that failed: a person took this machine back to
 			// its source. It is never started again by the group.
-			m.groupHold(g, "went-back", j, "somebody went back from its cutover: its new VM is off and its source works again. The machines after it were not started", []string{"start-good"})
+			m.groupHold(g, "went-back", j, "somebody went back from its cutover: its new VM is off and its source works again. The machines after it were not started", []string{"start-good", "give-up"})
 			return
 		default:
 			if why := m.groupBehind(j); why != "" {
-				m.groupHold(g, "start-failed", j, why, []string{"start-good"})
+				m.groupHold(g, "start-failed", j, why, []string{"start-good", "give-up"})
 				return
 			}
-			m.groupHold(g, "start-failed", j, "its new VM could not be started: "+truncRunes(j.Detail, 300), []string{"retry", "start-good"})
+			m.groupHold(g, "start-failed", j, "its new VM could not be started: "+truncRunes(j.Detail, 300), []string{"retry", "start-good", "give-up"})
 			return
 		}
 	}
@@ -1774,6 +2198,11 @@ func (m *Manager) groupStartMember(group, run, id string) {
 		return
 	}
 	w := j.GroupWait
+	if g.Cut.Phase == "giving-up" { // given up in this moment
+		w.Starting = false
+		m.groupStep(g)
+		return
+	}
 	p := &j.Passes[len(j.Passes)-1]
 	st := m.starterFor(j)
 	scpRoute := j.Target != nil && j.Target.Pool != "" && st != nil
@@ -1800,24 +2229,23 @@ func (m *Manager) groupStartMember(group, run, id string) {
 // groupDone: every tier is up. m.mu held.
 func (m *Manager) groupDone(g *AppGroup) {
 	c := g.Cut
-	n, skipped := 0, 0
+	n, how, but := 0, "every tier is started and up", ""
+	if l := c.skipped(); len(l) > 0 {
+		but = "; not waited for, as a person chose: " + strings.Join(l, ", ")
+		how = "every tier is started" + but
+	}
 	for _, id := range m.groupActive(c) {
-		mem := c.Members[id]
-		if mem.Skip {
-			skipped++
-			continue
-		}
-		if mem.StartAsked != nil {
+		if mem := c.Members[id]; !mem.Skip && mem.StartAsked != nil {
 			n++
-			m.Jobs[id].logStep(trace.Info, "group.cutover", trace.PhOK, fmt.Sprintf("the cutover of application group %s is finished: every tier is started and up", g.Name), trace.F{"app_group": g.Name})
+			m.Jobs[id].logStep(trace.Info, "group.cutover", trace.PhOK, fmt.Sprintf("the cutover of application group %s is finished: %s", g.Name, how), trace.F{"app_group": g.Name})
 		}
 	}
-	msg := fmt.Sprintf("the cutover is finished: %d machine(s) started tier by tier and up, in %s", n, time.Since(c.Asked).Round(time.Second))
-	if skipped > 0 {
-		msg += fmt.Sprintf("; %d not waited for, as a person chose (see each machine)", skipped)
-	}
+	msg := fmt.Sprintf("the cutover is finished: %d machine(s) started tier by tier and up, in %s", n, time.Since(c.Asked).Round(time.Second)) + but
 	m.groupLog(g, trace.Info, trace.PhOK, msg, nil)
 	m.groupEnd(g, "done", "")
+	if len(c.Later) > 0 && len(m.groupOpen(g)) > 0 {
+		m.groupWaits(g, c.begun(), c.By, nil)
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -1825,6 +2253,34 @@ func (m *Manager) groupDone(g *AppGroup) {
 
 func (c *GroupCut) decided(by, what string) {
 	c.Decisions = append(c.Decisions, fmt.Sprintf("%s %s: %s", time.Now().UTC().Format("2006-01-02 15:04:05Z"), by, what))
+}
+
+// groupLeaves: the machines that a person's word to go on leaves out of the held cutover
+// before any new VM is started, in start order. m.mu held.
+func (m *Manager) groupLeaves(c *GroupCut) []string {
+	var out []string
+	h := c.Hold
+	if h == nil {
+		return out
+	}
+	for _, id := range m.groupActive(c) {
+		j, mem := m.Jobs[id], c.Members[id]
+		switch c.Phase {
+		case "copies-before":
+			if j.State == "failed" || h.Job == id && (copyStuck(j) || heldForCopy(h)) {
+				out = append(out, id)
+			}
+		case "final-copies", "waiting":
+			if j.GroupWait != nil || mem.FinalAsked == nil || mem.Ahead && mem.Turn == nil && !memberFailed(mem, j) {
+				continue // ready, or it is not its tier's turn yet
+			}
+			if h.Why == "member-failed" && !memberFailed(mem, j) {
+				continue // still on its way: waited for
+			}
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // groupStartGood: a person's recorded word to go on without the machines
@@ -1839,17 +2295,13 @@ func (m *Manager) groupStartGood(g *AppGroup, by string) error {
 	switch c.Phase {
 	case "copies-before":
 		var out []string
-		for _, id := range m.groupActive(c) {
+		for _, id := range m.groupLeaves(c) {
 			j, mem := m.Jobs[id], c.Members[id]
 			why := "its copy before the cutover failed"
-			switch {
-			case j.State == "failed":
-			case h.Job == id && (copyStuck(j) || heldForCopy(h)):
+			if j.State != "failed" {
 				// Its copy still tries by itself; it is no longer waited
 				// for. Its copy goes on as its own (it is not stopped).
 				why = "its copy before the cutover could not reach the new VM"
-			default:
-				continue
 			}
 			if j.State == "failed" {
 				m.cancelRetry(j, "to go on without it in the cutover of its application group")
@@ -1868,15 +2320,12 @@ func (m *Manager) groupStartGood(g *AppGroup, by string) error {
 		m.groupLog(g, trace.Warn, trace.PhOK, fmt.Sprintf("%s chose to go on without %s", by, strings.Join(out, ", ")), trace.F{"by": by, "left_out": out})
 	case "final-copies", "waiting":
 		var out []string
-		for _, id := range m.groupActive(c) {
+		for _, id := range m.groupLeaves(c) {
 			j, mem := m.Jobs[id], c.Members[id]
-			if j.GroupWait != nil || mem.FinalAsked == nil || mem.Ahead && mem.Turn == nil && !memberFailed(mem, j) {
-				continue // ready, or it is not its tier's turn yet
+			mem.Out = "left out by " + by + ": it was not ready in time"
+			if memberFailed(mem, j) {
+				mem.Out = "left out by " + by + ": its cutover had failed"
 			}
-			if h.Why == "member-failed" && !memberFailed(mem, j) {
-				continue // still on its way: waited for
-			}
-			mem.Out = "left out by " + by + ": it was not ready (" + h.Why + ")"
 			out = append(out, j.Name)
 			what := "it is not started with the group. Its own cutover goes on by itself if it is still running; otherwise it stays as it is (a source that was shut down or disconnected for it is put back), and is cut over on its own later"
 			j.logStep(trace.Warn, "group.cutover", trace.PhSkip, fmt.Sprintf("%s chose to start the machines of application group %s that are good without this one: %s", by, g.Name, what), trace.F{"app_group": g.Name, "by": by})
@@ -1895,6 +2344,15 @@ func (m *Manager) groupStartGood(g *AppGroup, by string) error {
 		c.decided(by, "go on without waiting for "+j.Name)
 		j.logStep(trace.Warn, "group.cutover", trace.PhSkip, fmt.Sprintf("%s chose to go on with the next tiers of application group %s without waiting for this machine (%s)", by, g.Name, h.Text), trace.F{"app_group": g.Name, "by": by})
 		m.groupLog(g, trace.Warn, trace.PhOK, fmt.Sprintf("%s chose to go on without waiting for %s", by, j.Name), trace.F{"by": by, "job": j.ID})
+	case "giving-up", "going-back":
+		j, mem := m.Jobs[h.Job], c.Members[h.Job]
+		if j == nil || mem == nil {
+			break
+		}
+		mem.Out = "left out by " + by + ": its new VM could not be powered off"
+		c.decided(by, "go on without "+j.Name)
+		j.logStep(trace.Warn, "group.give-up", trace.PhSkip, fmt.Sprintf("%s chose to take the other machines of application group %s back without this one: its new VM could not be powered off, and it and its source are left as they are. To return to its source, use Go back on this machine's page", by, g.Name), trace.F{"app_group": g.Name, "by": by})
+		m.groupLog(g, trace.Warn, trace.PhOK, fmt.Sprintf("%s chose to go on without %s", by, j.Name), trace.F{"by": by, "job": j.ID})
 	default:
 		return errors.New("nothing can be left out at this point of the cutover")
 	}
@@ -1943,8 +2401,8 @@ func (m *Manager) groupRetry(g *AppGroup, by string) error {
 				// Its copy still tries by itself (its reader's attempts):
 				// it is given the group's hold time again from now.
 				mem.WaitFrom = &now
-				names = append(names, fmt.Sprintf("%s (its copy still tries by itself: waited for another %s)", j.Name, holdAfter(g)))
-				j.logStep(trace.Info, "group.cutover", trace.PhStart, fmt.Sprintf("%s chose to try again: this machine's copy before the cutover of application group %s goes on trying to reach the new VM by itself and is waited for another %s", by, g.Name, holdAfter(g)), trace.F{"app_group": g.Name, "by": by})
+				names = append(names, fmt.Sprintf("%s (its copy still tries by itself: waited for another %s)", j.Name, durWords(holdAfter(g).Seconds(), nil)))
+				j.logStep(trace.Info, "group.cutover", trace.PhStart, fmt.Sprintf("%s chose to try again: this machine's copy before the cutover of application group %s goes on trying to reach the new VM by itself and is waited for another %s", by, g.Name, durWords(holdAfter(g).Seconds(), nil)), trace.F{"app_group": g.Name, "by": by})
 				continue
 			}
 			if j.State != "failed" {
@@ -1979,7 +2437,7 @@ func (m *Manager) groupRetry(g *AppGroup, by string) error {
 		}
 		c.FirstReady = &now // the others are given their time again
 		if len(names) == 0 {
-			c.decided(by, fmt.Sprintf("wait longer (another %s for the machines that are not ready)", holdAfter(g)))
+			c.decided(by, fmt.Sprintf("wait longer (another %s for the machines that are not ready)", durWords(holdAfter(g).Seconds(), nil)))
 		} else {
 			c.decided(by, "try again: "+strings.Join(names, ", "))
 		}
@@ -1988,10 +2446,11 @@ func (m *Manager) groupRetry(g *AppGroup, by string) error {
 		if j == nil || mem == nil {
 			break
 		}
+		what := "try again: " + j.Name
 		switch h.Why {
 		case "start-failed":
 			if why := m.groupBehind(j); why != "" {
-				h.Text, h.Choices = why, []string{"start-good"}
+				h.Text, h.Choices = why, []string{"start-good", "give-up"}
 				m.save()
 				return errors.New(why)
 			}
@@ -2005,6 +2464,7 @@ func (m *Manager) groupRetry(g *AppGroup, by string) error {
 			return fmt.Errorf("somebody went back from the cutover of %s: its new VM is off and its source works again, so it is not started again here. Go on without it, or cut it over again later on its own page", j.Name)
 		case "not-up":
 			mem.Started, mem.power = &now, ""
+			what = "wait longer"
 		default:
 			when := "is confirmed off"
 			if j.SourceHold != nil && j.SourceHold.Why == holdServices {
@@ -2012,24 +2472,44 @@ func (m *Manager) groupRetry(g *AppGroup, by string) error {
 			}
 			return errors.New("its new VM starts by itself when its source " + when + ": check the source, or start the new VM on the machine's page")
 		}
-		c.decided(by, "try again: "+j.Name)
+		c.decided(by, what)
+	case "giving-up", "going-back":
+		if j, mem := m.Jobs[h.Job], c.Members[h.Job]; j != nil && mem != nil {
+			mem.offSaid = mem.offAway // they have shut it down, as the hold says
+			mem.offTries, mem.offAsked, mem.offAway = 0, time.Time{}, false
+			c.decided(by, "try again: "+j.Name)
+		}
 	default:
 		return errors.New("nothing can be tried again at this point of the cutover")
 	}
-	m.groupLog(g, trace.Info, trace.PhStart, by+" chose to try again", trace.F{"by": by})
+	said := " chose to try again"
+	if holdWaits(h.Why) {
+		said = " chose to wait longer"
+	}
+	m.groupLog(g, trace.Info, trace.PhStart, by+said, trace.F{"by": by})
 	c.unhold()
 	return nil
 }
 
-// groupGiveUp: a person gives the cutover up before any new VM is started
-// and before the sources that are still on were told anything. m.mu held.
-func (m *Manager) groupGiveUp(g *AppGroup, by string) error {
-	if c := g.Cut; c.active() && (c.Phase == "final-copies" || c.Phase == "waiting") {
+// groupGiveUp: a person gives the cutover up. typed: their confirmation, needed
+// once new VMs were started (groupUndo.Confirm). m.mu held; released for the
+// platforms.
+func (m *Manager) groupGiveUp(g *AppGroup, by, typed string) error {
+	if g.Cut.active() && g.Cut.Phase == "going-back" {
+		return errors.New("this group's cutover is over, and the group goes back to its sources already")
+	}
+	if err := m.groupUndoes(g).refuses(typed, "Giving up powers them off"); err != nil {
+		return err
+	}
+	if c := g.Cut; c.active() && c.Phase != "copies-before" && c.Phase != "giving-up" {
 		if err := m.groupVMsRun(c); err != nil {
 			return err
 		}
 	}
 	c := g.Cut // as it is now: the platforms were asked
+	if err := m.groupUndoes(g).refuses(typed, "Giving up powers them off"); err != nil {
+		return err
+	}
 	if !c.active() {
 		if g.Plan == nil || m.now().Before(*g.Plan) {
 			return errors.New("this group has no cutover to give up")
@@ -2037,7 +2517,7 @@ func (m *Manager) groupGiveUp(g *AppGroup, by string) error {
 		// Its planned time has come and it waits for its machines: it would
 		// begin the moment the last of them is ready.
 		at := g.Plan.Format("2006-01-02 15:04 MST")
-		g.Plan, g.PlanWait = nil, ""
+		g.planFor(nil)
 		for _, j := range m.groupJobs(g.Name) {
 			if j.State != "done" {
 				j.logStep(trace.Info, "cutover.plan", trace.PhSkip, "the cutover of its application group "+g.Name+", planned for "+at+", had not begun and was taken back by "+by, trace.F{"app_group": g.Name, "by": by})
@@ -2058,33 +2538,43 @@ func (m *Manager) groupGiveUp(g *AppGroup, by string) error {
 		}
 		m.groupNotStarted(g, "given up by "+by+" before the final copies")
 		return nil
-	case "final-copies", "waiting":
 	case "giving-up":
 		return nil
-	default:
-		return errors.New("this cutover can no longer be given up: the new VMs are being started, or the sources were told to go off. When it has ended, use Go back on each machine's page")
+	}
+	when := "before any new VM was started"
+	if u := m.groupUndoes(g); u != nil && len(u.Started) > 0 {
+		when = "after new VMs were started (" + strings.Join(u.Started, ", ") + "), which are powered off first"
 	}
 	c.decided(by, "give up")
 	c.unhold()
 	c.Why = "given up by " + by
 	m.groupSetTier(c, "giving-up", 1)
 	for _, id := range m.groupActive(c) {
-		m.Jobs[id].logStep(trace.Warn, "group.give-up", trace.PhStart, fmt.Sprintf("%s gave up the cutover of application group %s before any new VM was started: what was done for it is taken back, the sources first in start order", by, g.Name), trace.F{"app_group": g.Name, "by": by})
+		m.Jobs[id].logStep(trace.Warn, "group.give-up", trace.PhStart, fmt.Sprintf("%s gave up the cutover of application group %s %s: what was done for it is taken back, the sources first in start order", by, g.Name, when), trace.F{"app_group": g.Name, "by": by})
 	}
-	m.groupLog(g, trace.Warn, trace.PhStart, by+" gave the cutover up before any new VM was started: the sources that were shut down or disconnected for it come back in start order, the new VMs go back to the boot image", trace.F{"by": by})
+	m.groupLog(g, trace.Warn, trace.PhStart, by+" gave the cutover up "+when+": the sources that were shut down or disconnected for it come back in start order, the new VMs go back to the boot image", trace.F{"by": by})
 	m.groupStep(g)
 	return nil
 }
 
 // groupVMsRun: why the cutover is not given up. Somebody has started new VMs that wait
-// for the group on the platform (startedThere). A platform that does not answer changes
-// nothing, and is asked once. m.mu held; released for the platforms.
+// for the group on the platform (startedThere), or the platform started one after all that
+// it had refused to start (refusedRuns). A platform that does not answer changes nothing,
+// and is asked once. m.mu held; released for the platforms.
 func (m *Manager) groupVMsRun(c *GroupCut) error {
 	var run []string
 	silent := map[string]bool{}
 	for _, id := range m.groupActive(c) {
 		j := m.Jobs[id]
 		if j == nil || j.busy != "" || silent[j.Destination] {
+			continue
+		}
+		if j.StartRefused != "" {
+			if err := m.refusedRuns(j); err != nil && j.State == "done" {
+				return fmt.Errorf("nothing was given up: the platform started the new VM of %s after all, so the cutover of the group goes on. To return to the sources, give it up again", j.Name)
+			} else if err != nil {
+				return err
+			}
 			continue
 		}
 		runs, err := m.startedThere(j)
@@ -2100,23 +2590,32 @@ func (m *Manager) groupVMsRun(c *GroupCut) error {
 		"To keep them, let the group's cutover go on (hcimig finds that they run). To return to the sources, power them off on the platform, then give the cutover up once more")
 }
 
-// groupGivingUp undoes a cutover that was given up: running final copies
-// are stopped, new VMs that were ready go back to the boot image, and the
-// sources that were shut down or disconnected before their final copy come
-// back tier by tier in start order (srcBackOnTick does it once a machine
-// is released). m.mu held.
+// groupGivingUp undoes a cutover that was given up, or that the group goes back
+// from (groupGoBack: every machine of it runs on its new VM): running final copies
+// are stopped, new VMs that were started are powered off, those that were
+// ready go back to the boot image, and the sources that were shut down or
+// disconnected come back tier by tier in start order (srcBackDue does it
+// once a machine is released). m.mu held.
 func (m *Manager) groupGivingUp(g *AppGroup) {
 	c := g.Cut
 	now := time.Now()
 	pending := false
 	for _, id := range m.groupActive(c) {
 		j, mem := m.Jobs[id], c.Members[id]
-		if mem.GaveUp {
+		if mem.GaveUp || mem.VMOff != nil {
 			continue
 		}
 		switch {
-		case j.busy != "":
+		case j.busy != "" || j.GroupWait != nil && j.GroupWait.Starting:
 			pending = true
+		case groupMayRun(j):
+			if m.groupOffHold(g, j, mem) {
+				return
+			}
+			m.groupMemberOff(g, j, mem, groupOffAgain)
+			pending = true
+		case m.groupWordAwaited(j, mem, now) && agentInside(m.Nodes[j.SourceNode]) && !offOrderWaits(j, m.Nodes[j.SourceNode]):
+			pending = true // it is at its shutdown: who starts it again depends on its word
 		case j.GroupWait != nil:
 			m.groupMemberBack(g, j)
 			mem.GaveUp = true
@@ -2160,11 +2659,24 @@ func (m *Manager) groupGivingUp(g *AppGroup) {
 	if pending {
 		return
 	}
+	for _, id := range m.groupActive(c) {
+		if mem := c.Members[id]; mem.VMOff != nil && !mem.GaveUp {
+			m.groupTakesBack(g, m.Jobs[id], mem)
+		}
+	}
+	if c.Tier > c.Tiers && c.Phase == "going-back" {
+		m.groupWentBack(g)
+		return
+	}
 	if c.Tier > c.Tiers {
 		for _, id := range m.groupActive(c) {
 			m.Jobs[id].logStep(trace.Info, "group.give-up", trace.PhOK, fmt.Sprintf("the cutover of application group %s is given up and taken back. Cut the group over again when the cause is removed", g.Name), trace.F{"app_group": g.Name})
 		}
-		m.groupLog(g, trace.Warn, trace.PhOK, "the cutover is given up and taken back: no new VM was started", nil)
+		how := "no new VM was started"
+		if off := c.tookOff(); len(off) > 0 {
+			how = "new VMs that had been started are off again: " + strings.Join(off, ", ")
+		}
+		m.groupLog(g, trace.Warn, trace.PhOK, "the cutover is given up and taken back: "+how, nil)
 		m.groupEnd(g, "given-up", c.Why)
 		return
 	}
@@ -2173,8 +2685,9 @@ func (m *Manager) groupGivingUp(g *AppGroup) {
 		j, mem := m.Jobs[id], c.Members[id]
 		if !mem.Released {
 			mem.Released = true
-			if j.SrcOffFirst || j.SrcNetOffFirst {
+			if j.srcAway() {
 				mem.BackAsked = &now
+				m.srcBackDue(j)
 				wait = true
 			}
 			continue
@@ -2184,7 +2697,7 @@ func (m *Manager) groupGivingUp(g *AppGroup) {
 		}
 	}
 	if !wait {
-		m.groupSetTier(c, "giving-up", c.Tier+1)
+		m.groupSetTier(c, c.Phase, c.Tier+1)
 	} else {
 		m.save()
 	}
@@ -2195,15 +2708,43 @@ func (m *Manager) groupGivingUp(g *AppGroup) {
 // and its new VM is restarted from the boot image so that it can be copied
 // to again. m.mu held; the restart runs on its own.
 func (m *Manager) groupMemberBack(g *AppGroup, j *Job) {
+	usual := "Nothing was done to its source: it still runs, on the network, with hcimig on it"
+	told := j.GroupWait.ToldSet
+	if told {
+		usual = m.groupNotTaken(j)
+	}
 	switched := m.groupUnready(g, j, "the cutover of its application group "+g.Name+" was given up")
 	j.FailedStep = "group.give-up"
-	src := m.srcUntouchedNow(j, "Nothing was done to its source: it still runs, on the network, with hcimig on it")
-	if switched {
-		j.Detail = fmt.Sprintf("the cutover of application group %s was given up before any new VM was started. This machine's new VM was not started; it is started from the boot image again, so that it can be copied to. %s. Cut over again when the cause is removed (the next copy compares everything)", g.Name, src)
+	src := ""
+	if told {
+		src = m.heldSourceBack(j, usual)
 	} else {
-		j.Detail = fmt.Sprintf("the cutover of application group %s was given up before any new VM was started. This machine's new VM was not switched and not started. %s. Cut over again when the cause is removed (the next copy compares everything)", g.Name, src)
+		src = m.srcUntouchedNow(j, usual)
+	}
+	if switched {
+		j.Detail = fmt.Sprintf("the cutover of application group %s was given up. This machine's new VM was not started; it is started from the boot image again, so that it can be copied to. %s. Cut over again when the cause is removed (the next copy compares everything)", g.Name, src)
+	} else {
+		j.Detail = fmt.Sprintf("the cutover of application group %s was given up. This machine's new VM was not switched and not started. %s. Cut over again when the cause is removed (the next copy compares everything)", g.Name, src)
 	}
 	j.addLog(j.Detail)
+}
+
+// groupNotTaken is srcNotTaken for a machine that waits for its group: its source was told
+// to go off, and what a cutover of its own would be held for is known without a hold. m.mu
+// held.
+func (m *Manager) groupNotTaken(j *Job) string {
+	now := time.Now()
+	if j.GroupWait.Told && !j.srcOffOK && m.srcSignsOf(j, now).gone.IsZero() {
+		h := &SourceHold{At: now.UTC(), Why: "silent", After: j.after()}
+		if !j.srcOffAt.IsZero() {
+			h.Why = "failed"
+		} else if w := j.offWatch; w.useful() {
+			h.Answers = w.ans
+		}
+		j.SourceHold = h
+		defer func() { j.SourceHold = nil }()
+	}
+	return m.srcNotTaken(j)
 }
 
 // groupUnready: that, without a word on why the machine is not ready any more.

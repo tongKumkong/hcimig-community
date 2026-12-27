@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"hcimig/internal/inventory"
 )
@@ -37,12 +38,43 @@ func TestLinuxListens(t *testing.T) {
 	if err := os.Symlink("socket:[901]", filepath.Join(proc, "77/fd/5")); err != nil {
 		t.Fatal(err)
 	}
-	want := []inventory.Listen{{Port: 2049}, {Port: 5432, By: "postgres", Unit: "postgresql@15-main.service"}}
-	if got := linuxListens(proc); !reflect.DeepEqual(got, want) {
-		t.Fatalf("%+v, want %+v", got, want)
+	udp := func(port, inode int) string {
+		return fmt.Sprintf("  271: 00000000:%04X 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 %d 2 0000000000000000 0\n", port, inode)
 	}
+	put("net/udp", "   sl  local_address rem_address   st\n"+udp(514, 911))
+	put("88/comm", "syslog-ng\n")
+	put("88/cgroup", "0::/system.slice/syslog-ng.service\n")
+	if err := os.MkdirAll(filepath.Join(proc, "88/fd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("socket:[911]", filepath.Join(proc, "88/fd/7")); err != nil {
+		t.Fatal(err)
+	}
+	var s steady
+	now := time.Now()
+	look := func(what string, udp ...inventory.Listen) {
+		t.Helper()
+		tcp, got := linuxListens(proc, &s, now)
+		if want := []inventory.Listen{{Port: 2049}, {Port: 5432, By: "postgres", Unit: "postgresql@15-main.service"}}; !reflect.DeepEqual(tcp, want) {
+			t.Fatalf("%s: %+v, want %+v", what, tcp, want)
+		}
+		if !reflect.DeepEqual(got, udp) {
+			t.Fatalf("%s: UDP %+v, want %+v", what, got, udp)
+		}
+	}
+	log := inventory.Listen{Port: 514, UDP: true, By: "syslog-ng", Unit: "syslog-ng.service"}
+	look("the first look", log)
 	put("77/comm", "not read again\n")
-	if got := linuxListens(proc); !reflect.DeepEqual(got, want) {
-		t.Fatalf("the second look: %+v, want %+v", got, want)
-	}
+	look("the second look", log)
+
+	// What opens a UDP port for a call is not named after it; a service that
+	// somebody installs is, an hour later.
+	put("net/udp", "   sl  local_address rem_address   st\n"+udp(514, 911)+udp(10010, 912))
+	now = now.Add(5 * time.Minute)
+	look("a call", log)
+	put("net/udp", "   sl  local_address rem_address   st\n"+udp(514, 911)+udp(162, 913))
+	now = now.Add(5 * time.Minute)
+	look("a new service", log)
+	now = now.Add(time.Hour)
+	look("an hour later", inventory.Listen{Port: 162, UDP: true}, log)
 }

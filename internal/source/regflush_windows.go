@@ -48,8 +48,8 @@ func flushHive(name string) error {
 }
 
 // flushRegistry: the final copy's call (regflush.go).
-func (o *Options) flushRegistry() {
-	line, warn := flushHives(loadedHives(), flushHive, hiveFlushMost)
+func (o *Options) flushRegistry(before string) {
+	line, warn := flushHives(loadedHives(), flushHive, hiveFlushMost, before)
 	if warn {
 		line = "WARNING: " + line
 	}

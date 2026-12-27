@@ -29,6 +29,63 @@ func apiPost(t *testing.T, m *Manager, url, body string) (int, []byte) {
 	return resp.StatusCode, b.Bytes()
 }
 
+// Who renames a destination or a wave holds the manager's lock and asks for that of the
+// batches. A batch that adds machines must not ask for them the other way round: both
+// waited for ever then, and with them every agent and every page.
+func TestABatchKeepsTheOrderOfTheLocks(t *testing.T) {
+	m, srv := testManager(t)
+	var calls int32
+	var rows []vmRow
+	for i := 1; i <= 8; i++ {
+		rows = append(rows, vmRow{Ref: fmt.Sprintf("vm-%d", i), Name: fmt.Sprintf("web%02d", i), Power: "poweredOn", Origin: &Origin{Cluster: "A"}})
+	}
+	connKinds["batch-locks"] = listKind{rows: &rows, calls: &calls}
+	t.Cleanup(func() { delete(connKinds, "batch-locks") })
+	m.locked(func() {
+		m.Conns["lab"] = &Connection{Name: "lab", Kind: "batch-locks", URL: "https://vc.example.test/sdk", password: "x"}
+		m.Dests["hci-a"] = &Destination{Name: "hci-a", Driver: "auto-test"}
+	})
+	m.attachFn = func(c *Connection, ref, name string) error {
+		m.register(&RegisterReq{Kind: "agent", Name: name, SourceURL: c.URL, VMRef: ref, Machine: &inventory.Machine{Platform: "vmware", OS: "Debian",
+			Firmware: "bios", CPUs: 1, MemoryMB: 512, Disks: []inventory.Disk{{Name: "sda", Size: 1 << 30, Boot: true}}}}, "127.0.0.1")
+		return nil
+	}
+	code, body := apiPost(t, m, srv.URL+"/api/jobs/batch", `{"connection":"lab","select":{"cluster":"A"},"setup":{"destination":"hci-a"}}`)
+	var b Batch
+	json.Unmarshal(body, &b)
+	if code != 202 || b.Total != 8 {
+		t.Fatalf("%d %s", code, body)
+	}
+	// The agents that ask for work: with them the manager's lock goes to whoever waited longest.
+	var over atomic.Bool
+	defer over.Store(true)
+	for i := 0; i < 8; i++ {
+		go func() {
+			for !over.Load() {
+				m.locked(func() { time.Sleep(300 * time.Microsecond) })
+			}
+		}()
+	}
+	free, state := true, "running"
+	for end := time.Now().Add(20 * time.Second); free && state == "running" && time.Now().Before(end); {
+		m.mu.Lock() // as whoever renames
+		free = m.bt.mu.TryLock()
+		for i := 0; i < 100 && !free; i++ {
+			time.Sleep(time.Millisecond)
+			free = m.bt.mu.TryLock()
+		}
+		if free {
+			state = m.bt.byID[b.ID].State
+			m.bt.mu.Unlock()
+		}
+		m.mu.Unlock()
+	}
+	over.Store(true)
+	if b = waitBatch(t, m, srv.URL, b.ID); !free || b.State != "done" || b.Added != 8 {
+		t.Errorf("the lock of the batches was free for whoever has the manager's: %v. The batch: %s, %s", free, b.State, b.Progress)
+	}
+}
+
 func TestBatchAddAndAct(t *testing.T) {
 	m, srv := testManager(t)
 	var calls int32

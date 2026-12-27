@@ -1,35 +1,40 @@
 package source
 
 import (
-	"context"
-	"encoding/binary"
-	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/sockets"
 )
 
-var procGetExtendedTCPTable = syscall.NewLazyDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
+// udpRoles: the services in Windows' svchost whose UDP ports other machines ask: the
+// server roles for addresses, sign-in to a network (RADIUS), installing over the
+// network and dial-in. The others there open theirs on every Windows.
+var udpRoles = map[string]bool{"DHCPServer": true, "IAS": true, "WDSServer": true, "RemoteAccess": true}
 
-// localListens: the TCP ports this Windows serves to others, from its own
-// table of listeners. Nothing is connected to.
-func localListens() []inventory.Listen {
+// udpRole: does this one serve others by UDP? The time service has its port open
+// where it only asks others, too.
+func udpRole(service string) bool {
+	if service == "W32Time" {
+		on, _ := regDword(`SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpServer`, "Enabled")
+		return on == 1
+	}
+	return udpRoles[service]
+}
+
+// localListens: the ports this Windows serves to others, from its own tables.
+// Nothing is connected to.
+func localListens() (tcp, udp []inventory.Listen) {
 	procs := processes()
 	serviceOf := serviceFinder(procs, servicePIDs(), startedAt)
-	var all []inventory.Listen
-	add := func(loopback bool, port, pid uint32) {
-		if loopback {
-			return
-		}
-		// The port stands in network byte order in the low 16 bits.
-		l := inventory.Listen{Port: int(port&0xff)<<8 | int(port>>8&0xff), By: procs[pid].name}
-		if !strings.EqualFold(l.By, "svchost") { // Windows' own services
+	for _, p := range steadyUDP.keep(sockets.Ports(), time.Now()) {
+		pid := uint32(p.Owner)
+		l := inventory.Listen{Port: p.Port, By: procs[pid].name}
+		switch {
+		case !strings.EqualFold(l.By, "svchost"):
 			// The service first: one may have its program in a person's
 			// session.
 			if l.Unit = serviceOf(pid); l.Unit == "" {
@@ -37,71 +42,30 @@ func localListens() []inventory.Listen {
 					l.Unit = "session-" + strconv.Itoa(int(s))
 				}
 			}
+		case p.UDP: // Windows' own services: it says which one opened the port
+			s := p.Service()
+			if !udpRole(s) {
+				continue
+			}
+			l.By, l.Unit = s, s
 		}
-		all = append(all, l)
-	}
-	for _, r := range tcpRows(inet, ownerPIDListener, 24) { // state, address, port, remote address, remote port, pid
-		add(r[4] == 127, binary.LittleEndian.Uint32(r[8:]), binary.LittleEndian.Uint32(r[20:]))
-	}
-	for _, r := range tcpRows(inet6, ownerPIDListener, 56) { // address (16), scope, port, remote address (16), scope, port, state, pid
-		lo := r[15] == 1
-		for _, b := range r[:15] {
-			lo = lo && b == 0
+		if p.UDP {
+			udp = append(udp, l)
+		} else {
+			tcp = append(tcp, l)
 		}
-		add(lo, binary.LittleEndian.Uint32(r[20:]), binary.LittleEndian.Uint32(r[52:]))
 	}
-	from, to := dynamicPorts()
-	return inventory.FixedListens(all, from, to)
-}
-
-const (
-	inet, inet6 = 2, 23
-	// TCP_TABLE_CLASS: what listens, and what is connected.
-	ownerPIDListener, ownerPIDConnections = 3, 4
-)
-
-// tcpRows asks for the listeners or the connections of one address family:
-// rows of size bytes each. nil: the call failed, or there are none.
-func tcpRows(family, class, size uintptr) (rows [][]byte) {
-	if procGetExtendedTCPTable.Find() != nil {
-		return nil
-	}
-	n := uint32(16 << 10)
-	for i := 0; i < 5; i++ {
-		buf := make([]byte, n)
-		r, _, _ := procGetExtendedTCPTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)), 0, family, class, 0)
-		if r == uintptr(syscall.ERROR_INSUFFICIENT_BUFFER) {
-			continue // n is what it takes now
-		}
-		if r != 0 {
-			return nil
-		}
-		b := buf[4:]
-		for c := binary.LittleEndian.Uint32(buf); c > 0 && uintptr(len(b)) >= size; c-- {
-			rows = append(rows, b[:size])
-			b = b[size:]
-		}
-		return rows
-	}
-	return nil
+	from, to := sockets.HandOut(false)
+	tcp = inventory.FixedListens(tcp, from, to)
+	from, to = sockets.HandOut(true)
+	return tcp, inventory.FixedUDP(udp, from, to)
 }
 
 // processes: the running programs by process id, all from one snapshot.
 func processes() map[uint32]proc {
 	out := map[uint32]proc{}
-	h, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return out
-	}
-	defer syscall.CloseHandle(h)
-	var e syscall.ProcessEntry32
-	e.Size = uint32(unsafe.Sizeof(e))
-	for err = syscall.Process32First(h, &e); err == nil; err = syscall.Process32Next(h, &e) {
-		n := syscall.UTF16ToString(e.ExeFile[:])
-		if strings.HasSuffix(strings.ToLower(n), ".exe") {
-			n = n[:len(n)-4]
-		}
-		out[e.ProcessID] = proc{name: n, parent: e.ParentProcessID}
+	for id, p := range sockets.Processes() {
+		out[id] = proc{name: p.Name, parent: p.Parent}
 	}
 	return out
 }
@@ -109,48 +73,22 @@ func processes() map[uint32]proc {
 // startedAt: when a process was created, in units of 100 ns; false where
 // Windows does not say it.
 func startedAt(pid uint32) (int64, bool) {
+	at, _, ok := timesOf(pid)
+	return at, ok
+}
+
+// timesOf: that, and how much of the processors it has used since.
+func timesOf(pid uint32) (at int64, used time.Duration, ok bool) {
 	const queryLimited = 0x1000 // PROCESS_QUERY_LIMITED_INFORMATION, from Windows Vista on
 	h, err := syscall.OpenProcess(queryLimited, false, pid)
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
 	defer syscall.CloseHandle(h)
 	var created, ended, kernel, user syscall.Filetime
 	if syscall.GetProcessTimes(h, &created, &ended, &kernel, &user) != nil {
-		return 0, false
+		return 0, 0, false
 	}
-	return int64(created.HighDateTime)<<32 | int64(created.LowDateTime), true
-}
-
-var (
-	dynamicOnce sync.Once
-	dynamicFrom = 49152
-	dynamicTo   = 65535
-)
-
-// dynamicPorts: the range from which Windows hands out ports by itself.
-// 49152 to 65535 unless somebody changed it (Exchange's setup makes it start
-// at 6005). Asked once: netsh only shows it.
-func dynamicPorts() (from, to int) {
-	dynamicOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "netsh", "int", "ipv4", "show", "dynamicport", "tcp")
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		b, err := cmd.Output()
-		if err != nil {
-			return
-		}
-		// The words are in the system's language, the two numbers are not:
-		// the first port and how many.
-		var n []int
-		for _, s := range regexp.MustCompile(`:\s*([0-9]+)\s`).FindAllStringSubmatch(string(b)+"\n", -1) {
-			v, _ := strconv.Atoi(s[1])
-			n = append(n, v)
-		}
-		if len(n) == 2 && n[0] > 0 && n[1] > 0 && n[0]+n[1] <= 65536 {
-			dynamicFrom, dynamicTo = n[0], n[0]+n[1]-1
-		}
-	})
-	return dynamicFrom, dynamicTo
+	n := func(t syscall.Filetime) int64 { return int64(t.HighDateTime)<<32 | int64(t.LowDateTime) }
+	return n(created), time.Duration(n(kernel)+n(user)) * 100, true
 }

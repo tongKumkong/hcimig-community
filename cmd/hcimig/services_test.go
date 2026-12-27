@@ -20,9 +20,15 @@ type fakeSvc struct {
 	noStop   map[string]bool
 	noStart  map[string]bool
 	lookFail map[string]bool
+	shown    map[string]string // what the Services window displays -> the service
 	calls    []string
 	looks    int
 	atRuns   func()
+}
+
+// stopServicesFor stops them before a copy reads.
+func stopServicesFor(lt *trace.Logger, ctl svcControl, st svcStore, job string, names []string, budget time.Duration, halt func() bool) ([]string, error) {
+	return stopServices(lt, ctl, st, job, names, budget, halt, true)
 }
 
 func newFakeSvc(running ...string) *fakeSvc {
@@ -48,6 +54,9 @@ func (f *fakeSvc) Look(name string) (svcState, error) {
 		return svcState{}, errors.New("no answer from Windows within 1m0s")
 	}
 	k, ok := f.key(name)
+	if !ok {
+		k, ok = f.shown[name]
+	}
 	if !ok {
 		return svcState{}, nil
 	}
@@ -529,7 +538,7 @@ func TestServiceScriptsTakeOnlyNames(t *testing.T) {
 		ran = append(ran, script)
 		return "OK|\nNAME|A\nSTATE|Running\nEND|\n", nil
 	}}
-	for _, bad := range []string{"", "a b", "a'b", "a;b", "a`b", "$(x)", strings.Repeat("a", 81)} {
+	for _, bad := range []string{"", " a", "a ", "a,b", "a'b", "a;b", "a`b", "$(x)'", "a*", "a[b]", "a\nb", strings.Repeat("a", 201)} {
 		if _, err := w.Look(bad); err == nil {
 			t.Errorf("Look took %q", bad)
 		}
@@ -548,6 +557,38 @@ func TestServiceScriptsTakeOnlyNames(t *testing.T) {
 	}
 	if len(ran) != 1 || !strings.Contains(ran[0], "Get-Service -Name 'MSSQL$PAYROLL'") || !strings.Contains(ran[0], "-Seconds 90") {
 		t.Fatalf("script: %v", ran)
+	}
+}
+
+// A name can hold blanks, brackets and #: Windows' internal database, which the
+// dialog itself says to name, was refused, and a service of such a name that depends
+// on the chosen one ended the cutover. What a person took from the Services window, or
+// parted with blanks, is understood too.
+func TestServicesWithBlanksInTheirNames(t *testing.T) {
+	const wid, domino, erp = "MSSQL$MICROSOFT##WID", "Lotus Domino Server (DDominoData)", "ERP Server"
+	f, st := newFakeSvc(wid, domino, erp, "MSSQLSERVER", "W3SVC", "NTDS"), &memStore{}
+	f.deps["MSSQLSERVER"] = []string{erp}
+	f.shown = map[string]string{"SQL Server (MSSQLSERVER)": "MSSQLSERVER", "Active Directory Domain Services": "NTDS"}
+	stopped, err := stopServicesFor(svcLog(), f, st, "job1", []string{"Active Directory Domain Services", wid, domino, "SQL Server (MSSQLSERVER)", "W3SVC mssqlserver"}, time.Minute, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{wid, domino, erp, "MSSQLSERVER", "W3SVC", "NTDS"}; !reflect.DeepEqual(stopped, want) {
+		t.Fatalf("stopped %q, want %q", stopped, want)
+	}
+	if _, err := stopServicesFor(svcLog(), f, &memStore{}, "job1", []string{"W3SVC Nope"}, time.Minute, nil); err == nil || !strings.Contains(err.Error(), `no service called "Nope"`) {
+		t.Fatalf("a name that is none: %v", err)
+	}
+	// The new system starts them: an older boot image knows only those without a blank.
+	opts := map[string]string{}
+	startOnNewVM(opts, stopped)
+	if opts["start_services"] != "NTDS W3SVC MSSQLSERVER "+wid || opts["start_services_named"] != "NTDS;W3SVC;MSSQLSERVER;"+erp+";"+domino+";"+wid {
+		t.Fatalf("%q", opts)
+	}
+	opts = map[string]string{}
+	startOnNewVM(opts, []string{"MSSQLSERVER", "W3SVC"})
+	if len(opts) != 1 || opts["start_services"] != "W3SVC MSSQLSERVER" {
+		t.Fatalf("%q", opts)
 	}
 }
 
@@ -598,5 +639,43 @@ func TestDirectoryIsStoppedLast(t *testing.T) {
 	startRecorded(svcLog().Step("source.services", nil), f, st, st.rec)
 	if got := strings.ToUpper(strings.Join(f.calls, ", ")); !strings.HasPrefix(got, "START NTDS") || !strings.HasSuffix(got, "START MSSQLSERVER") {
 		t.Fatalf("started in this order: %s", got)
+	}
+}
+
+// An agent whose new program is in place ended at once, also in the middle of starting
+// again what it had stopped for a cutover that did not happen.
+func TestAnUpdateWaitsForTheStartOfServices(t *testing.T) {
+	ended := make(chan int, 1)
+	svcMu.Lock() // as whoever starts them holds it
+	go endForUpdate(func(code int) { svcMu.Unlock(); ended <- code })
+	select {
+	case <-ended:
+		t.Fatal("it ended while services were being started")
+	case <-time.After(100 * time.Millisecond):
+	}
+	svcMu.Unlock()
+	if code := <-ended; code != exitUpdated {
+		t.Errorf("it ended with %d", code)
+	}
+}
+
+// Nothing goes on recording the disks' writes for an agent that ends for its update; and an
+// end of the record that hangs does not hold the update up.
+func TestAnUpdateEndsTheRecordOfWrites(t *testing.T) {
+	was, wait := stopRecord, recordEnds
+	defer func() { stopRecord, recordEnds = was, wait }()
+	var said []string
+	exit := func(int) { svcMu.Unlock(); said = append(said, "ended") }
+	stopRecord = func() { said = append(said, "record closed") }
+	endForUpdate(exit)
+	if got := strings.Join(said, ", "); got != "record closed, ended" {
+		t.Errorf("%s", got)
+	}
+	hangs := make(chan struct{})
+	defer close(hangs)
+	said, stopRecord, recordEnds = nil, func() { <-hangs }, 20*time.Millisecond
+	endForUpdate(exit)
+	if len(said) != 1 {
+		t.Errorf("a record that does not close: %v", said)
 	}
 }

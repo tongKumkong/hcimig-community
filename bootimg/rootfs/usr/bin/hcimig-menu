@@ -16,7 +16,7 @@ MGR_DATA=${MGR_DATA:-/var/lib/hcimig}            # the manager's data folder (ru
 B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'
 RED=$'\e[31m'; GRN=$'\e[32m'; YEL=$'\e[33m'
 BAR=$'\e[7m'                                    # title bar: reverse video
-OK_=$'\e[1;37;42m'; BAD_=$'\e[1;37;41m'; WARN_=$'\e[1;30;43m'; BUSY_=$'\e[1;37;44m'
+OK_=$'\e[1;37;42m'; BAD_=$'\e[1;37;41m'; WARN_=$'\e[30;43m'; BUSY_=$'\e[1;37;44m'
 
 nics() { for p in /sys/class/net/*; do [ -e "$p/device" ] && basename "$p"; done; }
 cfgget() { jq -r --arg k "$1" '.[$k] // empty' "$cfg" 2>/dev/null; }
@@ -26,18 +26,37 @@ cfgset() { local t; t=$(mktemp); jq --arg k "$1" --arg v "$2" '.[$k]=$v' "$cfg" 
 # (config-rules: load-config refuses such an address at the start).
 . "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/hcimig/config-rules"
 mgr_addr() { manager_addr "$(cfgget manager)"; }
-unit() { case "$mode" in manager) echo hcimig-manager ;; collector) echo hcimig-collector ;; source) echo hcimig-source ;; *) echo hcimig-receiver ;; esac; }
+unit() { case "$mode" in manager) echo hcimig-manager ;; collector) echo hcimig-collector ;; source) echo hcimig-source ;; look) echo hcimig-look ;; *) echo hcimig-receiver ;; esac; }
 is_vm() { systemd-detect-virt -q 2>/dev/null; }
 # tcp_open HOST PORT: whether a connection opens. Host and port are passed
 # to the inner shell as arguments, never as part of its program.
 tcp_open() { local h=${1#\[}; h=${h%\]}; timeout 3 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$h" "$2" 2>/dev/null; }
 
-lldp_of() { # interface -> "switch port Gi1/0/12 vlan 20"
-  lldpcli -f keyvalue show neighbors ports "$1" 2>/dev/null | awk -F= -v i="$1" '
-    $1=="lldp."i".chassis.name"{n=$2} $1=="lldp."i".port.ifname"{p=$2} $1=="lldp."i".port.descr"{d=$2}
-    $1=="lldp."i".vlan.vlan-id"{v=$2} $1=="lldp."i".port.local"{l=$2}
-    END{ if(n==""&&p==""&&d==""&&l=="") exit; if(p=="")p=(d!=""?d:l); printf "%s port %s%s", (n!=""?n:"?"), p, (v!=""?" vlan "v:"") }'
+# lldp_said CARD: what the switches on that card say of themselves (LLDP, or CDP from a Cisco
+# one), a line each: name|port|vlan|address. A virtual switch, and a small one that knows no
+# such messages, lets those of its other machines through: one that calls itself a station,
+# and neither a bridge nor a router, is a neighbour and not where this card is plugged in.
+lldp_said() {
+  lldpcli -f keyvalue show neighbors ports "$1" 2>/dev/null | awk -F= -v i="lldp.$1." '
+    function put() { if (p == "") p = (d != "" ? d : l)
+      if ((n != "" || p != "") && !(st && !sw)) printf "%s|%s|%s|%s\n", (n != "" ? n : "?"), p, v, a
+      n = p = d = l = v = a = ""; st = sw = 0 }
+    { k = $1; x = substr($0, length(k) + 2); if (index(k, i) != 1) next; k = substr(k, length(i) + 1) }
+    k == "via" { put() }
+    k == "chassis.name" { n = x } k == "port.ifname" { p = x } k == "port.descr" { d = x } k == "port.local" { l = x }
+    k == "vlan.vlan-id" && v == "" { v = x } k == "chassis.mgmt-ip" && a == "" { a = x }
+    k == "chassis.Station.enabled" { st = (x == "on") } k ~ /^chassis\.(Bridge|Router)\.enabled$/ && x == "on" { sw = 1 }
+    END { put() }'
 }
+lldp_of() { # CARD -> "switch port Gi1/0/12 vlan 20"
+  lldp_said "$1" | awk -F'|' 'NR == 1 { printf "%s port %s%s", $1, $2, ($3 != "" ? " vlan " $3 : "") }'
+}
+
+# usb_place DISK: where a disk on USB is plugged in ("": it is not on USB). Kept
+# for the disks that a person chose (use_usb): another disk that comes later, even
+# into the same port, has another place.
+usb_place() { local p; p=$(readlink -f "${HCIMIG_SYSBLOCK:-/sys/class/block}/$1" 2>/dev/null); case "$p" in */usb[0-9]*) echo "$p" ;; esac; }
+USB_CHOSEN=/run/hcimig/usb-disks
 
 # ------------------------------------------------------------------ measure
 # gather fills the variables that draw prints. Nothing here writes to the
@@ -45,7 +64,8 @@ lldp_of() { # interface -> "switch port Gi1/0/12 vlan 20"
 gather() {
   local n car spd ip4 l v
   # The role can change while this screen runs: a VM started from the image
-  # becomes a SOURCE when the manager says so (run-receiver, hcimig role).
+  # becomes a SOURCE, or a new VM whose disks are only read (look), when the
+  # manager says so (run-receiver, hcimig role).
   mode=$(cat /run/hcimig/mode 2>/dev/null); mode=${mode:-receiver}
   NIC_ROWS=(); NIC_COUNT=0; LINK_UP=0; HAVE_IP=0; LLDP_HEARD=0; MY_IP=""
   for n in $(nics); do
@@ -95,8 +115,14 @@ gather() {
   # The disks the receiver would write to (receiver.ListAllDisks): not a
   # removable or read-only one, and not the stick or virtual disk this
   # machine was started from (label HCIMIG...), which a physical server and
-  # a USB start show as a disk.
-  DISKS=$(lsblk -dno NAME,SIZE,TYPE,RM,RO,LABEL 2>/dev/null | awk '$3=="disk" && $1!~/^(fd|zram|ram|loop)/ && $4!=1 && $5!=1 && $6!~/^HCIMIG/{printf "%s %s   ",$1,$2}')
+  # a USB start show as a disk. USB: those on USB that nobody chose, which it
+  # leaves alone. Where disks are only read, a read-only one counts: this
+  # image has closed them for writing itself (probe-guest).
+  DISKS=""; USB=""
+  while read -r n l; do
+    v=$(usb_place "$n")
+    if [ "$mode" = receiver ] && [ -n "$v" ] && ! grep -qxF "$v" "$USB_CHOSEN" 2>/dev/null; then USB="$USB$n $l   "; else DISKS="$DISKS$n $l   "; fi
+  done < <(lsblk -dno NAME,SIZE,TYPE,RM,RO,LABEL 2>/dev/null | awk -v m="$mode" '$3=="disk" && $1!~/^(fd|zram|ram|loop)/ && $4!=1 && (m!="receiver" || $5!=1) && $6!~/^HCIMIG/{print $1,$2}')
   # NVMe disks that the BIOS hides behind Intel RST (probe-guest: rst_hidden).
   HIDDEN=$(cat "${HCIMIG_SYS:-/sys}"/bus/pci/drivers/ahci/*/remapped_nvme 2>/dev/null | awk '{ n += $1 } END { print n + 0 }')
   # A PC under BitLocker started from this image (docs/hardware.md, section 1).
@@ -109,6 +135,7 @@ gather() {
   LAST=$(printf '%s\n' "$log" | grep -v '^[[:space:]]*$' | tail -1 | cut -c1-200)
   ACT=$(printf '%s\n' "$log" | awk '
     /role: asking the manager/ {a="asking"} /role: waiting:/ {a="hold"} /role: the manager says/ {a=""}
+    /^look: waiting:/ && a != "looked" {a="hold"} /^look: done:/ {a="looked"}
     /enrolled with the manager/ {a="enrolled"} /assigned to job/ {a="assigned"}
     /session from/ {a="copying"; s=$0; sub(/.*session from [^ ]*: /,"",s); sub(/ \(.*/,"",s); from=s}
     /pass complete/ {a="copied"} /session failed|pass failed/ {a="failed"}
@@ -116,8 +143,11 @@ gather() {
     /migration is finished and it started from the hcimig image again/ {a="finished"}
     END{print a "|" from}')
   FROM=${ACT#*|}; ACT=${ACT%%|*}
-  # Why the manager has not let this VM start receiving (hcimig role).
-  ROLE_WHY=$(printf '%s\n' "$log" | sed -n 's/.*role: waiting: //p' | tail -1 | cut -c1-300)
+  # Why the manager has not let this VM start receiving (hcimig role), or has
+  # it do nothing more (hcimig look).
+  ROLE_WHY=$(printf '%s\n' "$log" | sed -n 's/^look: waiting: //p; s/.*role: waiting: //p' | tail -1 | cut -c1-300)
+  # Why a new VM on a network without DHCP has not taken an address yet (hcimig role).
+  ADDR_WHY=$(printf '%s\n' "$log" | awk '/role: waiting for an address: / {w=$0; sub(/.*role: waiting for an address: /, "", w)} /role: took the address / {w=""} END {print w}' | cut -c1-300)
   # Collector: how many VMs it reads now (it logs the number when it changes).
   READING=""
   [ "$mode" = collector ] && READING=$(printf '%s\n' "$log" | sed -n 's/.*collector: reading \([0-9][0-9]*\) VM.*/\1/p' | tail -1)
@@ -141,6 +171,7 @@ verdict() {
   V_TONE=ok; V_TAG=READY; V_TEXT=""; V_MORE=""
   STARTING=0
   verdict_now
+  case "$V_TAG" in "NO IP ADDRESS"|"GATEWAY UNREACHABLE"|"MANAGER UNREACHABLE") [ -z "$ADDR_WHY" ] || V_MORE="${ADDR_WHY^}." ;; esac
   # The first screen appears while drivers are still loading and DHCP has not
   # answered: a red "NO NETWORK CARD" then is wrong a few seconds later. For
   # the first moments, say "starting" instead of naming a fault.
@@ -162,6 +193,9 @@ verdict_now() {
   elif [ "$mode" = source ] && [ -z "$DISKS" ] && [ "$HIDDEN" != 0 ]; then
     V_TONE=bad; V_TAG="DISK NOT READABLE"; V_TEXT="The BIOS keeps the disk of this machine behind Intel RST (RAID mode)."
     V_MORE="Linux has no driver for that. Start the machine's own system and copy it with the agent. Do not switch the BIOS to AHCI: its Windows would not start any more."
+  elif [ -z "$DISKS" ] && [ -n "$USB" ]; then
+    V_TONE=bad; V_TAG="NO DISK FOR THE COPY"; V_TEXT="All disks of this machine are on USB, and those are left alone."
+    V_MORE="Press 7 to use one of them for the copy: everything on it is then lost."
   elif [ "$NIC_COUNT" = 0 ]; then
     V_TONE=bad; V_TAG="NO NETWORK CARD"; V_TEXT="This machine has no network card that Linux can use."
     V_MORE="Add a network card (e1000 or virtio) to the VM, then press r to reboot."
@@ -195,7 +229,11 @@ verdict_now() {
           V_MORE="$cert Forgot the console password? Press 8."
         fi ;;
       source)
-        if [ -n "$MGR" ] && [ -n "$NODE" ]; then
+        if [ -z "$DISKS" ]; then
+          V_TONE=warn; V_TAG="NO DISKS"; V_TEXT="No disk was found in this machine: there is nothing to copy."
+          if [ "$VM" = 1 ]; then V_MORE="Attach the VM's disks to it, then press r to start again."
+          else V_MORE="Look in its BIOS whether the disk controller is on. If it is, press s, type dmesg and look for the controller's name."; fi
+        elif [ -n "$MGR" ] && [ -n "$NODE" ]; then
           V_TEXT="Connected to the manager as $NODE. Nothing is written here."
           V_MORE="Nothing to do here: start the copy in the web console."
           [ ${#V_TEXT} -gt 64 ] && { V_TEXT="Connected to the manager. Nothing is written here."; V_MORE="This machine is $NODE. Start the copy in the web console."; }
@@ -203,9 +241,19 @@ verdict_now() {
           V_TAG=RUNNING; V_TEXT="Reporting to the manager... Nothing is written here."
           V_MORE="If this stays for more than a minute, press 6 to read why."
         else
-          V_TEXT="Press 7 to send this machine's disks. Nothing is written here."
-          V_MORE="You will be asked where to send them. Or press 3 to use a manager."
+          V_TEXT="No manager is set. Nothing is written on this machine."
+          V_MORE="Press 3 and enter the manager's address, or press 7 to copy without one."
         fi ;;
+      look)
+        case "$ACT" in
+          looked) V_TAG=DONE; V_TEXT="The disks are read. What was found is in the web console."
+                  if [ -n "$(jq -r '.look.hand // empty' /run/hcimig/look.json 2>/dev/null)" ]; then
+                    V_MORE="Take this boot image out and start the machine from its own disk."
+                  else V_MORE="This VM gets its own disk back by itself. Do not power it off."; fi ;;
+          hold)   V_TONE=warn; V_TAG=WAITING; V_TEXT="Nothing more is done here."; V_MORE="$ROLE_WHY" ;;
+          *)      V_TONE=busy; V_TAG=READING; V_TEXT="Its disks are read to see why this VM does not start."
+                  V_MORE="Nothing is written to them. What is found appears in the web console." ;;
+        esac ;;
       shell)
         V_TAG=READY; V_TEXT="Rescue mode: nothing runs by itself. Press s for a shell." ;;
       collector)
@@ -247,26 +295,25 @@ cols() { local c; c=$(stty size 2>/dev/null | awk '{print $2}'); case "$c" in ''
 rule() { printf '  %s\n' "$(printf '%*s' $(($1 - 4)) '' | tr ' ' '-')"; }
 mark() { if [ "$1" = 1 ]; then printf '%s' "${GRN}ok${N}"; else printf '%s' "${RED}NO ANSWER${N}"; fi; }
 
-draw() {
-  local w role left right pad tone row n car spd ip4 mac l link addr
-  w=$(cols)
-  case "$mode" in
-    receiver) role="NEW VM (destination)" ;; source) role="SOURCE (this machine is sent)" ;;
-    manager) role="MANAGER" ;; collector) role="COLLECTOR (reads the source VMs)" ;; *) role="RESCUE" ;;
-  esac
-  left=" hcimig $(cat /etc/hcimig-version 2>/dev/null)  |  $role"
+# bar TEXT: the title bar, with this machine's name and the time.
+bar() {
+  local w left right pad; w=$(cols)
+  left=" hcimig $(cat /etc/hcimig-version 2>/dev/null)  |  $1"
   right="${NODE:+$NODE   }$(date -u '+%H:%M') UTC "
-  pad=$((w - ${#left} - ${#right})); [ "$pad" -lt 1 ] && pad=1
   # A long role label or machine name does not fit beside the clock: the
   # name is in the lines below anyway (a wrapped title bar looks broken).
-  if [ $((${#left} + ${#right})) -ge "$w" ]; then
-    right="$(date -u '+%H:%M') UTC "; pad=$((w - ${#left} - ${#right})); [ "$pad" -lt 1 ] && pad=1
-  fi
+  [ $((${#left} + ${#right})) -lt "$w" ] || right="$(date -u '+%H:%M') UTC "
+  pad=$((w - ${#left} - ${#right})); [ "$pad" -lt 1 ] && pad=1
   printf '%s%s%*s%s%s\n\n' "$BAR$B" "$left" "$pad" '' "$right" "$N"
+}
+part() { printf '  %s\n' "$B$1$N"; }                    # a heading
+fact() { printf '    %-9s %-31s %s\n' "$1" "$2" "${3:-}"; } # WHAT VALUE STATE
 
+# state: how it is (verdict). Short status: the sentence sits beside it. Long
+# status: underneath, so nothing runs off an 80-column screen.
+state() {
+  local w tone row; w=$(cols)
   case "$V_TONE" in ok) tone=$OK_ ;; bad) tone=$BAD_ ;; warn) tone=$WARN_ ;; *) tone=$BUSY_ ;; esac
-  # Short status: the sentence sits beside it. Long status: underneath, so
-  # nothing runs off an 80-column screen.
   if [ ${#V_TAG} -le 10 ]; then
     printf '  %s %s %s  %s\n' "$tone" "$V_TAG" "$N" "$V_TEXT"
     [ -n "$V_MORE" ] && printf '%s\n' "$V_MORE" | fold -s -w $((w - ${#V_TAG} - 8)) | while IFS= read -r row; do printf '  %*s  %s\n' $((${#V_TAG} + 2)) '' "$row"; done
@@ -276,8 +323,10 @@ draw() {
     [ -n "$V_MORE" ] && printf '%s\n' "$V_MORE" | fold -s -w $((w - 4)) | while IFS= read -r row; do printf '  %s\n' "$row"; done
   fi
   echo
+}
 
-  printf '  %s\n' "${B}NETWORK${N}"
+net_facts() {
+  local w row n car spd ip4 mac l link addr; w=$(cols)
   if [ "$NIC_COUNT" = 0 ]; then
     if [ "${STARTING:-0}" = 1 ]; then printf '    %s\n' "${D}looking for network cards...${N}"
     else printf '    %s\n' "${RED}no network card${N}"; fi
@@ -296,25 +345,46 @@ EOF
   if [ "$NIC_COUNT" != 0 ] && [ "$LLDP_HEARD" = 0 ] && [ "$VM" = 0 ]; then
     printf '    %s\n' "${D}switch port unknown: the switch has not announced itself (LLDP) yet${N}"
   fi
-  if [ -n "$GW" ]; then printf '    %-9s %-31s %s\n' gateway "$GW" "$(mark "$GW_OK")"
-  elif [ "$NIC_COUNT" != 0 ]; then printf '    %-9s %s\n' gateway "${YEL}none${N}"; fi
-  if [ -n "$MGR" ]; then printf '    %-9s %-31s %s\n' manager "$MGR" "$(mark "$MGR_OK")"
-  elif [ "$mode" != manager ] && [ "$mode" != shell ]; then printf '    %-9s %s\n' manager "${D}not set (stand-alone)${N}"; fi
+  if [ -n "$GW" ]; then fact gateway "$GW" "$(mark "$GW_OK")"
+  elif [ "$NIC_COUNT" != 0 ]; then fact gateway "${YEL}none${N}"; fi
+}
+mgr_fact() {
+  if [ -n "$MGR" ]; then fact manager "$MGR" "$(mark "$MGR_OK")"
+  elif [ "$mode" != manager ] && [ "$mode" != shell ]; then fact manager "${D}not set (stand-alone)${N}"; fi
+}
+
+draw() {
+  local w role
+  w=$(cols)
+  case "$mode" in
+    receiver) role="NEW VM (destination)" ;; look) role="NEW VM (its disks are only read)" ;; source) role="SOURCE (this machine is copied)" ;;
+    manager) role="MANAGER" ;; collector) role="COLLECTOR (reads the source VMs)" ;; *) role="RESCUE" ;;
+  esac
+  bar "$role"
+  state
+  part "NETWORK"
+  net_facts
+  mgr_fact
   echo
 
   case "$mode" in
     receiver)
       printf '  %s\n' "${B}THIS VM${N}"
       if [ "$ACT" = finished ] || [ "$ACT" = done ]; then printf '    %-9s %s\n' disks "${DISKS:-none found}  holds the migrated system"
+      elif [ "$ACT" = asking ] || [ "$ACT" = hold ]; then printf '    %-9s %s\n' disks "${DISKS:-none found}  not touched before the manager answers"
       else printf '    %-9s %s\n' disks "${DISKS:-none found}  ${RED}${B}will be OVERWRITTEN${N} by the copy"; fi
+      [ -z "$USB" ] || printf '    %-9s %s\n' '' "on USB, left alone: $USB"
       [ "$HIDDEN" = 0 ] || printf '    %-9s %s\n' '' "${YEL}and $HIDDEN NVMe behind Intel RST (RAID mode in the BIOS): not usable${N}" \
         '' "${YEL}on a machine whose disks may be lost, switch the BIOS to AHCI${N}" ;;
+    look)
+      printf '  %s\n' "${B}THIS VM${N}"
+      printf '    %-9s %s\n' disks "${DISKS:-none found}${DISKS:+  only read, nothing is changed}" ;;
     source)
       printf '  %s\n' "${B}THIS MACHINE${N}"
       # What was found on the disks: confirms that the right machine was started.
       local gs; gs=$(jq -r '[.hostname, .os] | map(select(. != null and . != "")) | join(", ")' /run/hcimig/guest.json 2>/dev/null)
       [ -n "$gs" ] && printf '    %-9s %s\n' system "$(printf '%s' "$gs" | cut -c1-$((w - 16)))"
-      printf '    %-9s %s\n' disks "${DISKS:-none found}  read only, nothing is changed"
+      printf '    %-9s %s\n' disks "${DISKS:-none found}${DISKS:+  read only, nothing is changed}"
       [ "$BDE" != 1 ] || printf '    %-9s %s\n' '' "${YEL}under BitLocker: before Windows starts here, set Secure Boot${N}" \
         '' "${YEL}and the start order back, or it asks for its recovery key${N}"
       [ "$HIDDEN" = 0 ] || printf '    %-9s %s\n' '' "${YEL}and $HIDDEN NVMe behind Intel RST (RAID mode in the BIOS): not readable${N}" ;;
@@ -338,77 +408,90 @@ EOF
   printf '  %s   %s   %s\n' "${B}1${N}  Retry DHCP          " "${B}4${N}  Test a connection   " "${B}s${N}  Shell"
   printf '  %s   %s   %s\n' "${B}2${N}  Address, VLAN, bond " "${B}5${N}  Switch port (LLDP)  " "${B}r${N}  Reboot"
   printf '  %s   %s   %s\n' "$k3" "$k6" "${B}p${N}  Power off"
-  [ "$mode" = source ] && printf '  %s\n' "${B}7${N}  ${B}SEND this machine's disks now${N}"
+  # Beside a manager that is there, the copy is started in its web console: a key
+  # that says "send now" under "nothing to do here" only confuses.
+  [ "$mode" = source ] && { [ -z "$MGR" ] || [ "$MGR_OK" = 0 ]; } && printf '  %s\n' "${B}7${N}  Copy this machine to a new VM without the manager"
   [ "$mode" = manager ] && printf '  %s\n' "${B}7${N}  Show the admin token (for scripts and hcimig ctl)"
+  [ -n "$USB" ] && printf '  %s\n' "${B}7${N}  Use a disk on USB for the copy"
   echo
 }
 
 screen() { gather; verdict; local out; out=$(draw); printf '\e[H\e[2J%s\n\n' "$out"; }
 
 # ------------------------------------------------------------------ actions
-title() { printf '\e[H\e[2J%s %s %s\n\n' "$BAR$B" "$1" "$N"; }
-pause() { echo; read -rp "  Press Enter to go back " _; }
+# Every dialog looks like the main screen: what is set now, what to type, what came of it.
+title() { printf '\e[H\e[2J'; bar "$1"; }
+words() { printf '%s\n' "$@" | fold -s -w $(($(cols) - 8)) | sed 's/^/    /'; }
+trim() { printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'; }
+# typed QUESTION: the answer has a line of its own. In $REPLY.
+typed() { printf '\n  %s\n' "$1"; read -rp "  > "; REPLY=$(trim "$REPLY"); }
+# field WHAT HINT: short answers, one under the other. In $REPLY.
+field() { read -rp "$(printf '    %-13s %s%-31s%s > ' "$1" "$D" "$2" "$N")"; REPLY=$(trim "$REPLY"); }
+# came TONE TAG TEXT [MORE]: what came of it, said as the main screen says how it is.
+says() { V_TONE=$1; V_TAG=$2; V_TEXT=$3; V_MORE=${4:-}; state; }
+came() { echo; says "$@"; }
+unchanged() { came bad "NOT CHANGED" "$1" "${2:-}"; pause; }
+pause() { read -rp "  Press Enter to go back " _; }
 confirm() { local a; read -rp "  $1 [y/N] " a; case "$a" in y|Y|yes|YES) return 0 ;; esac; return 1; }
 valid_ip() { printf '%s' "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$'; }
-
-pick_nic() {
-  local list first n; list=$(nics | tr '\n' ' ')
-  first=$(for n in $list; do [ "$(cat "/sys/class/net/$n/carrier" 2>/dev/null)" = 1 ] && { echo "$n"; break; }; done); first=${first:-${list%% *}}
-  case "$list" in *' '*' '*) read -rp "  Network card [$first] (there are: $list): " n ;; *) n="" ;; esac
-  echo "${n:-$first}"
-}
+# up_nic CARDS: the first with a link, or the first.
+up_nic() { local n; for n in $1; do [ "$(cat "/sys/class/net/$n/carrier" 2>/dev/null)" = 1 ] && { echo "$n"; return; }; done; echo "${1%% *}"; }
 
 set_static() {
-  local n a g d b="" m="" v="" list out dev made old x i got hint
-  title "Address, VLAN tag, bond"
-  echo "  Leave a line empty and press Enter to skip it. Nothing changes until the"
-  echo "  last question is answered."
-  echo
-  list=$(nics | tr '\n' ' ')
+  local n="" a g d b="" m="" v="" list out dev made old x i got hint
+  title "ADDRESS, VLAN TAG, BOND"
+  part "NOW"; net_facts; echo
+  part "NEW SETTINGS"
+  words "Enter alone skips a line. Nothing changes before the last answer."
+  list=$(nics | tr '\n' ' '); list=${list% }
   case "$list" in
-    *' '*' '*)
-      echo "  ${D}Several cards as one (a bond): type their names. Needed when the switch${N}"
-      echo "  ${D}ports are a port-channel (LACP), or to use two ports as one that survives${N}"
-      echo "  ${D}the loss of either.${N}"
-      read -rp "  Bond these cards (there are: ${list% }; empty for none): " b
-      b=$(printf '%s' "$b" | tr ',' ' ' | xargs)
+    *' '*)
+      words "Cards as one (a bond): for a port-channel (LACP) on the switch, or to go on when one of them fails."
+      typed "Bond these cards, or Enter for none (there are: $list)"
+      b=$(printf '%s' "$REPLY" | tr ',' ' ' | xargs)
+      echo
       if [ -n "$b" ]; then
-        case "$b" in *' '*) ;; *) echo "  ${RED}A bond needs two cards or more.${N} Nothing was changed."; pause; return ;; esac
+        case "$b" in *' '*) ;; *) unchanged "A bond needs two cards or more."; return ;; esac
         for x in $b; do
-          case " $list" in *" $x "*) ;; *) echo "  ${RED}\"$x\" is not a card of this machine.${N} Nothing was changed."; pause; return ;; esac
+          case " $list " in *" $x "*) ;; *) unchanged "\"$x\" is not a card of this machine."; return ;; esac
         done
-        echo "    1  LACP (802.3ad): the switch ports are one port-channel"
-        echo "    2  active-backup: nothing is needed on the switch"
-        read -rp "  Bond mode [1]: " m
-        case "$m" in 2) m=backup ;; ""|1) m=lacp ;; *) echo "  ${RED}1 or 2.${N} Nothing was changed."; pause; return ;; esac
+        words "1  LACP (802.3ad): the switch ports are one port-channel" "2  active-backup: nothing is needed on the switch"
+        field "Bond mode" "1 or 2; Enter is 1"; m=$REPLY
+        case "$m" in 2) m=backup ;; ""|1) m=lacp ;; *) unchanged "The bond mode is 1 or 2."; return ;; esac
+      else
+        x=$(up_nic "$list"); field "Network card" "Enter is $x"; n=${REPLY:-$x}
+        case " $list " in *" $n "*) ;; *) unchanged "\"$n\" is not a card of this machine."; return ;; esac
       fi ;;
+    *) n=$list; echo ;;
   esac
-  [ -n "$b" ] || n=$(pick_nic)
   hint=$(for x in ${b:-$n}; do lldp_of "$x"; done | sed -n 's/.* vlan \([0-9]*\).*/\1/p' | head -1)
-  read -rp "  VLAN tag         (empty for none${hint:+; the switch names $hint}): " v
+  field "VLAN tag" "none${hint:+; the switch names $hint}"; v=$REPLY
   case "$v" in
     "") ;;
-    *[!0-9]*) echo "  ${RED}\"$v\" is not a VLAN tag (a number from 1 to 4094).${N} Nothing was changed."; pause; return ;;
-    *) if [ "$v" -lt 1 ] || [ "$v" -gt 4094 ]; then echo "  ${RED}A VLAN tag is a number from 1 to 4094.${N} Nothing was changed."; pause; return; fi ;;
+    *[!0-9]*) unchanged "\"$v\" is not a VLAN tag." "It is a number from 1 to 4094."; return ;;
+    *) if [ "$v" -lt 1 ] || [ "$v" -gt 4094 ]; then unchanged "A VLAN tag is a number from 1 to 4094."; return; fi ;;
   esac
-  if [ -n "$b$v" ]; then read -rp "  IP address       (e.g. 192.168.10.50/24; empty for DHCP): " a
-  else read -rp "  IP address       (e.g. 192.168.10.50/24): " a; [ -n "$a" ] || return; fi
+  if [ -n "$b$v" ]; then field "IP address" "192.168.10.50/24; Enter is DHCP"; a=$REPLY
+  else field "IP address" "such as 192.168.10.50/24"; a=$REPLY; [ -n "$a" ] || return; fi
   g=""; d=""
   if [ -n "$a" ]; then
-    case "$a" in */*) ;; *) a="$a/24"; echo "  ${D}no /prefix given: using /24 (255.255.255.0)${N}" ;; esac
-    if ! valid_ip "${a%/*}"; then echo "  ${RED}\"${a%/*}\" is not an IP address.${N} Nothing was changed."; pause; return; fi
-    read -rp "  Gateway          (empty for none):        " g
-    if [ -n "$g" ] && ! valid_ip "$g"; then echo "  ${RED}\"$g\" is not an IP address.${N} Nothing was changed."; pause; return; fi
-    read -rp "  DNS server       (empty for none):        " d
+    case "$a" in */*) ;; *) a="$a/24"; printf '    %-13s %s\n' '' "${YEL}without a prefix: /24 (255.255.255.0)${N}" ;; esac
+    if ! valid_ip "${a%/*}"; then unchanged "\"${a%/*}\" is not an IP address."; return; fi
+    field "Gateway" "none"; g=$REPLY
+    if [ -n "$g" ] && ! valid_ip "$g"; then unchanged "\"$g\" is not an IP address."; return; fi
+    field "DNS server" "none"; d=$REPLY
   fi
   mkdir -p /run/systemd/network /run/hcimig
   old=$(cat /run/hcimig/net-devs 2>/dev/null)
   if ! out=$(/usr/lib/hcimig/net-files --dir /run/systemd/network --nic "$n" --bond "$b" --bond-mode "${m:-lacp}" --vlan "$v" --ip "$a" --gw "$g" --dns "$d" 2>&1); then
-    echo "  ${RED}${out#net-files: }.${N}"; pause; return
+    unchanged "${out#net-files: }."; return
   fi
   dev=$(printf '%s\n' "$out" | sed -n 1p); made=$(printf '%s\n' "$out" | sed -n 2p)
   [ -n "$a" ] && [ -n "$d" ] && echo "nameserver $d" > /etc/resolv.conf
-  echo; echo "  Applying..."
+  echo; part "RESULT"
+  # The machines that report to this manager hear of its new address while the
+  # present one still works.
+  [ "$mode" = manager ] && [ -n "$a" ] && hcimig manager --data "$MGR_DATA" --next-address "${a%/*}" 2>/dev/null | fold -s -w 72 | sed 's/^/    /'
   # The bond or VLAN of the setting before is taken away first.
   for x in $old; do ip link del "$x" 2>/dev/null; done
   echo "$made" > /run/hcimig/net-devs
@@ -423,24 +506,28 @@ set_static() {
     got=""; sleep 1
   done
   if [ -n "$a" ]; then
-    if [ -n "$got" ]; then echo "  ${GRN}$a is set on $dev.${N}"; else echo "  ${RED}$dev did not take the address.${N}"; fi
-  elif [ -n "$got" ]; then echo "  ${GRN}Got $got on $dev by DHCP.${N}"
-  else echo "  ${YEL}No DHCP answer on $dev after 15 seconds.${N} Check the tag${b:+, the bond mode} and the switch port, or type an address."; fi
+    if [ -n "$got" ]; then fact "$dev" "$a" "${GRN}set${N}"; else fact "$dev" "$a" "${RED}NOT TAKEN by the card${N}"; fi
+  elif [ -n "$got" ]; then fact "$dev" "$got" "${GRN}by DHCP${N}"
+  else
+    fact "$dev" "no DHCP answer in 15 seconds" "${YEL}NO ADDRESS${N}"
+    words "Check the tag${b:+, the bond mode} and the switch port, or type an address."
+  fi
   if [ -n "$b" ]; then
     for x in $b; do
-      if [ "$(cat "/sys/class/net/$x/carrier" 2>/dev/null)" = 1 ]; then echo "  ${D}$x: link up, in bond0${N}"; else echo "  ${YEL}$x: no link.${N}"; fi
+      if [ "$(cat "/sys/class/net/$x/carrier" 2>/dev/null)" = 1 ]; then fact "$x" "in bond0" "${GRN}link up${N}"; else fact "$x" "in bond0" "${RED}NO LINK${N}"; fi
     done
     if [ "$m" = lacp ] && ! grep -q 'Partner Mac Address: [0-9a-f:]*[1-9a-f]' /proc/net/bonding/bond0 2>/dev/null; then
-      echo "  ${YEL}The switch does not answer LACP on these ports.${N} If they are not a port-channel, choose active-backup."
+      fact switch "does not answer LACP" "${YEL}CHECK${N}"
+      words "If these ports are not a port-channel, choose active-backup."
     fi
   fi
   if [ -n "$g" ]; then
-    if ping -c1 -W2 "$g" >/dev/null 2>&1; then echo "  ${GRN}Gateway $g answers.${N}"
-    else echo "  ${YEL}Gateway $g does not answer.${N} Check the address, the VLAN and the port."; fi
+    if ping -c1 -W2 "$g" >/dev/null 2>&1; then fact gateway "$g" "$(mark 1)"
+    else fact gateway "$g" "$(mark 0)"; words "Check the address, the VLAN and the port."; fi
   fi
   if [ -n "$a" ]; then keep_net static "$a" "$g" "$d" "$(cat "/sys/class/net/${n:-none}/address" 2>/dev/null)" "$v" "$b" "${b:+$m}"
   else keep_net dhcp "" "" "" "$(cat "/sys/class/net/${n:-none}/address" 2>/dev/null)" "$v" "$b" "${b:+$m}"; fi
-  pause
+  echo; pause
 }
 
 # keep_net static IP GW DNS MAC [VLAN BOND MODE] | keep_net dhcp [- - - MAC
@@ -456,7 +543,7 @@ keep_net() {
     [ "$1" = static ] || { rm -f /run/hcimig/console-net.json; return; }
     if [ -n "${6:-}${7:-}" ]; then
       # A collector is a VM: its image carries an address, not a tag or a bond.
-      echo "  ${YEL}Not kept:${N} a VLAN tag or a bond set here lasts until this collector restarts."
+    echo "    ${YEL}Not kept:${N} a VLAN tag or a bond set here lasts until this collector restarts."
       return
     fi
     jq -n --arg ip "$2" --arg gw "$3" --arg dns "$4" '{ip:$ip, gw:$gw, dns:$dns} | with_entries(select(.value != ""))' > /run/hcimig/console-net.json 2>/dev/null
@@ -468,7 +555,7 @@ keep_net() {
   fi
   [ "$mode" = manager ] || return
   if ! mountpoint -q "$MGR_DATA" 2>/dev/null; then
-    echo "  ${YEL}Not kept:${N} this manager has no data disk. After a restart the address comes from the image again."
+    echo "    ${YEL}Not kept:${N} this manager has no data disk. After a restart the address comes from the image again."
     return
   fi
   local t; t=$(mktemp)
@@ -484,172 +571,268 @@ keep_net() {
   fi
   if [ -s "$t" ] && cat "$t" > "$MGR_DATA/console-settings.json"; then
     chmod 600 "$MGR_DATA/console-settings.json"
-    echo "  ${GRN}Kept on the data disk:${N} used again after a restart and with a newer image."
+    echo "    ${GRN}Kept on the data disk:${N} used again after a restart and with a newer image."
   else
-    echo "  ${YEL}Could not be written to the data disk; it lasts until the next restart.${N}"
+    echo "    ${YEL}Could not be written to the data disk; it lasts until the next restart.${N}"
   fi
   rm -f "$t"
 }
 
 retry_dhcp() {
-  title "Retry DHCP"
+  title "ADDRESS BY DHCP"
   # A manager with a fixed address is known to every machine by it.
   if [ "$mode" = manager ] && [ -f /run/systemd/network/10-hcimig-static.network ]; then
-    echo "  This manager has a fixed address. With DHCP it may get another one, and"
-    echo "  machines that joined it would not find it any more."
+    part "THIS MANAGER HAS A FIXED ADDRESS"
+    words "With DHCP it may get another one. Machines that know only the present one would then have to be told the new one."
     echo
     confirm "Switch this manager to DHCP?" || return
     echo
   fi
   # Plain DHCP on every card: a VLAN tag or a bond set on this console (or
   # by the image) goes too.
-  local x; for x in $(cat /run/hcimig/net-devs 2>/dev/null); do ip link del "$x" 2>/dev/null; done
+  local n x i got=""; for x in $(cat /run/hcimig/net-devs 2>/dev/null); do ip link del "$x" 2>/dev/null; done
   rm -f /run/systemd/network/10-hcimig-* /run/hcimig/net-devs
   networkctl reload 2>/dev/null
   for n in $(nics); do networkctl reconfigure "$n" 2>/dev/null; done
-  echo "  Asking for an address on: $(nics | tr '\n' ' ')"
-  local i got=""
+  part "ASKING"; words "for an address on: $(nics | tr '\n' ' ')"
   for i in 1 2 3 4 5 6 7 8 9 10; do
     got=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $2 " " $4}' | head -1)
-    [ -n "$got" ] && break; printf '.'; sleep 1
+    [ -n "$got" ] && break; sleep 1
   done
-  echo
-  if [ -n "$got" ]; then echo "  ${GRN}Got ${got#* } on ${got%% *}.${N}"
-  else echo "  ${YEL}No answer after 10 seconds.${N} There may be no DHCP server on this network: press 2 to type an address."; fi
+  if [ -n "$got" ]; then came ok "GOT IT" "${got#* } on ${got%% *}."
+  else came warn "NO ANSWER" "No DHCP server answered in 10 seconds." "There may be none on this network. Go back and press 2 to type an address."; fi
   # Kept only when DHCP answered: a manager must not come up without any
   # address after its next restart.
-  [ "$mode" = manager ] && [ -n "$got" ] && keep_net dhcp
+  [ "$mode" = manager ] && [ -n "$got" ] && { keep_net dhcp; echo; }
   [ "$mode" = collector ] && keep_net dhcp
   pause
 }
 
+# let_in SINCE: the manager has let this machine in since then. Any key ends the waiting.
+let_in() {
+  local i
+  for i in $(seq 1 30); do
+    journalctl -u "$(unit)" --since "@$1" -o cat --no-pager 2>/dev/null | grep -q 'enrolled with the manager as' && return 0
+    read -t 1 -rsn1 _ && return 1
+  done
+  return 1
+}
+
 set_manager() {
-  local u e
-  title "Set the manager address"
-  echo "  Now: $(cfgget manager | cut -c1-70)"
-  echo "  The address and the secret are on the web console under Add a machine."
-  echo "  At another site: use the public address and a join code (hj1-...) instead."
+  local u e="" cur key="" h p
+  title "MANAGER ADDRESS"
+  cur=$(cfgget manager)
+  case "$cur" in *'#sha256='*) key=${cur##*'#sha256='} ;; esac
+  part "NOW"
+  if [ -n "${MGR:-}" ]; then mgr_fact; else fact manager "${D}not set${N}"; fi
   echo
-  read -rp "  Manager URL (https://ip:8443#sha256=...), empty to cancel: " u; [ -n "$u" ] || return
-  if ! manager_addr "$u" >/dev/null; then
-    echo "  ${RED}Not saved: that is not a manager address.${N} It looks like https://10.0.0.5:8443#sha256=..."
-    echo "  (the host is a name, an IPv4 address or an IPv6 address in brackets)."
-    pause; return
+  part "NEW ADDRESS"
+  if [ -n "$key" ]; then
+    printf '    %-15s %s\n' "same manager" "10.0.0.9   ${D}its new address is enough${N}" \
+      "other manager" "https://10.0.0.9:8443#sha256=..." '' "${D}all of it, as its web console shows it under Add a machine${N}"
+  else
+    printf '    %-15s %s\n' manager "https://10.0.0.9:8443#sha256=..." '' "${D}all of it, as its web console shows it under Add a machine${N}"
   fi
-  read -rp "  Enrollment secret or join code (empty to keep the current one): " e
-  e=$(printf '%s' "$e" | tr -d '[:space:]')
+  typed "Address, or Enter to go back"
+  u=$(printf '%s' "$REPLY" | tr -d '[:space:]'); [ -n "$u" ] || return
+  if ! h=$(manager_addr "$u"); then
+    unchanged "That is not the address of a manager." "It is a name, an IPv4 address or an IPv6 address in brackets, with :port where that is not 8443."
+    return
+  fi
+  case "$u" in
+    *'#sha256='*) p=${h#* }; h=${h% *} ;;
+    *) # Without a key: the manager it has, at another address. A port that was
+       # not typed is the one it had.
+       p=${h#* }; h=${h% *}
+       case "${u#https://}" in "$h"|"$h/") [ -n "$cur" ] && p=$(manager_addr "$cur" | cut -d' ' -f2) ;; esac
+       u="https://$h:$p${key:+#sha256=$key}" ;;
+  esac
+  # A manager that has let this machine in before knows it at its new address too:
+  # nothing more to type.
+  if [ "${u##*'#sha256='}" != "$key" ] || [ -z "${NODE:-}" ]; then
+    typed "Enrollment secret or join code (hj1-...), from Add a machine; Enter keeps the present one"
+    e=$(printf '%s' "$REPLY" | tr -d '[:space:]')
+  fi
   cfgset manager "$u"; [ -n "$e" ] && cfgset enroll "$e"
-  [ "$mode" = receiver ] && systemctl restart hcimig-receiver && echo "  ${GRN}Saved. This VM now reports to the manager.${N}"
-  [ "$mode" = collector ] && systemctl restart hcimig-collector && echo "  ${GRN}Saved. This collector now reports to the manager.${N}"
-  [ "$mode" = source ] && systemctl restart hcimig-source && echo "  ${GRN}Saved. This machine now reports to the manager.${N}"
+  cfgset manager_local ""   # the one typed here goes before the image's (hcimig role)
+  if [ "${u##*'#sha256='}" != "$key" ]; then
+    # Another manager: the other addresses in this image lead to the one before.
+    cfgset manager_ip ""; cfgset manager_public ""
+  fi
+  case "$mode" in
+    receiver|collector|source)
+      echo; words "Saved. Connecting to $h:$p ..."
+      e=$(date +%s); systemctl restart "$(unit)"
+      let_in "$e"; gather; verdict; echo; state ;;
+    *) came ok SAVED "The manager is at $h:$p." ;;
+  esac
   pause
+}
+
+# cell WIDTH COLOUR TEXT
+cell() { local n=$(($1 - ${#3})); [ "$n" -gt 0 ] || n=0; printf '%s%s%s%*s' "$2" "$3" "$N" "$n" ''; }
+# reached HOST MANAGERPORT: the line of that host. The three questions go out together.
+reached() {
+  local t h=$1; t=$(mktemp -d)
+  { ping -c2 -W2 "$h" > /dev/null 2>&1 && : > "$t/ping"; } &
+  { tcp_open "$h" "$2" && : > "$t/mgr"; } &
+  { tcp_open "$h" 7443 && : > "$t/copy"; } &
+  wait
+  printf '    '; cell 26 '' "$h"
+  if [ -e "$t/ping" ]; then cell 13 "$GRN" answers; else cell 13 "$RED" "no answer"; fi
+  if [ -e "$t/mgr" ]; then cell 14 "$GRN" "$2 open"; else cell 14 "$D" "$2 closed"; fi
+  if [ -e "$t/copy" ]; then cell 0 "$GRN" "7443 open"; else cell 0 "$D" "7443 closed"; fi
+  echo; rm -rf "$t"
 }
 
 conn_test() {
-  local t h p
-  title "Test a connection"
-  read -rp "  Host or IP to test (empty = gateway and manager): " t
+  local h p t gw
+  title "TEST A CONNECTION"
+  part "WHAT TO TEST"
+  words "Enter alone tests the gateway and the manager. Or type a name or an IP."
+  typed "Host"; t=$(printf '%s' "$REPLY" | tr -d '[:space:]')
+  echo; part "RESULT"
+  printf '    '; cell 26 "$D" host; cell 13 "$D" ping; cell 14 "$D" manager; cell 0 "$D" "new VM"; echo
+  if [ -n "$t" ]; then
+    t=${t#\[}; reached "${t%\]}" 8443
+  else
+    gw=$(ip -4 route show default | awk '{print $3; exit}'); [ -z "$gw" ] || reached "$gw" 8443
+    read -r h p <<< "$(mgr_addr)"; h=${h#\[}; [ -z "$h" ] || reached "${h%\]}" "$p"
+  fi
   echo
-  for h in ${t:-$(ip -4 route show default | awk '{print $3; exit}') $(mgr_addr | cut -d' ' -f1)}; do
-    h=${h#\[}; h=${h%\]}
-    [ -n "$h" ] || continue
-    if ping -c3 -W2 "$h" >/dev/null 2>&1; then echo "  ping $h        ${GRN}answers${N}"; else echo "  ping $h        ${RED}no answer${N}"; fi
-    for p in 8443 7443; do
-      if tcp_open "$h" "$p"; then echo "  port $p on $h   ${GRN}open${N}"; else echo "  port $p on $h   ${D}closed or filtered${N}"; fi
-    done
-    echo
-  done
-  echo "  ${D}8443 is the manager, 7443 the data port. A firewall in between must let both through.${N}"
-  pause
+  words "8443 leads to the manager and 7443 to a new VM. A firewall in between has to let both through."
+  echo; pause
 }
 
 show_lldp() {
-  title "Switch port (LLDP)"
-  local out; out=$(lldpcli show neighbors details 2>&1 | head -40)
-  if printf '%s' "$out" | grep -q 'Interface:'; then printf '%s\n' "$out"
-  else
-    echo "  No switch has announced itself."
-    echo
-    echo "  A switch sends this every 30 seconds. Nothing after a minute means LLDP is"
-    echo "  turned off on that port, or this is a virtual switch (HCI and VMware do not"
-    echo "  pass it to VMs)."
-  fi
+  local n name port vlan addr heard=""
+  title "SWITCH PORT"
+  for n in $(nics); do
+    while IFS='|' read -r name port vlan addr; do
+      heard=1; part "$n"
+      fact switch "$name" "$D$addr$N"; fact port "$port"; [ -z "$vlan" ] || fact VLAN "$vlan"
+      echo
+    done < <(lldp_said "$n")
+  done
+  [ -n "$heard" ] || says warn "NOT HEARD" "No switch has said where this machine is plugged in." \
+    "A switch says it every 30 to 60 seconds (LLDP, or CDP from Cisco). Nothing after a minute: it is turned off on that port, or this is a virtual switch (HCI and VMware do not pass it to VMs)."
   pause
 }
 
 send_now() {
-  local t k f
-  title "Send this machine's disks"
-  echo "  These disks will be READ and sent. Nothing is written on this machine."
-  hcimig agent --list 2>/dev/null | jq -r '.disks[] | "    disk \(.index): \(.name) \(.size/1073741824|floor) GiB \(if .boot then "(boot)" else "" end)"'
+  local t k f g n
+  title "COPY THIS MACHINE TO A NEW VM WITHOUT THE MANAGER"
+  if [ -n "$(cfgget manager)" ]; then
+    words "This machine has a manager: the usual way is to start the copy in its web console. This here is for when that cannot be used."
+    echo
+  fi
+  part "THIS MACHINE'S DISKS"
+  hcimig agent --list 2>/dev/null | jq -r '(.disks[] | "    disk \(.index)    \(.name)  \(.size/1073741824|floor) GiB\(if .boot then "  (boot)" else "" end)"),
+    (.usb_disks[]? | "    not sent  \(.name)  \(.size/1073741824|floor) GiB, a disk on USB")'
+  words "They are read and copied to the new VM. Nothing is written on this machine."
   echo
-  read -rp "  Address of the new VM (ip:7443), or empty to go through the manager: " t
-  if [ -z "$t" ]; then
-    # Through the manager: the service reports in by itself; the copy is
-    # started in the web console.
-    [ -n "$(cfgget manager)" ] || set_manager
-    if [ -n "$(cfgget manager)" ]; then
-      systemctl is-active -q hcimig-source || systemctl restart hcimig-source
-      echo; echo "  ${GRN}This machine reports to the manager by itself.${N}"
-      echo "  Start the copy in the web console; nothing more to do here."
-    fi
-  else
-    read -rp "  Token from the new VM's console (press 6 there): " k
-    read -rp "  Is this the final copy (prepare the system to start on HCI)? [Y/n]: " f
+  part "THE NEW VM"
+  words "Start it from the hcimig image, too, with disks at least as large. Its screen shows its address; press 6 there to see its token."
+  typed "Address of the new VM, such as 10.0.0.20:7443 (Enter goes back)"; t=$(printf '%s' "$REPLY" | tr -d '[:space:]')
+  [ -n "$t" ] || return
+  case "$t" in *:*) ;; *) t=$t:7443 ;; esac
+  typed "Token on the new VM's screen (Enter goes back)"; k=$(printf '%s' "$REPLY" | tr -d '[:space:]')
+  [ -n "$k" ] || return
+  if :; then
+    echo
+    read -rp "  Is this the final copy, which prepares the system to start on HCI? [Y/n] " f
     case "$f" in n|N) f="" ;; *) f="--final" ;; esac
     # Send under the name and system found on the disks, not this image's.
-    local g=/run/hcimig/guest.json
+    g=/run/hcimig/guest.json
     [ -s "$g" ] || timeout 90 /usr/lib/hcimig/probe-guest > "$g" 2>/dev/null
     # What the image cannot do for these disks; the manager is not here to say it.
-    local n; n=$(jq -r '.notes[]?' "$g" 2>/dev/null | fold -s -w 76 | sed 's/^/  /')
+    n=$(jq -r '.notes[]?' "$g" 2>/dev/null)
     if [ -n "$n" ]; then
-      echo; printf '%s\n' "$n"; read -rp "  Copy anyway? [y/N]: " n
-      case "$n" in y|Y) ;; *) pause; return ;; esac
+      echo; part "BEFORE THE COPY"; words "$n"; echo
+      confirm "Copy anyway?" || return
     fi
+    echo
     HCIMIG_GUEST_HOSTNAME=$(jq -r '.hostname // empty' "$g" 2>/dev/null) \
     HCIMIG_GUEST_OS=$(jq -r '.os // empty' "$g" 2>/dev/null) \
     HCIMIG_GUEST_PLATFORM=$(jq -r '.platform // empty' "$g" 2>/dev/null) HCIMIG_BOOT_IMAGE=1 \
     HCIMIG_TOKEN=$k hcimig agent --target "$t" $f
+    echo
   fi
+  pause
+}
+
+# A disk on USB is somebody's backup until a person says otherwise here.
+use_usb() {
+  local n s d v
+  title "USE A DISK ON USB FOR THE COPY"
+  if busy_now; then says warn "NOT NOW" "A copy is running." "Come back when it has ended."; pause; return; fi
+  part "DISKS ON USB"
+  set -- $USB
+  while [ $# -gt 1 ]; do lsblk -ino NAME,SIZE,MODEL,FSTYPE,LABEL "/dev/$1" 2>/dev/null | sed 's/^/    /'; shift 2; done
+  echo
+  words "A copy leaves them alone. One that is chosen here becomes a disk of the new machine:"
+  printf '    %s\n' "${RED}${B}everything on it is lost.${N}"
+  typed "Name of the disk (such as ${USB%% *}), or Enter to go back"; n=$REPLY; [ -n "$n" ] || return
+  n=${n#/dev/}; s=""
+  set -- $USB
+  while [ $# -gt 1 ]; do [ "$1" = "$n" ] && s=$2; shift 2; done
+  if [ -z "$s" ]; then unchanged "\"$n\" is not one of these disks."; return; fi
+  v=$(usb_place "$n"); d=$DISKS
+  echo
+  confirm "Overwrite ${B}everything on $n ($s)${N} with the copy?" || return
+  echo "$v" >> "$USB_CHOSEN"
+  systemctl restart hcimig-receiver
+  came ok CHOSEN "$n is one of the disks for the copy now${d:+, after ${d%   }}." "It stays so until this machine is restarted."
   pause
 }
 
 # The log, followed live. Any key goes back: web consoles of hypervisors often
 # cannot send Ctrl-C.
 show_log() {
-  local jp
-  title "Log (press any key to go back)"
-  journalctl -n 40 -fu "$(unit)" --no-pager &
+  local jp rows; rows=$(stty size 2>/dev/null | awk '{print $1}'); case "$rows" in ''|0|*[!0-9]*) rows=25 ;; esac
+  title "LOG (any key goes back)"
+  # The bar stays where it is: only what is under it moves.
+  printf '\e[3;%dr\e[3;1H' "$rows"
+  journalctl -n "$((rows - 3))" -fu "$(unit)" -o cat --no-pager > >(under) &
   jp=$!
   trap : INT
   read -rsn1 _ || true
   trap - INT
   kill "$jp" 2>/dev/null; wait "$jp" 2>/dev/null
+  printf '\e[r'
+}
+# under: a long line goes on under its own words, not under the time.
+under() {
+  local l one w; w=$(cols)
+  while IFS= read -r l; do
+    one=$(printf '%s' "$l" | fold -s -w $((w - 4)) | sed -n 1p); printf '  %s\n' "$one"
+    [ "$one" = "$l" ] || printf '%s\n' "${l#"$one"}" | fold -s -w $((w - 13)) | sed 's/^/           /'
+  done
 }
 
 busy_now() { [ "$mode" = receiver ] && { [ "$ACT" = copying ] || [ "$ACT" = finishing ]; }; }
 
-# Forgotten console password: only possible here, on the manager itself.
+# Forgotten console password, or its second factor is lost: only possible here, on the
+# manager itself.
 reset_password() {
-  title "Reset the console password"
-  echo "  Use this when nobody knows the password of the web console."
-  echo "  The password is cleared and every browser is signed out. Machines,"
-  echo "  migrations and settings stay as they are. A new setup code is shown"
-  echo "  on this screen; with it you choose a new password in the browser."
+  title "RESET THE CONSOLE PASSWORD"
+  part "FOR A FORGOTTEN PASSWORD OF THE WEB CONSOLE, OR A LOST PHONE"
+  words "The password and its second factor are cleared and every browser is signed out. Machines, migrations, settings and the named accounts stay as they are." \
+    "A new setup code is shown on this screen: with it a new password is chosen in the browser."
   echo
   confirm "Clear the console password?" || return
   echo
-  hcimig manager --data "$MGR_DATA" --reset-password 2>&1 | fold -s -w 77 | sed 's/^/  /'
-  pause
+  part "RESULT"
+  hcimig manager --data "$MGR_DATA" --reset-password 2>&1 | fold -s -w 72 | sed 's/^/    /'
+  echo; pause
 }
 
 show_token() {
-  title "Admin token (for scripts and hcimig ctl)"
-  echo "  People sign in with the console password. This token is for programs:"
-  echo "  hcimig ctl reads it from a file, scripts send it as a Bearer token."
+  title "ADMIN TOKEN"
+  part "FOR SCRIPTS AND HCIMIG CTL"
+  words "People sign in with the console password. This token is for programs: hcimig ctl reads it from a file, scripts send it as a Bearer token."
   echo
-  echo "  $(cat "$MGR_DATA/admin-token" 2>/dev/null)"
-  echo
+  printf '    %s\n\n' "$B$(cat "$MGR_DATA/admin-token" 2>/dev/null)$N"
   read -rp "  Press Enter to hide it " _
 }
 
@@ -670,7 +853,7 @@ while true; do
     4) conn_test ;;
     5) show_lldp ;;
     6|9) [ "$mode" != shell ] && show_log ;;
-    7) [ "$mode" = source ] && send_now; [ "$mode" = manager ] && show_token ;;
+    7) [ "$mode" = source ] && send_now; [ "$mode" = manager ] && show_token; [ -n "$USB" ] && use_usb ;;
     8) [ "$mode" = manager ] && reset_password ;;
     s|S) echo; echo "  Type 'exit' to come back to this screen."; bash -i ;;
     p|P) echo; busy_now && echo "  ${RED}${B}A copy is running: powering off now interrupts it.${N}"

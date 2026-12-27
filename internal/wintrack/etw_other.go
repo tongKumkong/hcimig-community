@@ -10,4 +10,7 @@ func Start(cfg Config) (*Tracker, error) {
 }
 
 // StopLeftover: nothing to stop on this system.
-func StopLeftover() {}
+func StopLeftover() (was bool) { return false }
+
+// Held: no record is kept through a session on this system.
+func Held() bool { return false }

@@ -209,15 +209,7 @@ func busyError(err error) error {
 // did not happen can be started again. busy: only because another program was
 // making its shadow copy.
 func (n *ShadowNote) missed(need []string, busy bool) error {
-	var live []string
-	for _, v := range n.Live {
-		for _, label := range need {
-			if v == label || strings.HasPrefix(v, label+" (") {
-				live = append(live, v)
-				break
-			}
-		}
-	}
+	live := n.liveOf(need)
 	if len(live) == 0 {
 		return nil
 	}
@@ -225,6 +217,27 @@ func (n *ShadowNote) missed(need []string, busy bool) error {
 	if busy {
 		why = transfer.HeldText + ": " + anotherShadow
 	}
-	return fmt.Errorf("the final copy did not start, and the cutover did not happen: %s. The copy before this one had one, and what is read while Windows writes may not fit together. Nothing was read. "+
-		"Cut over again when the cause is gone; or make another copy first, which reads the volume while Windows runs if it must, and accept that for the cutover", why)
+	return errors.New(notStarted + why + notStartedThen)
 }
+
+const (
+	notStarted     = "the final copy did not start, and the cutover did not happen: "
+	notStartedThen = ". What is read while Windows writes may not fit together, so nothing was read. " +
+		"Cut over again when the cause is gone. Or make another copy first: if the volume has to be read while Windows runs, you can accept that before the cutover"
+)
+
+// liveOf: the entries of Live that are about these volumes ("D:").
+func (n *ShadowNote) liveOf(labels []string) (l []string) {
+	for _, v := range n.Live {
+		for _, label := range labels {
+			if liveIs(v, label) {
+				l = append(l, v)
+				break
+			}
+		}
+	}
+	return l
+}
+
+// liveIs: the entry v of Live ("D: (why)") is about the volume label ("D:").
+func liveIs(v, label string) bool { return v == label || strings.HasPrefix(v, label+" (") }

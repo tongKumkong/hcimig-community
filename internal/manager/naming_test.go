@@ -1,8 +1,12 @@
 package manager
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/transfer"
@@ -44,9 +48,8 @@ func TestDisksAsAtTheCutover(t *testing.T) {
 	if strings.Join(left, ",") != "Hard disk 2,Hard disk 3 later" || len(h.Disks) != 1 {
 		t.Fatalf("hand-off: disks %+v left %v", h.Disks, left)
 	}
-	r := m.reportOf(j)
-	if len(r.LeftOut) != 2 || r.LeftLater[r.LeftOut[0]] || !r.LeftLater[r.LeftOut[1]] {
-		t.Fatalf("report: %v %v", r.LeftOut, r.LeftLater)
+	if got, want := diskRowsOf(m.reportOf(j)), "Hard disk 1, 60.0 GiB: Yes; Hard disk 2, 1.0 GiB: Not copied, as chosen; Hard disk 3, 2.0 GiB: Not copied: added to the source after this machine was set up"; got != want {
+		t.Fatalf("report: %s, want %s", got, want)
 	}
 	// A job cut over before the disks were kept: what it left out is still
 	// named after the source lost the disk.
@@ -54,6 +57,39 @@ func TestDisksAsAtTheCutover(t *testing.T) {
 	h = m.handoffOf(j)
 	if len(h.LeftOut) != 2 || h.LeftOut[1].Name != "Hard disk 3" {
 		t.Fatalf("without the record of the cutover: %+v", h.LeftOut)
+	}
+}
+
+// diskRowsOf: the disks as the report's page and its Excel file name them.
+func diskRowsOf(r *reportMachine) string {
+	w := reportWords["en"]
+	p := &reportPage{reportView: reportViewOf(r, w), W: w}
+	reportCtx{w: w, z: time.UTC}.fromTo(p)
+	var rows []string
+	for _, d := range p.DiskRows {
+		rows = append(rows, fmt.Sprintf("%s, %s: %s", d.Name, transfer.Human(d.Bytes), d.Word))
+	}
+	return strings.Join(rows, "; ")
+}
+
+// The archive of an older version has the disks that were left out as lines of text,
+// beside the hand-off record: it is read whole, and the report names them.
+func TestAnOlderArchiveNamesTheDisksLeftOut(t *testing.T) {
+	m, _ := testManager(t)
+	old := `[{"id":"old1","name":"erp","state":"done","report":{"ID":"old1","Name":"erp","State":"done","Done":true,"Disks":["sda 60.0 GiB"],
+		"LeftOut":["sdb 1.0 GiB","sdc 2.0 GiB"],"LeftLater":{"sdc 2.0 GiB":true},"Tools":"running",
+		"Handoff":{"disks":[{"name":"sda","bytes":64424509440}],"disks_left_out":[{"name":"sdb","bytes":1073741824},{"name":"sdc","bytes":2147483648,"added_later":true}]}}}]`
+	if err := os.WriteFile(m.archivePath(), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.loadArchive()
+	if err := json.Unmarshal([]byte(old), &[]*ArchivedJob{}); err != nil || len(m.archive) != 1 || m.archive[0].Report == nil || m.archive[0].Report.Tools != "running" {
+		t.Fatalf("%v: %+v", err, m.archive)
+	}
+	if got, want := diskRowsOf(m.archive[0].Report), "sda, 60.0 GiB: Yes; sdb, 1.0 GiB: Not copied, as chosen; sdc, 2.0 GiB: Not copied: added to the source after this machine was set up"; got != want {
+		t.Fatalf("%s, want %s", got, want)
 	}
 }
 

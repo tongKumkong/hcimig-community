@@ -73,6 +73,12 @@ func (j *Job) backAt(remote string) bool {
 	return b.From != "" || j.Claimed == nil || !sameHost(j.Claimed.From, remote)
 }
 
+// itsBoard: r comes from the VM that rcv, j's new VM, is, by its hardware UUID.
+// Not one that claimed to be it while that one still reported (backAt). m.mu held.
+func (m *Manager) itsBoard(j *Job, rcv *Node, r *RegisterReq, remote string) bool {
+	return sameBoard(rcv, r) && m.idTells(j) && (j.Claimed == nil || !sameHost(j.Claimed.From, remote))
+}
+
 // newVMSeen: the new VM asks for work with the identity it had before it was
 // to be restarted, so it was not: it is not expected back. m.mu held.
 func (m *Manager) newVMSeen(n *Node) {

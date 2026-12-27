@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -26,9 +27,18 @@ type fakeDoor struct {
 	// by Windows, and open says whether the network was opened.
 	stays, open atomic.Bool
 	cannotStay  error
+	lost        atomic.Bool // Windows does not have the block any more
+	asked       atomic.Int32
 }
 
-func (d *fakeDoor) Beat() error            { d.beats.Add(1); return nil }
+func (d *fakeDoor) Beat() error { d.beats.Add(1); return nil }
+func (d *fakeDoor) Holds(time.Duration) error {
+	defer d.asked.Add(1)
+	if d.isOpen() || d.lost.Load() {
+		return netshut.ErrEnded
+	}
+	return nil
+}
 func (d *fakeDoor) Open()                  { d.open.Store(true); d.die() }
 func (d *fakeDoor) die()                   { d.once.Do(func() { close(d.ended) }) }
 func (d *fakeDoor) Ended() <-chan struct{} { return d.ended }
@@ -54,6 +64,10 @@ type fakeNet struct {
 	// starts: how the processes start, one after the other. "": ready at once;
 	// "slow": not before the test says so; "dead": it ends without a word.
 	starts []string
+	// calls: connections of its programs to other machines. hangUps: when they
+	// were closed (how often the network had been shut by then).
+	calls   int
+	hangUps []int
 }
 
 // fakeHelper is the process that shuts the network of a fakeNet.
@@ -119,6 +133,12 @@ func netOf(t *testing.T, f *fakeNet) *safeBuf {
 	netHere.can = func() bool { return true }
 	netHere.needs = func() source.NetNeeds { return f.needs }
 	netHere.warm = f.warm
+	netHere.hangUp = func() (int, func()) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.hangUps = append(f.hangUps, len(f.doors))
+		return f.calls, func() {}
+	}
 	netHere.clear = func() (bool, error) { return false, nil }
 	said := &safeBuf{}
 	trace.SetDefault(trace.New(trace.Options{Node: "db01", Role: "source", Stderr: said}))
@@ -138,8 +158,8 @@ func netOf(t *testing.T, f *fakeNet) *safeBuf {
 func TestNetworkIsShutBeforeTheShadowCopies(t *testing.T) {
 	svc := newFakeSvc("db")
 	servicesOf(t, svc)
-	f := &fakeNet{needs: source.NetNeeds{Servers: []string{"192.0.2.5:445"}}}
-	netOf(t, f)
+	f := &fakeNet{needs: source.NetNeeds{Servers: []string{"192.0.2.5:445"}}, calls: 12}
+	said := netOf(t, f)
 	fm, c := newFakeMgr(t)
 	src := (&pausingSource{img: randImage(t, t.TempDir(), 1<<20)}).pass()
 	open := src.open
@@ -163,6 +183,11 @@ func TestNetworkIsShutBeforeTheShadowCopies(t *testing.T) {
 	// Its final copy once more: the network is shut still, and nothing is started.
 	if err := finalWith(t, c, (&pausingSource{img: randImage(t, t.TempDir(), 1<<20)}).pass(), manager.Command{ShutNet: true}); err != nil || len(f.helpers) != 1 || f.last().isOpen() {
 		t.Fatalf("once more: %v, %d processes started, open %v", err, len(f.helpers), f.last().isOpen())
+	}
+	// What its programs had opened to other machines was closed right before the
+	// network was shut, and once more right after: some call again at once.
+	if fmt.Sprint(f.hangUps) != "[0 1]" || !strings.Contains(said.String(), "The 12 connections that its programs had opened to other machines were closed first") {
+		t.Errorf("connections closed at %v, said:\n%s", f.hangUps, said)
 	}
 	// "release-source", or another copy.
 	if !openNet(nil, "the manager said so", trace.Info) || !f.last().isOpen() || netIsShut("job1") {
@@ -207,8 +232,8 @@ func TestNetworkStaysOpen(t *testing.T) {
 	src := (&pausingSource{img: img}).pass()
 	cmd := manager.Command{Job: "job1", Pass: 3, Token: "tok-net-0123456789", Targets: []string{closedPort(t)}, Final: true, ShutNet: true, Options: map[string]string{}}
 	_, err := managedPass(c, &agentFlags{blockKB: 256, workers: 1, retries: 1}, src, cmd, newPassCtl("job1", 3))
-	if err == nil || len(f.plans) != 0 {
-		t.Fatalf("error %v, %d attempts to shut the network", err, len(f.plans))
+	if err == nil || len(f.plans)+len(f.hangUps) != 0 {
+		t.Fatalf("error %v, %d attempts to shut the network, connections closed at %v", err, len(f.plans), f.hangUps)
 	}
 	// The process for it was started with the order, and does not outlive it.
 	if len(f.helpers) != 1 || !f.helpers[0].dropped.Load() {

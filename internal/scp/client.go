@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hcimig/internal/askonce"
 	"hcimig/internal/tlscompat"
 	"io"
 	"math/big"
@@ -145,12 +146,35 @@ type Client struct {
 	// leaves: SCP carried out the last order whose end is known and left its
 	// task on "waiting" (follow).
 	leaves atomic.Bool
+	// looking: so many VMs are looked for by their names now; vmPages: the pages of SCP's last
+	// list of VMs (Named).
+	looking atomic.Int32
+	vmPages atomic.Int32
+	// waiting: so many orders wait for their tasks now; tasks is what they share then, and
+	// noTasks (Unix time in ns) until when they do without it (taskReader).
+	waiting   atomic.Int32
+	tasks     askonce.Answers[newestTasks]
+	noTasks   atomic.Int64
+	tasksSlow atomic.Bool  // the last list took far longer than a task by itself
+	taskTook  atomic.Int64 // how long SCP last took to show one task by itself
+	// wholeUpload: images go by the documented path (uploadPath): this SCP
+	// refused the other one, or an upload by it broke off.
+	wholeUpload atomic.Bool
+	// placeAlone: SCP refused the group and the networks of a VM in the order that switches it
+	// to its own disk (SwitchOptions.Nets).
+	placeAlone atomic.Bool
 
 	// portSizes: disks whose port said another size than the platform's
 	// record (ports.go), by "<VM>/<disk>".
 	portSizes sync.Map
 
-	space atomic.Value // *spaceguard.Config, for the notes of SourceInventory (space.go)
+	space  atomic.Value // *spaceguard.Config, for the notes of SourceInventory (space.go)
+	seenMu sync.Mutex
+	seen   *storesSeen // the datastores as they were read last, for SourceLook
+
+	lately lately                             // the VMs' records as they were last read (lately.go)
+	lists  askonce.Answers[[]json.RawMessage] // what creations share (lists.go)
+	ahead  chan struct{}                      // a place for each page that is asked for ahead (pages)
 
 	now func() time.Time // the signing clock (tests fix it)
 }
@@ -209,6 +233,7 @@ func New(cfg Config) (*Client, error) {
 		uploadTime:  orDuration(cfg.UploadTimeout, 2*time.Hour),
 		readPace:    newPacer(orInt(cfg.ReadsPerMinute, DefaultReadsPerMinute)),
 		writePace:   newPacer(orInt(cfg.WritesPerMinute, DefaultWritesPerMinute)),
+		ahead:       make(chan struct{}, pagesAhead),
 		now:         time.Now,
 	}
 	c.hc = &http.Client{Timeout: c.timeout, Transport: tlscompat.Transport(&http.Transport{
@@ -217,6 +242,8 @@ func New(cfg Config) (*Client, error) {
 		TLSHandshakeTimeout: 30 * time.Second,
 		MaxIdleConnsPerHost: 4,
 		IdleConnTimeout:     90 * time.Second,
+		// Only an image's upload asks first whether it may be sent.
+		ExpectContinueTimeout: 5 * time.Second,
 	}, tc)}
 	return c, nil
 }
@@ -304,6 +331,23 @@ func (e *Error) Error() string {
 func IsNotFound(err error) bool {
 	var e *Error
 	return errors.As(err, &e) && e.Status == http.StatusNotFound
+}
+
+// Refused reports whether SCP said no to what an order asks for: not that it gave no answer,
+// that the account may not, or that something else is under way there.
+func Refused(err error) bool {
+	var e *Error
+	return !Later(err) && (errors.As(err, new(*TaskError)) || errors.As(err, &e) && (e.Status == http.StatusBadRequest || e.Status == http.StatusConflict))
+}
+
+// notSCP begins what is said of an answer that did not come from SCP itself.
+const notSCP = "an answer that is not SCP's JSON"
+
+// noSuch: the 404 is SCP's own word. What stands in front of SCP may answer so for
+// everything while SCP starts: without its JSON, or without a code in it.
+func noSuch(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Status == http.StatusNotFound && e.Code != 0 && !strings.HasPrefix(e.Message, notSCP)
 }
 
 // notThere: SCP does not have what it was asked for by its id: 404, or as 6.12 says
@@ -495,6 +539,9 @@ func (c *Client) call(ctx context.Context, method, path string, query url.Values
 		raw = b
 	}
 	write := method != http.MethodGet
+	if write {
+		c.lately.ordered(path)
+	}
 	clientToken := ""
 	if method == http.MethodPost || method == http.MethodPut {
 		clientToken = newClientToken()
@@ -654,7 +701,9 @@ func Unsure(err error) bool {
 func silence(status int, env envelope) bool {
 	said := strings.ToLower(string(env.Message))
 	if status < 500 {
-		return status == http.StatusRequestTimeout ||
+		// SCP 6.12 answers an error inside itself with HTTP 400 and, in place of the reason,
+		// "<attribute 'message' of 'exceptions.BaseException' objects>" (the lab, 2026-12-27).
+		return status == http.StatusRequestTimeout || strings.Contains(said, "of 'exceptions.baseexception' objects") ||
 			status == http.StatusForbidden && (strings.Contains(said, "timed out") || strings.Contains(said, "timeout") || strings.Contains(said, "超时"))
 	}
 	for _, no := range []string{"does not exist", "is invalid", "not allowed", "not support", "insufficient", "quota", "不存在", "不允许", "不支持", "不足", "配额"} {
@@ -765,7 +814,7 @@ func (c *Client) once(ctx context.Context, method, path string, query url.Values
 		return resp.StatusCode, env, nil // 204 and friends
 	}
 	if json.Unmarshal(b, &env) != nil {
-		env = envelope{Code: -1, Message: str(fmt.Sprintf("an answer that is not SCP's JSON (%s): is the address that of SCP's console?", trim(strings.TrimSpace(string(b)), 120)))}
+		env = envelope{Code: -1, Message: str(fmt.Sprintf(notSCP+" (%s): is the address that of SCP's console?", trim(strings.TrimSpace(string(b)), 120)))}
 		if resp.StatusCode < 300 {
 			return http.StatusBadGateway, env, nil
 		}

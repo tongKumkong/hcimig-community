@@ -13,6 +13,7 @@ import (
 	"unsafe"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
 
@@ -65,8 +66,8 @@ func diskPlace(sys string) string {
 
 // placeLess compares two places by the first part in which they differ. The
 // numbers there have a fixed width (0000:00:1f.2) or no zeros before them
-// (ata9, ata10). A disk on USB comes after the machine's own, wherever its
-// controller sits.
+// (ata9, ata10). A disk on USB, where one was chosen, comes after the machine's
+// own, wherever its controller sits.
 func placeLess(a, b string) bool {
 	if x, y := strings.Contains(a, "/usb"), strings.Contains(b, "/usb"); x != y {
 		return y
@@ -83,18 +84,24 @@ func placeLess(a, b string) bool {
 	return len(p) < len(q)
 }
 
-// ListAllDisks returns every fixed, writable disk of this machine in the order
-// of their places. It is meant for the boot image, where all disks are
-// destinations: the source's first disk goes to the first of them, the one
-// that the machine starts from.
-func ListAllDisks() ([]string, error) { return listDisks("/sys/block") }
+// ListAllDisks returns the disks of this machine that copies are written to, in
+// the order of their places. It is meant for the boot image, where every fixed,
+// writable disk is a destination: the source's first disk goes to the first of
+// them, the one that the machine starts from. A disk on USB is somebody's backup
+// that was left plugged in, and does not call itself removable: it is one of them
+// only when a person chose it (chosen: where /sys shows it, or its name), else it
+// is in left.
+func ListAllDisks(chosen []string) (paths []string, left []transfer.DiskRef, err error) {
+	return listDisks(sysBlock, chosen)
+}
 
-func listDisks(block string) ([]string, error) {
+const sysBlock = "/sys/block"
+
+func listDisks(block string, chosen []string) (names []string, left []transfer.DiskRef, err error) {
 	ents, err := os.ReadDir(block)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var names []string
 	place := map[string]string{}
 	for _, e := range ents {
 		n := e.Name()
@@ -108,6 +115,11 @@ func listDisks(block string) ([]string, error) {
 			continue
 		}
 		if isBootMedium("/dev/" + n) {
+			continue
+		}
+		if inventory.OnUSB(sys) && !isChosen(chosen, sys) {
+			sectors, _ := strconv.ParseInt(readTrim(sys+"/size"), 10, 64)
+			left = append(left, transfer.DiskRef{Name: n, Size: sectors * 512})
 			continue
 		}
 		names = append(names, n)
@@ -129,7 +141,52 @@ func listDisks(block string) ([]string, error) {
 	for i := range names {
 		names[i] = "/dev/" + names[i]
 	}
-	return names, nil
+	return names, left, nil
+}
+
+// isChosen: a person chose the disk at sys, by its place or by its name. By its
+// place it stays the same disk: another one that is plugged in later, even into
+// the same port, has another.
+func isChosen(chosen []string, sys string) bool {
+	at, _ := filepath.EvalSymlinks(sys)
+	for _, c := range chosen {
+		if c != "" && (c == at || strings.TrimPrefix(c, "/dev/") == filepath.Base(sys)) {
+			return true
+		}
+	}
+	return false
+}
+
+// HideUSB takes the disks on USB that are not among targets out of this running
+// system: nothing is written to them, and after a restart they are there again. It
+// goes before everything that looks for the copied system. That is looked for on
+// every disk there is: a backup of a whole machine on USB would be found too, and
+// would be adapted in place of the copy, or beside it.
+func HideUSB(tl *trace.Logger, targets []transfer.TargetInfo) error {
+	return hideUSB(sysBlock, "/dev", tl, targets)
+}
+
+func hideUSB(block, dev string, tl *trace.Logger, targets []transfer.TargetInfo) error {
+	ents, err := os.ReadDir(block)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		n := e.Name()
+		sys := filepath.Join(block, n)
+		target := false
+		for _, t := range targets {
+			target = target || t.Device == "/dev/"+n
+		}
+		if target || !strings.HasPrefix(n, "sd") || !inventory.OnUSB(sys) || isBootMedium(filepath.Join(dev, n)) {
+			continue
+		}
+		if err := os.WriteFile(sys+"/device/delete", []byte("1"), 0o200); err != nil {
+			return fmt.Errorf("the disk %s on USB is no disk of this migration, and could not be kept out of the last step, which prepares the copied system: unplug it and copy again (%v)", n, err)
+		}
+		tl.Event(trace.Info, "disk.usb", "the disk "+n+" on USB is no disk of this migration: it is out of reach until this machine restarts, so that nothing is written to it", trace.F{"disk": n})
+	}
+	return nil
 }
 
 // OpenTarget opens a block device (exclusively, so a mounted or in-use disk

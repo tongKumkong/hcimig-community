@@ -84,6 +84,10 @@ type ConfigSpec struct {
 	StoragePolicyID string
 	// TPM: the VM gets a virtual TPM 2.0 (advanced_option.tpm_enabled 1).
 	TPM bool
+	// UUID: the hardware id the VM is made with; "" = SCP chooses. Only here: a change of
+	// the VM later on is answered as done, does nothing and empties the CD drive (the lab,
+	// SCP 6.12, 2026-12-26).
+	UUID string
 	// Named, when set, is told the VM's id as soon as SCP says it, before
 	// the VM is made.
 	Named func(id string)
@@ -164,6 +168,8 @@ func GuestOSFor(system string) GuestOS {
 	return GuestOS{Kernel: "linux", Distribution: "ubuntu"}
 }
 
+func (g GuestOS) String() string { return g.Kernel + " " + g.Distribution }
+
 // Windows: the guest type is a Windows one.
 func (g GuestOS) Windows() bool { return g.Kernel == "windows" }
 
@@ -171,31 +177,19 @@ func (g GuestOS) body() map[string]interface{} {
 	return map[string]interface{}{"arch": "amd64", "kernel_name": g.Kernel, "distribution_name": g.Distribution}
 }
 
-// slots: the drive ids of n disks and m CD drives. The disks take ide0,
-// ide1, ide3, ... as on HCI (ide2 is the first CD drive); the other CD
-// drives come after the disks.
-//
-// SCP keeps ide0 and ide1 for disks ("The disk tag of the CD/DVD drive
-// cannot be IDE1"): disks take ide0, ide1, ide3, ...; the first CD ide2;
-// further CDs the next free slot after ide2.
+// slots: the drive ids of n disks and m CD drives, two at most. SCP takes a CD drive at
+// ide2 and ide3 only: "The disk tag of the CD/DVD drive cannot be IDE1", and from ide4 on
+// "The device ID is not in the range of 1 to %v" (6.12, 2026-12-26: while the second drive
+// came after the disks, no machine with three disks or more got its new VM). The disks take
+// the other places: ide0, ide1, ide3 without a second CD drive, ide4, ...
 func slots(disks, cds int) (d, c []string) {
-	used := map[int]bool{}
-	if cds > 0 {
-		used[2] = true
-		c = append(c, "ide2")
+	for i := 0; i < cds; i++ {
+		c = append(c, fmt.Sprintf("ide%d", 2+i))
 	}
-	take := func(next int) string {
-		for used[next] {
-			next++
+	for i := 0; len(d) < disks; i++ {
+		if i < 2 || i >= 2+cds {
+			d = append(d, fmt.Sprintf("ide%d", i))
 		}
-		used[next] = true
-		return fmt.Sprintf("ide%d", next)
-	}
-	for i := 0; i < disks; i++ {
-		d = append(d, take(0))
-	}
-	for i := 1; i < cds; i++ {
-		c = append(c, take(3))
 	}
 	return d, c
 }
@@ -223,6 +217,8 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 		return nil, errors.New("scp: the VM needs cores and memory")
 	case len(s.DiskMB) == 0:
 		return nil, errors.New("scp: the VM needs at least one disk")
+	case len(s.CDs) > 2:
+		return nil, errors.New("scp: a VM has two CD drives at most")
 	}
 	osv := s.OS
 	if osv.Kernel == "" {
@@ -266,7 +262,7 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 			n["connected"] = 1
 		}
 		if c.MAC != "" {
-			n["mac_address"] = strings.ToUpper(c.MAC)
+			n["mac_address"] = strings.ToLower(c.MAC)
 		}
 		if c.PortID != "" {
 			n["port_id"] = c.PortID
@@ -295,6 +291,10 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 	if osv.Windows() {
 		kvmclock = 1
 	}
+	id := map[string]interface{}{"enable": 0, "uuid": randomUUID(), "only_2_qemu": 0}
+	if s.UUID != "" {
+		id["enable"], id["uuid"] = 1, s.UUID
+	}
 	body := map[string]interface{}{
 		"az_id": s.PoolID, "name": s.Name, "datastore_id": s.DatastoreID,
 		"os_option": osv.body(),
@@ -310,7 +310,7 @@ func (s ConfigSpec) configBody() (map[string]interface{}, error) {
 			"tpm_enabled": tpm, "board_type": "Q35", "file_filter_enabled": 0, "ple_enabled": ple, "network_affinity_enabled": 0, "sand_box_enabled": 0,
 			"boot_with_host_enabled": 0, "timing_sync_vm_clock_enabled": 0, "l3_cache_enabled": 0, "dual_screen_enabled": 0,
 			"nested_virtualization_enabled": 0, "vd_agent_enabled": 0, "has_3d_fast_path": 0, "vmtools_install_state": "NOT_INSTALLED",
-			"turbo_mode_enabled": 0, "uuid": map[string]interface{}{"enable": 0, "uuid": randomUUID(), "only_2_qemu": 0},
+			"turbo_mode_enabled": 0, "uuid": id,
 			// No "hostname": it is optional (6.10 document, guest), the
 			// migrated system keeps its own, and SCP refuses one with
 			// anything but letters, digits and hyphens (field report
@@ -393,19 +393,30 @@ func (c *Client) vmMade(serverID string, spec ConfigSpec) *proof {
 // SetOS gives a VM its guest type (PUT /janus/20180725/servers/{id}/config
 // with os_option; the KVM clock on, which HCI wants for a Windows type).
 // Seen on SCP 6.12: accepted for a stopped VM made as Linux with a VirtIO
-// disk and no tools, which then started.
-func (c *Client) SetOS(ctx context.Context, serverID string, g GuestOS) (string, error) {
+// disk and no tools, which then started, its disk on VirtIO as before (2026-12-27; how its
+// record shows that: SwitchToDisk). cores: its number of cores in the same order, as
+// one socket (SetCores; 0 = as it is); the caller looks whether SCP took that too. was: the
+// VM's record, when the caller has it.
+func (c *Client) SetOS(ctx context.Context, serverID string, g GuestOS, cores int, was ...Server) (string, error) {
 	if serverID == "" || g.Kernel == "" {
 		return "", errors.New("scp: SetOS needs the VM id and a guest type")
 	}
 	path := "/janus/20180725/servers/" + url.PathEscape(serverID) + "/config"
 	// Also for a VM made by an older hcimig, without them (AsOnHCI).
 	body := map[string]interface{}{"os_option": g.body(), "advanced_option": map[string]interface{}{"kvm_clock_enabled": 1, "ple_enabled": 1}}
+	if cores > 0 {
+		body["hardware_option"] = cpuOption(cores, 1)
+	}
 	// How the record names a type is SCP's own: another name than before the
 	// edit proves it, the same one nothing.
 	var there *proof
-	if was, err := c.Server(ctx, serverID); err == nil {
-		there = c.vmEdited(serverID, func(s Server) bool { return s.OSType != was.OSType || s.OSName != was.OSName })
+	if len(was) == 0 {
+		if s, err := c.Server(ctx, serverID); err == nil {
+			was = append(was, s)
+		}
+	}
+	if len(was) > 0 {
+		there = c.vmEdited(serverID, func(s Server) bool { return s.OSType != was[0].OSType || s.OSName != was[0].OSName })
 	}
 	said, err := c.runShown(ctx, http.MethodPut, path, body, there)
 	if err == nil || Unanswered(err) && !OwnError(err) || errors.As(err, new(*TaskStillError)) || ctx.Err() != nil {
@@ -413,10 +424,15 @@ func (c *Client) SetOS(ctx context.Context, serverID string, g GuestOS) (string,
 	}
 	// Refused: the guest type is what matters, asked for as it was seen taken.
 	delete(body, "advanced_option")
+	delete(body, "hardware_option")
 	if g.Windows() {
 		body["advanced_option"] = map[string]interface{}{"kvm_clock_enabled": 1}
 	}
 	return c.runShown(ctx, http.MethodPut, path, body, there)
+}
+
+func cpuOption(cores, sockets int) map[string]interface{} {
+	return map[string]interface{}{"cpu": map[string]interface{}{"cores": cores / sockets, "sockets": sockets}}
 }
 
 // SetCores gives a stopped VM its number of cores, as so many sockets, by the
@@ -429,7 +445,7 @@ func (c *Client) SetCores(ctx context.Context, serverID string, cores, sockets i
 	if serverID == "" || cores < 1 || sockets < 1 || cores%sockets != 0 {
 		return errors.New("scp: SetCores needs the VM id and a number of cores")
 	}
-	body := map[string]interface{}{"hardware_option": map[string]interface{}{"cpu": map[string]interface{}{"cores": cores / sockets, "sockets": sockets}}}
+	body := map[string]interface{}{"hardware_option": cpuOption(cores, sockets)}
 	if _, err := c.runShown(ctx, http.MethodPut, "/janus/20180725/servers/"+url.PathEscape(serverID)+"/config", body, c.vmEdited(serverID, func(s Server) bool { return s.Cores == cores })); err != nil && !Unanswered(err) && !errors.As(err, new(*TaskStillError)) {
 		return err
 	}
@@ -459,6 +475,26 @@ func (c *Client) SetCDImage(ctx context.Context, serverID, drive, imageID string
 			}
 		}
 		return false
+	}))
+}
+
+// EmptyCDs takes what is in these CD drives of a VM out of them: each by its id alone, as
+// SwitchToDisk empties them. For a VM that runs (not seen there: SCP may refuse it).
+func (c *Client) EmptyCDs(ctx context.Context, serverID string, drives []string) (string, error) {
+	if serverID == "" || len(drives) == 0 {
+		return "", errors.New("scp: EmptyCDs needs the VM id and its drives")
+	}
+	var cds []map[string]string
+	for _, id := range drives {
+		cds = append(cds, map[string]string{"id": id})
+	}
+	return c.runShown(ctx, http.MethodPut, "/janus/20180725/servers/"+url.PathEscape(serverID), map[string]interface{}{"cdroms": cds}, c.vmEdited(serverID, func(s Server) bool {
+		for _, cd := range s.CDs {
+			if cd.ImageID != "" || cd.Location != "" {
+				return false
+			}
+		}
+		return true
 	}))
 }
 

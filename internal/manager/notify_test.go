@@ -198,7 +198,7 @@ func TestNotificationsAreGatheredIntoOneMessagePerCause(t *testing.T) {
 	evs = append(evs, notifyEvent{Kind: "machine.failed", Category: "problem", ID: "db", Name: "db-01", Cause: "failed:finalize", Detail: "adapting the copied system failed"})
 	evs = append(evs, notifyEvent{Kind: "wave.done", Category: "wave-done", Wave: "W1", Counts: &waveNotifyCounts{Machines: 100, Done: 97, Problems: 3}})
 	evs = append(evs, notifyEvent{Kind: "cutover.done", Category: "cutover-done", ID: "a", Name: "app-01"})
-	msgs := notifyMessages(evs, "ab12cd34", "bkk", "https://192.0.2.10:8443", time.Now())
+	msgs := notifyMessages(evs, "ab12cd34", "bkk", "https://192.0.2.10:8443", time.Now(), time.UTC)
 	if len(msgs) != 4 {
 		t.Fatalf("%d messages, want 4", len(msgs))
 	}
@@ -228,7 +228,7 @@ func TestNotificationOfACutoverThatDidNotStart(t *testing.T) {
 		for i := range evs {
 			evs[i].Kind, evs[i].Category = "cutover.missed", "problem"
 		}
-		msgs := notifyMessages(evs, "ab12cd34", "", "https://192.0.2.10:8443", time.Now())
+		msgs := notifyMessages(evs, "ab12cd34", "", "https://192.0.2.10:8443", time.Now(), time.UTC)
 		if len(msgs) != 1 {
 			t.Fatalf("%d messages", len(msgs))
 		}
@@ -237,9 +237,9 @@ func TestNotificationOfACutoverThatDidNotStart(t *testing.T) {
 	a := notifyEvent{ID: "a", Name: "app-01", Detail: "the source is not reporting in"}
 	b := notifyEvent{ID: "b", Name: "db-01", Detail: "the copy before the final copy took too long.", Asked: true}
 	for _, c := range []struct{ got, want string }{
-		{say(a), "app-01: its planned cutover did not start: the source is not reporting in. The source was left as it was. Plan it again, or cut over now"},
+		{say(a), "app-01: its cutover did not start: the source is not reporting in. The source was left as it was. Plan it again, or cut over now"},
 		{say(b), "db-01: its cutover did not get to its final copy: the copy before the final copy took too long. The source was left as it was. Plan it again, or cut over now"},
-		{say(notifyEvent{ID: "a", Name: "app-01"}), "app-01: its planned cutover did not start. The source was left as it was. Plan it again, or cut over now"},
+		{say(notifyEvent{ID: "a", Name: "app-01"}), "app-01: its cutover did not start. The source was left as it was. Plan it again, or cut over now"},
 		{say(a, b), "2 machines: their cutovers did not start. Their sources were left as they were; each machine's page says why. Machines: app-01, db-01"},
 	} {
 		if c.got != c.want {

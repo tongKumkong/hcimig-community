@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"hcimig/internal/collector"
 	"hcimig/internal/inventory"
 	"hcimig/internal/proto"
 	"hcimig/internal/trace"
@@ -215,6 +216,46 @@ func TestPublicListenerServesOnlyNodePaths(t *testing.T) {
 	_, port, _ := net.SplitHostPort(w.pub)
 	if rule["text"] != "Forward TCP port 443 of mgr.example.com to 127.0.0.1 port "+port || v["connected"] != true {
 		t.Fatalf("rule %v connected %v", rule["text"], v["connected"])
+	}
+}
+
+// Between two networks of one organisation the firewall often changes no addresses: the
+// public address is then the manager's own. Nobody forwards a port to it there, so "443
+// when none is given" led nowhere, and the page asked to forward a port of the manager to
+// the manager.
+func TestThePublicAddressIsItsOwn(t *testing.T) {
+	m, _ := testManager(t)
+	own := ""
+	for _, a := range m.lookAddrs() {
+		if own == "" && strings.Contains(a, ".") {
+			own = a
+		}
+	}
+	if own == "" {
+		t.Skip("this machine has no address")
+	}
+	for in, want := range map[string]struct {
+		addr, text string
+		own        bool
+	}{
+		own:                   {own + ":8444", "Let TCP port 8444 through, from those machines to " + own, true},
+		own + ":8444":         {own + ":8444", "Let TCP port 8444 through, from those machines to " + own, true},
+		own + ":443":          {own + ":443", own + " is this manager itself, and it listens there on port 8444, not on 443: give " + own + ":8444 as the public address", true},
+		"203.0.113.7":         {"203.0.113.7:443", "Forward TCP port 443 of 203.0.113.7 to ", false},
+		"mgr.example.com":     {"mgr.example.com:443", "Forward TCP port 443 of mgr.example.com to ", false},
+		"mgr.example.com:444": {"mgr.example.com:444", "Forward TCP port 444 of mgr.example.com to ", false},
+	} {
+		if err := m.SetWAN(WANSettings{PublicAddress: in, Listen: ":8444"}); err != nil {
+			t.Fatal(err)
+		}
+		v := m.WANView()
+		rule := v["rule"].(map[string]interface{})
+		if text, _ := rule["text"].(string); v["public_address"] != want.addr || !strings.HasPrefix(text, want.text) || (rule["own"] == true) != want.own {
+			t.Errorf("%s: %v, %v", in, v["public_address"], rule)
+		}
+		if a, _ := v["own_address"].(string); !strings.HasSuffix(a, ":8444") {
+			t.Errorf("its own address: %q", a)
+		}
 	}
 }
 
@@ -983,6 +1024,98 @@ func lastCmd(m *Manager, n *Node) Command {
 	return n.queue[len(n.queue)-1]
 }
 
+// "Stop retrying": whatever the copy stopped for, nothing is tried again, and the machine's
+// line no longer names a time for it.
+func TestStopRetryingChangesTheLine(t *testing.T) {
+	for what, errText := range map[string]string{
+		"the connection was lost":  "connection reset by peer",
+		"its reader was ended":     collector.KilledWords + " (connection lost)",
+		"its reader was starting":  notBegunWords,
+		"at an earlier copy still": transfer.NotOrdered(1).Error(),
+		"another program at work":  transfer.HeldText + ": \"BACKUP\"",
+	} {
+		t.Run(what, func(t *testing.T) {
+			m, j, _, _ := retryRig(t)
+			if err := m.Action(j.ID, "sync", ""); err != nil {
+				t.Fatal(err)
+			}
+			m.mu.Lock()
+			m.passDone(j, nil, errText)
+			was, at := j.Detail, j.RetryAt
+			m.mu.Unlock()
+			if at == nil || !strings.Contains(was, "trying again at "+clockAt(*at)) {
+				t.Fatalf("the case: it is tried again: %v, %q", at, was)
+			}
+			if err := m.Action(j.ID, "stop-retry", ""); err != nil {
+				t.Fatal(err)
+			}
+			if j.RetryAt != nil || j.Detail != retryEnded {
+				t.Errorf("before %q, after %q, next try at %v", was, j.Detail, j.RetryAt)
+			}
+		})
+	}
+}
+
+// The same for a copy the manager's restart had broken off: whatever ends that try, the
+// line does not name its time any more (the lab, 2026-12-27: "it goes on by itself at 01:17"
+// long after a person had chosen "stop").
+func TestStopEndsTheTryAfterARestart(t *testing.T) {
+	for _, action := range []string{"stop", "stop-retry"} {
+		m, j, _, _ := retryRig(t)
+		m.mu.Lock()
+		j.State, j.PassNo, j.FailedStep = "syncing", 1, ""
+		m.save()
+		m.mu.Unlock()
+		m.Flush()
+		m, err := New(m.cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j = m.Jobs[j.ID]
+		if j.RetryAt == nil || !strings.HasPrefix(j.Detail, restartedOn) {
+			t.Fatalf("the case: it goes on by itself: %v, %q", j.RetryAt, j.Detail)
+		}
+		if err := m.Action(j.ID, action, ""); err != nil {
+			t.Fatal(err)
+		}
+		if j.RetryAt != nil || j.Detail != retryEnded {
+			t.Errorf("%s: %q, next try at %v", action, j.Detail, j.RetryAt)
+		}
+		m.Flush() // before its folder is removed
+	}
+}
+
+// The try was due, and waits for its source, which still ends an earlier copy. "Stop
+// retrying" ends that too: nothing starts when the source is free.
+func TestStopRetryingEndsATryThatWaits(t *testing.T) {
+	m, j, src, clk := retryRig(t)
+	if err := m.Action(j.ID, "sync", ""); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.passDone(j, nil, "connection reset by peer")
+	clk.add(2 * time.Minute)
+	src.LastSeen, m.Nodes[j.Receiver].LastSeen = time.Now(), time.Now()
+	src.ending = &srcEnding{job: j.ID, pass: j.PassNo, since: clk.now(), asked: clk.now()}
+	m.runRetry(j)
+	if j.State != "failed" || j.RetryAt == nil || !copyStands(j) || !strings.Contains(j.Detail, "this copy starts by itself") {
+		t.Fatalf("the case: a due try that waits: %s, %v, %q", j.State, j.RetryAt, j.Detail)
+	}
+	m.mu.Unlock()
+	if err := m.Action(j.ID, "stop-retry", ""); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if copyStands(j) || j.Detail != retryEnded {
+		t.Errorf("it still waits: %q", j.Detail)
+	}
+	src.ending = nil
+	if m.sourceWaitTick(); j.State != "failed" {
+		t.Errorf("a copy started after Stop retrying: %s", j.State)
+	}
+}
+
 func TestAutomaticRetryRules(t *testing.T) {
 	m, j, src, clk := retryRig(t)
 	if err := m.Action(j.ID, "sync", ""); err != nil {
@@ -1013,19 +1146,28 @@ func TestAutomaticRetryRules(t *testing.T) {
 			t.Fatalf("after try %d: no=%d wait=%v", i+1, j.RetryNo, j.RetryAt.Sub(clk.now()))
 		}
 	}
-	// Try 5 fails: no sixth.
-	clk.add(time.Hour)
-	m.runRetry(j)
-	m.passDone(j, nil, "relay: i/o timeout")
-	if j.RetryAt != nil || j.RetryNo != 0 || !strings.Contains(j.Detail, "gave up after 5 automatic tries") {
-		t.Fatalf("after 5 tries: %v %d %q", j.RetryAt, j.RetryNo, j.Detail)
+	// Try 5 fails too, and so do the next ones: one every hour from then on (hourly_test.go).
+	for n := 5; n <= 7; n++ {
+		clk.add(2 * time.Hour)
+		src.LastSeen, m.Nodes[j.Receiver].LastSeen = time.Now(), time.Now()
+		m.runRetry(j)
+		if j.State != "syncing" || j.Passes[len(j.Passes)-1].Retry != n {
+			t.Fatalf("try %d did not start: %s: %s", n, j.State, j.Detail)
+		}
+		m.passDone(j, nil, "relay: i/o timeout")
+		if j.RetryNo != n+1 || j.RetryMax != 0 || j.RetryAt == nil || j.RetryAt.Sub(clk.now()) < time.Hour {
+			t.Fatalf("after try %d: %v %d of %d %q", n, j.RetryAt, j.RetryNo, j.RetryMax, j.Detail)
+		}
 	}
 	// A real error is not retried.
+	clk.add(2 * time.Hour)
+	src.LastSeen, m.Nodes[j.Receiver].LastSeen = time.Now(), time.Now()
+	m.runRetry(j)
 	m.passDone(j, nil, "disk 0 (sda): the receiver reported 3 write errors: input/output error")
-	if j.RetryAt != nil {
+	if j.RetryAt != nil || j.RetryNo != 0 {
 		t.Fatal("write errors retried")
 	}
-	// A pending retry is cancelled by any operator action.
+	// A pending retry is ended by an order about the copy, and by no other one.
 	m.passDone(j, nil, "connection reset by peer")
 	m.mu.Unlock()
 	if j.RetryAt == nil {
@@ -1034,8 +1176,14 @@ func TestAutomaticRetryRules(t *testing.T) {
 	if err := m.Action(j.ID, "interval", "30"); err != nil {
 		t.Fatal(err)
 	}
+	if j.RetryAt == nil || j.RetryNo != 1 {
+		t.Fatal("a change of the copy schedule ended the retry")
+	}
+	if err := m.Action(j.ID, "stop", ""); err != nil {
+		t.Fatal(err)
+	}
 	if j.RetryAt != nil || j.RetryNo != 0 {
-		t.Fatal("operator action did not cancel the retry")
+		t.Fatal("Stop did not end the retry")
 	}
 	m.mu.Lock()
 	m.passDone(j, nil, "connection reset by peer")
@@ -1050,8 +1198,8 @@ func TestAutomaticRetryRules(t *testing.T) {
 			tries++
 		}
 	}
-	if tries != 5 {
-		t.Fatalf("%d automatic tries in the trail, want 5", tries)
+	if tries != 8 {
+		t.Fatalf("%d automatic tries in the trail, want 8", tries)
 	}
 }
 

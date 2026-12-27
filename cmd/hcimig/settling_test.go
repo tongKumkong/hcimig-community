@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -28,6 +30,7 @@ type fakeSettler struct {
 	want    bool
 	busy    int
 	lost    error
+	of      string // source.Session.SettleOf
 	did     []string
 	resumed []bool
 }
@@ -75,8 +78,36 @@ func (f *fakeSettler) Resume(bool) {
 	f.mu.Unlock()
 }
 
+// lookingSettler is one whose steps take long: a Windows machine's.
+type lookingSettler struct {
+	fakeSettler
+	looks int
+}
+
+func (f *lookingSettler) Looks() bool { return true }
+func (f *lookingSettler) StepAround(before, after []func()) (time.Time, []transfer.StepAreas, error) {
+	before[0]()
+	at, areas, err := f.Step(false)
+	after[0]()
+	f.mu.Lock()
+	f.looks++
+	f.mu.Unlock()
+	return at, areas, err
+}
+
+// What the agent puts around a source's settler hands its looks on.
+func TestLooksPassTheAgent(t *testing.T) {
+	if (&passSettler{Settler: &fakeSettler{}}).Looks() {
+		t.Fatal("a source whose steps are short has none")
+	}
+	f := &lookingSettler{fakeSettler: fakeSettler{busy: 5}}
+	if _, _, res, err := settlingPass(t, f, false, false); err != nil || !res.Moment.Exact || f.looks == 0 {
+		t.Fatalf("%v, %d looks", err, f.looks)
+	}
+}
+
 // settlingPass makes a final copy of a fake running machine.
-func settlingPass(t *testing.T, f *fakeSettler, late, hold bool) (string, *fakeSource, *transfer.SendResult, error) {
+func settlingPass(t *testing.T, f transfer.Settler, late, hold bool) (string, *fakeSource, *transfer.SendResult, error) {
 	t.Helper()
 	ctl := newPassCtl("j1", 1)
 	ctl.holdPause = hold
@@ -92,7 +123,7 @@ type said struct {
 func (s *said) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
 func (s *said) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
 
-func settlingPassOf(t *testing.T, f *fakeSettler, late bool, ctl *passCtl, said *said) (string, *fakeSource, *transfer.SendResult, error) {
+func settlingPassOf(t *testing.T, f transfer.Settler, late bool, ctl *passCtl, said *said) (string, *fakeSource, *transfer.SendResult, error) {
 	t.Helper()
 	dir := t.TempDir()
 	fs := &fakeSource{img: randImage(t, dir, 3<<20)}
@@ -101,6 +132,9 @@ func settlingPassOf(t *testing.T, f *fakeSettler, late bool, ctl *passCtl, said 
 	src.open = func(lt *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 		m, sd, done, err := open(lt, quiesce, disks)
 		src.settle, src.latePause, src.held = f, late, func() error { return nil }
+		if f, ok := f.(*fakeSettler); ok {
+			src.settleOf = f.of
+		}
 		return m, sd, done, err
 	}
 	addr := e2eReceiver(t, filepath.Join(dir, "dst.img"), 3<<20, "j1", "tok")
@@ -155,6 +189,43 @@ func TestFinalCopyThatDoesNotSettleIsNotRepeated(t *testing.T) {
 	out, _, _, err = settlingPass(t, f, false, false)
 	if !transfer.IsRecordLost(err) || transfer.IsFinal(err) || strings.Contains(out, "retrying in") {
 		t.Errorf("%v\n%s", err, out)
+	}
+}
+
+// A Windows machine, of which only some volumes are read while it runs: the
+// outcome says that it is about those.
+func TestOutcomeNamesTheVolumesItIsAbout(t *testing.T) {
+	f := &fakeSettler{of: "D:, F:", busy: 2}
+	out, _, res, err := settlingPass(t, f, false, false)
+	if err != nil || res.Moment == nil || res.Moment.Of != "D:, F:" || !res.Moment.Exact || !strings.Contains(out, "the final copy shows D:, F: as of one moment") {
+		t.Errorf("%v: %+v\n%s", err, res, out)
+	}
+	f = &fakeSettler{of: "D:", lost: &transfer.NoRecordError{Why: "PhysicalDrive1: 3 events were lost", Lost: true}}
+	if out, _, _, err = settlingPass(t, f, false, false); !transfer.IsMixed(err) || transfer.IsRecordLost(err) {
+		t.Errorf("a record that failed is for a person to decide on here: %v\n%s", err, out)
+	}
+}
+
+// What the source says of its shadow copies reaches the manager whole.
+func TestManagerHearsAllOfTheShadowCopies(t *testing.T) {
+	src := &passSource{}
+	if n := src.shadowSaid(); n != nil {
+		t.Fatalf("no Windows machine, and %+v", n)
+	}
+	src.shadow = &source.ShadowNote{}
+	v := reflect.ValueOf(src.shadow).Elem()
+	for i := 0; i < v.NumField(); i++ {
+		switch name := v.Type().Field(i).Name; v.Field(i).Interface().(type) {
+		case string:
+			v.Field(i).SetString(name)
+		case []string:
+			v.Field(i).Set(reflect.ValueOf([]string{name}))
+		}
+	}
+	b, _ := json.Marshal(src.shadowSaid())
+	var got source.ShadowNote
+	if err := json.Unmarshal(b, &got); err != nil || !reflect.DeepEqual(got, *src.shadow) {
+		t.Fatalf("%v: the manager hears\n%s\nof\n%+v", err, b, *src.shadow)
 	}
 }
 
@@ -214,7 +285,7 @@ func TestFinalCopyWaitsForItsTurn(t *testing.T) {
 			defer close(done)
 			_, _, _, err = settlingPassOf(t, &fakeSettler{}, false, ctl, out)
 		}()
-		for i := 0; i < 2000 && !strings.Contains(out.String(), "waits with its own"); i++ {
+		for i := 0; i < 2000 && !strings.Contains(out.String(), "waits for its turn"); i++ {
 			select {
 			case <-done:
 				t.Errorf("ended before its turn: %v", err)
@@ -222,7 +293,7 @@ func TestFinalCopyWaitsForItsTurn(t *testing.T) {
 			case <-time.After(5 * time.Millisecond):
 			}
 		}
-		if s := out.String(); !strings.Contains(s, "waits with its own") || strings.Contains(s, "at one moment") {
+		if s := out.String(); !strings.Contains(s, "waits for its turn") || strings.Contains(s, "at one moment") {
 			t.Errorf("not waiting:\n%s", s)
 		}
 		end(ctl, trace.New(trace.Options{Node: "db01", Role: "source", Stderr: out}))

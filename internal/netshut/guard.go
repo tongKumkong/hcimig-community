@@ -27,6 +27,10 @@ import (
 // all it will need, it says that it is ready, and shuts nothing until the plan
 // comes. Then nothing is started or loaded any more.
 //
+// Where much hangs on it, the process is asked whether Windows still has what it
+// added (wordHolds). It is never added anew, so with the answer yes the network
+// was shut all the time since.
+//
 // When the machine is told to shut down, the process is told so too (wordStay):
 // from then on the network is shut without it (Block.Stay), and the end of the
 // line opens nothing any more, because that is how a shutdown looks from here.
@@ -45,17 +49,19 @@ const (
 	askWarm   = "warm " // and the program's file
 	saidReady = "ready"
 	saidShut  = "shut"
+	saidHolds = "holds"
 	saidStays = "stays"
 	saidNot   = "not "
 
 	// After the plan every byte is a word. Any other: go on.
-	wordOn   = '.'
-	wordStay = 'S'
-	wordOpen = 'O'
+	wordOn    = '.'
+	wordHolds = '?'
+	wordStay  = 'S'
+	wordOpen  = 'O'
 )
 
 // ErrEnded: the process ended without a word (it crashed, or was killed).
-var ErrEnded = errors.New("the process that was to shut it ended without a word")
+var ErrEnded = errors.New("the process that shuts it ended without a word")
 
 // errDropped: nobody needs it any more.
 var errDropped = errors.New("the process that was to shut it was ended: it was not needed any more")
@@ -128,6 +134,17 @@ func Serve(in io.Reader, out io.Writer, prepare func(program string) error, shut
 		case <-t.C:
 			return
 		case w := <-word:
+			if w == wordHolds {
+				// Beside this loop: a Windows that does not answer must not
+				// keep it from ending.
+				go func() {
+					if err := b.Holds(); err != nil {
+						not(err)
+						return
+					}
+					fmt.Fprintln(out, saidHolds)
+				}()
+			}
 			switch {
 			case w == wordOpen:
 				return
@@ -175,19 +192,21 @@ func launch(cmd *exec.Cmd) (d *Door, said <-chan string, err error) {
 	if err := cmd.Start(); err != nil {
 		return nil, nil, err
 	}
-	lines := make(chan string, 3) // "ready", "shut" and "stays": it never waits for a listener
+	lines := make(chan string, 4)
 	d = &Door{cmd: cmd, in: in, said: lines, ended: make(chan struct{})}
 	go func() {
 		r := bufio.NewReader(out)
-		for i := 0; i < cap(lines); i++ {
+		for {
 			s, err := r.ReadString('\n')
 			if err != nil {
 				break
 			}
-			lines <- strings.TrimSpace(s)
+			select {
+			case lines <- strings.TrimSpace(s):
+			default: // nobody listens: it never waits for that
+			}
 		}
 		close(lines)
-		io.Copy(io.Discard, r)
 		cmd.Wait()
 		close(d.ended)
 	}()
@@ -317,17 +336,39 @@ func (d *Door) Beat() error {
 // error: it opens when that process ends.
 func (d *Door) Stay(wait time.Duration) error {
 	d.stays.Store(true) // also when its answer comes too late
-	if _, err := d.in.Write([]byte{wordStay}); err != nil {
-		return err
-	}
-	select {
-	case s := <-d.said:
-		if s != saidStays {
-			return refused(s)
+	return d.ask(wordStay, saidStays, wait)
+}
+
+// Holds returns nil when the network has been shut all the time since Shut:
+// Windows says that it still has the block.
+func (d *Door) Holds(wait time.Duration) error { return d.ask(wordHolds, saidHolds, wait) }
+
+// ask puts a word to the process and waits for its answer. Not from two places
+// at a time.
+func (d *Door) ask(word byte, want string, wait time.Duration) error {
+	for late := true; late; { // answers that nobody waited for any more
+		select {
+		case _, late = <-d.said:
+		default:
+			late = false
 		}
-		return nil
-	case <-time.After(wait):
-		return fmt.Errorf("Windows did not answer within %s", wait)
+	}
+	if _, err := d.in.Write([]byte{word}); err != nil {
+		return ErrEnded
+	}
+	over := time.After(wait)
+	for {
+		select {
+		case s, ok := <-d.said:
+			if s == want {
+				return nil
+			}
+			if !ok || strings.HasPrefix(s, saidNot) {
+				return refused(s)
+			}
+		case <-over:
+			return fmt.Errorf("Windows did not answer within %s", wait)
+		}
 	}
 }
 

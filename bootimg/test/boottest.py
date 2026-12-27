@@ -20,6 +20,8 @@ picks entry M inside it.
 a physical server has, as far as QEMU has them: megasas and megasas-gen2
 (driver megaraid_sas), mptsas (LSI SAS 1068, driver mptsas), nvme, ahci;
 igb, e1000e, vmxnet3. The default is a VirtIO disk and a VirtIO card.
+--usb-disk gives it a second disk in a USB case (4 GB): storage, or uas, the
+faster protocol of a USB 3 case.
 --cpu max,hypervisor=off makes the processor look like a physical machine's
 (no hypervisor flag), which is how the image tells one from a VM.
 """
@@ -63,6 +65,7 @@ def main():
     a.add_argument("--log", required=True); a.add_argument("--disk-gb", type=int, default=8)
     a.add_argument("--smp", type=int, default=2)
     a.add_argument("--disk-bus", default="virtio"); a.add_argument("--nic", default="virtio-net-pci")
+    a.add_argument("--usb-disk", choices=("storage", "uas"))
     a.add_argument("--cpu", default="max")
     a.add_argument("--nics", type=int, default=1, help="how many network cards")
     a.add_argument("--after", help="once --expect is seen: open a shell from the menu (key s), run this")
@@ -89,6 +92,14 @@ def main():
         drive += ["-device", "ide-hd,drive=disk0,bus=ide.3,bootindex=5"]
     else:
         sys.exit("unknown disk bus " + o.disk_bus)
+    if o.usb_disk:
+        usb = os.path.join(work, "usb.qcow2")
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", usb, "4G"], check=True)
+        drive += ["-device", "qemu-xhci,id=case", "-drive", "if=none,id=disk1,format=qcow2,file=" + usb]
+        if o.usb_disk == "uas":
+            drive += ["-device", "usb-uas,id=uas,bus=case.0", "-device", "scsi-hd,bus=uas.0,drive=disk1"]
+        else:
+            drive += ["-device", "usb-storage,bus=case.0,drive=disk1"]
     cmd = ["qemu-system-x86_64", "-machine", machine, "-accel", "tcg,thread=multi", "-cpu", o.cpu,
            "-smp", str(o.smp), "-m", str(o.mem), "-display", "none", "-monitor", "none",
            "-chardev", "stdio,id=s0,signal=off", "-serial", "chardev:s0",

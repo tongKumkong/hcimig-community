@@ -16,6 +16,9 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	os.Setenv("HOME", home)
+	// Not the service of the machine that the tests run on: a new VM that had an agent of its
+	// own lost it to TestUninstallRemovesExactlyWhatWasReported (lab, 2026-12-27).
+	serviceRemover = func(bool) ([]string, []string) { return nil, nil }
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)

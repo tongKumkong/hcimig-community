@@ -182,8 +182,11 @@ async function run() {
     });
     await stage(win, '12. The report', async () => {
       await go(win, '#/machines?view=table', 1500);
-      const rep = main(win).querySelector('[data-report]') || win.document.querySelector('[data-report]');
-      note(rep ? 'report: ' + rep.getAttribute('href') : 'no report link on All machines');
+      const to = main(win).querySelector('[data-key="report"]');
+      if (!to) { note('no report button on All machines'); return; }
+      await go(win, to.getAttribute('href'), 1500);
+      const rep = main(win).querySelector('[data-report="page"]'), st = main(win).querySelector('[data-rp-state]');
+      note(rep ? 'report: ' + rep.getAttribute('href') + ', ' + st.getAttribute('data-rp-state') + ' (' + (st.getAttribute('data-rp-open') || 0) + ' open)' : 'no report on its page');
     });
   } finally { b.stop(); }
 

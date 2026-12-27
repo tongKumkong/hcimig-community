@@ -311,13 +311,25 @@ func outsideLine(disk string, outside []transfer.Extent, byRecord bool) (line st
 const byRecordWords = "are read where the record of writes names a write, as the rest of the disk (in full at the first copy and where the partitions changed). They are read as they lie on the disk while Windows runs, so a difference found there is never taken as a write the record missed"
 
 // liveAreasLine is the record's line for the volumes read without a shadow
-// copy on one disk (named: those with a drive letter or mount folder), read
-// by the record (byRecord) or in full at every copy.
-func liveAreasLine(disk string, sum int64, named []string, byRecord bool) string {
-	if byRecord {
-		return fmt.Sprintf("%s: %s of volumes read without a shadow copy (%s) %s", disk, transfer.Human(sum), strings.Join(named, ", "), byRecordWords)
+// copy on one disk, where labels gives each a name ("" = it has no drive letter
+// or mount folder, or another line speaks of it), read by the record (byRecord)
+// or in full at every copy. "" when none is named.
+func liveAreasLine(disk string, vols []transfer.Extent, labels []string, byRecord bool) string {
+	var sum int64
+	var named []string
+	for i, l := range labels {
+		if l != "" {
+			sum, named = sum+vols[i].Length, append(named, l)
+		}
 	}
-	return fmt.Sprintf("%s: %s of volumes read without a shadow copy (%s) are read and compared in full at every copy whatever the record of writes says (the partition table of this disk could not be read)", disk, transfer.Human(sum), strings.Join(named, ", "))
+	if len(named) == 0 {
+		return ""
+	}
+	how := byRecordWords
+	if !byRecord {
+		how = "are read and compared in full at every copy whatever the record of writes says (the partition table of this disk could not be read)"
+	}
+	return fmt.Sprintf("%s: %s of volumes read without a shadow copy (%s) %s", disk, transfer.Human(sum), strings.Join(named, ", "), how)
 }
 
 // liveAreasReadLine: how much of a disk's places read as they lie on the
@@ -368,12 +380,12 @@ func liveVolumeWhy(fs string) string {
 	return "no shadow copy is made of it: it is " + fs + ", and hcimig takes only NTFS and ReFS volumes into a shadow copy set"
 }
 
-// liveVolumeLine is the record's warning for such a volume.
+// liveVolumeLine is the record's line for such a volume (ShadowNote.liveLine).
 func liveVolumeLine(label, fs string, size int64, disk, why string) string {
 	if fs == "" {
 		fs = "no file system named"
 	}
-	return fmt.Sprintf("volume %s (%s, %s) on %s is read while Windows runs (%s). It is read in full at the first copy and then where the record of writes names a write; what is written to it while a copy reads it may not fit together on the new VM, so a cutover is held until a person accepts that (accept-live yes); stop what writes to it before the final copy",
+	return fmt.Sprintf("volume %s (%s, %s) on %s is read while Windows runs (%s). It is read in full at the first copy and then where the record of writes names a write",
 		label, fs, transfer.Human(size), disk, why)
 }
 

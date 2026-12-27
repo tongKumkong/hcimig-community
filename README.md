@@ -129,7 +129,8 @@ The manager also runs as a program on Linux, macOS or Windows:
 **Copy engine**
 
 - Block-hash comparison: the first copy, a later copy, a resumed copy and a repair are the same operation.
-- Only blocks that differ are sent; zero blocks are never sent; compression; a rate limit per machine.
+- Only blocks that differ are sent; zero blocks are never sent; compression; a speed limit for one machine or for
+  many together.
 - Change records, where one exists, shorten later copies: VMware changed-block tracking, the Linux
   kernel's block trace, Windows disk trace events, Hyper-V and SCP change tracking. Check blocks outside
   the record catch a wrong record.
@@ -142,7 +143,11 @@ The manager also runs as a program on Linux, macOS or Windows:
 - Agents run below the machine's own programs during copies (CPU priority; on Linux disk priority too); only
   the final copy runs at normal priority. The agent also measures how long those programs wait for the disk,
   and reads less at once when the copy makes them wait longer.
-  A machine whose copy is too slow that way can be set to normal priority (*Copy priority on the source*).
+- Where that is not enough, *Times and speed*: no copies while the backups run, slow in office hours, only at night,
+  or at full speed. For all copies, a source, a destination, a wave or one machine; it holds at once, for a copy
+  that runs too. A limit of a source or a destination is one for all its copies together. A first copy can start at
+  a set time. Copies at full speed do not give way: on a slow disk the machine's own programs can wait for minutes,
+  so use it only while nobody works on the machine.
 - Older vCenter and ESXi that offer only old TLS settings (RSA cipher suites, TLS 1.0/1.1) are reached:
   hcimig steps down by itself, still checking the certificate, and says that it did.
 
@@ -151,7 +156,7 @@ The manager also runs as a program on Linux, macOS or Windows:
 - One click, or **planned for a date and time**; waves and cutover windows for many machines.
 - **Application groups**: the machines of one service are cut over as one order: sources off in reverse
   start order, no new VM started until every final copy is good, then the new VMs tier by tier; a failure
-  holds the group and asks.
+  holds the group and asks. Afterwards the whole group can go back to its sources as one order.
 - Final copy of **one moment**: on a running Linux machine what is written meanwhile is read again until
   it is so (writes can also be paused for the last moment, with an automatic thaw guard); Windows VSS
   shadow copies, quiesced VMware snapshots, Hyper-V production checkpoints.
@@ -159,6 +164,15 @@ The manager also runs as a program on Linux, macOS or Windows:
   in place, or shut it down.
 - **Test start before cutover**: a clone of the new VM is adapted and started with its network cards
   disconnected; the source is not asked anything (Sangfor HCI).
+- **What would stop a cutover is found before the source is touched**: a destination that does not answer or has no
+  sign-in, another machine that has the IP address already, a source disk that grew. What does not come along by itself
+  is named too, such as licences bound to the old hardware.
+- **Another IP address for the new VM**, chosen before the cutover for one machine or for many at once.
+- **The check after the cutover** compares the new VM with the source: open ports, web sites, services, drives and the
+  clock. It names what is missing.
+- **See why it does not start**: hcimig reads the disks of a new VM that does not come up, and says what stopped it and
+  what to do.
+- **A source that is lost before its cutover**: the new VM starts from the last copy.
 - **Go back** after a cutover: the new VM is powered off (not deleted) and the source is brought back
   the way hcimig took it off.
 
@@ -170,8 +184,8 @@ The manager also runs as a program on Linux, macOS or Windows:
   The kernel the system starts decides VirtIO; the leftover files of a removed kernel (no package owns
   them) are moved aside, reversibly, so the platform's tools install.
 - Windows: inbox IDE/AHCI drivers set to start at boot in the offline registry; the **VirtIO disk
-  driver** put in from the platform's tools image; **fixed IPv4 settings restored** on the new card at
-  the first start; disks brought online as on the source.
+  driver** put in from the platform's tools image; **network settings restored** on the new
+  cards at the first start (addresses, routes, IPv6, DNS and what else was set by hand); disks brought online as on the source.
 - UEFI: fallback loader installed when missing; display adapter set so UEFI systems start on Sangfor
   HCI and SCP; GPT backup header moved when the new disk is larger.
 - **Sangfor guest tools (vmTools) installed by themselves** at the first start, Linux and Windows.
@@ -199,7 +213,9 @@ The manager also runs as a program on Linux, macOS or Windows:
 - **Waves** and cutover windows; one action on many machines, with what was refused and why.
 - **Limits that adapt**: how many copies run at once per source host, per datastore, per remote site
   and in total is measured at run time and backed off before production feels it.
-- **Accounts, roles and scopes**; an audit record of who did what.
+- **Accounts, roles and scopes**, with a second step at sign-in for those who want it (a code from the phone); an audit
+  record of who did what.
+- **Messages** by mail, chat and LINE: when a person is needed, and ahead of a planned cutover.
 - **Connection check**: every call hcimig will need on a platform is tried when you sign in; an
   optional deep check creates and deletes a test VM or snapshot.
 - Backup and restore of the manager; several managers side by side; taking over from a lost manager.
@@ -219,7 +235,8 @@ The manager also runs as a program on Linux, macOS or Windows:
 
 - A **trail** per machine: every step from the manager, the source and the new VM, with stable step names.
 - **Diagnostics bundle** for a support ticket, with secrets removed.
-- **Migration report** per machine or for all (HTML to print as PDF, CSV; English or Thai; your logo).
+- **Migration report** per machine, wave, group or for all, ready to hand over (a page to print or save as PDF, one Excel
+  file; English or Thai; your logo). It says what is still open, and you can mark it as done with a note.
 - Agents report what they did on systems nobody has tested yet, so field results are evidence.
 
 **Clean-up**
@@ -272,11 +289,11 @@ The manager also runs as a program on Linux, macOS or Windows:
 |---|---|
 | Sources and new VMs → manager (control) | TCP 8443, outbound from them |
 | Source → new VM (data), or both → manager relay | TCP 7443 |
-| Machines at other sites → manager | one public TCP port of your choice (for example 443) |
+| Machines at other sites or in a [closed network](docs/operations.md#25-a-closed-network) → manager | one TCP port of your choice (for example 443), outbound from them |
 | Manager → Sangfor HCI / SCP, vCenter / ESXi | TCP 443 |
 | Manager or collector → ESXi host, for a running VM on ESXi 7 and later | TCP 902 |
 | Manager → Prism Element | TCP 9440 |
-| The reader (manager or collector) → a Nutanix cluster's Data Services IP, which hands it on to a controller VM | TCP 3260 to the Data Services IP and TCP 3205 to every controller VM (without both, disks are read through Prism, more slowly). A cluster with a network of its own for iSCSI: the same ports in that network; the reader needs a network card in it, or a route to it |
+| The reader (manager or collector) → a Nutanix cluster's Data Services IP, which hands it on to a controller VM | TCP 3260 to the Data Services IP and TCP 3205 to every controller VM (without both, disks are read through Prism, more slowly). iSCSI is not encrypted: [what to do where that is not allowed](docs/operations.md#26-disk-data-on-the-network). A cluster with a network of its own for iSCSI: the same ports in that network; the reader needs a network card in it, or a route to it |
 | Manager → a Sangfor cluster node, when a running Sangfor VM is the source | the disk port SCP names for each copy |
 
 For VMware, the manager signs in to vCenter or ESXi itself (to list the VMs and to place a collector),
@@ -395,7 +412,8 @@ there. The operations guide has the details for each choice.
 ### Does it work for a service provider with many tenants?
 
 Yes. The manager can sit behind one public port, sources connect out from customer sites with one-time
-join codes, and each machine is handed to its tenant, VM group and network on SCP at cutover.
+join codes, and each machine is handed to its tenant, VM group and network on SCP at cutover. The operations
+guide, section 4.5, says how to keep many customers of one vCenter apart.
 
 ### How many machines can one manager handle?
 

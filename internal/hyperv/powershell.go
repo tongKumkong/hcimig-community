@@ -11,8 +11,10 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 
+	"hcimig/internal/platform"
 	"hcimig/internal/transfer"
 )
 
@@ -131,11 +133,9 @@ $ProgressPreference='SilentlyContinue'
 function Out-Json($o){ $j = $o | ConvertTo-Json -Depth 8 -Compress; [regex]::Replace($j, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value }) }
 `
 
-var guidRE = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-
 // IsGUID reports whether s looks like a Hyper-V id. Only such ids, and
 // names this package makes itself, are ever put into a script.
-func IsGUID(s string) bool { return guidRE.MatchString(s) }
+func IsGUID(s string) bool { return platform.IsUUID(s) }
 
 var safeName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 
@@ -171,7 +171,7 @@ func scriptOwner(id string) string {
 const drivesPS = `function Get-Drives($vm, $vhd){
   $r = @()
   foreach($x in @(Get-VMHardDiskDrive -VM $vm)){
-    $h = @{ ct=[string]$x.ControllerType; cn=[int]$x.ControllerNumber; cl=[int]$x.ControllerLocation; path=[string]$x.Path; disknum=$x.DiskNumber; shared=[bool]$x.SupportPersistentReservations }
+    $h = @{ ct=[string]$x.ControllerType; cn=[int]$x.ControllerNumber; cl=[int]$x.ControllerLocation; path=[string]$x.Path; disknum=$x.DiskNumber; shared=[bool]$x.SupportPersistentReservations; iops_max=[int64]$x.MaximumIOPS; iops_min=[int64]$x.MinimumIOPS }
     if($vhd -and $x.Path -and $x.DiskNumber -eq $null){
       $h.exists = [bool](Test-Path -LiteralPath $x.Path)
       try { $v = Get-VHD -Path $x.Path; $h.size=[int64]$v.Size; $h.format=[string]$v.VhdFormat; $h.type=[string]$v.VhdType; $h.parent=[string]$v.ParentPath; $h.lss=[int]$v.LogicalSectorSize }
@@ -210,9 +210,44 @@ function Get-Checkpoints($vm){
 const fcPS = `function Get-FC($vm){ try { return [bool](@(Get-VMFibreChannelHba -VM $vm -ErrorAction Stop).Count) } catch { return $false } }
 `
 
-func scriptList() string {
-	return prelude + fcPS + guestPS + `$out = @()
-foreach($vm in @(Get-VM)){
+// portPS: what the port of a card on the virtual switch hands to it. $v: the VLAN
+// setting of the card, $sw: the kinds of the switches by name.
+const portPS = `function Get-Port($n, $v, $sw){
+  $mode = ''; $vlan = 0; $nat = 0; $tags = ''; if($v){ $mode=[string]$v.OperationMode; $vlan=[int]$v.AccessVlanId; $nat=[int]$v.NativeVlanId; $tags=[string]$v.AllowedVlanIdListString }
+  @{ switch=[string]$n.SwitchName; switch_type=[string]$sw[[string]$n.SwitchName]; vlan_mode=$mode; vlan=$vlan; vlan_native=$nat; vlan_list=$tags; spoofing=[string]$n.MacAddressSpoofing }
+}
+function Get-Switches { $sw = @{}; try { foreach($s in @(Get-VMSwitch)){ $sw[[string]$s.Name] = [string]$s.SwitchType } } catch {}; $sw }
+`
+
+// netsPS asks for the ports of the cards of all these VMs at once, not of each VM, and
+// writes them by the id of the VM. A host that does not answer that lists its VMs without.
+const netsPS = portPS + `function Get-Ports($vms){
+  $r = @{}
+  try {
+    $cards = @(Get-VMNetworkAdapter -VM $vms -ErrorAction SilentlyContinue); $sw = Get-Switches; $vl = @{}
+    foreach($v in @(Get-VMNetworkAdapterVlan -VMNetworkAdapter $cards -ErrorAction SilentlyContinue)){ $vl[[string]$v.ParentAdapter.Id] = $v }
+    foreach($n in $cards){
+      $k = [string]$n.VMId; if(-not $r[$k]){ $r[$k] = @() }
+      $r[$k] += (Get-Port $n $vl[[string]$n.Id] $sw)
+    }
+  } catch { $r = @{} }
+  $r
+}
+`
+
+func scriptList() string { return scriptListOf("@(Get-VM)", "''") }
+
+// scriptFind is the list with the VM id alone. WMI is asked first whether this
+// host has it: there an id that is not known is an empty answer and no error.
+func scriptFind(id string) string {
+	id, up := strings.ToLower(id), strings.ToUpper(id)
+	return scriptListOf(`@(if(@(Get-WmiObject -Namespace root\virtualization\v2 -Query "SELECT Name FROM Msvm_ComputerSystem WHERE Name='`+up+`'").Count){ Get-VM -Id '`+id+`' })`, `" WHERE SystemName='`+up+`'"`)
+}
+
+func scriptListOf(vms, guests string) string {
+	return prelude + fcPS + guestPS + netsPS + `$out = @(); $vms = ` + vms + `
+$ports = Get-Ports $vms
+foreach($vm in $vms){
   $d = @(Get-VMHardDiskDrive -VM $vm -ErrorAction SilentlyContinue)
   $sz = [int64]0; $notes = @()
   foreach($x in $d){
@@ -222,19 +257,24 @@ foreach($vm in @(Get-VM)){
   }
   if(Get-FC $vm){ $notes += 'fc' }
   $cp = @(Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue).Count
-  $out += @{ id=[string]$vm.Id; name=[string]$vm.Name; state=[string]$vm.State; generation=[int]$vm.Generation; cpus=[int]$vm.ProcessorCount; memory=[int64]$vm.MemoryStartup; dynamic_memory=[bool]$vm.DynamicMemoryEnabled; memory_assigned=[int64]$vm.MemoryAssigned; memory_demand=[int64]$vm.MemoryDemand; memory_maximum=[int64]$vm.MemoryMaximum; disks=$d.Count; disk_bytes=$sz; checkpoints=$cp; clustered=[bool]$vm.IsClustered; replication=[string]$vm.ReplicationState; replica_mode=[string]$vm.ReplicationMode; notes=$notes }
+  $out += @{ id=[string]$vm.Id; name=[string]$vm.Name; state=[string]$vm.State; generation=[int]$vm.Generation; cpus=[int]$vm.ProcessorCount; memory=[int64]$vm.MemoryStartup; dynamic_memory=[bool]$vm.DynamicMemoryEnabled; memory_assigned=[int64]$vm.MemoryAssigned; memory_demand=[int64]$vm.MemoryDemand; memory_maximum=[int64]$vm.MemoryMaximum; disks=$d.Count; disk_bytes=$sz; checkpoints=$cp; clustered=[bool]$vm.IsClustered; replication=[string]$vm.ReplicationState; replica_mode=[string]$vm.ReplicationMode; notes=$notes; nics=@($ports[[string]$vm.Id] | Where-Object { $_ }) }
 }
 $os = ''; try { $os = [string](Get-WmiObject Win32_OperatingSystem).Caption } catch {}
-Out-Json @{ host=[string]$env:COMPUTERNAME; os=$os; vms=$out; guests=@(Get-Guests '') }
+Out-Json @{ host=[string]$env:COMPUTERNAME; os=$os; vms=$out; guests=@(Get-Guests ` + guests + `) }
 `
 }
 
+// shutdownService ends the id of the integration service through which Hyper-V
+// asks a guest to shut down. Its name is in the language of the host.
+const shutdownService = "9F8233AC-BE49-4C79-8EE3-E7E1985B2077"
+
 func scriptInventory(id string) string {
-	return prelude + drivesPS + fcPS + guestPS + psVM(id) + `$nics = @()
+	return prelude + drivesPS + fcPS + guestPS + portPS + psVM(id) + `$nics = @(); $bus = @{}; $sw = Get-Switches
+try { foreach($b in @(Get-WmiObject -Namespace root\virtualization\v2 -Query ("SELECT InstanceID,VirtualSystemIdentifiers FROM Msvm_SyntheticEthernetPortSettingData WHERE InstanceID LIKE 'Microsoft:" + [string]$vm.Id + "%'") -ErrorAction Stop)){ $bus[[string]$b.InstanceID] = [string](@($b.VirtualSystemIdentifiers)[0]) } } catch {}
 foreach($n in @(Get-VMNetworkAdapter -VM $vm)){
   $v = $null; try { $v = Get-VMNetworkAdapterVlan -VMNetworkAdapter $n } catch {}
-  $mode = ''; $vlan = 0; if($v){ $mode=[string]$v.OperationMode; $vlan=[int]$v.AccessVlanId }
-  $nics += @{ name=[string]$n.Name; mac=[string]$n.MacAddress; switch=[string]$n.SwitchName; vlan_mode=$mode; vlan=$vlan; legacy=[bool]$n.IsLegacy }
+  $bmax = [int64]0; $bmin = [int64]0; try { if($n.BandwidthSetting){ $bmax=[int64]$n.BandwidthSetting.MaximumBandwidth; $bmin=[int64]$n.BandwidthSetting.MinimumBandwidthAbsolute } } catch {}
+  $nics += (Get-Port $n $v $sw) + @{ bps_max=$bmax; bps_min=$bmin; name=[string]$n.Name; mac=[string]$n.MacAddress; legacy=[bool]$n.IsLegacy; bus=[string]$bus[[string]$n.Id]; ips=@($n.IPAddresses | ForEach-Object { [string]$_ }) }
 }
 $fw = $null
 if($vm.Generation -eq 2){
@@ -246,15 +286,27 @@ if($vm.Generation -eq 2){
   }
   $fw = @{ secure_boot=[string]$f.SecureBoot; boot=$bo }
 }
+$cpu = $null; try { $cpu = Get-VMProcessor -VM $vm } catch {}
 $cf = $false
 if($vm.IsClustered){ try { $cf = 1 -eq [int](Get-ClusterResource -VMId $vm.Id | Where-Object { [string]$_.ResourceType -eq 'Virtual Machine' } | Get-ClusterParameter -Name ShutdownAction).Value } catch {} }
 $tpm = ''
 if($vm.Generation -eq 2){ try { $tpm = $(if((Get-VMSecurity -VM $vm -ErrorAction Stop).TpmEnabled){'on'}else{'off'}) } catch {} }
+$bid = ''
+try { $bid = [string]@(Get-WmiObject -Namespace root\virtualization\v2 -Query ("SELECT BIOSGUID FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier='" + [string]$vm.Id + "' AND VirtualSystemType='Microsoft:Hyper-V:System:Realized'") -ErrorAction Stop)[0].BIOSGUID } catch {}
+$own = @()
+try { foreach($p in @(Get-VMComPort -VM $vm -ErrorAction Stop)){ if($p.Path){ $own += @{ port=[string]$p.Name; id=[string]$p.Path } } } } catch {}
+try { foreach($a in @(Get-VMAssignableDevice -VM $vm -ErrorAction Stop)){ $own += @{ id=[string]$a.InstanceID } } } catch {}
+try { foreach($g in @(Get-VMGpuPartitionAdapter -VM $vm -ErrorAction Stop)){ $own += @{ id=[string]$g.InstancePath; part=$true } } } catch {}
+$stop = ''
+if([string]$vm.State -eq 'Running'){ try {
+  $i = @(Get-VMIntegrationService -VM $vm | Where-Object { [string]$_.Id -like '*` + shutdownService + `' })
+  if($i.Count -eq 1){ $stop = $(if($i[0].Enabled){ [string]$i[0].PrimaryOperationalStatus }else{ 'off' }) }
+} catch {} }
 $os = ''; try { $os = [string](Get-WmiObject Win32_OperatingSystem).Caption } catch {}
-Out-Json @{ id=[string]$vm.Id; name=[string]$vm.Name; state=[string]$vm.State; generation=[int]$vm.Generation; cpus=[int]$vm.ProcessorCount;
-  memory=[int64]$vm.MemoryStartup; dynamic_memory=[bool]$vm.DynamicMemoryEnabled; clustered=[bool]$vm.IsClustered; auto_start=[string]$vm.AutomaticStartAction; cluster_restarts=$cf; replication=[string]$vm.ReplicationState;
+Out-Json @{ id=[string]$vm.Id; name=[string]$vm.Name; state=[string]$vm.State; ops=@(Get-Ops $vm); generation=[int]$vm.Generation; cpus=[int]$vm.ProcessorCount; cpu_max=[int]$cpu.Maximum; cpu_min=[int]$cpu.Reserve; cpu_weight=[int]$cpu.RelativeWeight; shutdown_service=$stop;
+  memory=[int64]$vm.MemoryStartup; dynamic_memory=[bool]$vm.DynamicMemoryEnabled; clustered=[bool]$vm.IsClustered; auto_start=[string]$vm.AutomaticStartAction; cluster_restarts=$cf; replication=[string]$vm.ReplicationState; replica_mode=[string]$vm.ReplicationMode;
   checkpoint_type=[string]$vm.CheckpointType; snapshot_path=[string]$vm.SnapshotFileLocation; memory_assigned=[int64]$vm.MemoryAssigned; memory_demand=[int64]$vm.MemoryDemand; memory_maximum=[int64]$vm.MemoryMaximum; version=[string]$vm.Version; path=[string]$vm.Path; host=[string]$env:COMPUTERNAME; host_os=$os;
-  disks=@(Get-Drives $vm $true); fc=(Get-FC $vm); nics=$nics; firmware=$fw; tpm=$tpm; checkpoints=@(Get-Checkpoints $vm);
+  disks=@(Get-Drives $vm $true); fc=(Get-FC $vm); nics=$nics; firmware=$fw; tpm=$tpm; bios_guid=$bid; host_devices=$own; checkpoints=@(Get-Checkpoints $vm);
   guests=@(Get-Guests " WHERE SystemName='` + strings.ToUpper(id) + `'") }
 `
 }
@@ -329,7 +381,9 @@ func cmdletsOf(script string) []string {
 const autoStartMark = "automatic start with the host was"
 
 // scriptShutdown asks the guest to shut down through the integration
-// services (Stop-VM without -TurnOff) and waits for it.
+// services (Stop-VM without -TurnOff) and waits for it. Stop-VM says in seconds
+// when it cannot ask the guest; one that ends with an error later has asked it, and
+// the VM's state comes back with that error (late).
 //
 // A VM set to "always start this virtual machine automatically" starts at the
 // next restart of its host, also when it was off: weeks after the cutover the
@@ -338,15 +392,76 @@ const autoStartMark = "automatic start with the host was"
 // call: it is never changed without saying what it was. scriptStart is the way
 // back. The two other settings do not start a VM that was off.
 func scriptShutdown(id string) string {
-	return prelude + psVM(id) + `if([string]$vm.State -ne 'Off'){ Stop-VM -VM $vm -Force }
+	return prelude + psVM(id) + `$late = ''
+if([string]$vm.State -ne 'Off'){
+  $t = [Diagnostics.Stopwatch]::StartNew()
+  try { Stop-VM -VM $vm -Force } catch { if($t.Elapsed.TotalSeconds -lt ` + strconv.Itoa(int(platform.SaysNoWithin/time.Second)) + `){ throw }; $late = [string]$_.Exception.Message }
+}
 $vm = Get-VM -Id '` + id + `'
-$auto = ''; $autoErr = ''
+` + psAutoOff + `Out-Json @{ state=[string]$vm.State; auto=$auto; auto_error=$autoErr; late=$late }
+`
+}
+
+// psAutoOff: the part of scriptShutdown about the automatic start of a VM that is
+// off. psAutoBack: the way back.
+const (
+	psAutoOff = `$auto = ''; $autoErr = ''
 if([string]$vm.State -eq 'Off' -and [string]$vm.AutomaticStartAction -eq 'Start'){
   $old = [string]$vm.Notes; if($old){ $old += [Environment]::NewLine }
   $line = 'hcimig ' + (Get-Date -Format 'yyyy-MM-dd HH:mm') + ': migrated to Sangfor HCI and shut down. Its ` + autoStartMark + ` "always start" and is "nothing" now, so that it does not come back beside the new machine. To go back, start it and set the automatic start action to "always start" again.'
   try { Set-VM -VM $vm -AutomaticStartAction Nothing -Notes ($old + $line); $auto = 'nothing' } catch { $autoErr = [string]$_.Exception.Message }
 }
+`
+	psAutoBack = `  $lines = @(([string]$vm.Notes) -split "\r?\n")
+  $keep = @($lines | Where-Object { $_ -notlike 'hcimig *` + autoStartMark + `*' })
+  if($keep.Count -lt $lines.Count){
+    try {
+      if([string]$vm.AutomaticStartAction -eq 'Nothing'){ Set-VM -VM $vm -AutomaticStartAction Start; $auto = 'start' }
+      Set-VM -VM $vm -Notes ($keep -join [Environment]::NewLine)
+    } catch { $autoErr = [string]$_.Exception.Message }
+  }
+`
+)
+
+// scriptStaysOff does psAutoOff alone, for a VM that went off after its shutdown was
+// given up. scriptWorksAgain does psAutoBack alone, for one that somebody else
+// started.
+func scriptStaysOff(id string) string {
+	return prelude + psVM(id) + psAutoOff + `Out-Json @{ state=[string]$vm.State; auto=$auto; auto_error=$autoErr }
+`
+}
+
+func scriptWorksAgain(id string) string {
+	return prelude + psVM(id) + `$auto = ''; $autoErr = ''
+if([string]$vm.State -ne 'Off'){
+` + psAutoBack + `}
 Out-Json @{ state=[string]$vm.State; auto=$auto; auto_error=$autoErr }
+`
+}
+
+// scriptTurnOff cuts a VM's power, as a person ordered it for a guest that does
+// not come to the end of its shutdown.
+func scriptTurnOff(id string) string {
+	return prelude + psVM(id) + `$cut = [string]$vm.State -ne 'Off'
+if($cut){ Stop-VM -VM $vm -TurnOff -Force }
+$vm = Get-VM -Id '` + id + `'
+Out-Json @{ state=[string]$vm.State; cut=$cut }
+`
+}
+
+// scriptLoad reads what a VM does: its share of its processors and the count of
+// writes of its disks. That count has the file's path in its name, each \ as a
+// -, and is not there where the host has no such counters: the processors alone
+// then speak.
+func scriptLoad(id string) string {
+	return prelude + psVM(id) + `$wrote = $null
+try {
+  $files = @(Get-VMHardDiskDrive -VM $vm | ForEach-Object { ([string]$_.Path).Replace('\','-') })
+  foreach($d in @(Get-WmiObject -Class Win32_PerfRawData_Counters_HyperVVirtualStorageDevice)){
+    if($files -contains [string]$d.Name){ $wrote = [double]$wrote + [double]$d.WriteOperationsPerSec }
+  }
+} catch {}
+Out-Json @{ cpus=[int]$vm.ProcessorCount; usage=[double]$vm.CPUUsage; wrote=$wrote }
 `
 }
 
@@ -358,15 +473,7 @@ Out-Json @{ state=[string]$vm.State; auto=$auto; auto_error=$autoErr }
 func scriptStart(id string) string {
 	return prelude + psVM(id) + `$auto = ''; $autoErr = ''
 if([string]$vm.State -eq 'Off'){
-  $lines = @(([string]$vm.Notes) -split "\r?\n")
-  $keep = @($lines | Where-Object { $_ -notlike 'hcimig *` + autoStartMark + `*' })
-  if($keep.Count -lt $lines.Count){
-    try {
-      if([string]$vm.AutomaticStartAction -eq 'Nothing'){ Set-VM -VM $vm -AutomaticStartAction Start; $auto = 'start' }
-      Set-VM -VM $vm -Notes ($keep -join [Environment]::NewLine)
-    } catch { $autoErr = [string]$_.Exception.Message }
-  }
-}
+` + psAutoBack + `}
 if([string]$vm.State -eq 'Off'){ Start-VM -VM $vm }
 $vm = Get-VM -Id '` + id + `'
 Out-Json @{ state=[string]$vm.State; auto=$auto; auto_error=$autoErr }

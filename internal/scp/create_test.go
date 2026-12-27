@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"hcimig/internal/inventory"
 )
 
 // isoFile is a file-like ReadSeeker that records the largest single read,
@@ -58,8 +61,13 @@ func TestUploadImageStreamsSignedBody(t *testing.T) {
 	if len(f.callsMatching("PUT ")) != 0 {
 		t.Fatal("sent despite the wrong size")
 	}
-	if _, err := c.UploadImage(cx, id, iso, 3<<20); err != nil {
+	var said []int
+	if _, err := c.UploadImage(cx, id, Sent(iso, 3<<20, func(p int) { said = append(said, p) }), 3<<20); err != nil {
 		t.Fatal(err)
+	}
+	// Of the reading for the hash nothing is said: nobody waits for a line then.
+	if len(said) < 2 || said[len(said)-1] != 100 || !sort.IntsAreSorted(said) {
+		t.Fatalf("how much is sent: %v", said)
 	}
 	iso.Seek(0, io.SeekStart)
 	whole, _ := io.ReadAll(iso.Reader)
@@ -98,7 +106,7 @@ func TestEnsureImageWaitsForSCPsList(t *testing.T) {
 	if err != nil || im.Status != "active" || !im.InPool(poolA) {
 		t.Fatalf("an image the list shows late: %+v %v", im, err)
 	}
-	if n := len(f.callsMatching("PUT /janus/20180725/images/")); n != 1 {
+	if n := len(f.callsMatching("PUT /janus/files/20180725/images/")); n != 1 {
 		t.Fatalf("%d uploads", n)
 	}
 	imageListedWait = 50 * time.Millisecond
@@ -127,7 +135,7 @@ func TestEnsureImageIsIdempotent(t *testing.T) {
 	if n := len(f.callsMatching("POST /janus/20180725/images")); n != 1 {
 		t.Fatalf("%d creations", n)
 	}
-	if n := len(f.callsMatching("PUT /janus/20180725/images/")); n != 1 {
+	if n := len(f.callsMatching("PUT /janus/files/20180725/images/")); n != 1 {
 		t.Fatalf("%d uploads", n)
 	}
 	// The same name for the admin project is another image.
@@ -323,6 +331,11 @@ func TestNetworksEdges(t *testing.T) {
 	if got := strings.Join(labels, "|"); got != want {
 		t.Fatalf("labels\n got %s\nwant %s", got, want)
 	}
+	// What each hands to a card. Of a classic switch SCP does not say it.
+	if a, b, c := adm[0].Carries, adm[1].Carries, adm[2].Carries; a != nil || b == nil || *b != (inventory.Carries{VLAN: 40}) ||
+		c == nil || *c != (inventory.Carries{VLAN: 1, Tagged: inventory.AllVLANs}) {
+		t.Fatalf("carries %+v %+v %+v", a, b, c)
+	}
 	cd := adm[1].Apply(Card{VIFID: "net0", MAC: migMAC, Connected: true, Extra: map[string]interface{}{"port_id": "old", "mtu": 9000}})
 	n, err := cardBody(cd, true)
 	if err != nil || n["device_id"] != "edge-1" || n["port_id"] != "pg-40" || n["name"] != "Edge1" || n["mtu"] != 9000 || n["vpc_id"] != nil {
@@ -334,6 +347,8 @@ func TestNetworksEdges(t *testing.T) {
 	}
 	if nets, err := c.Networks(cx, tenant1, poolA); err != nil || len(nets) != 2 {
 		t.Fatalf("a tenant gets no admin edge: %+v %v", nets, err)
+	} else if k := nets[0].Carries; nets[0].Kind != "vpc" || k == nil || *k != (inventory.Carries{}) {
+		t.Fatalf("a subnet hands on nothing with a tag: %+v", k)
 	}
 	if n := len(f.callsMatching("POST ")); n != 0 {
 		t.Fatal("Networks wrote something")
@@ -358,4 +373,78 @@ func TestConfigNoHostName(t *testing.T) {
 	if card["device_id"] != "edge-1" || card["port_id"] != "pg-40" {
 		t.Fatalf("edge card %v", card)
 	}
+}
+
+// SCP's gateway holds a file in memory to check its signature (600 MB for the boot image; the
+// lab's SCP lost its gateway to that twice on one day). The image goes by the path on which it
+// does not, unless this SCP has none; and after an upload that broke off by the other way.
+func TestAnImageIsNotHeldInTheGatewaysMemory(t *testing.T) {
+	f := newFakeSCP(t)
+	c := f.client(t)
+	cx := ctx(t)
+	up := func(name string) []string {
+		t.Helper()
+		id, _, err := c.CreateImage(cx, ImageSpec{Name: name, PoolIDs: []string{poolA}, TenantID: tenant1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		before, iso := len(f.callsMatching("PUT ")), newISO(3<<20)
+		var said []int
+		if _, err := c.UploadImage(cx, id, Sent(iso, 3<<20, func(p int) { said = append(said, p) }), 3<<20); err != nil {
+			t.Fatal(err)
+		}
+		if len(f.uploads[id]) != 3<<20 || iso.maxRead >= 3<<20 || len(said) < 2 || said[len(said)-1] != 100 || !sort.IntsAreSorted(said) {
+			t.Fatalf("%s: %d bytes arrived, %d read at once, said %v", name, len(f.uploads[id]), iso.maxRead, said)
+		}
+		var ways []string
+		for _, call := range f.callsMatching("PUT ")[before:] {
+			if strings.Contains(call, "/janus/files/20180725/images/"+id+"/upload") {
+				ways = append(ways, "stream")
+			} else if strings.Contains(call, "/janus/20180725/images/"+id+"/upload") {
+				ways = append(ways, "whole")
+			}
+		}
+		return ways
+	}
+	is := func(got []string, want string) {
+		t.Helper()
+		if strings.Join(got, " ") != want {
+			t.Fatalf("sent %v, want %s", got, want)
+		}
+	}
+	is(up("a"), "stream")
+	is(up("b"), "stream")
+	f.noFiles = true
+	is(up("c"), "stream whole")
+	is(up("d"), "whole") // known by now
+	// One that breaks off: the next one goes the other way, and one that works stays.
+	f.noFiles = false
+	c.wholeUpload.Store(false)
+	id, _, err := c.CreateImage(cx, ImageSpec{Name: "e", PoolIDs: []string{poolA}, TenantID: tenant1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.UploadImage(cx, id, &cutISO{isoFile: newISO(3 << 20), left: 1 << 20}, 3<<20); !Unanswered(err) {
+		t.Fatalf("an upload that broke off: %v", err)
+	}
+	is(up("f"), "whole")
+	is(up("g"), "whole")
+}
+
+// cutISO breaks off after so many bytes.
+type cutISO struct {
+	*isoFile
+	left int
+}
+
+func (c *cutISO) Read(b []byte) (int, error) {
+	if c.left <= 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	if len(b) > c.left {
+		b = b[:c.left]
+	}
+	n, err := c.isoFile.Read(b)
+	c.left -= n
+	return n, err
 }

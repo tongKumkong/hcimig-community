@@ -211,6 +211,36 @@ func TestRestartBackoffGrows(t *testing.T) {
 	}
 }
 
+// The platform does not have the VM any more: its reader is started again less and
+// less often. An order to read it does not wait for that, and a reader that ends for
+// another reason comes back as before.
+func TestAVMThatIsGoneIsTriedLessAndLess(t *testing.T) {
+	fs := &fakeStarter{last: GoneMark + ": it has no VM with the id x"}
+	s, _, _ := newSup(t, fs)
+	s.GoneMax = time.Hour
+	a := Attach{Connection: "c", URL: "https://vc", User: "u", Password: pw, VM: "vm-1"}
+	s.Attach(a)
+	gap := func(i int) time.Duration { fs.mu.Lock(); defer fs.mu.Unlock(); return fs.times[i].Sub(fs.times[i-1]) }
+	waitFor(t, "six attempts", func() bool { return fs.n() >= 6 })
+	if g := gap(5); g < 159*time.Millisecond {
+		t.Fatalf("the fifth pause is %v, want 160ms: more than BackoffMax", g)
+	}
+	fs.mu.Lock()
+	fs.last = "vSphere https://vc: connection refused"
+	fs.mu.Unlock()
+	time.Sleep(20 * time.Millisecond) // it waits: 320 ms
+	s.Attach(a)
+	waitFor(t, "a start for the order", func() bool { return fs.n() >= 7 })
+	if g := gap(6); g > 250*time.Millisecond {
+		t.Errorf("an order to read it waited %v", g)
+	}
+	waitFor(t, "one more", func() bool { return fs.n() >= 8 })
+	if g := gap(7); g > 250*time.Millisecond {
+		t.Errorf("a server that did not answer was tried again after %v, want 40ms", g)
+	}
+	s.Detach("", "")
+}
+
 // A reader told to stop still runs until its process has ended (it gives
 // back its checkpoint or snapshot first): Running counts it until then, so
 // a host agent that stops or removes itself really waits for its readers.
@@ -373,4 +403,28 @@ func TestSCPAttachStartsSCPReader(t *testing.T) {
 		t.Fatalf("stdin %q", fs.specs[1].Stdin)
 	}
 	s.Detach("", "")
+}
+
+// A collector that reaches its manager at another address than the one it was started with
+// starts its readers there; they are told both.
+func TestReadersStartWhereTheManagerIsNow(t *testing.T) {
+	s := &Supervisor{Manager: "https://192.0.2.1:8443#sha256=ab"}
+	at := func() string {
+		for _, e := range s.childEnv("code") {
+			if strings.HasPrefix(e, "HCIMIG_MANAGER_AT=") {
+				return e[len("HCIMIG_MANAGER_AT="):]
+			}
+		}
+		return ""
+	}
+	if at() != "" {
+		t.Fatalf("at the start: %s", at())
+	}
+	s.ManagerAt("https://198.51.100.7:443#sha256=ab")
+	if at() != "https://198.51.100.7:443#sha256=ab" || !strings.Contains(strings.Join(s.Args(Attach{Kind: "hyperv", VM: "x"}), " "), "--manager "+s.Manager) {
+		t.Fatalf("elsewhere: %s, %v", at(), s.Args(Attach{Kind: "hyperv", VM: "x"}))
+	}
+	if s.ManagerAt(s.Manager); at() != "" {
+		t.Fatalf("back: %s", at())
+	}
 }

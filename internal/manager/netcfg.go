@@ -58,6 +58,23 @@ type netPending struct {
 	until  time.Time
 	timer  *time.Timer
 	change NetSettings
+	made   bool // the network is changed: from then on it can be confirmed
+}
+
+// netAnswer: how long a change that takes the address away waits after the
+// answer to its order. The answer leaves from that address: made at once, the
+// change left the person with a page that waited, without the new address and
+// the minute to confirm it there (the lab, 2026-12-26).
+var netAnswer = time.Second
+
+// onCard: ip is on the card nic now.
+func onCard(live []addrView, nic, ip string) bool {
+	for _, a := range live {
+		if a.NIC == nic && strings.HasPrefix(a.Addr, strings.SplitN(ip, "/", 2)[0]+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 type netState struct {
@@ -235,9 +252,15 @@ func (m *Manager) hNetwork(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, errors.New("there is no network change waiting to be confirmed (it may have been rolled back)"))
 			return
 		}
+		if !p.made {
+			m.netst.mu.Unlock()
+			fail(w, 409, errors.New("the network is only now being changed: confirm it in a second, at this manager's new address"))
+			return
+		}
 		p.timer.Stop()
 		m.netst.pending = nil
 		m.netst.mu.Unlock()
+		m.setOwnNext("", 0)
 		kept := false
 		if !m.cfg.DataInMemory {
 			f := filepath.Join(m.cfg.DataDir, "console-settings.json")
@@ -299,7 +322,18 @@ func (m *Manager) hNetwork(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, errors.New("a network change is waiting to be confirmed or rolled back: confirm it first"))
 			return
 		}
-		p := &netPending{old: map[string][]byte{}, nic: in.NIC, change: in}
+		m.netst.mu.Unlock()
+		if next := m.nextOwn(in, liveAddrs()); next != "" {
+			// The machines that report hear of the new address while this one still works.
+			m.tellNext(next, env.wait+tellMost+time.Minute)
+		}
+		m.netst.mu.Lock()
+		if m.netst.pending != nil {
+			m.netst.mu.Unlock()
+			fail(w, 409, errors.New("a network change is waiting to be confirmed or rolled back: confirm it first"))
+			return
+		}
+		p := &netPending{old: map[string][]byte{}, nic: in.NIC, change: in, made: in.Net == "static" && onCard(liveAddrs(), in.NIC, in.IP)}
 		for _, f := range []string{env.static, env.resolv} {
 			b, err := os.ReadFile(f)
 			if err != nil {
@@ -308,18 +342,24 @@ func (m *Manager) hNetwork(w http.ResponseWriter, r *http.Request) {
 			p.old[f] = b
 		}
 		err := writeNet(env, in)
-		if err == nil {
+		if err == nil && p.made {
 			err = env.apply(in.NIC)
 		}
 		if err != nil {
 			restoreNet(env, p)
 			m.netst.mu.Unlock()
+			m.setOwnNext("", 0)
 			m.auditResult(r, "manager.network.set", "", err.Error(), trace.F{"settings": in})
 			fail(w, 500, fmt.Errorf("the network could not be changed (the old settings are back): %v", err))
 			return
 		}
-		p.until = time.Now().Add(env.wait)
-		p.timer = time.AfterFunc(env.wait, func() { m.netRollback(p) })
+		wait := env.wait
+		if !p.made {
+			wait += netAnswer
+			time.AfterFunc(netAnswer, func() { m.netMake(p) })
+		}
+		p.until = time.Now().Add(wait)
+		p.timer = time.AfterFunc(wait, func() { m.netRollback(p, "was not confirmed in time") })
 		m.netst.pending = p
 		m.netst.mu.Unlock()
 		m.audit(r, "manager.network.set", "", trace.F{"settings": in})
@@ -402,7 +442,7 @@ func restoreNet(env *netEnv, p *netPending) {
 	env.apply(nic)
 }
 
-func (m *Manager) netRollback(p *netPending) {
+func (m *Manager) netRollback(p *netPending, why string) {
 	m.netst.mu.Lock()
 	if m.netst.pending != p {
 		m.netst.mu.Unlock()
@@ -412,6 +452,22 @@ func (m *Manager) netRollback(p *netPending) {
 	env := m.netst.env
 	m.netst.mu.Unlock()
 	restoreNet(env, p)
+	m.setOwnNext("", 0)
 	m.audit(nil, "manager.network.rollback", "", trace.F{"settings": p.change})
-	m.tr.Event(trace.Warn, "network", "the network change was not confirmed in time: the old settings are back", nil)
+	m.tr.Event(trace.Warn, "network", "the network change "+why+": the old settings are back", nil)
+}
+
+// netMake makes a change whose answer has gone out.
+func (m *Manager) netMake(p *netPending) {
+	m.netst.mu.Lock()
+	defer m.netst.mu.Unlock()
+	if m.netst.pending != p {
+		return
+	}
+	if err := m.netst.env.apply(p.nic); err != nil {
+		p.timer.Stop()
+		go m.netRollback(p, "could not be made ("+err.Error()+")")
+		return
+	}
+	p.made = true
 }

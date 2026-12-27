@@ -169,8 +169,27 @@ func printAssessment(p map[string]interface{}) {
 	}
 }
 
-// printOutcome: a preview, or what an apply did.
-func printOutcome(o map[string]interface{}, all bool) {
+// printLeftOff: how many of the machines a batch added are switched off.
+func printLeftOff(n int64) {
+	if n > 0 {
+		fmt.Printf("  switched off: %d of them. Their new VMs are left off too at the end of the cutover (hcimig ctl machines --left-off lists them)\n", n)
+	}
+}
+
+// offWords: what becomes of the new VMs of n machines that are switched off, with this
+// set-up (nil: the one of a list). "" where no new VM is started anyway.
+func offWords(n int64, setup map[string]interface{}) string {
+	switch {
+	case n == 0 || setup != nil && setup["start_destination"] == false:
+		return ""
+	case setup != nil && setup["off_stays_off"] == false:
+		return fmt.Sprintf("  switched off now: %d of those to add. Their new VMs are started all the same at the end of the cutover (--start-if-off)\n", n)
+	}
+	return fmt.Sprintf("  switched off now: %d of those to add. Their new VMs are left off too (--start-if-off with apply starts them)\n", n)
+}
+
+// printOutcome: a preview, or what an apply did with this set-up.
+func printOutcome(o map[string]interface{}, all bool, setup map[string]interface{}) {
 	cn := obj(o, "counts")
 	fmt.Printf("list %s (import %d) against %s (its VMs as listed at %s)\n", str(o, "list"), num(o, "version"), str(o, "connection"), localWhen(o["listed_at"]))
 	fmt.Printf("  to add %d, to change %d, already as the list says %d, no wave or destination in the list %d, left out %d\n",
@@ -195,6 +214,7 @@ func printOutcome(o map[string]interface{}, all bool) {
 	for _, d := range list(o, "destinations") {
 		fmt.Printf("  to %-22s %5d machines, %d CPUs, %s memory, %s disk\n", str(d, "destination"), num(d, "machines"), num(d, "cpus"), gibMB(d["memory_mb"]), gibMB(d["disk_mb"]))
 	}
+	fmt.Print(offWords(num(o, "off"), setup))
 	items := list(o, "items")
 	if len(items) == 0 {
 		return
@@ -342,7 +362,7 @@ func (c *ctl) lists(pos []string, o listOpts) {
 	case "preview":
 		res := preview(need(1, "<list>"), o.show, o.q)
 		c.emit(res, func() {
-			printOutcome(res, o.show != "")
+			printOutcome(res, o.show != "", o.setup)
 			fmt.Println("\nNothing was changed. To do it: hcimig ctl list apply", pos[1], pos[2], "--yes")
 		})
 	case "apply":
@@ -354,7 +374,7 @@ func (c *ctl) lists(pos []string, o listOpts) {
 		if !o.yes {
 			res := preview(id, "", "")
 			c.emit(res, func() {
-				printOutcome(res, false)
+				printOutcome(res, false, o.setup)
 				fmt.Println("\nNothing was changed: this is the preview. Add --yes to do it.")
 			})
 			os.Exit(2)
@@ -364,7 +384,7 @@ func (c *ctl) lists(pos []string, o listOpts) {
 			fatal("%v", err)
 		}
 		if !c.json {
-			printOutcome(res, false)
+			printOutcome(res, false, o.setup)
 			fmt.Println()
 			if w := strs(res, "waves_made"); len(w) > 0 {
 				fmt.Println("waves made:", strings.Join(w, ", "))
@@ -398,6 +418,7 @@ func (c *ctl) lists(pos []string, o listOpts) {
 		res["batch_result"] = br
 		c.emit(res, func() {
 			fmt.Printf("batch %s on %s: %s (%s)\n", bid, str(res, "connection"), str(br, "progress"), str(br, "state"))
+			printLeftOff(num(br, "left_off"))
 			for _, it := range list(br, "items") {
 				if str(it, "state") == "refused" {
 					fmt.Printf("  refused %-24s %s\n", str(it, "name")+" "+str(it, "ref"), localTimes(str(it, "reason")))
@@ -419,4 +440,14 @@ func (c *ctl) lists(pos []string, o listOpts) {
 	default:
 		fatal("list: import FILE | show <list> | from <connection> | csv <list> | preview <list> <connection> | apply <list> <connection> | remove <list> (hcimig ctl help list)")
 	}
+}
+
+// claimsFrom: the address to look for on the screen of a machine that asks to be a known
+// one (claimed, source_elsewhere): its own, where it reports through another.
+func claimsFrom(c map[string]interface{}) string {
+	at := str(c, "from")
+	if own := strings.Join(strs(c, "ips"), " "); own != "" && !strings.Contains(" "+own+" ", " "+at+" ") {
+		return own
+	}
+	return at
 }

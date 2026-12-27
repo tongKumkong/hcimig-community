@@ -104,33 +104,70 @@ func (m *Manager) goBack(j *Job, typed string) error {
 	if named != j.Name {
 		return fmt.Errorf("going back changes machines in use: type the machine's name (%s) to confirm", j.Name)
 	}
+	const again = "Shut the new VM down on the platform, then choose Go back again"
+	b, err := m.goBackVM(j, "a person chose to go back after this machine's cutover", again, time.Since(j.giveUpAsked) < giveUpAgain)
+	if err == nil {
+		m.goBackRest(j, b)
+		return nil
+	}
+	if errors.As(err, &errAway{}) {
+		j.giveUpAsked = time.Now() // asked for again soon, they have done that
+	}
+	return fmt.Errorf("%w. Nothing else was done and the source is left as it is. %s", err, again)
+}
+
+// errAway: the platform of a new VM can be told nothing now: hcimig is not signed in
+// there, or no longer knows it.
+type errAway struct{ error }
+
+// goBackVM is the first half of going back, asked for by a person for this machine (goBack)
+// or for its application group (groupMemberOff): the new VM is powered off. goBackRest is
+// the other one. why: who chose it; again: what is next when the new VM cannot be powered
+// off, both for the record. off: where its platform can be told nothing, a person has seen
+// to that. m.mu held; released for the platform.
+func (m *Manager) goBackVM(j *Job, why, again string, off bool) (*WentBack, error) {
 	b := &WentBack{At: time.Now().UTC()}
 	if c := j.Check; c != nil {
 		b.Check, b.Why = c.State, c.Why
 	}
-	j.logStep(trace.Warn, stepGoBack, trace.PhStart, "a person chose to go back after this machine's cutover: the new VM is powered off first (it is not deleted and its disks are not touched), then the source is brought back the way hcimig took it off. What was written on the new VM since the cutover stays on the new VM only",
+	j.logStep(trace.Warn, stepGoBack, trace.PhStart, why+": the new VM is powered off first (it is not deleted and its disks are not touched), then the source is brought back the way hcimig took it off. What was written on the new VM since the cutover stays on the new VM only",
 		trace.F{"check": b.Check})
 	drv, derr := m.driverFor(j)
 	var st dest.Stopper
 	if derr == nil && !drv.Manual() {
 		st, _ = drv.(dest.Stopper)
 	}
+	stays := func(err error) (*WentBack, error) {
+		j.logStep(trace.Warn, stepGoBack, trace.PhFail, "the new VM could not be powered off ("+err.Error()+"): nothing else was done. The source is left as it is, so that the two are never on the network together. "+again, nil)
+		return nil, fmt.Errorf("the new VM could not be powered off: %w", err)
+	}
 	switch {
 	case j.VM == nil:
 		b.VM = "hcimig knows no new VM of this machine: nothing was powered off"
+	case derr != nil && !off:
+		return stays(errAway{derr})
+	case derr != nil:
+		b.VM = fmt.Sprintf("hcimig could not reach the destination %s and did not power the new VM off: whoever went back was told to shut it down first", j.Destination)
 	case st == nil:
 		b.VM = fmt.Sprintf("hcimig does not operate the destination %s and did not power the new VM off: whoever went back was told to shut it down first", j.Destination)
 	default:
 		m.traceDriver(drv, j)
 		if err := m.platform(j, "powering off the new VM", func() error { return st.Stop(j.VM) }); err != nil {
-			j.logStep(trace.Warn, stepGoBack, trace.PhFail, "the new VM could not be powered off ("+err.Error()+"): nothing else was done. The source is left as it is, so that the two are never on the network together. Shut the new VM down on the platform, then choose Go back again", nil)
-			return fmt.Errorf("the new VM could not be powered off: %v. Nothing else was done and the source is left as it is. Shut the new VM down on the platform, then choose Go back again", err)
+			return stays(err)
 		}
 		if j.State != "done" || j.VM == nil {
-			return errors.New("something else happened to this machine while its new VM was powered off: look at its page")
+			return nil, errors.New("something else happened to this machine while its new VM was powered off: look at its page")
 		}
 		b.VM = fmt.Sprintf("the new VM %q was powered off through its platform (not deleted; its disks are as they were at that moment)", j.VM.Name)
 	}
+	return b, nil
+}
+
+// goBackRest: the new VM is off (b): the source is brought back, and the machine is one whose
+// cutover did not happen. m.mu held.
+func (m *Manager) goBackRest(j *Job, b *WentBack) {
+	m.nsWentBack(j)
+	m.oldOffBack(j)
 	b.Source, b.ByHand = m.goBackSource(j, cutAfter(j), leadGoingBack)
 	b.LeftOff = strings.HasPrefix(b.Source, leftOffSaid)
 	if n := len(j.Passes); n > 0 {
@@ -139,7 +176,7 @@ func (m *Manager) goBack(j *Job, typed string) error {
 	j.State, j.FailedStep = "failed", stepGoBack
 	m.newJobToken(j, "the migration was undone after its cutover")
 	j.Detail = "went back after the cutover: " + b.VM + ". " + b.Source +
-		". " + goBackAgain + goBackCompare + ". Until then, what was written on the new VM since the cutover is on its disks only"
+		". " + goBackAgain + goBackCompare + ". " + goBackOnly
 	if s := domainTrust(j, m.Nodes[j.SourceNode], b.At); s != "" {
 		j.Detail += ". " + s
 	}
@@ -150,7 +187,7 @@ func (m *Manager) goBack(j *Job, typed string) error {
 	j.noCutoverAfter()
 	j.CutoverPlan, j.PlanWait = nil, ""
 	m.waveHoldFixed(j, "a person went back after its cutover")
-	j.Check, j.Back = nil, b
+	j.Check, j.Back, j.Marks, j.SameNode = nil, b, nil, nil
 	delete(m.checkOpen, j.ID)
 	lvl := trace.Info
 	if b.ByHand {
@@ -158,7 +195,6 @@ func (m *Manager) goBack(j *Job, typed string) error {
 	}
 	j.logStep(lvl, stepGoBack, trace.PhOK, j.Detail, trace.F{"by_hand": b.ByHand})
 	m.save()
-	return nil
 }
 
 // domainTrust: what may keep people from signing in on a Windows that comes
@@ -187,6 +223,9 @@ func (m *Manager) goBackSource(j *Job, after, lead string) (said string, byHand 
 	if src == nil {
 		return "hcimig no longer knows the source: nothing was done to it", true
 	}
+	if after == afterGone && !src.online() {
+		return "The source did not report any more when the new VM was started from its last copy, and hcimig did nothing to it. If the old machine works, start it yourself", true
+	}
 	left, leftHand := "", false
 	if l := svcLeftOnSource(j); len(l) > 0 {
 		if src.AgentFiles != nil && !agentRemovedBy(src, j) && contains(src.Knows, KnowsServices) {
@@ -208,7 +247,13 @@ func (m *Manager) goBackSource(j *Job, after, lead string) (said string, byHand 
 		return "the source is a disk image file: there is no machine to bring back", false
 	}
 	reader := src.VMRef != "" && src.AgentFiles == nil
-	if c := j.Check; after != "keep" && !reader && c != nil && src.online() && src.LastSeen.After(c.Since.Add(90*time.Second)) {
+	gone := ""
+	if agentRemovedBy(src, j) {
+		// Else a person starts it, nothing here changes, and the next copy finds nobody
+		// (the lab, 2026-12-26).
+		gone = agentGoneSaid
+	}
+	if c := j.Check; after != "keep" && !reader && c != nil && src.online() && src.LastSeen.After(c.Since.Add(90*time.Second)) && src.LastSeen.After(j.oldShut.Add(90*time.Second)) {
 		return srcReports + srcReportsLook + left, leftHand // it is on, and on the network, since before
 	}
 	switch after {
@@ -221,21 +266,41 @@ func (m *Manager) goBackSource(j *Job, after, lead string) (said string, byHand 
 			// found off and never shut down.
 			j.logStep(trace.Info, "power.source-on", trace.PhSkip, lead+": the source was off already before the final copy, and hcimig did not shut it down, so hcimig does not start it", trace.F{"source": src.Name, "was_off": true})
 			return leftOffSaid + left, leftHand
+		case reader && src.online() && m.groupReturns(j):
+			// The wish, for its tier's turn (srcBackDue).
+			j.SrcOffFirst, said = true, sentenceStart(srcBackOffSaid)
+			if s := j.SrcShutting; s != nil {
+				j.SrcOffOrder, said = &SrcOffOrder{At: s.Since, Ran: true, Still: true}, sentenceStart(srcBackStillSaid)
+			}
+			return said + left, false
 		case reader && src.online():
-			m.enqueue(src, Command{Cmd: "start-source", Job: j.ID, Pass: j.PassNo})
-			j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+": the source, which was told to shut down for the cutover, is asked to start again by its reader", trace.F{"source": src.Name})
+			var still *SrcOffOrder
 			said = "The source VM is started again through its platform" + goBackAsked
+			if s := j.SrcShutting; s != nil {
+				still = &SrcOffOrder{At: s.Since, Ran: true, Still: true}
+				said = "The source is still shutting down: it is started again through its platform as soon as it is off" + goBackAsked
+			}
+			m.enqueue(src, startSource(j, j.PassNo, still))
+			j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+": the source, which was told to shut down, is asked to start again by its reader", trace.F{"source": src.Name})
 			m.srcBackAsked(j, lead, said, false, nil)
+			j.SrcBackAsk.Unheard = still
 			return said + left, false
 		case reader:
 			// The wish stays (srcback.go).
 			j.SrcOffFirst = true
-			m.srcDown(j, SrcDown{Wait: true, Said: srcBackOffWait})
-			return srcBackOffWait + left, true
+			wait := srcBackOffWait
+			if j.SrcCut != nil {
+				wait = srcBackCutWait
+			}
+			m.srcDown(j, SrcDown{Wait: true, Said: wait})
+			return wait + left, true
 		}
-		return stillOff + ": it was shut down from inside for the cutover, and hcimig cannot start a machine that is off. Start it yourself" + left, true
+		return stillOff + ": it was shut down from inside, and hcimig cannot start a machine that is off. Start it yourself" + gone + left, true
 	case "disconnect":
 		switch {
+		case reader && src.online() && len(j.SrcNetCards) > 0 && m.groupReturns(j):
+			j.SrcNetOffFirst = true
+			return sentenceStart(srcBackNetSaid) + left, false
 		case reader && src.online() && len(j.SrcNetCards) > 0:
 			m.enqueue(src, Command{Cmd: "reconnect-source", Job: j.ID, Pass: j.PassNo, Cards: j.SrcNetCards})
 			j.logStep(trace.Info, "power.source-on", trace.PhStart, fmt.Sprintf(lead+": the source's %d network card(s) that were disconnected for the cutover are asked to be connected again by its reader", len(j.SrcNetCards)),
@@ -252,7 +317,10 @@ func (m *Manager) goBackSource(j *Job, after, lead string) (said string, byHand 
 		case reader:
 			return stillOffNet + ": hcimig has no record of which of its network cards were disconnected. Connect them on its own platform" + left, true
 		}
-		return stillOffNet + ": its network cards were disabled from inside for the cutover. Enable them on its console (Windows: in Network Connections, ncpa.cpl, or with Enable-NetAdapter -Name *, which Windows 7 and Server 2008 R2 do not have; Linux with NetworkManager: nmcli networking on, a restart does not do it; another Linux: restart it)" + left, true
+		return stillOffNet + ": its network cards were disabled from inside for the cutover. Enable them on its console (Windows: in Network Connections, ncpa.cpl, or with Enable-NetAdapter -Name *, which Windows 7 and Server 2008 R2 do not have; Linux with NetworkManager: nmcli networking on, a restart does not do it; another Linux: restart it)" + gone + left, true
+	}
+	if j.CutSrc == "was-off" {
+		return leftOffSaid + left, leftHand
 	}
 	said = "Nothing was done to the source at the cutover: it is as it was. Check that its application answers and that nothing else took its IP address"
 	if agentRemovedBy(src, j) {
@@ -262,6 +330,10 @@ func (m *Manager) goBackSource(j *Job, after, lead string) (said string, byHand 
 	}
 	return said + left, leftHand
 }
+
+// agentGoneSaid follows what a person has to do with a source that hcimig's agent took off,
+// and itself after that.
+const agentGoneSaid = ". At the cutover hcimig removed itself from it too: install hcimig on it again before the next copy (the same machine is taken as the same source)"
 
 // agentRemovedBy: hcimig was told to remove itself from src at job j's
 // cutover (it may still be at it, or have said it did). m.mu held.
@@ -302,6 +374,7 @@ func (m *Manager) backSourceEvent(j *Job, e *trace.Event) bool {
 		net = a.Net
 	}
 	j.SrcBackAsk, j.SrcDown = nil, nil // answered
+	m.srcShuttingOver(j)
 	at := e.When().UTC().Format("15:04:05 MST")
 	what := "The source VM was started again"
 	if net {
@@ -362,6 +435,9 @@ type SrcBackAsk struct {
 	Cards []NetCard `json:"cards,omitempty"`
 	// Silent: the reader did answer: the source's platform did not.
 	Silent bool `json:"silent,omitempty"`
+	// Unheard: the order to shut down before, of whose end nobody heard: the
+	// source may go off yet.
+	Unheard *SrcOffOrder `json:"unheard,omitempty"`
 }
 
 // leadGoingBack: what the record's lines of going back begin with. Going
@@ -423,6 +499,7 @@ func (m *Manager) givenUpSourceEvent(j *Job, e *trace.Event) bool {
 		said += ". hcimig has it tried again in a few minutes"
 	}
 	j.Detail, _ = putSaid(j.Detail, a.Said, said)
+	m.srcShuttingOver(j)
 	if j.SrcBackAsk, j.SrcDown = nil, nil; again {
 		a.At, a.Said, a.Silent = m.now().UTC(), said, true
 		j.SrcBackAsk = a
@@ -495,10 +572,11 @@ func stillOffSaid(s string) bool {
 const goBackAgain = "To cut over again later: start the new VM from the boot image again (on this page), then copy and cut over"
 
 // goBackCompare follows goBackAgain in the line of a machine that went
-// back; goBackAsked: a reader was told to bring the source back and has
-// not said yet that it did.
+// back, and goBackOnly that; goBackAsked: a reader was told to bring the
+// source back and has not said yet that it did.
 const (
 	goBackCompare = "; the next copy compares everything and sends only what differs"
+	goBackOnly    = "Until then, what was written on the new VM since the cutover is on its disks only. The next copy overwrites it: save what is still needed of it first"
 	goBackAsked   = " (the log says whether that worked)"
 )
 
@@ -559,15 +637,58 @@ type WaveHold struct {
 	At   time.Time `json:"at"`
 }
 
-// waveHoldBy: a machine's check after the cutover turned to "needs a
-// look". Its wave is held when the wave is set so (the default), is not
-// held already, and has machines that are not cut over yet. m.mu held.
-func (m *Manager) waveHoldBy(j *Job, why string) {
-	w := m.Waves[j.Wave]
-	if w == nil || w.NoCheckHold || w.Hold != nil {
-		return
+// holdsWave: the row of j's check for which the planned cutovers of its wave wait, of those
+// that were found after since (nil: of all), or nil. They wait neither for what is told and
+// no more (wayRows) nor for the old machine that is found on when the cutover is long over
+// (later): the new VM is not in question then. Of several it is the one that the machine
+// itself names first (worst).
+func (j *Job) holdsWave(since *time.Time) *CheckRow {
+	c := j.Check
+	if j.State != "done" || c == nil || c.State != checkLook || c.ByWord {
+		return nil
 	}
-	left, planned := 0, 0
+	var first *CheckRow
+	for i := range c.Rows {
+		r := &c.Rows[i]
+		if r.State == rowLook && !c.settled(r.Key) && !wayRows[r.Key] && !(r.Key == rowSource && j.SrcUnsure.later()) && (since == nil || r.At.After(*since)) && (first == nil || r.Key == rowSource) {
+			first = r
+		}
+	}
+	return first
+}
+
+// waveHoldBy: a machine needs a look after its cutover, and what for may have changed. Its
+// wave is held when the wave is set so (the default) and has machines that are not cut over
+// yet. One that it holds already says what is still found there, and goes on when that is
+// no reason to wait. m.mu held.
+func (m *Manager) waveHoldBy(j *Job) {
+	w := m.Waves[j.Wave]
+	switch {
+	case w == nil:
+	case w.Hold == nil:
+		if w.NoCheckHold {
+			return
+		}
+		if planned, left := m.waveHoldFor(w, j); left > 0 {
+			m.notify("problem", "check.wave-held", j, fmt.Sprintf("it needs a look after its cutover, so the planned cutovers of its wave wait (%d planned now, %d machines not cut over). Fix it, or press Let the others go on on the wave's page", planned, left))
+		}
+	case w.Hold.Job == j.ID:
+		if r := j.holdsWave(w.HoldReleased); r != nil {
+			w.Hold.Why = truncRunes(r.Text, 300)
+			return
+		}
+		m.waveHoldFixed(j, "what its check after the cutover still finds is no reason for the others to wait")
+	}
+}
+
+// waveHoldFor holds w because of j, unless what needs a look there is no reason to, or did
+// already when a person let the others go on. left: how many machines are not cut over; 0:
+// it is not held. m.mu held.
+func (m *Manager) waveHoldFor(w *Wave, j *Job) (planned, left int) {
+	r := j.holdsWave(w.HoldReleased)
+	if r == nil {
+		return 0, 0
+	}
 	for _, o := range m.Jobs {
 		if o.Wave != j.Wave || o.ID == j.ID || o.State == "done" {
 			continue
@@ -578,13 +699,37 @@ func (m *Manager) waveHoldBy(j *Job, why string) {
 		}
 	}
 	if left == 0 {
-		return
+		return 0, 0
 	}
-	w.Hold = &WaveHold{Job: j.ID, Name: j.Name, Why: truncRunes(why, 300), At: time.Now().UTC()}
+	w.Hold = &WaveHold{Job: j.ID, Name: j.Name, Why: truncRunes(r.Text, 300), At: time.Now().UTC()}
 	text := fmt.Sprintf("the planned cutovers of wave %s wait: %s needs a look after its cutover (%d planned now, %d machines not cut over). What runs is not stopped, and you can still start a cutover yourself. Fix this machine, or let the others go on (on the wave's page)",
 		w.Name, j.Name, planned, left)
 	j.logStep(trace.Warn, "check.wave-hold", trace.PhStart, text, trace.F{"wave": w.Name, "planned": planned, "left": left})
-	m.notify("problem", "check.wave-held", j, fmt.Sprintf("it needs a look after its cutover, so the planned cutovers of its wave wait (%d planned now, %d machines not cut over). Fix it, or press Let the others go on on the wave's page", planned, left))
+	return planned, left
+}
+
+// waveHoldNext: the machine that held w (but) does not any more. The one that has needed a
+// look the longest of the others holds it from here on, and no message goes out: the planned
+// cutovers wait as before. False when there is none. m.mu held.
+func (m *Manager) waveHoldNext(w *Wave, but string) bool {
+	w.Hold = nil
+	if w.NoCheckHold {
+		return false
+	}
+	var next *Job
+	var at time.Time
+	for _, o := range m.Jobs {
+		if o.Wave != w.Name || o.ID == but {
+			continue
+		}
+		if r := o.holdsWave(w.HoldReleased); r != nil && (next == nil || r.At.Before(at) || r.At.Equal(at) && o.ID < next.ID) {
+			next, at = o, r.At
+		}
+	}
+	if next != nil {
+		m.waveHoldFor(w, next)
+	}
+	return w.Hold != nil
 }
 
 // waveHoldFixed: the machine that holds its wave is checked now, or was
@@ -594,22 +739,27 @@ func (m *Manager) waveHoldFixed(j *Job, how string) {
 	if w == nil || w.Hold == nil || w.Hold.Job != j.ID {
 		return
 	}
-	w.Hold = nil
-	j.logStep(trace.Info, "check.wave-hold", trace.PhOK, fmt.Sprintf("wave %s is no longer held: %s. Its planned cutovers start at their times again", w.Name, how), trace.F{"wave": w.Name})
+	text := fmt.Sprintf("wave %s is no longer held: %s. Its planned cutovers start at their times again", w.Name, how)
+	if m.waveHoldNext(w, j.ID) { // which one is not said here: not everybody who reads this sees it (holderHidden)
+		text = fmt.Sprintf("wave %s no longer waits for this machine: %s. Another machine of the wave needs a look, and its planned cutovers wait for that one", w.Name, how)
+	}
+	j.logStep(trace.Info, "check.wave-hold", trace.PhOK, text, trace.F{"wave": w.Name})
 }
 
 // waveHeld: why a planned cutover of j waits for its wave, or "". A hold
 // whose machine is gone, left the wave or no longer needs a look ends
-// here. m.mu held.
+// here, or goes on to another machine. m.mu held.
 func (m *Manager) waveHeld(j *Job) string {
 	w := m.Waves[j.Wave]
 	if w == nil || w.Hold == nil {
 		return ""
 	}
 	h := m.Jobs[w.Hold.Job]
-	if w.NoCheckHold || h == nil || h.Wave != w.Name || h.Check == nil || h.Check.State != checkLook {
-		w.Hold = nil
-		return ""
+	if w.NoCheckHold || h == nil || h.Wave != w.Name || h.holdsWave(w.HoldReleased) == nil {
+		if !m.waveHoldNext(w, "") {
+			return ""
+		}
+		h = m.Jobs[w.Hold.Job]
 	}
 	if m.holderHidden(j, h) {
 		// The text goes into j's own record (its wait reason, its log and a
@@ -632,13 +782,14 @@ func (m *Manager) holderHidden(j, h *Job) bool {
 }
 
 // waveRelease: a person releases the hold. The machine that caused it
-// stays as it is; it does not hold the wave again. m.mu held.
+// stays as it is; neither it nor another one that needs a look by now
+// holds the wave again, unless something new is found. m.mu held.
 func (m *Manager) waveRelease(w *Wave, by string) error {
 	if w.Hold == nil {
 		return errors.New("the wave is not held")
 	}
 	h := w.Hold
-	w.Hold = nil
+	w.Hold, w.HoldReleased = nil, ptrTime(time.Now().UTC())
 	text := fmt.Sprintf("the hold of wave %s was released by %s: its planned cutovers start at their times again. %s still needs a look", w.Name, orText(by, "a person"), h.Name)
 	if j := m.Jobs[h.Job]; j != nil {
 		j.logStep(trace.Info, "check.wave-hold", trace.PhOK, text, trace.F{"wave": w.Name, "by": by})

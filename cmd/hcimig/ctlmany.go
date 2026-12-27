@@ -20,16 +20,23 @@ import (
 
 // machineFilter is the filter flags of ctl machines / ctl act.
 type machineFilter struct {
-	q, group, site, platform, connection, cluster, host, destination, wave, cause, rule, plan, sort string
+	q, group, site, platform, connection, cluster, host, destination, wave, cause, rule, plan, old, sort string
+	leftOff, otherNet                                                                                    bool
 }
 
 func (f machineFilter) values() url.Values {
 	v := url.Values{}
 	for _, kv := range [][2]string{{"q", f.q}, {"group", f.group}, {"site", f.site}, {"platform", f.platform}, {"connection", f.connection},
-		{"cluster", f.cluster}, {"host", f.host}, {"destination", f.destination}, {"wave", f.wave}, {"cause", f.cause}, {"rule", f.rule}, {"plan", f.plan}} {
+		{"cluster", f.cluster}, {"host", f.host}, {"destination", f.destination}, {"wave", f.wave}, {"cause", f.cause}, {"rule", f.rule}, {"plan", f.plan}, {"old", f.old}} {
 		for _, x := range splitList(kv[1]) {
 			v.Add(kv[0], x)
 		}
+	}
+	if f.leftOff {
+		v.Set("left_off", "yes")
+	}
+	if f.otherNet {
+		v.Set("other_network", "yes")
 	}
 	return v
 }
@@ -106,8 +113,9 @@ func (c *ctl) nodes(kind string) []map[string]interface{} {
 var machineCols = []string{"id", "kind", "name", "source", "status", "group", "cause", "site", "platform", "connection", "datacenter", "cluster",
 	"host", "folder", "destination", "wave", "os", "ips", "percent", "created",
 	// Added at the end, so that a sheet or script built on the columns
-	// before keeps working: the source platform's own reference of the VM.
-	"source_ref"}
+	// before keeps working: the source platform's own reference of the VM, and
+	// what the source of a machine that is cut over does.
+	"source_ref", "old"}
 
 func cell(r map[string]interface{}, k string) string {
 	switch v := r[k].(type) {
@@ -163,6 +171,21 @@ func printMachines(rows []map[string]interface{}, causes map[string]string, asCS
 		table = append(table, line)
 	}
 	writeTable(w, table, termWidth())
+}
+
+// copyUnderWay: how far the running copy of a job, or of its row in the list, is: "syncing 36 %, about
+// 1 h 40 min left"; "" when none runs, or it has not said yet.
+func copyUnderWay(j map[string]interface{}) string {
+	phase, pct := str(j, "phase"), num(j, "percent") // the row
+	if p, ok := j["progress"].(map[string]interface{}); ok && (str(j, "state") == "syncing" || str(j, "state") == "cutover") {
+		if phase = str(p, "phase"); num(p, "total_size") > 0 {
+			pct = num(p, "total_done") * 100 / num(p, "total_size")
+		}
+	}
+	if phase == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s %d %%%s", phase, pct, aboutLeft(j))
 }
 
 // aboutLeft: how long the running copy of a machine or a row still takes, as
@@ -333,6 +356,17 @@ func (c *ctl) actMany(action, argv string, ids []string, f machineFilter, yes bo
 	c.emit(res, func() {
 		done, refused := list(res, "done"), list(res, "refused")
 		fmt.Printf("%s: done on %d, refused on %d\n", action, len(done), len(refused))
+		if action == "old-off" {
+			same := 0
+			for _, r := range done {
+				if str(r, "note") == "unchanged" {
+					same++
+				}
+			}
+			if same > 0 {
+				fmt.Printf("  %d of them were off or being shut down already\n", same)
+			}
+		}
 		if action == "stop" || action == "pause" {
 			same := 0
 			for _, r := range done {
@@ -377,6 +411,7 @@ func (c *ctl) batch(conn string, body map[string]interface{}, wait bool) {
 	}
 	c.emit(res, func() {
 		fmt.Printf("batch %s on %s: %s (%s)\n", id, conn, str(res, "progress"), str(res, "state"))
+		printLeftOff(num(res, "left_off"))
 		for _, it := range list(res, "items") {
 			if str(it, "state") == "refused" {
 				fmt.Printf("  refused %-24s %s\n", str(it, "name")+" "+str(it, "ref"), localTimes(str(it, "reason")))

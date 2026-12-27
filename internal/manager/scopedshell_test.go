@@ -139,7 +139,7 @@ func TestScopedShellAndNodes(t *testing.T) {
 	m.AppGroups = map[string]*AppGroup{"mixed": {Name: "mixed", Note: "GROUP-NOTE"}}
 	j.AppGroup, hidden.AppGroup, j.Name = "mixed", "mixed", "seen-machine"
 	m.mu.Unlock()
-	for _, q := range []string{"", "?format=csv", "?format=csv&rows=cards", "?full=1", "?wave=night", "?app_group=mixed"} {
+	for _, q := range []string{"", "?format=csv", "?format=csv&rows=cards", "?full=1", "?wave=night", "?app_group=mixed", "/open", "/open?wave=night", "/open?q=machine", "?q=machine"} {
 		if _, b := get(lek, "/api/migration-report"+q); strings.Contains(b, "seen-machine") {
 			t.Errorf("the report%s of an account without that destination names the machine", q)
 		}

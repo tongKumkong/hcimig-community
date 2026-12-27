@@ -237,7 +237,7 @@ func TestCreationWaitsForRoom(t *testing.T) {
 	if cs == nil || !cs.Known || cs.Healthy != 4 || cs.PlannedVMs < 1 || cs.Fits > cs.PlannedVMs || cs.VCPUTotal != 1000 {
 		t.Fatalf("capacity: %+v", cs)
 	}
-	// Manual "create the VM": refused with the same reason.
+	// Manual "create the VM": it waits for the same reason, and the order stands.
 	var held *Job
 	for _, j := range js {
 		if j.State == "new" {
@@ -248,8 +248,8 @@ func TestCreationWaitsForRoom(t *testing.T) {
 	m.mu.Unlock()
 	err := m.Action(held.ID, "provision", "")
 	m.mu.Lock()
-	if err == nil || !strings.Contains(err.Error(), "waits for room") {
-		t.Fatalf("manual creation: %v", err)
+	if err != nil || held.State != "new" || !held.ordered() || !strings.Contains(held.Detail, "waits for room") {
+		t.Fatalf("manual creation: %v; %s %q", err, held.State, held.Detail)
 	}
 }
 
@@ -317,7 +317,12 @@ func TestRoomIsCountedPerDatastore(t *testing.T) {
 // What a new VM may still write shrinks while its first copy runs.
 func TestLeftToWrite(t *testing.T) {
 	const g = int64(1) << 30
-	j := &Job{State: "provisioned", Spec: &dest.VMSpec{DiskMB: []int64{60 << 10, 40 << 10}}}
+	m, _ := testManager(t)
+	src := vmWithDisks(t, m, "Hard disk 1", "Hard disk 2")
+	src.Machine.Disks[1].Size = 40 * g
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j := &Job{State: "provisioned", SourceNode: src.ID, Spec: &dest.VMSpec{DiskMB: []int64{60 << 10, 40 << 10}}}
 	for _, c := range []struct {
 		why, state string
 		p          *transfer.Progress
@@ -330,9 +335,17 @@ func TestLeftToWrite(t *testing.T) {
 		{"an old report of a pass that ended", "failed", &transfer.Progress{TotalSize: 100 * g, TotalDone: 50 * g}, 100 * g},
 	} {
 		j.State, j.Progress = c.state, c.p
-		if got := leftToWrite(j); got != c.want {
+		if got := m.leftToWrite(j); got != c.want {
 			t.Errorf("%s: %d GiB, want %d", c.why, got/g, c.want/g)
 		}
+	}
+	j.Disks, j.EmptyDisks = []string{"Hard disk 1", "Hard disk 2"}, []string{"Hard disk 2"}
+	if got := m.leftToWrite(j); got != 60*g {
+		t.Errorf("one of its disks is to be new and empty: %d GiB, want 60", got/g)
+	}
+	j.State, j.Progress = "syncing", &transfer.Progress{TotalSize: 60 * g, TotalDone: 50 * g, ReadLeft: 5 * g}
+	if got := m.leftToWrite(j); got != 5*g {
+		t.Errorf("the copy of the other: %d GiB, want 5", got/g)
 	}
 }
 
@@ -346,17 +359,18 @@ func TestFingerprintIgnoresPolls(t *testing.T) {
 	n := m.Nodes["s-a"]
 	n.LastSeen = time.Now().Add(-70 * time.Second)
 	m.mu.Unlock()
-	a := m.stateSum()
+	w := newStateLook()
+	m.changedSince(w)
 	m.mu.Lock()
 	n.LastSeen = time.Now() // 70 s later: another minute, however the clock stands
 	m.mu.Unlock()
-	if m.stateSum() != a {
+	if m.changedSince(w) {
 		t.Fatal("a poll of an idle node changed the fingerprint")
 	}
 	m.mu.Lock()
 	n.LastSeen = time.Now().Add(-time.Hour)
 	m.mu.Unlock()
-	if m.stateSum() == a {
+	if !m.changedSince(w) {
 		t.Fatal("a node going offline must change the fingerprint")
 	}
 }

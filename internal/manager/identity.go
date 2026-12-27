@@ -103,6 +103,9 @@ func (m *Manager) managerView() map[string]interface{} {
 	current := map[string]bool{}
 	if img, err := m.siteImageWith(m.receiverKey().Key); err == nil { // m.mu held
 		current[img.Name] = true
+		for _, d := range m.Dests {
+			current[img.For(d.Params).Name] = true
+		}
 	}
 	inUse := map[string]bool{} // datastore names of destinations
 	for _, d := range m.Dests {

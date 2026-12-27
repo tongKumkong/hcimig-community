@@ -139,6 +139,10 @@ type Store struct {
 	// ReadOnly: free space that is of no use, because the platform takes no
 	// writes any more once less is left. The floor lies above it.
 	ReadOnly int64
+	// Merge: the most that removing the checkpoint can need here before it
+	// gives anything back, because its files are merged into disk files that
+	// grow on demand (0: nothing, or not known).
+	Merge int64
 }
 
 func (s Store) kind() string {
@@ -165,13 +169,14 @@ const (
 	Before   = "before"   // before the snapshot: none was taken
 	During   = "during"   // while the snapshot was held: under the floor
 	Forecast = "forecast" // while it was held: would reach the floor too soon
+	Merge    = "merge"    // while it was held: its removal can need more than is free
 )
 
 // ShortText marks every refusal of this package; the manager knows a
 // refusal by it (the error crosses layers that keep only its text).
 const ShortText = "is short of free space for the copy of a running VM"
 
-// StoppedText marks the two refusals that ended a running copy.
+// StoppedText marks the refusals that ended a running copy.
 const StoppedText = "the copy was stopped early"
 
 // LowError: a store is under its floor, or about to be.
@@ -184,7 +189,7 @@ type LowError struct {
 	Need     int64         // Before: the part of the floor that is this VM's expected growth
 	PerMin   int64         // Forecast: bytes the store loses a minute
 	In       time.Duration // Forecast: until the floor at that rate
-	Left     time.Duration // Forecast: what the copy still needs (0: not known)
+	Left     time.Duration // Forecast, Merge: what the copy still needs (0: not known)
 	Final    bool          // the copy was the final copy of a cutover
 	SnapWord string        // "snapshot" or "checkpoint"
 }
@@ -229,6 +234,11 @@ func (e *LowError) Error() string {
 		}
 		return fmt.Sprintf("the source %s %s, so %s and its %s is removed: %s and is losing %s a minute; at that rate it reaches the %s hcimig keeps free (%s) in about %s%s. What was copied is kept. %s",
 			k, ShortText, StoppedText, e.snap(), what, Human(e.PerMin), Human(e.Floor), e.Rule, mins(e.In), left, cure)
+	}
+	if e.When == Merge {
+		// The floor has no part in this one: nor has it in the cure.
+		return fmt.Sprintf("the source %s %s, so %s and its %s is removed: %s, and merging the %s into the VM's disks can need up to %s of that, besides what the VM writes until it is done. What was copied is kept. Free space on the %s%s; the copy is tried again by itself",
+			k, ShortText, StoppedText, e.snap(), what, e.snap(), Human(e.Store.Merge), k, move)
 	}
 	return fmt.Sprintf("the source %s %s, so %s and its %s is removed: %s while hcimig's %s of %q was held; %s. What was copied is kept. %s",
 		k, ShortText, StoppedText, e.snap(), what, e.snap(), e.VM, keeps, cure)
@@ -308,6 +318,13 @@ func (g *Guard) Look(now time.Time, stores []Store, left, took time.Duration) (*
 			}
 			continue
 		}
+		if s.Merge+s.Merge/2 > s.Free && (left <= 0 || left >= Lead) && stop == nil {
+			// Its removal may need the room there is, and the longer it is held the
+			// more that is. Half as much again: the VM writes on until the merge is
+			// over, and at the worst that is new as well. Not when the copy is
+			// through in a moment: ending it would cost another whole round.
+			stop = &LowError{When: Merge, VM: g.vm, Store: s, Floor: fl, Rule: g.cfg.ruleOf(s), Left: left}
+		}
 		h := append(g.hist[s.Name], sample{now, s.Free})
 		for len(h) > 2 && now.Sub(h[0].at) > rateWindow {
 			h = h[1:]
@@ -319,7 +336,11 @@ func (g *Guard) Look(now time.Time, stores []Store, left, took time.Duration) (*
 			continue // no rate yet, or the store is not losing space
 		}
 		perSec := float64(first.free-s.Free) / span.Seconds()
-		in := time.Duration(float64(room) / perSec * float64(time.Second))
+		secs := float64(room) / perSec
+		if secs > MaxInterval.Seconds()*1000 {
+			continue // far off; some centuries would be more than a Duration holds, and come out below zero
+		}
+		in := time.Duration(secs * float64(time.Second))
 		if in < Lead && (left <= 0 || in < left) && stop == nil {
 			stop = &LowError{When: Forecast, VM: g.vm, Store: s, Floor: fl, Rule: g.cfg.ruleOf(s),
 				PerMin: int64(perSec * 60), In: in, Left: left}

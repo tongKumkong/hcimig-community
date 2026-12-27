@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/manager"
 	"hcimig/internal/proto"
 	"hcimig/internal/source"
 	"hcimig/internal/trace"
@@ -115,14 +116,14 @@ func agentMain(args []string) {
 	fs.StringVar(&a.target, "target", "", "receiver or relay address host:port (direct mode, no manager)")
 	fs.StringVar(&a.job, "job", "default", "job name, must match the receiver")
 	fs.StringVar(&a.token, "token", envOr("HCIMIG_TOKEN", ""), "job token (or env HCIMIG_TOKEN)")
-	fs.Var(&a.disks, "disk", "disk to send, repeatable (default: every fixed disk). The installed service keeps this flag")
+	fs.Var(&a.disks, "disk", "disk to send, repeatable (default: every fixed disk that is not on USB). The installed service keeps this flag")
 	fs.Var(&a.exclude, "exclude", "disk to leave out, repeatable. The installed service keeps this flag")
 	fs.Var(&a.images, "image", "send a raw image file instead of local disks, repeatable")
 	fs.BoolVar(&a.final, "final", false, "final (cutover) pass: the receiver adapts the guest afterwards")
 	fs.BoolVar(&a.freeze, "freeze", false, "Linux: flush and freeze filesystems during the pass (use with --final)")
 	fs.IntVar(&a.freezeMax, "freeze-max", freezeMinutes, "minutes after which frozen filesystems are thawed no matter what")
-	fs.BoolVar(&a.acceptMixed, "accept-mixed", false, "Linux, with --final: go on although the copy does not show the running machine as it was at one moment (its writes could not be recorded, or were too many to follow); without it such a copy ends before the guest is adapted")
-	fs.BoolVar(&a.noSnapshot, "no-snapshot", false, "Windows: make no VSS shadow copies, read every volume while Windows runs. What is written while a copy reads may not fit together on the new VM, so the manager holds the cutover until a person accepts that. The installed service keeps this flag")
+	fs.BoolVar(&a.acceptMixed, "accept-mixed", false, "with --final: go on although the copy does not show the running machine (Windows: its volumes that are read without a shadow copy) as it was at one moment (its writes could not be recorded, or were too many to follow); without it such a copy ends before the guest is adapted")
+	fs.BoolVar(&a.noSnapshot, "no-snapshot", false, "Windows: make no VSS shadow copies, read every volume while Windows runs. The end of the final copy reads again what was written meanwhile; where that is not possible, what is read may not fit together on the new VM, and the manager holds the cutover until a person accepts that. The installed service keeps this flag")
 	fs.BoolVar(&a.noShadowSet, "no-shadow-set", false, "Windows: a shadow copy per volume, one after the other, instead of one set of all volumes with the applications' writers. The installed service keeps this flag")
 	fs.BoolVar(&a.rehash, "rehash", false, "make the receiver re-read its disks (verify / repair)")
 	fs.BoolVar(&a.noComp, "no-compress", false, "do not compress (faster on a fast LAN)")
@@ -136,7 +137,7 @@ func agentMain(args []string) {
 	fs.Var(&a.fixOpts, "fix", "finalize option key=value, repeatable (see docs/api.md)")
 	fs.StringVar(&a.manager, "manager", envOr("HCIMIG_MANAGER", ""), "manager URL, e.g. https://10.0.0.5:8443 (managed mode)")
 	fs.StringVar(&a.enroll, "enroll", envOr("HCIMIG_ENROLL", ""), "enrollment secret of the manager (or env HCIMIG_ENROLL)")
-	fs.StringVar(&a.name, "name", "", "name shown in the manager (default: hostname, or the VM name)")
+	fs.StringVar(&a.name, "name", "", "name shown in the manager (default: the host name; for a VM or an image file, its name)")
 	fs.StringVar(&a.vsphere, "vsphere", "", "agentless VMware source: URL of vCenter or ESXi (login from env VSPHERE_USER / VSPHERE_PASS)")
 	fs.StringVar(&a.vm, "vm", "", "with --vsphere: name or id of the VM to migrate")
 	fs.StringVar(&a.vsThumb, "vsphere-thumbprint", "", "with --vsphere: pin the server certificate (SHA-1 or SHA-256)")
@@ -177,7 +178,7 @@ func agentMain(args []string) {
 	startTrace("source", nodeName(a.name), &a.log, spool)
 	moved()
 	if len(left) > 0 {
-		tl().Event(trace.Warn, "source.thaw", "the writes on "+strings.Join(left, ", ")+" were still paused, and go on now: the hcimig agent before this one was killed during a final copy, together with the process that lets them go on", trace.F{"mounts": left})
+		tl().Event(trace.Warn, "source.thaw", "the writes on "+strings.Join(left, ", ")+" were still paused, and go on now: the hcimig agent before this one was ended during a final copy, together with the process that lets them go on", trace.F{"mounts": left})
 	}
 	if a.hyperv && a.via != "" {
 		markReaderSpool(spool, a.via) // the host's removal takes this spool with it
@@ -233,9 +234,6 @@ func agentMain(args []string) {
 		}
 		src = scpSource(&a)
 		announceSupport(src.platform)
-		if a.name == "" {
-			a.name = src.name
-		}
 	} else if a.hyperv || a.nutanix != "" {
 		if a.listVMs {
 			if a.hyperv {
@@ -254,9 +252,6 @@ func agentMain(args []string) {
 			src = nutanixSource(&a)
 		}
 		announceSupport(src.platform)
-		if a.name == "" {
-			a.name = src.name
-		}
 	} else if a.vsphere != "" {
 		if a.listVMs {
 			listVMs(&a)
@@ -266,11 +261,11 @@ func agentMain(args []string) {
 			fatal("--vsphere needs --vm <name or id> (or --list-vms)")
 		}
 		src = vsphereSource(&a)
-		if a.name == "" {
-			a.name = src.name
-		}
 	} else {
 		src = localSource(so)
+	}
+	if a.name == "" {
+		a.name = src.name // the VM's, or the image file's; "": this computer's
 	}
 
 	if a.tryOpen {
@@ -303,7 +298,7 @@ func agentMain(args []string) {
 	if a.target == "" || a.token == "" {
 		fatal("agent needs --target and --token (direct mode) or --manager and --enroll (managed mode)")
 	}
-	src.lateMoment = true
+	src.lateMoment, src.liveRounds, src.byHand = true, true, true
 	res, err := runPass(tl().With(a.job, 0), src, a.target, a.job, a.token, a.freeze, nil, a.sendOptions(nil), a.retries, nil)
 	source.StopTracking()
 	if err != nil {
@@ -341,6 +336,7 @@ func tryOpen(a *agentFlags, so source.Options) {
 	for _, d := range s.Machine.Disks {
 		say("disk %s: %s, %s", d.Name, transfer.Human(d.Size), d.Table)
 	}
+	sayUSB(s.Machine.USBDisks, say)
 	for _, n := range s.Machine.Notes {
 		say("note: %s", n)
 	}
@@ -357,11 +353,25 @@ func (a *agentFlags) onProduction() bool {
 	return os.Getenv("HCIMIG_BOOT_IMAGE") != "1" && (a.hyperv || (a.vsphere == "" && a.nutanix == "" && a.scp == "" && len(a.images) == 0))
 }
 
+// shares: how a copy shares the link to the new VM with what else goes over it. A
+// machine stands still for a final copy, and applications wait for one that pauses
+// their writes.
+func (a *agentFlags) shares(paused bool) proto.Manner {
+	switch {
+	case a.normalPrio:
+		return proto.TakeAll
+	case a.final || paused:
+		return proto.GiveHalf
+	}
+	return proto.GiveWay
+}
+
 func (a *agentFlags) sendOptions(progress func(transfer.Progress)) transfer.SendOptions {
 	o := transfer.SendOptions{BlockSize: a.blockKB << 10, Workers: a.workers, Compress: !a.noComp,
 		// Not when the applications wait for the copy, their writes paused.
 		Yield:            a.onProduction() && !a.final && !a.normalPrio && !a.freeze,
-		LimitBytesPerSec: int64(a.limitMbps) * 1000 * 1000 / 8, Rehash: a.rehash, Final: a.final, RefuseMixed: a.final && !a.acceptMixed, Logf: logf, Trace: tl(),
+		Line:             a.shares(a.freeze),
+		LimitBytesPerSec: manager.WireRate(int64(a.limitMbps) * 1000), Rehash: a.rehash, Final: a.final, RefuseMixed: a.final && !a.acceptMixed, Logf: logf, Trace: tl(),
 		FinalizeOptions: map[string]string{}}
 	for _, kv := range a.fixOpts {
 		for i := 0; i < len(kv); i++ {
@@ -380,10 +390,13 @@ func (a *agentFlags) sendOptions(progress func(transfer.Progress)) transfer.Send
 // default view) and an info line at most once a minute, plus the closing
 // line. Percent and speed are of what this pass compares: a pass that
 // reads only the areas written since the last one goes from 0 to 100 % over
-// those, and its speed is the bytes compared per second since the last line.
+// those, and its speed is the bytes compared per second since the last line that
+// had got further. On a slow copy one block can take longer than it is from line
+// to line: one without anything new says that, and not 0.
 type progressLog struct {
 	lt                *trace.Logger
 	first, last, info time.Time
+	more              time.Time // of the last line that had got further
 	lastDone          int64
 }
 
@@ -396,30 +409,43 @@ func (pl *progressLog) line(p transfer.Progress) {
 	if pl.first.IsZero() || p.TotalDone < pl.lastDone {
 		// A new pass, or the comparison started again (the source's record
 		// of what changed proved wrong): the speed starts again too.
-		pl.first, pl.last, pl.lastDone = now, now, 0
+		pl.first, pl.more, pl.lastDone = now, now, 0
 	}
 	pct := 0.0
 	if p.TotalSize > 0 {
 		pct = float64(p.TotalDone) * 100 / float64(p.TotalSize)
 	}
-	var rate float64
-	if syncing {
-		if dt := now.Sub(pl.last).Seconds(); dt > 0.5 {
-			rate = float64(p.TotalDone-pl.lastDone) / dt
-		}
-	} else if dt := now.Sub(pl.first).Seconds(); dt > 0.5 {
-		rate = float64(p.TotalDone) / dt // the average of the pass
-	}
-	pl.last, pl.lastDone = now, p.TotalDone
-	what := "now"
+	since, done, what := pl.more, p.TotalDone-pl.lastDone, "now"
 	if !syncing {
-		what = "on average"
+		since, done, what = pl.first, p.TotalDone, "on average"
 	}
-	msg := fmt.Sprintf("%s: %5.1f%%  disk %d/%d  compared %s of %s  sent %s (%s on the wire)  %s/s %s",
-		p.Phase, pct, p.Disk+1, p.Disks, transfer.Human(p.TotalDone), transfer.Human(p.TotalSize),
-		transfer.Human(p.SentBytes), transfer.Human(p.WireBytes), transfer.Human(int64(rate)), what)
+	speed, rate, took := "", 0.0, now.Sub(since)
+	switch {
+	case took <= time.Second/2: // not known yet
+	case done == 0 && syncing:
+		speed = "  nothing more compared for " + took.Round(time.Second).String()
+	default:
+		if syncing && !pl.more.Equal(pl.last) { // it may have stood still for most of that time
+			what = "over the last " + took.Round(time.Second).String()
+		}
+		rate = float64(done) / took.Seconds()
+		speed = "  " + transfer.Human(int64(rate)) + "/s " + what
+	}
+	if pl.last = now; p.TotalDone > pl.lastDone {
+		pl.more, pl.lastDone = now, p.TotalDone
+	}
+	disk := fmt.Sprintf("disk %d/%d", p.Disk+1, p.Disks)
+	if p.AtOnce > 1 {
+		disk = fmt.Sprintf("%d disks at once, %d/%d done", p.AtOnce, p.Through, p.Disks)
+	}
+	msg := fmt.Sprintf("%s: %5.1f%%  %s  compared %s of %s  sent %s (%s on the wire)%s",
+		p.Phase, pct, disk, transfer.Human(p.TotalDone), transfer.Human(p.TotalSize),
+		transfer.Human(p.SentBytes), transfer.Human(p.WireBytes), speed)
 	f := trace.F{"compared": p.TotalDone, "to_compare": p.TotalSize, "sent_bytes": p.SentBytes, "wire_bytes": p.WireBytes,
-		"bytes_per_s": int64(rate), "disk": p.Disk, "read_errors": p.ReadErrors}
+		"disk": p.Disk, "disks_at_once": p.AtOnce, "read_errors": p.ReadErrors}
+	if rate > 0 {
+		f["bytes_per_s"] = int64(rate)
+	}
 	if syncing && now.Sub(pl.info) < time.Minute {
 		pl.lt.Log(trace.Event{Level: trace.Debug, Ph: trace.PhProgress, Msg: msg, F: f})
 		return
@@ -499,15 +525,26 @@ func sourceOff(src *passSource) bool {
 	return err == nil && off
 }
 
-// closedFree is what is free on the disks (transfer.SendOptions.Free) of a source
+// closedFree finds what is free on the disks (transfer.SendOptions.Free) of a source
 // whose own system does not run: it was started from the boot image, or it is off, by
-// its platform's word from before its disks were opened (wasOff) and by another one
-// now. nil: not known.
-func closedFree(src *passSource, m *inventory.Machine, wasOff bool, sd []transfer.SourceDisk, blockSize int, logf func(string, ...interface{})) [][]transfer.Extent {
-	if !m.BootImage && (!wasOff || !sourceOff(src)) {
+// its platform's word from before its disks were opened (passSource.wasOff), from now, and from
+// when the copy asks. The word from now is fetched beside the copy, because mostly
+// none of it is needed. nil: it cannot be known.
+func closedFree(src *passSource, m *inventory.Machine, sd []transfer.SourceDisk, blockSize int, logf func(string, ...interface{})) *transfer.FreeLook {
+	if m.BootImage {
+		return transfer.NewFreeLook(func() [][]transfer.Extent { return source.ClosedFree(sd, blockSize, logf) })
+	}
+	if !src.wasOff {
 		return nil
 	}
-	return source.ClosedFree(sd, blockSize, logf)
+	opened := make(chan bool, 1)
+	go func() { opened <- sourceOff(src) }()
+	return transfer.NewFreeLook(func() [][]transfer.Extent {
+		if !<-opened || !sourceOff(src) {
+			return nil
+		}
+		return source.ClosedFree(sd, blockSize, logf)
+	})
 }
 
 // openingLong: an opening of the source that takes longer says in the machine's
@@ -568,11 +605,18 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 	src.short = (known && job != "" || o.Last != nil) && !o.NoRecord && !o.Rehash && !o.Audit
 	src.copied.Store(false)
 	src.stoppedPart.Store(nil)
-	if err := diskSetFirst(lt, src, disks, o); err != nil {
-		if cs != nil {
-			cs.Skip("the copy was not started: the source's disks are not the ones the earlier copies read (seen before anything was asked of the source)")
+	src.looked, src.wasOff = nil, false
+	var good <-chan []inventory.Left
+	if o.Final && src.freeLater {
+		good = src.looks()
+	}
+	if !src.disksSeen {
+		if err := diskSetFirst(lt, src, disks, o); err != nil {
+			if cs != nil {
+				cs.Skip("the copy was not started: the source's disks are not the ones the earlier copies read (seen before anything was asked of the source)")
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	// A source whose writes the opening pauses is paused only with a
 	// working connection to the new VM (connectfirst.go); services are
@@ -621,20 +665,44 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 		}
 	}
 	if src.shutNet != nil {
-		src.shutNet()
+		err := src.shutNet()
 		if ctl.stopped() {
 			if cs != nil && !cs.Ended() {
 				cs.Skip("the pass was stopped by the operator while this machine's network was being shut; it is opened again")
 			}
 			return nil, errStopped
 		}
+		if err != nil {
+			if cs != nil && !cs.Ended() {
+				cs.Skip("this machine's network could not be shut, and its directory service could not be stopped instead")
+			}
+			return nil, err
+		}
 	}
 	if src.shutNet != nil && retries > servicesRetries {
 		retries = servicesRetries // (with services stopped: sendAttempts)
 	}
-	wasOff := sourceOff(src)
+	// In the final copy of a VM read through its platform somebody may be waiting from here on:
+	// the connection is made beside the opening, and several disks are asked at the same time.
+	waited := o.Final && src.checkFirst
+	var link <-chan *dataLink
+	if waited && first == nil {
+		link = connectBeside(target, job, token, ctl)
+		defer func() { go func() { (<-link).closeUnused(ctl) }() }() // when the source could not be opened
+	}
 	opened := tellOpening(src, tell)
-	m, sd, closeFn, err := src.open(lt, quiesce, disks)
+	open := disks
+	if !src.describes && len(disks) > 0 {
+		open = append(disks[:len(disks):len(disks)], src.empty...)
+	}
+	m, sd, closeFn, err := src.open(lt, quiesce, open)
+	if err == nil && !src.describes {
+		if sd, err = source.SetEmptyApart(m, sd, src.empty); err != nil {
+			if e := closeFn(); e != nil {
+				logf("CLEANUP PROBLEM: %v", e)
+			}
+		}
+	}
 	opened()
 	if ctl.stopped() && err != nil {
 		src.left.Store(leftOnSource(err)) // the stopped copy's report names it
@@ -650,12 +718,24 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 		return nil, err
 	}
 	src.sawDisks(m)
-	o.Free = closedFree(src, m, wasOff, sd, o.BlockSize, lt.Logf)
+	for _, d := range m.EmptyDisks {
+		lt.Done("source.empty-disk", fmt.Sprintf("disk %s (%s) is not copied: the new VM gets it new and empty, as chosen", d.Name, transfer.Human(d.Size)), trace.F{"disk": d.Name, "size": d.Size, "file_systems": d.New.FS})
+	}
+	o.Free, o.Off = closedFree(src, m, sd, o.BlockSize, lt.Logf), src.wasOff
+	o.AskTogether = waited
 	// The source's storage is looked at for as long as the copy holds a
 	// snapshot on it (space.go).
 	watch := startSpaceWatch(lt, src, o.Final)
 	if watch != nil {
-		o.Watch = watch.err
+		also := o.Watch
+		o.Watch = func() error {
+			if also != nil {
+				if err := also(); err != nil {
+					return err
+				}
+			}
+			return watch.err()
+		}
 		progress := o.Progress
 		o.Progress = func(p transfer.Progress) {
 			watch.progress(p)
@@ -666,6 +746,7 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 	}
 	var once sync.Once
 	var closeErr error
+	gone := make(chan struct{}) // closed when the source is free
 	// The writes of this machine are paused for this final copy (a Linux
 	// freeze): a lost connection then gets a short window (pausewin.go).
 	var pz *pauseWatch
@@ -680,6 +761,7 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 			src.left.Store(src.leftWord(closeErr))
 			releasing(false)
 			pz.gone()
+			close(gone)
 		})
 	}
 	switch {
@@ -688,7 +770,7 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 	case o.Final && quiesce && src.held != nil && src.held() == nil:
 		pz = newPauseWatch(closeOnce)
 	}
-	parked := false // the pause outlives this copy (hold.go)
+	parked := false // the pause outlives this copy (hold.go), or the removal of a snapshot (freelater.go)
 	defer func() {
 		if !parked {
 			closeOnce()
@@ -716,11 +798,17 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 		// system or a quiesced snapshot held through it kept a production
 		// system waiting for minutes. Released beside the adaptation, not
 		// before it: removing a snapshot takes time the cutover does not have.
+		stored := src.stored // this copy's: its release may still go on when the next one begins
 		o.Stored = func() {
 			logf("every disk is stored on the new VM: the source is released now, while the new VM adapts the system")
 			watch.disarm() // from here on nothing ends this pass: the snapshot goes now
 			src.copied.Store(true)
-			go closeOnce()
+			go func() {
+				closeOnce()
+				if stored != nil {
+					stored()
+				}
+			}()
 		}
 	}
 	// Ordered to keep the pause until this machine is off the network: it
@@ -741,11 +829,15 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 		if src.stopLeft {
 			st.stop = src.stopServices
 		}
-		o.Settle = st
+		o.Settle, o.SettleOf = st, src.settleOf
 	}
 	// Counted as a running copy until it has let go of the connection: a
 	// stop of this program waits for that before the source is released.
 	passEnd := passBegin()
+	if link != nil {
+		first = <-link
+		defer first.closeUnused(ctl)
+	}
 	res, err := sendWithRetryCtl(lt, target, job, token, m, sd, o, retries, cs, ctl, pz, first)
 	passEnd()
 	if err == nil {
@@ -762,6 +854,10 @@ func runPassCtl(lt *trace.Logger, src *passSource, target, job, token string, qu
 	if err == nil && hold && src.held() == nil && !pz.wasReleased() {
 		parked = true
 		parkPause(lt, job, o.Pass, closeOnce, src.held)
+		return res, nil
+	}
+	if err == nil && good != nil && src.endsBefore(lt, good, closeOnce, gone) {
+		parked = true
 		return res, nil
 	}
 	if err == nil {
@@ -804,10 +900,25 @@ func sendWithRetryCtl(lt *trace.Logger, target, job, token string, m *inventory.
 	return res, err
 }
 
+// endedFor: why SendOptions.Watch ended the copy ("": err is not its word).
+func endedFor(err error) string {
+	var void voidCopy
+	switch {
+	case asSpaceLow(err) != nil:
+		return "the source's storage is short of free space"
+	case errors.As(err, &void):
+		return void.Error()
+	}
+	return ""
+}
+
 // sendAttempts runs the attempts of one pass (sendWithRetryCtl).
 func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Machine, disks []transfer.SourceDisk, o transfer.SendOptions, retries int, cs *trace.Span, ctl *passCtl, pz *pauseWatch, first *dataLink) (*transfer.SendResult, error) {
 	m.AgentInfo = "hcimig " + Version
 	var lastErr error
+	mode := ""                                // of the way it changed to (otherWay)
+	relayed, backIn := false, wayBackAfter    // it goes through the relay for want of a better way
+	defer func() { first.closeUnused(ctl) }() // one that came too late
 	if o.Final && o.FinalID == "" {
 		// A pass not ordered by a manager: its own final pass id.
 		o.FinalID = proto.NewToken()[:12]
@@ -891,10 +1002,11 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		}
 		if o.Watch != nil {
 			if werr := o.Watch(); werr != nil {
-				// The source's storage is running out (space.go): no
-				// further attempt, the snapshot goes now.
+				// The source's storage is running out (space.go), or
+				// nothing may be cut over from this copy (directory.go):
+				// no further attempt, the snapshot goes now.
 				if !cs.Ended() {
-					cs.Skip("the copy was ended: the source's storage is short of free space")
+					cs.Skip("the copy was ended: " + endedFor(werr))
 				}
 				return nil, werr
 			}
@@ -904,6 +1016,16 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		}
 		pausedNow := pz.paused()
 		var windowEnds time.Time // of a paused source's window
+		if attempt >= wayTries && !relayed && !pausedNow && !sourceUnread(lastErr) {
+			if l, way, md := ctl.otherWay(target, job, token); l != nil {
+				how := "at its other address " + way
+				if md == "relay" {
+					how = "through the manager relay " + way
+				}
+				lt.Event(trace.Warn, "connect", fmt.Sprintf("nothing gets through to %s any more (%v): the copy goes on %s", target, lastErr, how), trace.F{"target": way, "before": target, "mode": md})
+				first, target, mode, noWait, relayed = l, way, md, true, md == "relay"
+			}
+		}
 		if noWait {
 			noWait = false
 		} else if attempt > 0 && pausedNow {
@@ -940,7 +1062,7 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			logf("retrying in %s (attempt %d of %d): %v", wait, attempt, retries, lastErr)
 			var readErr *transfer.SourceReadError
 			if errors.As(lastErr, &readErr) {
-				// Not the link to the new VM: the record must not say so.
+				// Not the link to the new VM: the record must not say so (sourceUnread).
 				lt.Event(trace.Warn, "source.read", fmt.Sprintf("the source could not be read at offset %d; trying again in %s (attempt %d of %d; the same place %d times in a row ends the pass)", readErr.Offset, wait, attempt, retries, sameReadFailures),
 					trace.F{"offset": readErr.Offset, "attempt": attempt, "error": lastErr.Error()})
 			} else {
@@ -949,6 +1071,13 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			}
 			if !ctl.sleep(wait) {
 				return stopped()
+			}
+		}
+		if relayed && !pausedNow && first.used {
+			// After the pause, right before the next try there: the new VM may be back.
+			if l, way, md := ctl.otherWay(target, job, token); l != nil {
+				first, target, mode, relayed = l, way, md, false
+				lt.Event(trace.Info, "connect", wentBack(way), trace.F{"target": way, "mode": md, "attempt": attempt})
 			}
 		}
 		start := time.Now()
@@ -963,9 +1092,9 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		var c net.Conn
 		var pc *proto.Conn
 		if first != nil && !first.used {
-			// Connected and authenticated before the source was opened.
+			// Connected and authenticated before the source was opened, or meanwhile.
 			first.used = true
-			c, pc = first.c, first.pc
+			c, pc, start = first.c, first.pc, start.Add(-first.took)
 			defer passConnDone(c)
 		} else {
 			dialFor := 20 * time.Second
@@ -1001,15 +1130,29 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		}
 		pz.use(pc) // watched tightly while the writes are paused
 		ctl.setProto(pc)
-		if !cs.Ended() {
+		took := time.Since(start)
+		connected := func() {
+			if cs.Ended() {
+				if attempt > 0 {
+					lt.Event(trace.Info, "connect", fmt.Sprintf("reconnected to %s after %d attempt(s); blocks already delivered are not sent again", target, attempt), trace.F{"target": target, "attempt": attempt})
+				}
+				return
+			}
 			cs.Set("attempts", attempt+1)
 			cs.Set("connected_to", target)
-			cs.Set("handshake_ms", time.Since(start).Milliseconds())
+			if mode != "" {
+				cs.Set("mode", mode)
+			}
+			cs.Set("handshake_ms", took.Milliseconds())
 			cs.EndMsg(nil, fmt.Sprintf("connected to %s (%s)", target, cs.Fields()["mode"]))
-		} else if attempt > 0 {
-			lt.Event(trace.Info, "connect", fmt.Sprintf("reconnected to %s after %d attempt(s); blocks already delivered are not sent again", target, attempt), trace.F{"target": target, "attempt": attempt})
 		}
-		if md, _ := cs.Fields()["mode"].(string); md != "" {
+		if ctl == nil || ctl.relay == "" || target != ctl.relay {
+			connected()
+			connected = nil
+		} // else when the new VM has answered: the relay makes the handshake by itself
+		if md, _ := cs.Fields()["mode"].(string); mode != "" {
+			o.Mode = mode
+		} else if md != "" {
 			o.Mode = md
 		}
 		// What the last pass of this job left, so that only what changed
@@ -1038,7 +1181,11 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		if o.HelloWithin = 0; pz.paused() && !isStored {
 			o.HelloWithin = withinWindow(pausedReconnect, windowEnds)
 		}
-		res, err := transfer.Send(pc, m, disks, o)
+		so := o
+		if so.Answered = connected; relayed && !o.Final && !o.Rehash { // (a whole compare begins anew at each try, and sends little)
+			so.Watch = ctl.watchBack(o.Watch, backIn)
+		}
+		res, err := transfer.Send(pc, m, disks, so)
 		reached = reached || res != nil
 		if lastHeard = pc.Heard(); res != nil || isStored {
 			pz.reached()
@@ -1103,13 +1250,13 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			}
 			return res, err
 		}
-		if low := asSpaceLow(err); low != nil {
+		if why := endedFor(err); why != "" {
 			// Not a lost connection: the reader gives its snapshot up
-			// (space.go). Nothing is tried again on it.
+			// (space.go, directory.go). Nothing is tried again on it.
 			c.Close()
 			ctl.setConn(nil)
 			if !cs.Ended() {
-				cs.Skip("the copy was ended: the source's storage is short of free space")
+				cs.Skip("the copy was ended: " + why)
 			}
 			return res, err
 		}
@@ -1141,7 +1288,7 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			if badTimes >= sameReadFailures {
 				c.Close()
 				ctl.setConn(nil)
-				err = fmt.Errorf("the source could not be read at offset %d, %d times in a row at the same place (%v). This is the source's side, not the link to the new VM: check this disk on the source platform (its datastore, its snapshot chain), then copy again; what was delivered is kept", sre.Offset, badTimes, sre.Err)
+				err = fmt.Errorf("the source could not be read, %d times in a row at the same place (%s: %v). This is the source's side, not the link to the new VM: check this disk on the source platform (its datastore, its snapshot chain), then copy again; what was copied is kept", badTimes, transfer.Human(sre.Offset), sre.Err)
 				// As a failed step of its own: the job's card then names
 				// "Read the source disk" as what failed, not the sending
 				// step the read error surfaced in (the lab, 2026-12-05).
@@ -1175,8 +1322,8 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 			// over 15 minutes with the snapshot held).
 			c.Close()
 			ctl.setConn(nil)
-			if transfer.IsDiskPlanRefused(err) {
-				err = fmt.Errorf("%v. The source's disks no longer fit its new VM: a disk was added (also a mounted virtual disk file) or grew. Take that disk away again, or remove this machine in the console and add it again, so that its new VM gets the same disks", err)
+			if how := transfer.DiskAdvice(err); ctl != nil && how != "" {
+				err = fmt.Errorf("%v. %s", err, how)
 			}
 			if !cs.Ended() {
 				cs.End(err)
@@ -1230,6 +1377,17 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 		if ctl.stopped() {
 			return stopped()
 		}
+		if back := (wayBackError{}); errors.As(err, &back) {
+			if backIn < wayBackMost {
+				backIn *= 2 // where that does not hold it is not tried every five minutes
+			}
+			if l, way, md := ctl.otherWay(target, job, token); l != nil {
+				first, target, mode, relayed = l, way, md, false
+				lt.Event(trace.Info, "connect", wentBack(way), trace.F{"target": way, "mode": md})
+			} // else something else answers there: it goes on through the relay
+			attempt = -1
+			continue
+		}
 		lastErr = err
 		if n := transfer.Delivered(res); n > delivered {
 			// This attempt found more of the disk on the new VM than any
@@ -1275,24 +1433,20 @@ func sendAttempts(lt *trace.Logger, target, job, token string, m *inventory.Mach
 }
 
 // progressWithEarlier: the live figures of an attempt after a reconnect go
-// on from what the attempts before it sent, on that disk and the ones
-// before it, instead of starting at zero again (lab, 2026-12-07). earlier is copied: the caller
-// changes it between attempts.
+// on from what the attempts before it sent, instead of starting at zero again
+// (lab, 2026-12-07). Of every disk: they are not copied in the order of their
+// numbers, and several at a time.
 func progressWithEarlier(report func(transfer.Progress), earlier map[int]transfer.DiskStats) func(transfer.Progress) {
 	if report == nil || len(earlier) == 0 {
 		return report
 	}
-	was := make(map[int]transfer.DiskStats, len(earlier))
-	for k, v := range earlier {
-		was[k] = v
+	var sent, wire int64 // now: the caller changes earlier between attempts
+	for _, e := range earlier {
+		sent, wire = sent+e.SentBytes, wire+e.WireBytes
 	}
 	return func(p transfer.Progress) {
-		for d, e := range was {
-			if d <= p.Disk {
-				p.SentBytes += e.SentBytes
-				p.WireBytes += e.WireBytes
-			}
-		}
+		p.SentBytes += sent
+		p.WireBytes += wire
 		report(p)
 	}
 }
@@ -1304,6 +1458,12 @@ const sameReadFailures = 3
 // retryStep: the pause before attempt N of a pass is N times this (a
 // minute at most). N counts the attempts in a row that read nothing new.
 var retryStep = 5 * time.Second
+
+// sourceUnread: err is about reading the source, not about the way to the new VM.
+func sourceUnread(err error) bool {
+	var r *transfer.SourceReadError
+	return errors.As(err, &r)
+}
 
 // passMemos: job id -> *transfer.PassMemo of its last pass that ended well.
 var passMemos sync.Map
@@ -1401,6 +1561,12 @@ func releasing(on bool) {
 	} else {
 		releaseState.since = time.Time{}
 	}
+}
+
+func releasesNow() bool {
+	releaseState.Lock()
+	defer releaseState.Unlock()
+	return !releaseState.since.IsZero()
 }
 
 // busyWhat: what the running pass does now, for the answer "still busy".

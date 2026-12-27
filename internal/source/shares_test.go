@@ -20,7 +20,7 @@ func TestSharedFolders(t *testing.T) {
 		{"a folder of users on a server", []fntsValue{share("Users", `D:\Shares\Users`, "0")}, 1},
 		{"a value that says nothing of its kind", []fntsValue{{Name: "Odd", Lines: []string{`Path=D:\Odd`}}}, 0},
 	} {
-		if n := sharedFolders(c.vals); n != c.want {
+		if n := len(sharedFolders(c.vals)); n != c.want {
 			t.Errorf("%s: %d, want %d", c.name, n, c.want)
 		}
 	}

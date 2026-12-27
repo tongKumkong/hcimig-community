@@ -3,6 +3,7 @@ package manager
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,10 +18,10 @@ import (
 // migration set up for it; its machine is installed again with another.
 type againWorld struct {
 	*testing.T
-	m           *Manager
-	url, second string
-	n           *Node
-	j           *Job
+	m                  *Manager
+	url, first, second string // first: of the command that installed it
+	n                  *Node
+	j                  *Job
 }
 
 const (
@@ -36,8 +37,8 @@ func newAgainWorld(t *testing.T) *againWorld {
 	t.Cleanup(func() { earlierAnswers = was })
 	m, srv := testManager(t)
 	w := &againWorld{T: t, m: m, url: srv.URL}
-	w.second = w.command("")
-	n, err := w.enrol(w.command(""), "app9", againIP, againID, againMAC)
+	w.second, w.first = w.command(""), w.command("")
+	n, err := w.enrol(w.first, "app9", againIP, againID, againMAC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,6 +204,73 @@ func TestInstalledAgainWaitsForTheOneBefore(t *testing.T) {
 		w.n.LastSeen = time.Now().Add(-91 * time.Second)
 	})
 	w.same(w.enrol(w.second, "app9", againIP, againID, againMAC))
+}
+
+// One PC, many rounds: an older entry of it, under the PC's own name, has a migration
+// that nobody finished, and the one it was cut over with, under a name of its own
+// (--name), went back. Installed again without a name, the PC is the source it was
+// last: the migration that went back has it, not the one of weeks ago.
+func TestOfTwoEntriesTheOneItWasLast(t *testing.T) {
+	for _, installed := range []string{"with the command of both", "with a new command"} {
+		t.Run(installed, func(t *testing.T) {
+			w := newAgainWorld(t)
+			code := w.first
+			if installed == "with a new command" {
+				code = w.second
+			}
+			w.m.locked(func() {
+				w.n.Name, w.n.LastSeen = "round-9", time.Now().Add(-10*time.Minute)
+				w.j.State, w.j.FailedStep, w.j.Back = "failed", stepGoBack, &WentBack{}
+				old := &Node{ID: "old", Kind: "agent", Name: "app9", JoinCode: w.n.JoinCode, JobID: "before", LastSeen: time.Now().Add(-30 * 24 * time.Hour), wake: make(chan struct{}, 1),
+					Machine: &inventory.Machine{Hostname: "app9", Platform: "windows", MachineID: againID, NICs: w.n.Machine.NICs}}
+				w.m.Nodes["old"], w.m.Jobs["before"] = old, &Job{ID: "before", Name: "app9", State: "synced", SourceNode: "old"}
+				c := w.m.Codes[w.n.JoinCode]
+				c.Nodes = append(c.Nodes, "old")
+			})
+			n, err := w.enrol(code, "app9", againIP, againID, againMAC)
+			if err != nil || n != w.n || !n.online() {
+				t.Fatalf("it is entry %v, not %s: %v", n, w.n.ID, err)
+			}
+		})
+	}
+}
+
+// The entry of a migration that went back has left the list, and an older one of the
+// same machine is there: the machine takes that entry, and the migration goes on with
+// it. Not when the machine is only started again, and not where another machine still
+// reports as that migration's source.
+func TestAMigrationThatWentBackFindsItsMachineInAnOlderEntry(t *testing.T) {
+	for _, c := range []struct {
+		what  string
+		other bool // the older entry has a migration of its own that is not finished
+		want  string
+	}{{"nothing waits for the older entry", false, "back"}, {"it has a migration of its own", true, "before"}} {
+		t.Run(c.what, func(t *testing.T) {
+			w := newAgainWorld(t)
+			w.m.locked(func() {
+				w.n.LastSeen, w.n.JobID = time.Now().Add(-time.Hour), ""
+				delete(w.m.Jobs, "now")
+				for id, ago := range map[string]time.Duration{"back": time.Hour, "back-1": 48 * time.Hour, "back-2": 72 * time.Hour} { // several rounds
+					w.m.Jobs[id] = &Job{ID: id, Name: "round-9", State: "failed", FailedStep: stepGoBack, Back: &WentBack{At: time.Now().Add(-ago)}, SourceNode: "gone", SrcMachineID: againID}
+				}
+				if c.other {
+					w.m.Jobs["before"], w.n.JobID = &Job{ID: "before", Name: "app9", State: "synced", SourceNode: w.n.ID}, "before"
+				}
+			})
+			for _, code := range []string{w.first, w.second} {
+				n, err := w.enrol(code, "app9", againIP, againID, againMAC)
+				if err != nil || n != w.n {
+					t.Fatalf("entry %v, not %s: %v", n, w.n.ID, err)
+				}
+				w.m.locked(func() {
+					if j := w.m.Jobs["back"]; n.JobID != c.want || (j.SourceNode == n.ID) != (c.want == "back") {
+						t.Errorf("it belongs to %q; the migration that went back is read from %s", n.JobID, j.SourceNode)
+					}
+					n.LastSeen = time.Now().Add(-time.Hour)
+				})
+			}
+		})
+	}
 }
 
 // Two machines with one identity (a copy that kept the hardware UUID and the
@@ -452,27 +520,45 @@ func TestRemovedFromASourceThatStays(t *testing.T) {
 	}
 }
 
-// A source installed again that reports from another network is not taken. That
-// is no second new VM: its migration is not paused, and nobody is asked to have
-// the new VM deleted. The machine and the record say what to do, the record
-// once for each address.
+// A source installed again that reports from another network claims no new VM: that
+// migration is not paused, and nobody is asked to have the new VM deleted. The same
+// identity and network card are taken back; the card alone waits for a person, and the
+// machine and the record say so, the record once for each address.
 func TestSourceInAnotherNetworkClaimsNoNewVM(t *testing.T) {
-	w := newAgainWorld(t)
-	w.m.locked(func() {
-		w.n.LastSeen, w.j.Receiver, w.j.VM = time.Now().Add(-time.Hour), "vm", &dest.VM{ID: "vm-1", MACs: []string{backMAC}}
-	})
-	for _, from := range []string{"198.51.100.90", "198.51.100.90", "198.51.100.91"} {
-		n, err := w.enrol(w.second, "app9", from, againID, againMAC)
-		if err == nil || !strings.Contains(err.Error(), "reported from "+againIP) || !strings.Contains(err.Error(), "in the network it was in") {
-			t.Fatalf("from %s: %v, %v", from, n != nil, err)
+	for _, id := range []string{againID, "dmi=" + bBoard + ";id=another"} {
+		w := newAgainWorld(t)
+		w.m.locked(func() {
+			w.n.LastSeen, w.j.Receiver, w.j.VM = time.Now().Add(-time.Hour), "vm", &dest.VM{ID: "vm-1", MACs: []string{backMAC}}
+		})
+		code := w.second
+		if id != againID {
+			code = w.first // the command that installed it finds it by its name and card
 		}
+		for _, from := range []string{"198.51.100.90", "198.51.100.90", "203.0.113.91"} {
+			n, err := w.enrol(code, "app9", from, id, againMAC)
+			if id == againID {
+				if err != nil || n != w.n {
+					t.Fatalf("the same machine from %s: %v, %v", from, n == w.n, err)
+				}
+				w.m.locked(func() { w.n.LastSeen = time.Now().Add(-time.Hour) })
+				continue
+			}
+			var ee errEnrol
+			if !errors.As(err, &ee) || ee.reason != "source-elsewhere" || !strings.Contains(err.Error(), "another address ("+againIP+")") {
+				t.Fatalf("from %s: %v, %v", from, n != nil, err)
+			}
+		}
+		w.m.locked(func() {
+			if w.j.Claimed != nil || strings.Contains(logOf(w.j), "Two machines") || len(w.m.Nodes) != 1 {
+				t.Errorf("claim %+v, %d entries:\n%s", w.j.Claimed, len(w.m.Nodes), logOf(w.j))
+			}
+			line := "a person has to say whether it is"
+			if id == againID {
+				line = "the source reports from another address now"
+			}
+			if k := strings.Count(logOf(w.j), line); k != 2 {
+				t.Errorf("%d lines %q in the record:\n%s", k, line, logOf(w.j))
+			}
+		})
 	}
-	w.m.locked(func() {
-		if w.j.Claimed != nil || strings.Contains(logOf(w.j), "Two machines") || len(w.m.Nodes) != 1 {
-			t.Errorf("claim %+v, %d entries:\n%s", w.j.Claimed, len(w.m.Nodes), logOf(w.j))
-		}
-		if k := strings.Count(logOf(w.j), "in the network it was in"); k != 2 {
-			t.Errorf("%d lines in the record:\n%s", k, logOf(w.j))
-		}
-	})
 }

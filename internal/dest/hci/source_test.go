@@ -76,6 +76,50 @@ func TestSourceVMWhetherHCITellsWhatTheDisksAreOn(t *testing.T) {
 	}
 }
 
+// HCI also lists the disks on VirtIO, and that is true of such a Windows, too. An edit
+// then says "yes" where HCI shows "no": with the "no" it moves them to IDE.
+func TestSourceVMWhoseDisksOnVirtIOAreListed(t *testing.T) {
+	for _, c := range []struct {
+		os, shown, tools string
+		list             interface{} // nil: this HCI has no list
+		on, sent         string
+		asks             bool
+	}{
+		{"ws1964", "no", "0", "ide0,ide1", "virtio", "yes", false},
+		{"ws1964", "no", "0", []interface{}{"ide1", "ide0"}, "virtio", "yes", false},
+		{"ws1964", "no", "0", map[string]interface{}{"ide0": 1.0, "ide1": 1.0}, "virtio", "yes", false},
+		{"ws1964", "no", "0", "", "ide", "no", false},
+		{"ws1964", "no", "0", []interface{}{}, "ide", "no", false},
+		{"ws1964", "no", "0", "ide1", "both", "no", true},
+		{"ws1964", "no", "0", nil, "", "no", true},
+		{"ws1964", "no", "1", "ide1", "both", "no", false},
+		{"ws1964", "no", "1", nil, "ide", "no", false},
+		{"l2664", "no", "0", "ide0,ide1", "virtio", "yes", false},
+		{"l2664", "yes", "0", "ide1", "both", "yes", false},
+		{"l2664", "yes", "0", nil, "virtio", "yes", false},
+	} {
+		cfg := Config{"name": "web01", "ostype": c.os, "use_vblk": c.shown, "vtool_installed": c.tools, "ide0": diskWas, "ide1": diskWas,
+			"ide2": "none,media=cdrom", "digest": "d1"}
+		if c.list != nil {
+			cfg["high_performance_disks"] = c.list
+		}
+		v := sourceVMFrom("101", cfg)
+		if on := cfg.disksOn(); on != c.on || DisksOn(v.Settings) != c.on || v.BusUnknown != c.asks || v.BusBoth != (c.asks && c.on == onBoth) {
+			t.Errorf("%+v: on %q, by the snapshot %q, asks %v, both %v", c, on, DisksOn(v.Settings), v.BusUnknown, v.BusBoth)
+		}
+		f, cl, _ := lineSite(t)
+		delete(f.vms["101"], "ide4") // a third disk
+		for k, x := range cfg {
+			f.vms["101"][k] = x
+		}
+		if err := cl.SetCDAndBoot("101", "ide2", "none,media=cdrom", "dc"); err != nil || len(f.edits) != 1 {
+			t.Errorf("%+v: %v, %d edits", c, err, len(f.edits))
+		} else if got := f.edits[0].Get("use_vblk"); got != c.sent {
+			t.Errorf("%+v: the edit sent %q", c, got)
+		}
+	}
+}
+
 func TestSourceVMFromConfig(t *testing.T) {
 	cfg := Config{"name": "web01", "ostype": "ws2264", "cfgstorage": "store-1", "boot": "cd", "bootdisk": "ide0", "sockets": 2.0, "cores": 2.0,
 		"memory": 4096.0, "uefi_bios": 1.0, "digest": "d1", "keyboard": "en-us",

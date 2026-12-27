@@ -118,13 +118,11 @@ func nth(n int) string {
 // later notes a volume that is read while Windows runs because of err, when
 // that is only because its shadow copies do not last through a long copy: the
 // cutover is not held for it (ShadowNote.Later).
-func (n *ShadowNote) later(label string, err error) bool {
+func (n *ShadowNote) later(label string, err error) {
 	var le *liveError
-	if !errors.As(err, &le) {
-		return false
+	if errors.As(err, &le) {
+		n.Later = append(n.Later, label)
 	}
-	n.Later = append(n.Later, label)
-	return true
 }
 
 // shadowRoomScript lists the shadow copy storage areas: one line each, with

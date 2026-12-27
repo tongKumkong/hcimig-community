@@ -52,6 +52,40 @@ func TestStepSaysWhatWasWrittenAndWhatBegan(t *testing.T) {
 	}
 }
 
+// A kernel without instances tells the moment of a step itself, however much is still to
+// be read before it. So nothing but its two marks is asked for: each one has the kernel
+// ask all CPUs, and the shorter the steps are, the sooner one comes without a write.
+func TestStepOfAnOldKernel(t *testing.T) {
+	tr, k, sys := startFake(t)
+	k.mu.Lock()
+	k.isOld = true
+	k.mu.Unlock()
+	c := mustCut(t, tr)
+	k.mu.Lock()
+	k.marks = nil
+	k.before = func(m string) {
+		if strings.HasPrefix(m, "hcimig-cut ") { // written before, and only read now
+			k.emit(bio("8,0", "W", 0, 8), rq("8,0", "W", 0, 8))
+		}
+	}
+	k.mu.Unlock()
+	sys.counters(8, 0)
+	s := mustStep(t, tr, c)
+	k.mu.Lock()
+	marks := k.marks
+	k.before = nil
+	k.mu.Unlock()
+	if len(marks) != 2 {
+		t.Errorf("the marks of a step: %q", marks)
+	}
+	if want := []transfer.Extent{ext(0, Granularity)}; !reflect.DeepEqual(s.Begun, want) {
+		t.Errorf("begun up to the step: %v, want %v", s.Begun, want)
+	}
+	if s = mustStep(t, tr, s.Token); len(s.Written)+len(s.Begun) != 0 {
+		t.Errorf("nothing was written since: %+v", s)
+	}
+}
+
 // A final copy makes hundreds of steps. An earlier copy's cut must still
 // answer afterwards: when the final copy breaks off, the next one asks from
 // there, and would compare whole disks otherwise.

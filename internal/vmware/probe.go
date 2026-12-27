@@ -30,6 +30,8 @@ type ProbeOptions struct {
 	Space spaceguard.Config
 	// NFCHosts, when set, gets the hosts whose NFC port was looked at.
 	NFCHosts *[]NFCHost
+	// LicenceEnds, when set, gets the licences that end, when they could be read.
+	LicenceEnds func([]LicenceEnd)
 }
 
 // The privileges of the signed-in account that hcimig's calls need, by
@@ -168,7 +170,11 @@ func Probe(cfg Config, o ProbeOptions) *compat.Report {
 				ck.Status, ck.Detail = compat.Skip, "the server listed no licence"
 				return nil
 			}
-			ck.Detail = strings.Join(names, ", ")
+			ends, err := c.LicenceEnds()
+			if err == nil && o.LicenceEnds != nil {
+				o.LicenceEnds(ends)
+			}
+			ck.Detail = strings.Join(names, ", ") + endsText(ends)
 			if free && !c.sc.About.IsVCenter() {
 				ck.Detail += ": the free licence"
 				return errors.New("API is read-only")

@@ -4,6 +4,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -31,6 +32,8 @@ type hvReplay struct {
 	said      *lockedBuf
 	tl        *trace.Logger
 	before    func(op, script string) error // nil: nothing
+	volume    func(dir string) (hyperv.Volume, error)
+	size      func(path string) (int64, error)
 	mu        sync.Mutex
 	calls     []string
 }
@@ -45,7 +48,16 @@ func (h *hvReplay) checkpoint(cp string) map[string]interface{} {
 
 func newHvReplay(t *testing.T) *hvReplay {
 	t.Helper()
-	h := &hvReplay{dir: t.TempDir(), said: &lockedBuf{}}
+	dir, err := os.MkdirTemp("", "hv-replay-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for i := 0; os.RemoveAll(dir) != nil && i < 500; i++ { // what goes on after a copy may still write there
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	h := &hvReplay{dir: dir, said: &lockedBuf{}}
 	zf, err := os.Open("../../internal/vhdx/testdata/dyn1m.vhdx.gz")
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +76,7 @@ func newHvReplay(t *testing.T) *hvReplay {
 		"rct-checkpoint": h.checkpoint("aaaaaaaa-0000-0000-0000-000000000001"),
 		"rct-convert":    map[string]interface{}{"ref_point": "Microsoft:rp-1", "ids": []string{"rct-1"}, "drive_ids": []string{`Microsoft:` + hvReplayID + `\CTRL\0\0\L`}},
 		"rct-match":      map[string]interface{}{"disks": []interface{}{map[string]interface{}{"path": h.disk, "rct": "rct-1", "matched": 1, "by": "drive"}}},
-		"rct-changes":    map[string]interface{}{"offsets": []string{}, "lengths": []string{}, "processed": "999999999999", "calls": 1},
+		"rct-changes":    map[string]interface{}{"disks": []interface{}{map[string]interface{}{"offsets": []string{}, "lengths": []string{}, "processed": "999999999999", "calls": 1}}},
 		"rct-destroy":    map[string]interface{}{"destroyed": true, "missing": false},
 		"rct-list":       map[string]interface{}{"asked": true, "rps": []interface{}{map[string]interface{}{"id": "Microsoft:rp-1", "name": "hcimig-j-20261211T100000Z", "vm": hvReplayID, "vm_name": "erp-hv"}}},
 		"status":         map[string]interface{}{"state": "Running", "status": "Operating normally", "drives": []interface{}{h.drive(h.disk, "")}},
@@ -94,7 +106,8 @@ func (h *hvReplay) source(t *testing.T) (*passSource, *hyperv.Client) {
 			}
 		}
 		return runner.Run(ctx, op, script)
-	}), Trace: h.tl, PollEvery: time.Millisecond, MergeTimeout: 20 * time.Millisecond, LedgerDir: filepath.Join(h.dir, "refpoints")})
+	}), Trace: h.tl, PollEvery: time.Millisecond, MergeTimeout: 20 * time.Millisecond, LedgerDir: filepath.Join(h.dir, "refpoints"),
+		VolumeSpace: h.volume, FileSize: h.size})
 	return hypervSourceWith(c, "erp-hv"), c
 }
 
@@ -174,24 +187,60 @@ func TestHypervRecordIsEmptiedWhenItsIDsAreLost(t *testing.T) {
 }
 
 // Another product's recovery checkpoint is on the VM when the final copy of a
-// cutover is ordered: the source is left on, and the manager waits.
+// cutover is ordered, or Hyper-V merges the files of one that has just gone: the
+// source is left on, and the manager waits.
 func TestHypervCutoverWaitsForAnotherProgram(t *testing.T) {
-	h := newHvReplay(t)
-	h.answers["shutdown"] = map[string]interface{}{"state": "Off"}
-	h.answers["status"] = map[string]interface{}{"state": "Running", "status": "Operating normally", "drives": []interface{}{h.drive(h.disk, "")},
-		"checkpoints": []interface{}{map[string]interface{}{"id": "bbbbbbbb-0000-0000-0000-000000000001", "name": "nightly", "type": "Recovery", "created": time.Now().Add(-5 * time.Minute).UTC().Format(time.RFC3339Nano)}}}
-	src, _ := h.source(t)
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for name, more := range map[string]map[string]interface{}{
+		"a backup": {"checkpoints": []interface{}{map[string]interface{}{"id": "bbbbbbbb-0000-0000-0000-000000000001", "name": "nightly", "type": "Recovery", "created": time.Now().Add(-5 * time.Minute).UTC().Format(time.RFC3339Nano)}}},
+		"a merge":  {"ops": []string{"2", "32772"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHvReplay(t)
+			h.answers["shutdown"] = map[string]interface{}{"state": "Off"}
+			st := map[string]interface{}{"state": "Running", "status": "Operating normally", "drives": []interface{}{h.drive(h.disk, "")}}
+			for k, v := range more {
+				st[k] = v
+			}
+			h.answers["status"] = st
+			src, _ := h.source(t)
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lis.Close()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("{}")) }))
+			defer srv.Close()
+			mc := &mgrClient{base: srv.URL, hc: srv.Client(), clock: newNodeClock(false), id: "n1", secret: "s1"}
+			_, err = managedPass(mc, &agentFlags{}, src, manager.Command{Job: "j-hv-held", Pass: 2, Token: "t", Targets: []string{lis.Addr().String()}, Options: map[string]string{}, Final: true, ShutdownFirst: true}, newPassCtl("j-hv-held", 2))
+			if err == nil || !transfer.IsHeld(err.Error()) || strings.Contains(h.ops(), "shutdown") || strings.Contains(h.ops(), "checkpoint") {
+				t.Fatalf("%v; %s", err, h.ops())
+			}
+		})
 	}
-	defer lis.Close()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("{}")) }))
-	defer srv.Close()
-	mc := &mgrClient{base: srv.URL, hc: srv.Client(), clock: newNodeClock(false), id: "n1", secret: "s1"}
-	_, err = managedPass(mc, &agentFlags{}, src, manager.Command{Job: "j-hv-held", Pass: 2, Token: "t", Targets: []string{lis.Addr().String()}, Options: map[string]string{}, Final: true, ShutdownFirst: true}, newPassCtl("j-hv-held", 2))
-	if err == nil || !transfer.IsHeld(err.Error()) || strings.Contains(h.ops(), "shutdown") || strings.Contains(h.ops(), "checkpoint") {
-		t.Fatalf("%v; %s", err, h.ops())
+}
+
+// Hyper-V merges the files of a removed checkpoint when a copy is to begin: the
+// machine's line says what it waits for, no checkpoint is taken meanwhile, and a
+// person's stop ends the waiting.
+func TestHypervCopyWaitsForAMerge(t *testing.T) {
+	defer func(l, a time.Duration) { openingLong, openingAgain = l, a }(openingLong, openingAgain)
+	openingLong, openingAgain = time.Millisecond, time.Millisecond
+	h := newHvReplay(t)
+	h.answers["inventory"].(map[string]interface{})["ops"] = []string{"2", "32772"}
+	h.answers["status"] = map[string]interface{}{"state": "Running", "status": "Merging disks", "ops": []string{"2", "32772"}, "drives": []interface{}{h.drive(h.disk, "")}}
+	src, _ := h.source(t)
+	const job = "job-hv-merge"
+	said, ctl := "", newPassCtl(job, 1)
+	a := agentFlags{blockKB: 1024, workers: 1, noComp: true}
+	o := a.sendOptions(func(p transfer.Progress) {
+		if p.Opening != "" && said == "" {
+			said = p.Opening
+			ctl.abort()
+		}
+	})
+	_, err := runPassCtl(h.tl.With(job, 1), src, "127.0.0.1:1", job, "t", false, nil, o, 0, nil, ctl)
+	if err != errStopped || !strings.HasPrefix(said, "waiting for Hyper-V to merge the files of a removed checkpoint (") || strings.Contains(h.ops(), "checkpoint") {
+		t.Fatalf("%v; said %q; %s", err, said, h.ops())
 	}
 }
 
@@ -211,7 +260,7 @@ func TestHypervAutomaticStartIsInTheRecord(t *testing.T) {
 		h.answers["shutdown"] = tc.answer
 		h.answers["start"] = map[string]interface{}{"state": "Running", "auto": "start"}
 		src, _ := h.source(t)
-		if err := src.shutdown(); err != nil {
+		if _, err := src.shutdown(nil); err != nil {
 			t.Fatal(err)
 		}
 		var got []trace.Event
@@ -226,8 +275,60 @@ func TestHypervAutomaticStartIsInTheRecord(t *testing.T) {
 		if len(got) != 1 || got[0].Level != tc.level || !strings.Contains(got[0].Msg, tc.want) {
 			t.Fatalf("%v: %+v", tc.answer, got)
 		}
+		if host := got[0].F["starts_with_host"]; (tc.level == trace.Warn) != (host != nil && host != "") {
+			t.Fatalf("%v: the manager hears that %v starts it: %+v", tc.answer, host, got)
+		}
 		if err := src.start(); err != nil || !strings.Contains(h.said.String(), `is "always start" again`) {
 			t.Fatalf("%v\n%s", err, h.said.String())
+		}
+	}
+}
+
+// The record of an opening (the lab, 2026-12-26): a person who stops a copy
+// while it waits for Hyper-V's merge is no failure, and what is said of the
+// VM's state is the state it was read in, not the one it had when its reader
+// was started, which can be days ago.
+func TestHypervRecordOfAnOpening(t *testing.T) {
+	open := func(h *hvReplay, stopped bool) (trace.Event, error) {
+		t.Helper()
+		src, _ := h.source(t)
+		src.stopped = func() bool { return stopped }
+		_, _, done, err := src.open(h.tl.With("job-a", 1), false, nil)
+		if err == nil {
+			err = done()
+		}
+		var last trace.Event
+		for _, e := range h.tl.Recent(200) {
+			if e.Step == "source.snapshot" && (e.Ph == trace.PhOK || e.Ph == trace.PhFail || e.Ph == trace.PhSkip) {
+				last = e
+			}
+		}
+		return last, err
+	}
+	h := newHvReplay(t)
+	h.answers["list"] = map[string]interface{}{"host": "HV01", "vms": []interface{}{map[string]interface{}{"id": hvReplayID, "name": "erp-hv", "state": "Off", "generation": 2}}}
+	h.answers["remove-checkpoint"] = map[string]interface{}{"removed": true, "missing": false} // nothing is copied here
+	e, err := open(h, false)
+	if _, old := e.F["state"]; err != nil || e.Ph != trace.PhOK || old || e.F["vm_runs"] != true {
+		t.Errorf("a VM that was started since: %v, %s, %v", err, e.Msg, e.F)
+	}
+	for _, stopped := range []bool{true, false} {
+		h = newHvReplay(t)
+		h.answers["inventory"].(map[string]interface{})["ops"] = []string{"2", "32772"}
+		if !stopped {
+			h.before = func(op, _ string) error {
+				if op == "inventory" {
+					return errors.New("access denied")
+				}
+				return nil
+			}
+		}
+		e, err = open(h, stopped)
+		if err == nil || (e.Level == trace.Error) == stopped || strings.Contains(e.Msg, "FAILED") == stopped {
+			t.Errorf("stopped %v: %v, %+v", stopped, err, e)
+		}
+		if stopped && !strings.HasPrefix(e.Msg, "the copy was stopped before it began: Hyper-V was still merging") {
+			t.Errorf("a person's stop reads: %s", e.Msg)
 		}
 	}
 }

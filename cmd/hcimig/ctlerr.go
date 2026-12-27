@@ -5,9 +5,11 @@ package main
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"os"
+	"regexp"
 	"strings"
 )
 
@@ -111,6 +113,70 @@ func flagHelp(cmd string) func() {
 		}
 		fmt.Fprint(os.Stderr, p)
 	}
+}
+
+// givenOf is the first of these flags that was given: all commands read the same flags, and
+// one that a command cannot pass on would be dropped without a word.
+func givenOf(fs *flag.FlagSet, names ...string) string {
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	for _, n := range names {
+		if given[n] {
+			return n
+		}
+	}
+	return ""
+}
+
+// alsoTakes: what a command takes beside the flags that its own part of the help names. A word
+// without dashes is another command: its flags too, as the help says in words ("the flags of
+// create"). The others are read and not told: older names, and a time limit for scripts.
+var alsoTakes = map[string]string{
+	"act":       "machines target --with-vm",
+	"batch":     "create",
+	"check":     "--timeout",
+	"collector": "--timeout",
+	"create":    "target --keep-source-running --shutdown-source",
+	"jobs":      "machines",
+	"list":      "create",
+	"report":    "machines",
+	"stop":      "--timeout",
+}
+
+var flagInHelp = regexp.MustCompile(`(?m)(?:^|[\s\[(|,'])--?([a-z][a-z-]*)`)
+
+// flagsOf: the flags that cmd takes.
+func flagsOf(cmd string) map[string]bool {
+	out := map[string]bool{"json": true, "yes": true} // --yes where nothing has to be confirmed does no harm
+	for _, m := range flagInHelp.FindAllStringSubmatch(ctlPart(cmd), -1) {
+		out[m[1]] = true
+	}
+	for _, w := range strings.Fields(alsoTakes[cmd]) {
+		if f := strings.TrimPrefix(w, "--"); f != w {
+			out[f] = true
+			continue
+		}
+		for f := range flagsOf(w) {
+			out[f] = true
+		}
+	}
+	return out
+}
+
+// foreignFlag is the first flag given that cmd does not take ("" for none). All commands share one set
+// of flags, so the parser takes one that belongs to another command, and it was dropped without a word:
+// "ctl times limit 80 --source X" set the limit for every copy there is.
+func foreignFlag(fs *flag.FlagSet, cmd string) string {
+	if ctlPart(cmd) == "" {
+		return "" // no such command: that is said, with the one that was probably meant
+	}
+	takes, out := flagsOf(cmd), ""
+	fs.Visit(func(f *flag.Flag) {
+		if out == "" && !takes[f.Name] {
+			out = "--" + f.Name
+		}
+	})
+	return out
 }
 
 // noAnswer: when there was no connection to the manager, that is said with

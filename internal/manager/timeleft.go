@@ -7,8 +7,10 @@ import (
 )
 
 // How long a running copy still takes (left_s of a job and of its row in the
-// machine list): what is left to read, at the speed of the last two minutes.
-// The console, the list and ctl all show this one number.
+// machine list): what is left to read, at the speed of the last two minutes. Where
+// several disks are read at once it takes at least as long as the one with the most
+// left, at the speed that each of them has. The console, the list and ctl all show this
+// one number.
 
 const (
 	leftWindow = 2 * time.Minute  // the speed is that of this last stretch
@@ -20,17 +22,22 @@ const (
 // leftSample: what the running copy had done at a moment.
 type leftSample struct {
 	at         time.Time
-	done, read int64 // compared (Progress.TotalDone), and read from the source (Job.paceBytes)
+	done, read int64   // compared (Progress.TotalDone), and read from the source (Job.paceBytes)
+	disks      float64 // read at once, times the seconds for which they were
 }
 
-// leftSeen notes a progress report of pass. After paceFeed; m.mu held.
+// leftSeen notes a progress report of pass, but none of a copy that all but stands still for a
+// time without copies: it goes on as fast as before (leftFor). After paceFeed; m.mu held.
 func (j *Job) leftSeen(p *transfer.Progress, pass int, now time.Time) {
 	s := j.leftAt
-	if n := len(s); n > 0 && (pass != j.leftPass || p.TotalDone < s[n-1].done) {
-		s = nil // another copy, or this one began again
+	if n := len(s); n > 0 && (pass != j.leftPass || p.TotalDone < s[n-1].done || now.Sub(s[n-1].at) > leftSilent) {
+		s = nil // another copy, or this one began again, or it stood still since
 	}
 	j.leftPass = pass
-	x := leftSample{now, p.TotalDone, j.paceBytes}
+	x := leftSample{at: now, done: p.TotalDone, read: j.paceBytes}
+	if n := len(s); n > 0 {
+		x.disks = s[n-1].disks + float64(p.AtOnce)*now.Sub(s[n-1].at).Seconds()
+	}
 	if n := len(s); n > 1 && now.Sub(s[n-2].at) < leftEvery {
 		s[n-1] = x
 	} else {
@@ -43,10 +50,10 @@ func (j *Job) leftSeen(p *transfer.Progress, pass int, now time.Time) {
 }
 
 // leftS: the seconds the running copy still takes, rounded as it is shown;
-// 0 while nothing can be said. m.mu held.
+// 0 while nothing can be said, as of one that stands still. m.mu held.
 func (j *Job) leftS(now time.Time) int64 {
 	p, n := j.Progress, len(j.leftAt)
-	if p == nil || n < 2 || p.Phase != "syncing" || j.State != "syncing" && j.State != "cutover" {
+	if p == nil || n < 2 || p.Phase != "syncing" || j.Heard != nil || j.State != "syncing" && j.State != "cutover" {
 		return 0
 	}
 	a, b := j.leftAt[0], j.leftAt[n-1]
@@ -63,7 +70,11 @@ func (j *Job) leftS(now time.Time) int64 {
 	if left <= 0 || moved <= 0 {
 		return 0
 	}
-	return shownLeft(float64(left) / float64(moved) * took.Seconds())
+	most := float64(left)
+	if one := float64(p.Longest) * (b.disks - a.disks) / took.Seconds(); one > most {
+		most = one
+	}
+	return shownLeft(most / float64(moved) * took.Seconds())
 }
 
 // shownLeft rounds a time left up: to a minute under ten, to five under two

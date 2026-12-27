@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/dest"
 )
 
@@ -168,12 +169,12 @@ type SourceVM struct {
 	MACs      []string // lower case
 	Disks     []string // disk slots, in slot order
 	DiskBytes int64
-	// BusUnknown: HCI does not tell whether the disks are on VirtIO or on
-	// IDE. For a Windows without HCI's tools it shows "Support VirtIO: no"
-	// whatever they are on. An edit sends that "no" back: HCI then moves
-	// disks that are on VirtIO to IDE, and refuses the way back until its
-	// tools are in the system (the lab, 2026-12-07; see BootDisk).
-	BusUnknown bool
+	// BusUnknown: an edit may move disks of this VM from VirtIO to IDE. It is a
+	// Windows without HCI's tools, and HCI does not tell what its disks are on
+	// (disksOn), or some are on VirtIO and some on IDE (BusBoth). An edit gives
+	// them all the same, and HCI refuses VirtIO for a disk on IDE until its tools
+	// are in the system (the lab, 2026-12-07; see BootDisk).
+	BusUnknown, BusBoth bool
 	// Settings: every setting the edit call sends back, as HCI reported it
 	// (Snapshot). Compared after a change to see whether anything else is
 	// different (Differences).
@@ -188,17 +189,100 @@ func VMGone(err error) bool {
 
 // VMInfo reads a VM's configuration and power state (recorded calls).
 func (c *Client) VMInfo(vmid string) (*SourceVM, error) {
+	v, err := c.VMSettings(vmid)
+	if err != nil {
+		return nil, err
+	}
+	if v.Power, err = c.Status(vmid); err != nil {
+		return nil, fmt.Errorf("reading the power state of VM %s: %v", vmid, err)
+	}
+	return v, nil
+}
+
+// VMSettings is VMInfo without the power state; it asks HCI nothing when this client knows
+// the configuration (Remembering).
+func (c *Client) VMSettings(vmid string) (*SourceVM, error) {
 	cfg, err := c.config(vmid)
 	if err != nil {
 		return nil, fmt.Errorf("reading the configuration of VM %s: %v", vmid, err)
 	}
-	st, err := c.Status(vmid)
-	if err != nil {
-		return nil, fmt.Errorf("reading the power state of VM %s: %v", vmid, err)
+	return sourceVMFrom(vmid, cfg), nil
+}
+
+// What the disks of a VM are on (disksOn).
+const (
+	onVirtIO = "virtio"
+	onIDE    = "ide"
+	onBoth   = "both"
+)
+
+// disksOn: what the VM's disks are on, "" where HCI does not tell. Its "Support VirtIO"
+// (use_vblk) tells it, but for a Windows without HCI's tools it reads "no" whatever they are
+// on. The settings also list the disks on VirtIO by their slots, as
+// "high_performance_disks: ide0,ide1"; the list was compared with the running VMs of the lab
+// (HCI 6.12, 2026-12-27). An HCI without that list says nothing of such a Windows.
+func (cfg Config) disksOn() string {
+	disks, on := 0, 0
+	list, listed := cfg["high_performance_disks"]
+	fast := slotNames(list)
+	for k, v := range cfg {
+		s, _ := v.(string)
+		if !isSlot(k, "ide") && !isSlot(k, "scsi") && !isSlot(k, "virtio") && !isSlot(k, "sata") || s == "" || strings.HasPrefix(s, "none") || strings.Contains(s, "media=cdrom") {
+			continue
+		}
+		if disks++; fast[k] {
+			on++
+		}
 	}
-	v := sourceVMFrom(vmid, cfg)
-	v.Power = st
-	return v, nil
+	shown, told := scalar(cfg["use_vblk"])
+	gt, _ := scalar(cfg["ostype"])
+	switch {
+	case listed && disks > 0 && on == disks:
+		return onVirtIO
+	case listed && on > 0:
+		return onBoth
+	case shown == "yes":
+		return onVirtIO
+	case listed || !told || !strings.HasPrefix(gt, "w") || toolsIn(cfg):
+		return onIDE
+	}
+	return ""
+}
+
+// DisksOn is what the disks were on by a Snapshot: "virtio", "ide", "both", "" = not told.
+func DisksOn(settings map[string]string) string {
+	cfg := make(Config, len(settings))
+	for k, v := range settings {
+		cfg[k] = v
+	}
+	return cfg.disksOn()
+}
+
+// slotNames takes a list of slots in any of the forms in which HCI gives lists.
+func slotNames(v interface{}) map[string]bool {
+	out := map[string]bool{}
+	add := func(s string) {
+		for _, k := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || r == ' ' }) {
+			out[k] = true
+		}
+	}
+	switch x := v.(type) {
+	case string:
+		add(x)
+	case []interface{}:
+		for _, e := range x {
+			if s, ok := e.(string); ok {
+				add(s)
+			}
+		}
+	case map[string]interface{}:
+		for k, e := range x {
+			if s, _ := scalar(e); s != "" && s != "0" && s != "no" {
+				out[k] = true
+			}
+		}
+	}
+	return out
 }
 
 func sourceVMFrom(vmid string, cfg Config) *SourceVM {
@@ -213,8 +297,9 @@ func sourceVMFrom(vmid string, cfg Config) *SourceVM {
 	}
 	v.CPUs = sockets * cores
 	v.MemoryMB, _ = strconv.ParseInt(str("memory"), 10, 64)
-	vblk, told := scalar(cfg["use_vblk"])
-	v.BusUnknown = strings.HasPrefix(v.OSType, "w") && told && vblk != "yes" && str("vtool_installed") != "1"
+	on := cfg.disksOn()
+	v.BusBoth = on == onBoth && strings.HasPrefix(v.OSType, "w") && !toolsIn(cfg)
+	v.BusUnknown = on == "" || v.BusBoth
 	var slots []string
 	for k := range cfg {
 		if isSlot(k, "ide") || isSlot(k, "scsi") || isSlot(k, "virtio") || isSlot(k, "sata") || isSlot(k, "net") {
@@ -312,6 +397,14 @@ func Snapshot(cfg Config) map[string]string {
 	}
 	delete(keep, "digest")
 	delete(keep, "version")
+	if list, ok := cfg["high_performance_disks"]; ok { // not sent back, but it shows that a disk was moved
+		var on []string
+		for k := range slotNames(list) {
+			on = append(on, k)
+		}
+		sort.Strings(on)
+		out["high_performance_disks"] = strings.Join(on, ",")
+	}
 	for k, v := range cfg {
 		s, ok := scalar(v)
 		if !ok {
@@ -333,7 +426,7 @@ var lineOwn = map[string]bool{"id": true, "type": true, "path": true, "storage_i
 // settingWords: what the consoles of HCI and SCP call a setting whose own
 // name says little.
 var settingWords = map[string]string{"aio": "async I/O mode", "forecast": "read cache", "storage_policy_id": "storage policy", "bridgename": "network",
-	"use_vblk": "Support VirtIO", "ostype": "guest type", "graphic_type": "display adapter", "cfgstorage": "datastore", "tpm_enabled": "TPM 2.0"}
+	"use_vblk": "Support VirtIO", "high_performance_disks": "disks on VirtIO", "ostype": "guest type", "graphic_type": "display adapter", "cfgstorage": "datastore", "tpm_enabled": "TPM 2.0"}
 
 func settingWord(k string) string {
 	if w := settingWords[k]; w != "" {
@@ -499,22 +592,14 @@ func (c *Client) setCDAndBoot(vmid, slot, cd, boot string, more map[string]strin
 
 // PowerOn starts a VM and waits until HCI says it runs (recorded calls).
 func (c *Client) PowerOn(vmid string, timeout time.Duration) error {
-	c = c.patiently()
-	if s, _ := c.Status(vmid); s == "running" {
-		return nil
-	}
-	return c.powerTo(vmid, "start", "running", timeout)
+	return c.turn(vmid, "start", "running", "stopped", timeout)
 }
 
 // PowerOff stops a VM at once (no shutdown inside the guest) and waits until
 // HCI says it is stopped (recorded calls). Only for a VM that runs the
 // hcimig boot image, which keeps nothing on its disks.
 func (c *Client) PowerOff(vmid string, timeout time.Duration) error {
-	c = c.patiently()
-	if s, _ := c.Status(vmid); s == "stopped" {
-		return nil
-	}
-	return c.powerTo(vmid, "stop", "stopped", timeout)
+	return c.turn(vmid, "stop", "stopped", "running", timeout)
 }
 
 // BootImageOn makes sure the manager's boot image is on a datastore of this
@@ -522,12 +607,21 @@ func (c *Client) PowerOff(vmid string, timeout time.Duration) error {
 // procedure), and returns the CD drive value that starts a VM from it.
 // storage names the datastore by id or name ("" = the default choice).
 func (c *Client) BootImageOn(storage string, progress func(sent, total int64)) (string, *ImageResult, error) {
+	// The next VM of an order for many is off and waits for this: the lists serve all of them.
+	c, began := c.sharing(askonce.Lists), time.Now()
 	st, err := c.pickStorage(storage)
+	if err != nil && !silent(err) && c.oldLists("", began) {
+		st, err = c.pickStorage(storage)
+	}
 	if err != nil {
 		return "", nil, err
 	}
 	d := &driver{p: map[string]string{}, c: c, tl: c.tr}
-	return d.ensureImage(c, st, true, progress)
+	ref, res, err := d.ensureImage(c, st, true, progress)
+	if err != nil {
+		c.oldLists(pathImages, time.Now())
+	}
+	return ref, res, err
 }
 
 // ImageFile is the name of the boot image the manager hands out (for the

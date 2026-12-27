@@ -7,14 +7,20 @@ package scp
 // 10 of one datastore and 16 on one node, for every reader there is, other
 // copies and the customer's backup among them. So a pass asks for the ports of
 // the disks it reads and of no others, has a disk's port while it reads the
-// disk, opens the next one's when the disk before it is nearly done, and gives
+// disk, opens the next one's when a disk before it is nearly done, and gives
 // a port back with the disk's last block. A pass that reads little of each
 // disk, as a final copy does, opens several at once and does not wait for one
 // after the other.
 //
+// The platform holds each disk to a rate of its own. A long copy therefore reads
+// several at once where that brings more (transfer.OpenAhead): the port of one
+// more is opened while the others are read. A disk that stands still meanwhile
+// keeps its port for some minutes, unless another disk needs one.
+//
 // A refusal does not end the pass. It may be the limit, used up for the
-// moment: it is told once, the platform is asked again, and the disks before
-// it are read meanwhile.
+// moment: it is told once, the platform is asked again, and the disks that have
+// their port are read meanwhile. As long as no read waits for the port, it is
+// asked less and less often: what it refuses is a failed task in its list.
 //
 // Until 2026-12-24 a pass opened the ports of all disks of the VM before it
 // read the first byte, those of the disks that the job leaves out as well, and
@@ -26,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -39,8 +46,10 @@ import (
 const (
 	// portsAtOnce: the most ports a pass has at one time.
 	portsAtOnce = 4
-	// portPauseMost: the longest pause before the platform is asked again.
-	portPauseMost = time.Minute
+	// portPauseMost: the longest pause before the platform is asked again;
+	// aheadPauseMost: for a port that no read waits for.
+	portPauseMost  = time.Minute
+	aheadPauseMost = 15 * time.Minute
 	// dialTries: a port that takes no connection this often is given back; a
 	// disk that never had one ends its pass then.
 	dialTries = 3
@@ -64,7 +73,7 @@ type SourceDisk struct {
 	allocSize int64 // the size of the disk that alloc was asked for
 
 	// Under s.mu. port belongs to whoever works on it (busy).
-	at      int // its place in s.order; -1: the job leaves it out
+	at      int // its place among those the pass reads; -1: the job leaves it out
 	info    inventory.Disk
 	looked  bool // what lies on it is known
 	port    DiskPort
@@ -73,13 +82,17 @@ type SourceDisk struct {
 	err     error         // why it gets no port
 	resized error         // for the next read: the new VM was told another size
 	had     bool          // it had a port in this pass
+	told    bool          // that the platform refused it one is in the record
 	since   time.Time     // a read waits for its port since then
 	broke   int           // links that broke in a row, without a read between them
 	deaf    int           // connections in a row that its port did not take
 	known   bool          // the platform said what was written since the last copy
 	asks    int64         // that many bytes
 	read    int64         // the bytes read so far
-	began   time.Time     // the first read
+	from    time.Time     // it is read since then; zero: not now
+	ran     time.Duration // and was so long before
+	rests   bool          // the copy of it stands still (Rests)
+	used    time.Time     // when its port was opened, asked for or read through
 	done    bool          // the new VM has it whole (EndRead)
 }
 
@@ -152,16 +165,13 @@ func (d *SourceDisk) work(do func()) {
 }
 
 // open gets the disk a port and a connection to it. As long as no read waits
-// for the disk, the platform is asked again and again; from then on for
-// PortWait.
+// for the disk, or others are read meanwhile, the platform is asked again and
+// again; from then on for PortWait.
 func (d *SourceDisk) open() {
-	s, began, pause, told, links := d.s, time.Now(), d.s.o.PortEvery, false, 0
+	s, pause, links := d.s, d.s.o.PortEvery, 0
 	for {
 		err := d.try()
 		if err == nil {
-			if told {
-				s.logf("disk %s has its port now, after %s", d.id, time.Since(began).Round(time.Second))
-			}
 			return
 		}
 		var le *linkError
@@ -171,27 +181,28 @@ func (d *SourceDisk) open() {
 		}
 		s.mu.Lock()
 		closed, since, had := s.closed, d.since, d.had
+		if !since.IsZero() && !link && !silent(err) {
+			s.makeRoom(time.Now())
+		}
+		if since.Before(s.read) && !since.IsZero() {
+			since = s.read
+		}
 		s.mu.Unlock()
 		if closed {
 			return
 		}
 		if waited := time.Since(since); !since.IsZero() && (waited >= s.o.PortWait || links >= dialTries && !had) {
 			if !link {
-				err = d.refused(err, waited)
+				if err = d.refused(err, waited); err == nil {
+					return
+				}
 			}
 			s.mu.Lock()
 			d.err = transfer.Final(fmt.Errorf("VM %s, disk %s: %w", s.Server.Name, d.id, err))
 			s.mu.Unlock()
 			return
 		}
-		if !told {
-			told = true
-			if link || silent(err) {
-				s.logf("disk %s: %v; trying again", d.id, err)
-			} else {
-				s.logf("the platform gave no port for disk %s (%v). It serves only so many disks at once: it is asked again, and the disks that have their port are read meanwhile", d.id, err)
-			}
-		}
+		d.tell(err)
 		if !s.pause(pause) {
 			return
 		}
@@ -199,6 +210,61 @@ func (d *SourceDisk) open() {
 			pause = portPauseMost
 		}
 	}
+}
+
+// tell writes into the record that the disk has no port yet, once.
+func (d *SourceDisk) tell(err error) {
+	s := d.s
+	s.mu.Lock()
+	told := d.told || s.closed
+	d.told = true
+	s.mu.Unlock()
+	var le *linkError
+	switch {
+	case told:
+	case errors.As(err, &le) || silent(err):
+		s.logf("disk %s: %v; trying again", d.id, err)
+	default:
+		s.logf("the platform gave no port for disk %s (%v). It serves only so many disks at once: it is asked again, and the disks that have their port are read meanwhile", d.id, err)
+	}
+}
+
+// ahead: one try for a port that the copy has use for and does not wait for.
+func (d *SourceDisk) ahead() {
+	s := d.s
+	err := d.try()
+	if err == nil {
+		return
+	}
+	if d.port.ID != "" { // nobody reads through it: the next try may get one that takes a connection
+		s.back(openPort{d.id, d.port.ID})
+		d.port = DiskPort{}
+	}
+	d.tell(err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch s.askPause *= 2; {
+	case s.askPause == 0:
+		s.askPause = s.o.PortEvery
+	case s.askPause > aheadPauseMost:
+		s.askPause = aheadPauseMost
+	}
+	s.askAt, s.no = time.Now().Add(s.askPause), d
+}
+
+// asks opens a port for d beside the reads, if the pass may have one more and
+// the platform can be asked. s.mu held.
+func (s *SourceSession) asks(d *SourceDisk, now time.Time) bool {
+	switch {
+	case !d.idle() || s.has() >= portsAtOnce || now.Before(s.askAt):
+		return false
+	case s.no == d: // it may be this disk that the platform never hands out: another one first
+		s.no = nil
+		return false
+	}
+	d.used = now
+	d.work(d.ahead)
+	return true
 }
 
 // try: a port, where the disk has none, a connection to it, and with the first
@@ -239,10 +305,18 @@ func (d *SourceDisk) try() error {
 		return &linkError{d.port.Addr(), err}
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	d.conn, d.had, d.deaf, d.since = conn, true, 0, time.Time{}
+	told := d.told
+	d.conn, d.had, d.deaf, d.since, d.told, d.used = conn, true, 0, time.Time{}, false, time.Now()
+	s.askAt, s.askPause, s.no = time.Time{}, 0, nil
+	if all := ", " + strings.Join(s.nodes, ", ") + ", "; !strings.Contains(all, ", "+d.port.Host+", ") {
+		s.nodes = append(s.nodes, d.port.Host)
+	}
 	if took > s.slowest {
 		s.slowest = took
+	}
+	s.mu.Unlock()
+	if told {
+		s.logf("disk %s has its port now", d.id)
 	}
 	return nil
 }
@@ -315,7 +389,8 @@ type portSize struct{ record, port int64 }
 // refused says why the disk has no port, for whoever has to act on it. What
 // the platform answers for a disk that it never hands out, and what when its
 // limit is used up, is not documented; another disk of the VM tells the two
-// apart.
+// apart, when it gets a port and this one is refused once more after that. nil:
+// it has one now.
 func (d *SourceDisk) refused(err error, waited time.Duration) error {
 	if silent(err) {
 		return err // no refusal; the manager tries again as after a lost connection
@@ -358,6 +433,10 @@ func (d *SourceDisk) refused(err error, waited time.Duration) error {
 			s.back(openPort{other.id, port.ID})
 		}
 		if oerr == nil {
+			var le *linkError
+			if err = d.try(); err == nil || silent(err) || errors.As(err, &le) {
+				return err
+			}
 			return fmt.Errorf("the platform gives no port to read this disk (%w), and gave one for disk %s right after: it is this disk. A disk that is shared with other VMs, a physical disk or a USB disk is never handed to a reader from outside. Leave it out (\"Disks to copy\") and copy again", err, other.id)
 		}
 	}
@@ -379,11 +458,13 @@ func (s *SourceSession) back(p openPort) {
 	t0 := time.Now()
 	err := s.c.CloseDisk(ctx, p.id)
 	s.took("close_ports", t0)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err != nil {
-		s.mu.Lock()
 		s.unclosed = append(s.unclosed, p)
-		s.mu.Unlock()
+		return
 	}
+	s.askAt = time.Time{} // the platform has one more to give
 }
 
 // giveBack closes the port of a disk that is connected. s.mu held, no work on
@@ -425,14 +506,26 @@ func (d *SourceDisk) did(n int, t time.Time) {
 	s, now := d.s, time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	d.broke, d.done = 0, false
+	d.broke, d.done, d.used, s.read = 0, false, now, now
 	d.read += int64(n)
-	if d.began.IsZero() {
-		d.began = t
+	if d.rests {
+		return // it was asked for before
 	}
-	if now.Sub(d.began) >= time.Second && now.Sub(s.arranged) >= time.Second {
+	if d.from.IsZero() {
+		d.from = t
+	}
+	if d.readFor(now) >= time.Second && now.Sub(s.arranged) >= time.Second {
 		s.arrange(d, now)
 	}
+}
+
+// readFor: how long the disk was read so far, without the times at which it stood
+// still. s.mu held.
+func (d *SourceDisk) readFor(now time.Time) time.Duration {
+	if d.from.IsZero() {
+		return d.ran
+	}
+	return d.ran + now.Sub(d.from)
 }
 
 // SharedStorage: a port answers several reads at once, out of storage that the
@@ -440,23 +533,84 @@ func (d *SourceDisk) did(n int, t time.Time) {
 // (transfer.SharedStorage).
 func (d *SourceDisk) SharedStorage() {}
 
+// ComesAs: the copy comes to the disks in this order (transfer.OpenAhead).
+func (d *SourceDisk) ComesAs(place int) {
+	s := d.s
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d.at < 0 {
+		return
+	}
+	d.at = place
+	sort.SliceStable(s.order, func(a, b int) bool { return s.order[a].at < s.order[b].at })
+}
+
+// Ready: the disk has its port, or gets one beside the reads of the others
+// (transfer.OpenAhead).
+func (d *SourceDisk) Ready(ask bool) (yes, soon bool) {
+	s, now := d.s, time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.closed:
+		return false, false
+	case d.conn != nil || d.err != nil || d.resized != nil: // what is wrong, the next read says
+		return true, true
+	case d.busy != nil:
+		return false, true
+	case !ask:
+		return false, false
+	case s.has() >= portsAtOnce:
+		return false, d.idle() && s.makeRoom(now)
+	}
+	return false, s.asks(d, now)
+}
+
+// makeRoom gives back the port that was of no use for the longest time, for
+// another disk. s.mu held.
+func (s *SourceSession) makeRoom(now time.Time) bool {
+	var out *SourceDisk
+	for _, o := range s.order {
+		// The last blocks of a disk that has just come to a stop are still read.
+		if o.conn != nil && o.busy == nil && o.from.IsZero() && now.Sub(o.used) > s.slowest && (out == nil || o.used.Before(out.used)) {
+			out = o
+		}
+	}
+	if out == nil || s.closed {
+		return false
+	}
+	out.giveBack()
+	return true
+}
+
+// Rests: the copy of this disk stands still, or goes on (transfer.OpenAhead).
+func (d *SourceDisk) Rests(yes bool) {
+	s, now := d.s, time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d.rests, d.used = yes, now
+	if yes {
+		d.ran, d.from = d.readFor(now), time.Time{}
+	}
+}
+
 // What the platform gives a reader of one disk, unless it was set otherwise:
 // 800 Mbit/s (the vendor's guide; 8 to 2400).
 const usualLimit = 100e6
 
 // EndRead: the new VM has the disk whole (transfer.ReadEnder).
 func (d *SourceDisk) EndRead() {
-	s := d.s
+	s, now := d.s, time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	d.done = true
-	if secs := time.Since(d.began).Seconds(); d.read >= 8<<30 && !s.toldLimit {
+	d.done, d.ran, d.from = true, d.readFor(now), time.Time{}
+	if secs := d.ran.Seconds(); d.read >= 8<<30 && !s.toldLimit {
 		if r := float64(d.read) / secs; r > 0.92*usualLimit && r < 1.05*usualLimit {
 			s.toldLimit = true
-			s.logf("disk %s was read at %.0f MB/s. That is what the platform gives a reader of one disk unless it was set otherwise (800 Mbit/s): on HCI, System > Port Management, \"Agentless backup data transfer service\"", d.id, r/1e6)
+			s.logf("disk %s was read at %s MB/s. That is what the platform gives a reader of one disk unless it was set otherwise (800 Mbit/s): on HCI, System > Port Management, \"Agentless backup data transfer service\"", d.id, trace.Num(r/1e6, 0))
 		}
 	}
-	s.arrange(d, time.Now())
+	s.arrange(d, now)
 }
 
 // left: the bytes that this pass still reads of the disk, as far as is known.
@@ -472,35 +626,39 @@ func (d *SourceDisk) left() float64 {
 }
 
 // arrange opens the ports of the disks that the copy comes to soon, and gives
-// those back that it is through with or does not come to for long. cur is the
-// disk being read. s.mu held.
+// those back that it is through with or does not come to for long. cur was read
+// just now. s.mu held.
 func (s *SourceSession) arrange(cur *SourceDisk, now time.Time) {
 	if s.closed || cur.at < 0 {
 		return
 	}
 	s.arranged = now
-	if secs := now.Sub(cur.began).Seconds(); cur.read > 0 && secs > 0 {
+	if secs := cur.readFor(now).Seconds(); cur.read > 0 && secs > 0 {
 		s.rate = float64(cur.read) / secs
 	}
+	var reads []float64 // what is left of each disk that is read: another one comes after it
 	for _, d := range s.order {
 		if d.done && d.conn != nil && d.busy == nil {
 			d.giveBack()
 		}
+		if d == cur || !d.from.IsZero() {
+			reads = append(reads, d.left())
+		}
 	}
-	has := s.has()
 	soon := 2 * s.slowest.Seconds() * s.rate // bytes
-	before := cur.left()                     // what is read before the copy comes to a disk
-	for _, d := range s.order[cur.at+1:] {
-		switch {
+	idle := 5*s.slowest + 3*s.o.PortEvery    // a port that is asked for and not read through yet
+	for _, d := range s.order {
+		if d == cur || d.done || !d.from.IsZero() {
+			continue
+		}
+		sort.Float64s(reads)
+		switch before := reads[0]; { // what is read there before the copy comes to d
 		case before <= soon:
-			if has < portsAtOnce && d.idle() {
-				d.work(d.open)
-				has++
-			}
-		case before > 5*soon && soon > 0 && d.conn != nil && d.busy == nil:
+			s.asks(d, now)
+		case before > 5*soon && soon > 0 && d.conn != nil && d.busy == nil && now.Sub(d.used) > idle:
 			d.giveBack()
 		}
-		before += d.left()
+		reads[0] += d.left()
 	}
 }
 

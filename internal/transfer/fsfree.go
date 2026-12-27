@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -117,6 +118,72 @@ func checksOffFree(checks []int64, free []Extent, bs, n int64) []int64 {
 	return out
 }
 
+// FreeLook is a look at what is free on the disks of a machine that is off, for
+// disks that do not say it themselves. It takes seconds, for a volume of 16 TB it
+// reads a map of 512 MiB, and in a cutover the machine stands still meanwhile. So a
+// copy has it done when it first has a use for the answer, once for all its attempts:
+//
+//   - a disk is compared whole, and what is free is not read;
+//   - the copy before left out what was free then, and the same has to be free still
+//     (PassMemo.LeftOut);
+//   - a check block differs, which says nothing where it is free (learnFree);
+//   - the record names so much that some of it may be worth leaving out (freeWorth).
+//
+// nil: nobody can look.
+type FreeLook struct {
+	look func() [][]Extent
+	mu   sync.Mutex
+	done bool
+	free [][]Extent
+}
+
+// NewFreeLook: look says what is free on each disk, in whole blocks (the same promise
+// as FreeSpaceHinter's), or nil when it cannot tell.
+func NewFreeLook(look func() [][]Extent) *FreeLook { return &FreeLook{look: look} }
+
+// Areas looks, unless it was done before.
+func (f *FreeLook) Areas() [][]Extent {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.done {
+		f.free, f.done = f.look(), true
+	}
+	return f.free
+}
+
+// seen is what Areas has said, nil when nobody asked yet.
+func (f *FreeLook) seen() [][]Extent {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.free
+}
+
+// freeWorth: from so many written bytes on, a copy that goes by the record looks for
+// what of them is free by now. The map of a volume of 16 TB is a 32nd of it.
+var freeWorth int64 = 16 << 30
+
+// lookOn is what a look finds free on a disk of that size.
+func (s *sender) lookOn(disk int, size int64) []Extent {
+	if free := s.o.Free.Areas(); disk < len(free) {
+		return normExtents(free[disk], size)
+	}
+	return nil
+}
+
+// learnFree looks for what is free on sd, where the disk did not say it. No worker
+// may be at sd's blocks.
+func (s *sender) learnFree(sd *sendDisk) {
+	if len(sd.free) == 0 {
+		sd.free = s.lookOn(sd.idx, sd.size)
+	}
+}
+
 // leftOutSum stands for the free areas of all disks; "": there are none.
 func leftOutSum(free [][]Extent) string {
 	h, some := sha256.New(), false
@@ -133,8 +200,8 @@ func leftOutSum(free [][]Extent) string {
 }
 
 // leftOutStands: what the pass of this memo left out is free still.
-func (m *PassMemo) leftOutStands(free [][]Extent) bool {
-	return m.LeftOut == "" || m.LeftOut == leftOutSum(free)
+func (m *PassMemo) leftOutStands(free *FreeLook) bool {
+	return m.LeftOut == "" || m.LeftOut == leftOutSum(free.Areas())
 }
 
 // touchesFree: block b (of size bs) has bytes in free space.
@@ -168,6 +235,21 @@ func (sd *sendDisk) freeUnknown(p []byte, zero bool, off int64) bool {
 		}
 	}
 	return false
+}
+
+// blocksInside: the whole blocks of a disk of size that lie inside ext (sorted and
+// merged). Of any other block some of it is used, and it is read whole.
+func blocksInside(ext []Extent, bs, size int64) (out []Extent) {
+	for _, e := range ext {
+		from, end := (e.Offset+bs-1)/bs*bs, e.Offset+e.Length
+		if end < size {
+			end = end / bs * bs
+		}
+		if end > from {
+			out = append(out, Extent{Offset: from, Length: end - from})
+		}
+	}
+	return out
 }
 
 // overlapBytes: how many bytes of [off, off+ln) lie inside the extents.

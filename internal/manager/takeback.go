@@ -84,7 +84,7 @@ func (m *Manager) cutoverStands(j *Job) (why string, stands bool) {
 // copyWaitsFor: why a copy that was asked for has not begun (copyStands). m.mu
 // held.
 func copyWaitsFor(j *Job) string {
-	if j.QueuedAt != nil {
+	if j.QueuedAt != nil && j.QueueFor != timesWait && !strings.Contains(j.Detail, placeKept) {
 		at := ""
 		if j.QueueFor != "" {
 			at = " at " + j.QueueFor
@@ -101,7 +101,7 @@ func copyWaitsFor(j *Job) string {
 // readerOff, collectorGate or copyGoesOn says it together with when the copy starts.
 func waitWords(line string) string {
 	why := strings.TrimPrefix(line, "waits: ")
-	for _, then := range []string{"; this copy ", "; the copy ", ": the copy starts"} {
+	for _, then := range []string{"; this copy ", "; the copy ", ": the copy starts", placeKept} {
 		if i := strings.Index(why, then); i > 0 {
 			return why[:i]
 		}
@@ -123,6 +123,9 @@ func (m *Manager) sayCutover(id string, out map[string]interface{}) {
 		return
 	}
 	out["cutover_waits"] = why
+	if w := m.orderViewOf(j).WaitsFor; w != nil {
+		out["cutover_waits_for"] = w
+	}
 	if until := m.standsUntil(j); !until.IsZero() {
 		out["until"] = until
 	}
@@ -186,9 +189,12 @@ func (m *Manager) dropWaiting(j *Job) (copied, cutover, why string) {
 		return "", "", ""
 	}
 	copied, cutover = "the copy that waited", j.followsWords()
-	if copyStands(j) || strings.HasPrefix(j.Detail, "waits: ") {
+	switch {
+	case copyStands(j) || strings.HasPrefix(j.Detail, "waits: "):
 		why = copyWaitsFor(j)
-	} else {
+	case m.srcPutBack(j):
+		copied = "the copy that was to go on when its source VM is added again"
+	default:
 		copied = "the copy that was to go on after the pause"
 	}
 	switch {
@@ -200,6 +206,9 @@ func (m *Manager) dropWaiting(j *Job) (copied, cutover, why string) {
 	j.PausedCopy = false
 	if j.noCopyStands() {
 		j.Detail = ""
+		if n := len(j.Passes); j.State == "failed" && n > 0 {
+			j.Detail = j.Passes[n-1].Error // it broke off, and does not go on now
+		}
 	}
 	j.WaitFrom = nil
 	j.AuditNext = false // of its cutover, which orders that compare again
@@ -221,9 +230,9 @@ func (m *Manager) goesOnNoMore(j *Job) {
 // start), nor by the schedule at once, nor ahead of a planned cutover, which makes
 // it itself then (compareTick). m.mu held.
 func (m *Manager) notByItself(j *Job) {
-	j.AutoStart = false
+	j.AutoStart, j.FirstCopyAt, j.Creating = false, nil, nil
 	if j.IntervalMin > 0 {
-		j.NextSync = m.now().Add(time.Duration(j.IntervalMin) * time.Minute)
+		m.nextCopy(j, m.now(), time.Duration(j.IntervalMin)*time.Minute)
 	}
 	if plan := m.plannedAt(j); plan != nil {
 		at := *plan
@@ -243,7 +252,7 @@ func (m *Manager) takeBack(j *Job, retry, cutAgain bool) error {
 	cut, why := m.dropDue(j, true)
 	copied, follows, copyWhy := m.dropWaiting(j)
 	cut, why = orText(cut, follows), orText(why, copyWhy)
-	first := copied == "" && j.AutoStart && (j.State == "new" || j.State == "provisioned")
+	first := copied == "" && (j.ordered() || j.AutoStart && j.State == "provisioned")
 	var said string
 	switch {
 	case cut != "" && copied != "":
@@ -252,6 +261,8 @@ func (m *Manager) takeBack(j *Job, retry, cutAgain bool) error {
 		t.what, said = []string{"cutover"}, cut+" is taken back"
 	case copied != "":
 		t.what, said = []string{"copy"}, copied+" is taken back"
+	case first && !j.AutoStart:
+		t.what, said = []string{"creation"}, "the new VM is not created by itself any more"
 	case first && j.State == "new":
 		t.what, said = []string{"first-copy"}, "the new VM is not created and the first copy not started by itself any more"
 	case first:
@@ -266,7 +277,10 @@ func (m *Manager) takeBack(j *Job, retry, cutAgain bool) error {
 			t.what = append(t.what, "cutover")
 		}
 		if said == "" {
-			said = map[bool]string{true: "the cutover", false: "the copy"}[cutAgain] + " is not tried again by itself"
+			said = "the copy is not tried again by itself"
+			if cutAgain {
+				said = "the cutover is not tried again by itself"
+			}
 		}
 	}
 	stays := m.planStays(j, t)
@@ -413,6 +427,9 @@ type orderView struct {
 	// CutoverOrdered: since when, where a person ordered it for now (cutover_plan
 	// is the same time then, not one that was chosen).
 	CutoverOrdered *time.Time `json:"cutover_ordered,omitempty"`
+	// WaitsFor: the machine that it waits for because the two stand in for each
+	// other (pairs.go).
+	WaitsFor *PairWait `json:"cutover_waits_for,omitempty"`
 }
 
 // orderViewOf: m.mu held.
@@ -422,6 +439,9 @@ func (m *Manager) orderViewOf(j *Job) (v orderView) {
 		return v
 	}
 	v.CutoverWaits = why
+	if w := j.PairWait; w != nil && w.why == why {
+		v.WaitsFor = w
+	}
 	if j.orderedNow() {
 		v.CutoverOrdered = j.CutoverOrdered
 	} else if j.ThenCutover {

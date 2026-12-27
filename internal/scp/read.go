@@ -11,6 +11,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"hcimig/internal/askonce"
+	"hcimig/internal/platform"
 )
 
 // page is SCP's list answer (document §2.5.3). next_page_num is "" on the
@@ -25,38 +28,79 @@ type page struct {
 // maxPages stops a list that never ends (100 rows a page: 100 000 rows).
 const maxPages = 1000
 
-// list fetches every page of a list, page numbers counting from 0, and
-// decodes each row with add.
-func (c *Client) list(ctx context.Context, path string, query url.Values, add func(json.RawMessage) error) error {
-	got := 0
-	for n := 0; ; n++ {
-		if n >= maxPages {
-			return fmt.Errorf("SCP's list %s did not end after %d pages", path, maxPages)
-		}
+// pagesAhead: so many pages are asked for beside those whose turn it is, over all lists of
+// a client.
+const pagesAhead = 2
+
+// pages fetches every page of a list, page numbers counting from 0, and
+// decodes each row with add, in SCP's order. A page takes SCP 6.12 1 to 2 s:
+// once the first one has said how many rows there are, the next ones are
+// asked for while the one before them is under way.
+func (c *Client) pages(ctx context.Context, path string, query url.Values, add func(json.RawMessage) error) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop() // for what was asked ahead and is not needed any more
+	type answer struct {
+		page
+		err error
+	}
+	ask := func(n int) (a answer) {
 		q := url.Values{}
 		for k, v := range query {
 			q[k] = v
 		}
 		q.Set("page_num", strconv.Itoa(n))
 		q.Set("page_size", strconv.Itoa(maxPageSize))
-		var p page
-		if err := c.call(ctx, http.MethodGet, path, q, nil, &p); err != nil {
-			return err
+		a.err = c.call(ctx, http.MethodGet, path, q, nil, &a.page)
+		return a
+	}
+	ahead := map[int]chan answer{}
+	got, total := 0, 0
+	for n := 0; ; n++ {
+		if n >= maxPages {
+			return fmt.Errorf("SCP's list %s did not end after %d pages", path, maxPages)
+		}
+		for k := n + 1; k <= n+pagesAhead && k*maxPageSize < total; k++ {
+			if ahead[k] != nil {
+				continue
+			}
+			select {
+			case c.ahead <- struct{}{}:
+				k, ch := k, make(chan answer, 1)
+				ahead[k] = ch
+				go func() {
+					ch <- ask(k)
+					<-c.ahead
+				}()
+			default: // other lists are at it: this one goes on page by page
+			}
+		}
+		var p answer
+		if ahead[n] != nil {
+			p = <-ahead[n]
+		} else {
+			p = ask(n)
+		}
+		if p.err != nil {
+			return p.err
 		}
 		for _, row := range p.Data {
 			if err := add(row); err != nil {
-				return fmt.Errorf("SCP's list %s has a row in a form this version of hcimig does not understand: %v", path, err)
+				return oddRow(path, err)
 			}
 		}
-		got += len(p.Data)
+		got, total = got+len(p.Data), p.TotalSize.Int()
 		next := strings.TrimSpace(string(p.NextPageNum))
-		if len(p.Data) == 0 || next == "" || (p.TotalSize > 0 && got >= p.TotalSize.Int()) {
+		if len(p.Data) == 0 || next == "" || (total > 0 && got >= total) {
 			return nil
 		}
 		if nn, err := strconv.Atoi(next); err == nil && nn > n+1 {
 			n = nn - 1 // SCP says which page is next; follow it
 		}
 	}
+}
+
+func oddRow(path string, err error) error {
+	return fmt.Errorf("SCP's list %s has a row in a form this version of hcimig does not understand: %v", path, err)
 }
 
 func listOf[T any](ctx context.Context, c *Client, path string, query url.Values) ([]T, error) {
@@ -447,6 +491,7 @@ type PortGroup struct {
 	ID, Name, Type string
 	VLAN           string // access: the VLAN id (vlan_id, or vlan_range when SCP leaves that empty)
 	Range          string // trunk: the VLANs it carries ("all")
+	Native         int    // trunk: the VLAN of what comes without a tag (pvid); 0: not told
 }
 
 // Edges lists the classic network's edges, of one tenant and pool when
@@ -464,6 +509,7 @@ func (c *Client) Edges(ctx context.Context, tenantID, poolID string) ([]Edge, er
 			Type  str `json:"type"`
 			VLAN  str `json:"vlan_id"`
 			Range str `json:"vlan_range"`
+			PVID  str `json:"pvid"`
 		} `json:"vlan_group"`
 	}](ctx, c, "/janus/20180725/classic-bvswitches", filter("project_id", tenantID, "az_id", poolID))
 	var out []Edge
@@ -474,6 +520,7 @@ func (c *Client) Edges(ctx context.Context, tenantID, poolID string) ([]Edge, er
 		e := Edge{ID: string(r.ID), Name: string(r.Name), TenantID: string(r.Project), PoolID: string(r.AZ), Enabled: r.Enable == nil || *r.Enable != 0}
 		for _, g := range r.Groups {
 			pg := PortGroup{ID: string(g.ID), Name: string(g.Name), Type: string(g.Type), VLAN: string(g.VLAN), Range: string(g.Range)}
+			pg.Native, _ = strconv.Atoi(string(g.PVID))
 			if pg.VLAN == "" && pg.Type == "access" {
 				pg.VLAN = pg.Range // SCP 6.12 leaves vlan_id empty: an access group's VLAN is its range ("41")
 			}
@@ -552,9 +599,17 @@ type Server struct {
 	// (advance_param.tpm 1), "none" (the field is there and 0), "" (the
 	// record does not carry it: not known).
 	TPM string
+	// UUID: the hardware id it was made with (advance_param.uuid with use_uuid 1); ""
+	// for one that the platform chose, which its record does not say.
+	UUID string
+	// UEFI: its firmware (advance_param.bios.bios_type).
+	UEFI bool
 	// CDFirst: the VM starts from its CD drive before its disk; BootKnown: its
 	// record says so (advance_param.boot_order).
 	CDFirst, BootKnown bool
+	// VirtIO: the disks are VirtIO disks, by what the first of them says itself; BusKnown: it
+	// says so. The VM's use_vblk does not tell (SwitchToDisk).
+	VirtIO, BusKnown bool
 	// ToolsInstalled: vtool_installed is 1. The same flag HCI shows as
 	// "vmTools: Running"; ToolsKnown when the record has the field.
 	ToolsInstalled, ToolsKnown bool
@@ -620,6 +675,20 @@ func recordTPM(advParam json.RawMessage) string {
 	return ""
 }
 
+// recordUUID: the hardware id that a VM was given, from its record's advance_param (seen
+// on a real SCP: {"use_uuid": 1, "uuid": "..."} after a creation with one, use_uuid 0
+// and no id without).
+func recordUUID(advParam json.RawMessage) string {
+	var m struct {
+		Use  str `json:"use_uuid"`
+		UUID str `json:"uuid"`
+	}
+	if json.Unmarshal(advParam, &m) != nil || m.Use != "1" && !strings.EqualFold(string(m.Use), "true") {
+		return ""
+	}
+	return strings.ToLower(string(m.UUID))
+}
+
 // countItems is the length of a JSON list (0 for anything else).
 func countItems(raw json.RawMessage) int {
 	var l []json.RawMessage
@@ -680,6 +749,18 @@ type Card struct {
 	Extra map[string]interface{}
 }
 
+// seat is where a system inside the VM finds the card (inventory.NIC.Seat). HCI puts
+// its first six cards on the first PCI bus, "net0" as device 18, "net1" as 19 (both
+// read in a Windows on HCI 6.x, 2026-12-25); of further ones nothing is said.
+func (c Card) seat() string {
+	n, err := strconv.Atoi(strings.TrimPrefix(c.VIFID, "net"))
+	if err != nil || n < 0 || n > 5 || !strings.HasPrefix(c.VIFID, "net") {
+		return ""
+	}
+	id := map[string]string{"virtio": "1af4:", "e1000": "8086:100e", "rtl8139": "10ec:8139"}[strings.ToLower(c.Model)]
+	return strings.TrimSpace(fmt.Sprintf("pci:0000:00:%02x.0 %s", 18+n, id))
+}
+
 type serverRow struct {
 	Description str             `json:"description"`
 	ID          str             `json:"id"`
@@ -724,6 +805,8 @@ type serverRow struct {
 		On     str `json:"storage_name"`
 		Kind   str `json:"physical_disk_type"` // in the list
 		Type   str `json:"type"`               // in the VM's own record
+
+		VirtIO json.RawMessage `json:"use_virtio"`
 	} `json:"disks"`
 	// Tags: the VM's tags, by id (tags.go; from the document only).
 	Tags []struct {
@@ -771,12 +854,17 @@ func (r serverRow) server() Server {
 	if len(r.VTool) > 0 && string(r.VTool) != "null" {
 		s.ToolsKnown, s.ToolsInstalled = true, strings.Trim(strings.TrimSpace(string(r.VTool)), `"`) == "1" // -1 failed, -2 not supported
 	}
-	s.TPM = recordTPM(r.AdvParam)
+	s.TPM, s.UUID = recordTPM(r.AdvParam), recordUUID(r.AdvParam)
+	s.UEFI = strings.Contains(strings.ToUpper(recordBIOS(r.AdvParam)), "UEFI")
 	var boot struct {
 		Order str `json:"boot_order"`
 	}
 	json.Unmarshal(r.AdvParam, &boot)
 	s.CDFirst, s.BootKnown = string(boot.Order) == bootOrder(true), boot.Order != ""
+	if len(r.Disks) > 0 {
+		v := r.Disks[0].VirtIO
+		s.VirtIO, s.BusKnown = truthy(v), len(v) > 0 && string(v) != "null"
+	}
 	for _, cd := range r.CDRoms {
 		s.CDs = append(s.CDs, CD{ID: string(cd.ID), ImageID: string(cd.ImageID), Location: string(cd.Location)})
 	}
@@ -819,7 +907,57 @@ func (c *Client) Servers(ctx context.Context, poolID, tenantID string) ([]Server
 		}
 		out = append(out, r.server())
 	}
+	if err == nil && tenantID == "" {
+		c.vmPages.Store(int32(len(rows)/maxPageSize + 1))
+	}
 	return out, err
+}
+
+// Named lists the VMs of a pool ("" = all) that have one of these names. SCP is asked for each
+// name (6.12 gives the VMs whose name holds it, in any case: the lab, 2026-12-27), or once for
+// all of the pool's VMs, when that is less: at this moment more names are looked for than that
+// list had pages the last time. All who look then share it.
+func (c *Client) Named(ctx context.Context, poolID string, names ...string) ([]Server, error) {
+	n := int32(len(names))
+	now := c.looking.Add(n)
+	defer c.looking.Add(-n)
+	single := now <= 1 || now <= c.vmPages.Load()
+	want := map[string]bool{}
+	for _, name := range names {
+		want[name] = true
+		single = single && isASCII(name) // how SCP compares others was not seen
+	}
+	var out []Server
+	for name := range want {
+		if !single {
+			break
+		}
+		rows, err := listOf[serverRow](ctx, c, "/janus/20180725/servers", filter("az_id", poolID, "name", name))
+		if err != nil && !Refused(err) {
+			return nil, err
+		}
+		single = err == nil // else it takes no name
+		for _, r := range rows {
+			if string(r.Name) == name && match(string(r.AZ), poolID) {
+				out = append(out, r.server())
+			}
+		}
+	}
+	if single {
+		return out, nil
+	}
+	all, err := c.Servers(Sharing(ctx, askonce.Anew), poolID, "")
+	out = nil
+	for _, s := range all {
+		if want[s.Name] {
+			out = append(out, s)
+		}
+	}
+	return out, err
+}
+
+func isASCII(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return r > '~' }) < 0
 }
 
 // Server reads one VM (GET /janus/20220725/servers/{id}).
@@ -827,11 +965,65 @@ func (c *Client) Server(ctx context.Context, id string) (Server, error) {
 	if id == "" {
 		return Server{}, errors.New("scp: no VM id given")
 	}
-	var r serverRow
-	if err := c.call(ctx, http.MethodGet, "/janus/20220725/servers/"+url.PathEscape(id), nil, nil, &r); err != nil {
-		return Server{}, err
+	_, s, err := c.record(ctx, id)
+	return s, err
+}
+
+// FindVM finds the VM with this id or, among all, the only one with this name.
+// One that is gone is not looked for in the list of all: some pages, each of which
+// SCP takes seconds for.
+func (c *Client) FindVM(ctx context.Context, ref string) (Server, error) {
+	s, err := c.Server(ctx, ref)
+	switch {
+	case !IsNotFound(err):
+		return s, err
+	case platform.IsUUID(ref) && noSuch(err):
+		return s, platform.NoVM("it has no VM with the id " + ref)
+	case platform.IsUUID(ref):
+		return s, err
 	}
-	return r.server(), nil
+	all, err := c.Named(ctx, "", ref)
+	if err != nil {
+		return s, err
+	}
+	n := 0
+	for _, v := range all {
+		if v.Name == ref {
+			s = v
+			n++
+		}
+	}
+	switch n {
+	case 0:
+		return s, platform.NoVM(fmt.Sprintf("no VM with the id or exact name %q (--list-vms shows them)", ref))
+	case 1:
+		return s, nil
+	}
+	return Server{}, fmt.Errorf("%d VMs are named %q; use the id", n, ref)
+}
+
+// Load is what SCP shows of a VM's work.
+func (c *Client) Load(ctx context.Context, id string) (platform.Load, error) {
+	l := platform.NoLoad
+	var r struct {
+		Cores num `json:"cores"`
+		CPU   struct {
+			Ratio *num `json:"ratio"` // of all its processors, 0 to 1
+		} `json:"cpu_status"`
+		IO struct {
+			Writes *num `json:"write_iops"`
+		} `json:"io_status"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/janus/20220725/servers/"+url.PathEscape(id), nil, nil, &r); err != nil {
+		return l, err
+	}
+	if l.Of = r.Cores.Int(); r.CPU.Ratio != nil {
+		l.CPUs = float64(*r.CPU.Ratio) * float64(l.Of)
+	}
+	if r.IO.Writes != nil {
+		l.Writes = float64(*r.IO.Writes)
+	}
+	return l, nil
 }
 
 // anyMAC: at least one card carries a MAC address.
@@ -862,10 +1054,15 @@ func (c *Client) FindServer(ctx context.Context, poolID, name string, macs []str
 	if poolID == "" || name == "" {
 		return Server{}, errors.New("scp: FindServer needs the pool and the VM name")
 	}
-	all, err := c.Servers(ctx, poolID, "")
+	all, err := c.Named(ctx, poolID, name)
 	if err != nil {
 		return Server{}, err
 	}
+	return c.FindIn(ctx, all, poolID, name, macs, owners...)
+}
+
+// FindIn is FindServer in a list of VMs that the caller has (Named).
+func (c *Client) FindIn(ctx context.Context, all []Server, poolID, name string, macs []string, owners ...string) (Server, error) {
 	want := map[string]bool{}
 	for _, m := range macs {
 		if m = normMAC(m); m != "" {
@@ -953,6 +1150,16 @@ func (e *ElsewhereError) Error() string {
 	}
 	return fmt.Sprintf("SCP lists a VM named %q in pool %s with the new VM's MAC address only in another project (%s), neither the admin project, where a VM made on HCI appears, nor the target tenant: it is not taken as the new VM and nothing is handed over. If the new VM is still to appear in SCP, hand over again later; otherwise look in SCP at who made that VM",
 		e.Name, e.Pool, strings.Join(at, "; "))
+}
+
+// Node is the node the VM runs on, "" for one that has none: SCP writes "<Auto>" there for a
+// VM that is off, in the language of the question. Taken for a host, all VMs that were off
+// were read one after the other (the lab, 2026-12-27).
+func (s Server) Node() string {
+	if strings.HasPrefix(s.HostName, "<") {
+		return ""
+	}
+	return s.HostName
 }
 
 // OnVMware: the VM lives on a VMware pool that SCP only manages. Its disks

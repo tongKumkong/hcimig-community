@@ -37,6 +37,7 @@ type fPD struct {
 	// A domain someone else made: Metro Availability, synchronous
 	// replication, inactive (the standby side).
 	metro, sync, inactive bool
+	keeps                 map[string]interface{} // the retention policy of its schedule, what it holds of other sites
 }
 
 // pdState: the protection domains made through the API.
@@ -228,6 +229,9 @@ func (f *fake) pdJSON(d *fPD) map[string]interface{} {
 		vms = append(vms, map[string]interface{}{"vm_id": v, "vm_name": f.vmName(v), "consistency_group": f.vmName(v), "app_consistent_snapshots": false})
 	}
 	out := map[string]interface{}{"name": d.name, "active": !d.inactive, "vms": vms, "cron_schedules": []interface{}{}, "metro_avail": nil, "sync_replications": []interface{}{}}
+	if d.keeps != nil {
+		out["cron_schedules"] = []interface{}{map[string]interface{}{"type": "DAILY", "every_nth": 1, "retention_policy": d.keeps}}
+	}
 	if d.metro {
 		out["metro_avail"] = map[string]interface{}{"role": "ACTIVE", "remote_site": "site-b", "storage_container": "default-container", "status": "ENABLED"}
 	}

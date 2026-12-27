@@ -51,6 +51,8 @@ func later(m *Manager, j *Job, d time.Duration) {
 	back(j.CutoverFor)
 	back(j.CutoverUntil)
 	back(j.CutoverPlan)
+	back(j.ShadowAt)
+	back(j.ShadowAsked)
 	for i := range j.Passes {
 		back(&j.Passes[i].Start)
 	}
@@ -230,7 +232,7 @@ func TestCopyAheadOfAPlannedCutover(t *testing.T) {
 	// Two days and two hours since the last one: about 21 minutes, half again
 	// and a quarter of an hour to spare: 47 minutes before the time.
 	at := m.compareStartsNow()["j1"]
-	if d := plan.Sub(at); d < 44*time.Minute || d > 50*time.Minute {
+	if d := plan.Sub(at); d < 44*time.Minute || d > 50*time.Minute+startsEvery {
 		t.Fatalf("it starts %s before the cutover", d)
 	}
 	if f := m.forecastFor(j); f == nil || f.CopyAt == nil || f.CompareAt != nil {
@@ -306,5 +308,21 @@ func TestCopyAheadOnlyWhereItHelps(t *testing.T) {
 	j.Params["catch_up"] = "off"
 	if need() {
 		t.Fatal("switched off for this machine")
+	}
+}
+
+// The copy ahead of a planned cutover has just ended, and nothing more is needed for
+// hours. The times that were worked out a moment before (for a page that is open) still
+// said that it is due: one more copy began at once, also in hours without copies.
+func TestNoSecondCopyAheadOfAPlannedCutover(t *testing.T) {
+	m, j, src := lateRig(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	at := time.Now().Add(6 * time.Hour)
+	j.CutoverPlan, j.Passes[0].Start = &at, time.Now().Add(-20*time.Hour)
+	j.Passes = append(j.Passes, Pass{OK: true, Start: time.Now().Add(-2 * time.Minute), Seconds: 119, Compared: 1 << 30})
+	m.cmpStarts, m.cmpStartsAt = map[string]time.Time{"j1": time.Now().Add(-2 * time.Minute)}, time.Now()
+	if m.compareTick(); j.State != "synced" || len(ordersOf(src, "sync")) != 0 {
+		t.Errorf("one more copy, 6 h before the cutover: %s\n%s", j.State, logOf(j))
 	}
 }

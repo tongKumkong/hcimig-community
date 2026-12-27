@@ -381,7 +381,7 @@ func TestAGroupThatWaitedForTheWordSaysThatTheServicesRunAgain(t *testing.T) {
 	})
 	f.until("the group says it", func(m *Manager) bool {
 		h := m.AppGroups["shop"].Cut.Hold
-		return h != nil && h.Why == "start-failed" && strings.Contains(h.Text, "run again on its source (the manager was not heard for 15m0s)") && strings.Join(h.Choices, ",") == "start-good"
+		return h != nil && h.Why == "start-failed" && strings.Contains(h.Text, "run again on its source (the manager was not heard for 15m0s)") && strings.Join(h.Choices, ",") == "start-good,give-up"
 	})
 	f.with(func(*Manager) {
 		if len(f.drv.did("start")) != 0 || db.SourceHold != nil {

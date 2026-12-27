@@ -22,7 +22,9 @@ package manager
 //   - when the final copy is over they go on by themselves: the next pass
 //     reads what was written since the last good copy (or compares
 //     everything where the source keeps no record) and sends only what the
-//     new VM does not have yet.
+//     new VM does not have yet;
+//   - they go on as well while the final copy waits for a source that takes
+//     long to shut down: it reads nothing until that is off (offwait.go).
 //
 // Each machine's record says it: "gives way to the cutover of <name>", and
 // when it goes on. The copies before a cutover (they run with the source on),
@@ -96,10 +98,7 @@ func (m *Manager) givesWay(j *Job) bool {
 // collector, the link between the sites). Never the datastore (above).
 // m.mu held.
 func (m *Manager) cutoverAhead(j *Job, src *Node) (*Job, string) {
-	idx := m.idx
-	if idx == nil {
-		idx = m.buildRunIdx()
-	}
+	idx := m.runIdxNow()
 	var best *Job
 	key := ""
 	for _, k := range m.gatesOf(j, src) {
@@ -136,8 +135,7 @@ func (m *Manager) yieldTurn(j *Job, src *Node) bool {
 		return false
 	}
 	if j.QueuedAt == nil {
-		now := m.now()
-		j.QueuedAt, j.WaitFrom = &now, nil
+		j.intoLine(m.now())
 	}
 	j.QueuedBehind, j.queueKey, j.QueueFor = c.Name, key, "the cutover of "+c.Name
 	if j.yieldTo != c.Name {
@@ -149,16 +147,22 @@ func (m *Manager) yieldTurn(j *Job, src *Node) bool {
 	return true
 }
 
-// yieldOver says, once, that the final copy j gave way to is over: "goes
-// on" only when it does; when the copy still waits for its turn at a gate
-// (queueIfBusy: waits), that it takes its place in the line again and for
-// what. The lab, release 143: "this copy goes on" was followed by 18
-// minutes in the host's one-at-a-time line, with no word of it. m.mu held.
+// yieldOver says, once, that the final copy j gave way to is over, or that it
+// reads nothing for a while: "goes on" only when it does; when the copy still
+// waits for its turn at a gate (queueIfBusy: waits), that it takes its place in
+// the line again and for what. The lab, release 143: "this copy goes on" was
+// followed by 18 minutes in the host's one-at-a-time line, with no word of it.
+// m.mu held.
 func (m *Manager) yieldOver(j *Job, waits bool) {
 	if j.yieldTo == "" {
 		return
 	}
 	over := "the cutover of " + j.yieldTo + " is over (its final copy has read its source): "
+	for _, c := range m.Jobs {
+		if c.Name == j.yieldTo && c.offTakesLong() {
+			over = "the source of " + c.Name + " takes long to shut down, and its final copy reads nothing until it is off: "
+		}
+	}
 	f := trace.F{"cutover": j.yieldTo}
 	if waits {
 		what := j.QueueFor
@@ -185,10 +189,7 @@ func (m *Manager) yieldOver(j *Job, waits bool) {
 // cutoverFirstTick pauses the copies that share a host or a site with a
 // final copy that runs. m.mu held.
 func (m *Manager) cutoverFirstTick() {
-	idx := m.idx
-	if idx == nil {
-		idx = m.buildRunIdx()
-	}
+	idx := m.runIdxNow()
 	var finals []*Job
 	for _, js := range idx {
 		for _, j := range js {
@@ -208,7 +209,7 @@ func (m *Manager) cutoverFirstTick() {
 				continue
 			}
 			for _, o := range idx[k] {
-				if !seen[o.ID] && o.State == "syncing" && running(o) && o.Stopping == nil && m.givesWay(o) {
+				if !seen[o.ID] && o.State == "syncing" && running(o) && o.Stopping == nil && m.givesWay(o) && !m.standsStill(o) {
 					seen[o.ID] = true
 					cand = append(cand, o)
 				}

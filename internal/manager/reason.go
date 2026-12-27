@@ -15,8 +15,12 @@ import (
 const reasonLen = 160
 
 // reasonOf: the reason of a machine that stopped, from its detail line; ""
-// when its cause already says what is wrong.
+// when its cause already says what is wrong. One that waits has a reason of its
+// own only for Hyper-V's merge: the cause says "another program".
 func reasonOf(cause, detail string) string {
+	if cause == "retrying:"+heldWait.step && mergeLine(detail) {
+		return mergeSays
+	}
 	step := strings.TrimPrefix(cause, "failed:")
 	if step == cause || heldWhy(step) != "" {
 		return ""

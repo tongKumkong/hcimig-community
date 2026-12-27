@@ -625,7 +625,7 @@ func TestCollectorRebootDuringCopy(t *testing.T) {
 	if st != "failed" || !retry || !strings.Contains(detail, "connection lost") {
 		t.Fatalf("after the collector went: %s %q retry %v", st, detail, retry)
 	}
-	// It cannot start again while the reader is gone: that try is spent.
+	// It cannot start again while the reader is gone: it waits for that in its line.
 	time.Sleep(20 * time.Millisecond)
 	m.schedulerTick()
 

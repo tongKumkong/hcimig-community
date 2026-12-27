@@ -97,6 +97,10 @@ var (
 	// offOrderTime: an agent that still reports this long after the order
 	// has not gone off with it (it goes off ten seconds after it took it).
 	offOrderTime = 20 * time.Second
+	// srcHeardWait: after a restart of this manager a source that is on may be silent for so
+	// long more: after a longer time without a manager it tries once a minute, and a try can
+	// take 20 seconds.
+	srcHeardWait = 75 * time.Second
 	// heldAutoFor: a cutover that waited for its source goes on by itself
 	// only when the source worked on for no longer than this after the
 	// final copy.
@@ -197,24 +201,30 @@ func agentInside(n *Node) bool {
 // the source and of the new VM: "look" (the source was on its network with
 // the addresses that were looked for, and nobody answered for them on the
 // new VM's), "tenant" (the new VM gets an address of a tenant's subnet that
-// does not contain the source's), "" (not known, or the same). m.mu held.
+// does not contain the source's), "address" (a person gave the new VM others, on
+// every card), "" (not known, or the same). m.mu held.
 func (m *Manager) networksApart(j *Job, r addrlook.Result, src *Node) string {
-	var ips []string
-	for _, a := range m.cutIPs(j) {
-		if ip := net.ParseIP(a); ip != nil && ip.To4() != nil && ip.IsGlobalUnicast() {
-			ips = append(ips, ip.To4().String())
-		}
-	}
+	// (A source that named no address: whether it holds the ones in its settings is not known.)
+	return m.apartFor(j, r, src, m.cutIPs(j))
+}
+
+// apartFor is networksApart for these addresses of the source. m.mu held.
+func (m *Manager) apartFor(j *Job, r addrlook.Result, src *Node, of []string) string {
+	ips := usableIPs(of)
 	if len(ips) == 0 {
-		return "" // the source named no address: whether it holds the ones in its settings is not known
+		return ""
 	}
-	away := true
+	away, renewed := true, true
 	for _, a := range ips {
 		away = away && m.tenantAway(j, a)
+		n := m.newFor(j, a)
+		renewed = renewed && n != "" && n != a
 	}
 	switch {
 	case away:
 		return "tenant"
+	case renewed:
+		return "address"
 	case r.Verdict != addrlook.Clear, j.Target != nil && j.Target.Pool != "":
 		return "" // a VM that is handed to SCP leaves the network the look was made on
 	case j.SrcOffFirst, j.SrcNetOffFirst, j.SrcWasOff && j.SrcStarted == nil, m.srcKnownOff(j), src == nil, src.Machine == nil, src.Machine.BootImage:
@@ -341,6 +351,9 @@ func (m *Manager) offWatchRun(id string, w *offWatch) {
 // their source when the manager was restarted. m.mu held.
 func (m *Manager) offWatchTick() {
 	for _, j := range m.Jobs {
+		if m.tellLost(j) {
+			continue
+		}
 		if j.offWatch == nil && j.State == "failed" && heldForSource(j) && j.busy == "" {
 			m.watchSourceOff(j, j.SourceHold.At)
 			if j.offWatch == nil {
@@ -348,6 +361,33 @@ func (m *Manager) offWatchTick() {
 			}
 		}
 	}
+}
+
+// tellLost: a cutover that waited for its source when the manager was started again, and whose
+// source still reports (toldLost), tells it again by itself: that is what the person who
+// ordered the cutover chose for it. Not one that has worked on for longer than a cutover goes
+// on by itself after: people may be back on it. Nor one that is in use again (usedAgain), nor
+// one that had answered already. A new VM that runs without its network also waits for a person:
+// their order to tell the source again leaves out how old the final copy is (offAgain). m.mu held.
+func (m *Manager) tellLost(j *Job) bool {
+	h, now := j.SourceHold, time.Now()
+	if j.State != "failed" || !heldForSource(j) || h.Why != "silent" || h.going || h.retold || j.busy != "" || j.VMCardsOff != nil || !m.toldLost(j, now) ||
+		h.Final == nil || now.Sub(*h.Final) > heldAutoFor || m.usedAgain(j, h.Final) || m.starterFor(j) == nil {
+		return false
+	}
+	h.retold, h.Again = true, true // it reports, so it can be told
+	j.logStep(trace.Info, "power.source-off", trace.PhStart, "the manager was started again while it waited for the source to go off, and the hcimig that was told still reports: it is told again", nil)
+	go func(id string) {
+		if err := m.Action(id, "source-off", ""); err != nil {
+			m.logf("job %s: the source was not told again: %v", id, err)
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if j := m.Jobs[id]; j != nil {
+				j.logStep(trace.Warn, "power.source-off", trace.PhFail, "the source was not told again: "+err.Error(), nil)
+			}
+		}
+	}(j.ID)
+	return true
 }
 
 // srcSigns is what can be seen of a source that was told to go off.
@@ -395,10 +435,28 @@ func (m *Manager) srcSignsOf(j *Job, now time.Time) srcSigns {
 	switch {
 	case w != nil && w.open && w.ans != nil && w.misses == 0:
 		s.there = w.ans.words() + " at " + clockAt(w.ans.At)
-	case !j.srcToldAt.IsZero() && heard.After(j.srcToldAt.Add(offOrderTime)) && now.Sub(heard) < PollWait+10*time.Second:
+	case !j.srcToldAt.IsZero() && heard.After(j.srcToldAt.Add(offOrderTime)) && now.Sub(heard) < PollWait+10*time.Second,
+		agentInside(src) && m.toldLost(j, now):
 		s.there = "the hcimig on it still reported at " + clockAt(heard)
 	}
 	return s
+}
+
+// toldLost: j's source was told to go off before this manager was started again, nothing is
+// known of an answer, and the hcimig that was told still reports. The order may have been lost
+// with this manager's memory: a source that carried it out is silent by now. m.mu held.
+func (m *Manager) toldLost(j *Job, now time.Time) bool {
+	src := m.Nodes[j.SourceNode]
+	return src != nil && (j.CutSrc == "off" || j.CutSrc == "net-off") && j.srcToldAt.IsZero() && j.srcOffAt.IsZero() &&
+		src.LastSeen.After(m.upSince.Add(offOrderTime)) && now.Sub(src.LastSeen) < PollWait+10*time.Second
+}
+
+// usedAgain: j's source, whose final copy ended at final, is the machine in use again: the
+// services that were stopped for that copy ran again, or it had gone off and somebody started
+// it. An order to go off that may have been lost is not given again by itself then. m.mu held.
+func (m *Manager) usedAgain(j *Job, final *time.Time) bool {
+	src := m.Nodes[j.SourceNode]
+	return m.servicesRanBy(j, m.now()) != "" || src != nil && final != nil && src.startedSince(*final)
 }
 
 // ownSilence: that nobody answers at the source's address any more is the
@@ -425,8 +483,8 @@ func (m *Manager) ownSilence(j *Job, src *Node, w *offWatch) bool {
 		}
 	}
 	for _, o := range m.Nodes {
-		if o == src || !agentInside(o) || !o.LastSeen.After(w.quiet) {
-			continue
+		if o == src || !agentInside(o) || !o.LastSeen.After(w.quiet) || wanSite(o) != wanSite(src) {
+			continue // (another site can have the same addresses)
 		}
 		for _, a := range nodeIPs(o) {
 			ip := net.ParseIP(a)
@@ -526,6 +584,9 @@ func offHold(mode, after string, said, ok bool, s srcSigns) string {
 // where the two networks do not meet. m.mu held.
 func (m *Manager) offWaits(j *Job, mode string, said, ok bool, s srcSigns) string {
 	why := offHold(mode, j.after(), said, ok, s)
+	if why != "" && m.offAlready(j) {
+		return "" // switched off since before the cutover: the two cannot meet (startUnsure)
+	}
 	if why == "" && !said && s.untaken && s.gone.IsZero() && m.svcUnconfirmed(j) {
 		return "silent"
 	}
@@ -536,8 +597,19 @@ func (m *Manager) offWaits(j *Job, mode string, said, ok bool, s srcSigns) strin
 // of the source had gone quiet, the two are on networks that do not meet,
 // or nothing could tell. said, ok: the word, when there was one. m.mu held.
 func (m *Manager) startUnsure(j *Job, said, ok bool, s srcSigns) {
-	order, state, _, byHand := j.offWords()
+	_, state, failed, byHand := j.offWords()
 	w := j.offWatch
+	if m.offAlready(j) {
+		what := "were not disconnected (see the line above)"
+		if !said {
+			what = "are not known to be disconnected: its platform did not say"
+		} else {
+			j.CutSrc = "was-off" // nothing was done to it
+		}
+		j.srcOffLate = true
+		j.logStep(trace.Warn, "power.source-off", trace.PhFail, "the source's network cards "+what+". It is switched off, so the new VM was started all the same. Disconnect them before anybody starts the source again", nil)
+		return
+	}
 	if !said && !s.gone.IsZero() && w != nil {
 		m.recordRanOn(j, s.gone.UTC(), j.srcOffHeld)
 		j.srcOffLate = true
@@ -554,12 +626,14 @@ func (m *Manager) startUnsure(j *Job, said, ok bool, s srcSigns) {
 	case said && ok:
 		what = "the source said that it goes " + state + ", and was still on"
 	case said:
-		what = "the source could not " + order
+		what = failed
 	}
 	why := "it had taken the order, and nothing hcimig can see says that it is still on"
 	switch {
 	case s.apart && j.NetApart == "tenant":
 		why = "the new VM goes to a tenant's network that does not contain the source's addresses, so the two cannot meet on one address"
+	case s.apart && j.NetApart == "address":
+		why = "the new VM has another address than the source, so the two cannot meet on one"
 	case s.apart:
 		why = "nobody answered for the source's addresses on the new VM's network while the source was on its own, so the two networks do not meet"
 	case said && ok:
@@ -600,8 +674,8 @@ func (m *Manager) srcStillOn(j *Job) {
 	if j.State != "done" || j.Check == nil {
 		return
 	}
-	order, _, _, _ := j.offWords()
-	u := &SrcUnsure{At: time.Now().UTC(), Text: "the source could not " + order, On: true}
+	_, _, failed, _ := j.offWords()
+	u := &SrcUnsure{At: time.Now().UTC(), Text: failed, On: true}
 	if j.SrcUnsure != nil {
 		u.Person = j.SrcUnsure.Person
 	}
@@ -623,6 +697,9 @@ type SrcUnsure struct {
 	Person bool `json:"person,omitempty"`
 	// Off: when it was heard that the source is off.
 	Off *time.Time `json:"off,omitempty"`
+	// Found: what was found of it after the cutover, "on-again" or "not-shut-down"
+	// (oldback.go). "": nothing had confirmed that it was off when the new VM started.
+	Found string `json:"found,omitempty"`
 }
 
 // rowSource: the check's row for a source that was not known to be off when
@@ -637,6 +714,20 @@ func (m *Manager) srcUnsureRow(j *Job, now time.Time) {
 	}
 	_, state, _, _ := j.offWords()
 	switch {
+	case j.sourceGone() && !u.On:
+		j.Check.set(rowSource, rowUnknown, u.Text, now)
+	case j.sourceGone():
+		j.Check.set(rowSource, rowLook, u.Text, now)
+	case u.Off != nil && u.later():
+		was := ""
+		if u.Found == foundOnAgain {
+			was = ", and had been on again after the cutover"
+		}
+		j.Check.set(rowSource, rowChecked, "the source is off: known since "+u.Off.Format(checkTime)+was, now)
+	case u.Found == foundOnAgain:
+		j.Check.set(rowSource, rowLook, u.Text+". What is written on it is not on the new VM: shut it down, or go back to it", now)
+	case u.Found == foundNotShut:
+		j.Check.set(rowSource, rowLook, u.Text+". What is written on it is not on the new VM: try again, or shut it down on its own platform", now)
 	case u.Off != nil:
 		j.Check.set(rowSource, rowChecked, "the source is "+state+": known since "+u.Off.Format(checkTime)+", after the new VM was started", now)
 	case u.On:
@@ -843,27 +934,24 @@ func (m *Manager) heldDetail(j *Job) string {
 		}
 		when = append(when, "its address has not answered for "+minutesWords(quiet))
 	}
-	auto := ""
-	if len(when) > 0 {
-		auto = " when " + strings.Join(when, ", or when ")
-	}
+	auto := strings.Join(when, ", or when ")
 	switch {
 	case runs && n.Error != "":
 		return "the new VM runs without its network: " + platformWord(m.driverName(j)) + " did not connect its network cards (" + clip(n.Error, 300) + "). Connect them here once more, or on the platform and then here"
 	case runs:
 		d := "the new VM runs without its network: the source is not confirmed " + state + seen + ", and the two must not be on the network together. Check the source (" + byHand + " if it is still on), then connect the network"
 		if auto != "" {
-			d += ". It is connected by itself" + auto
+			d += ". It is connected by itself when " + auto
 		}
 		return d
 	}
-	meet := "the two must not be on the network together"
+	meet := ", and the two must not be on the network together"
 	if j.NetApart != "" {
-		meet = "the two must not be in use at once"
+		meet = ", and the two must not be in use at once"
 	}
-	d := "the new VM is ready but was not started: the source is not confirmed " + state + seen + ", and " + meet + h.servicesBack() + ". Check the source (" + byHand + " if it is still on), then start the new VM"
+	d := "the new VM is ready but was not started: the source is not confirmed " + state + seen + meet + h.servicesBack() + ". Check the source (" + byHand + " if it is still on), then start the new VM"
 	if auto != "" {
-		d += ". It starts by itself" + auto
+		d += ". It starts by itself when " + auto
 	}
 	return d
 }
@@ -1211,6 +1299,7 @@ func (m *Manager) connectNew(j *Job) error {
 	m.traceDriver(drv, j)
 	waited := j.State != "done"
 	err = m.platform(j, "connecting the new VM's network cards", func() error {
+		m.strangerLook(j, true)
 		_, err := sw.SetCards(j.VM, true, n.Cards)
 		if err != nil {
 			time.Sleep(cardsAgain)
@@ -1243,6 +1332,12 @@ func (m *Manager) connectNew(j *Job) error {
 		j.StartedAnyway = startedNoNet + without.String()
 	}
 	if !waited {
+		m.looksAnew(j)
+		if c := j.Check; c != nil && c.Waits == "" {
+			if c.Waits = m.unseenWaits(j); c.Waits != "" { // from now on it can be seen
+				m.checkReopen(j)
+			}
+		}
 		m.checkRow(j, rowAddr, rowDone, "its network cards, left disconnected at the start, were connected at "+time.Now().UTC().Format(checkTime))
 		m.save()
 		return nil

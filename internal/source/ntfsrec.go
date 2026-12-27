@@ -76,9 +76,14 @@ var metaRecordsAlways = []struct {
 // (ntfsRewritten), and its record would give the whole allocated journal.
 var extendKids = []string{"$ObjId", "$Quota", "$Reparse", "$Deleted"}
 
+// errRecordFree: a file record is not in use, so its file is gone.
+var errRecordFree = errors.New("not in use")
+
 // Attribute types (the ones looked at).
 const (
+	attrStandard   = 0x10
 	attrList       = 0x20
+	attrFileName   = 0x30
 	attrData       = 0x80
 	attrIndexRoot  = 0x90
 	attrIndexAlloc = 0xA0
@@ -357,7 +362,7 @@ func parseRecord(rec []byte) ([]recAttr, error) {
 		return nil, errors.New("it is not a file record")
 	}
 	if rec[22]&0x01 == 0 {
-		return nil, errors.New("the file record is not in use")
+		return nil, fmt.Errorf("the file record is %w", errRecordFree)
 	}
 	used := int(le32b(rec[24:]))
 	if used <= 0 || used > len(rec) {
@@ -480,6 +485,18 @@ func recordRuns(src recordSource, num int64, want func(typ uint32, name string) 
 // recordParts: the attributes whose runs recordRuns gives. One that is in many
 // pieces on the disk comes in several parts.
 func recordParts(src recordSource, num int64, want func(typ uint32, name string) bool) ([]recAttr, error) {
+	all, err := recordAttrs(src, num, want)
+	var out []recAttr
+	for _, a := range all {
+		if a.NonResident {
+			out = append(out, a)
+		}
+	}
+	return out, err
+}
+
+// recordAttrs: the same with those that lie in the file record itself.
+func recordAttrs(src recordSource, num int64, want func(typ uint32, name string) bool) ([]recAttr, error) {
 	rec, err := src.Record(num)
 	if err != nil {
 		return nil, err
@@ -488,7 +505,7 @@ func recordParts(src recordSource, num int64, want func(typ uint32, name string)
 	if err != nil {
 		return nil, err
 	}
-	pick := func(a recAttr) bool { return a.NonResident && (want == nil || want(a.Type, a.Name)) }
+	pick := func(a recAttr) bool { return want == nil || want(a.Type, a.Name) }
 	var out []recAttr
 	var list []byte
 	haveList := false

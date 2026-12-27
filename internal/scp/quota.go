@@ -67,8 +67,8 @@ func (q *Quotas) Pool(poolID string) PoolQuota {
 // and reduces them per pool to cores, memory (MB) and each storage class
 // ("storage_tag::<id>", MB): limit from az_quotas.hard_limit, in use from
 // separated_quotas.in_use. Tenant and pool names are filled in from the
-// tenant list.
-func (c *Client) Quotas(ctx context.Context, tenantID string) (*Quotas, error) {
+// tenant list: known, or read.
+func (c *Client) Quotas(ctx context.Context, tenantID string, known ...Tenant) (*Quotas, error) {
 	if tenantID == "" {
 		return nil, errors.New("scp: Quotas needs a tenant id (with no tenant, no quota applies: see Room)")
 	}
@@ -139,17 +139,18 @@ func (c *Client) Quotas(ctx context.Context, tenantID string) (*Quotas, error) {
 			})
 		}
 	}
-	if ts, err := c.Tenants(ctx); err == nil { // names only: best effort
-		for _, t := range ts {
-			if t.ID != tenantID {
-				continue
-			}
-			q.TenantName = t.Name
-			for _, tp := range t.Pools {
-				q.PoolNames[tp.ID] = tp.Name
-				if p := q.Pools[tp.ID]; p != nil && tp.Name != "" {
-					p.PoolName = tp.Name
-				}
+	if len(known) == 0 {
+		known, _ = c.Tenants(ctx) // names only: best effort
+	}
+	for _, t := range known {
+		if t.ID != tenantID {
+			continue
+		}
+		q.TenantName = t.Name
+		for _, tp := range t.Pools {
+			q.PoolNames[tp.ID] = tp.Name
+			if p := q.Pools[tp.ID]; p != nil && tp.Name != "" {
+				p.PoolName = tp.Name
 			}
 		}
 	}
@@ -192,14 +193,14 @@ func Fit(q *Quotas, poolID string, need Need) (bool, string) {
 	pool := orText(q.PoolNames[poolID], orText(p.PoolName, poolID))
 	n := need.count()
 	var short []string
-	check := func(a Amount, want int64, what, unit string) {
-		if want <= 0 || a.Limit < 0 || a.Left() >= want {
-			return
-		}
-		short = append(short, fmt.Sprintf("tenant %s has %d%s %s left in pool %s: needs %d%s%s", tenant, a.Left(), unit, what, pool, want, unit, need.forWhat()))
+	lacks := func(a Amount, want int64) bool { return want > 0 && a.Limit >= 0 && a.Left() < want }
+	// Each sentence stands whole: the console knows it by its words (ms.tq* in i18n.js).
+	if want := int64(need.Cores) * n; lacks(p.Cores, want) {
+		short = append(short, fmt.Sprintf("tenant %s has %d cores left in pool %s: needs %d%s", tenant, p.Cores.Left(), pool, want, need.forWhat()))
 	}
-	check(p.Cores, int64(need.Cores)*n, "cores", "")
-	check(p.MemoryMB, need.MemoryMB*n, "of memory", " MB")
+	if want := need.MemoryMB * n; lacks(p.MemoryMB, want) {
+		short = append(short, fmt.Sprintf("tenant %s has %d MB of memory left in pool %s: needs %d MB%s", tenant, p.MemoryMB.Left(), pool, want, need.forWhat()))
+	}
 	tags := make([]string, 0, len(need.DiskMB))
 	for t := range need.DiskMB {
 		tags = append(tags, t)
@@ -210,7 +211,9 @@ func Fit(q *Quotas, poolID string, need Need) (bool, string) {
 		if !ok {
 			s = StorageAmount{TagID: t, Name: t}
 		}
-		check(s.Amount, need.DiskMB[t]*n, "of storage "+orText(s.Name, t), " MB")
+		if want := need.DiskMB[t] * n; lacks(s.Amount, want) {
+			short = append(short, fmt.Sprintf("tenant %s has %d MB of storage %s left in pool %s: needs %d MB%s", tenant, s.Left(), orText(s.Name, t), pool, want, need.forWhat()))
+		}
 	}
 	if len(short) == 0 {
 		return true, ""

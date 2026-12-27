@@ -1,9 +1,10 @@
 package manager
 
 // Calls the manager makes to an address of the customer's: a notification
-// webhook (notify.go) and a cutover hook (hooks.go).
+// webhook (notify.go) and a cutover hook (hooks.go); and to LINE, when an
+// admin set that up for notifications (notifyline.go).
 //
-// The rules are the same for both:
+// The rules are the same for all:
 //
 //   - HTTPS only. The server's certificate is checked against the system's
 //     certificate authorities, or against a pinned SHA-256 fingerprint when
@@ -50,12 +51,13 @@ var outRoots *x509.CertPool
 // outAnswerMax: how much of an answer's body is read and kept.
 const outAnswerMax = 600
 
-// outCall is one POST.
+// outCall is one call: a POST (postOut), or a question (getOut).
 type outCall struct {
 	URL         string
-	Fingerprint string // pinned SHA-256 of the server's certificate; "" = the system's authorities
-	Secret      string // signs the body when not ""
-	Event       string // X-Hcimig-Event
+	Fingerprint string            // pinned SHA-256 of the server's certificate; "" = the system's authorities
+	Secret      string            // signs the body when not ""
+	Event       string            // X-Hcimig-Event; "": the other side knows nothing of hcimig, and gets none of its headers
+	Header      map[string]string // what the other side asks for; never in a log
 	Body        []byte
 	Timeout     time.Duration
 }
@@ -67,6 +69,7 @@ type outResult struct {
 	Answer string // the first characters of the answer's body, one line
 	Err    string // why there was no answer, in plain words
 	Took   time.Duration
+	raw    []byte // the beginning of the answer's body as it came
 }
 
 // ok: the server answered 2xx.
@@ -167,7 +170,12 @@ func outSign(secret string, body []byte) string {
 }
 
 // postOut makes the call. Never under m.mu.
-func postOut(c outCall) outResult {
+func postOut(c outCall) outResult { return callOut(http.MethodPost, c) }
+
+// getOut asks for a small document. Never under m.mu.
+func getOut(c outCall) outResult { return callOut(http.MethodGet, c) }
+
+func callOut(method string, c outCall) outResult {
 	res := outResult{ID: proto.NewToken()[:16]}
 	t0 := time.Now()
 	u, err := checkOutURL(c.URL)
@@ -190,15 +198,22 @@ func postOut(c outCall) outResult {
 	}
 	defer tr.CloseIdleConnections()
 	cl := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(c.Body))
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(c.Body))
 	if err != nil {
 		res.Err = "the address cannot be used"
 		return res
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("User-Agent", "hcimig-manager")
-	req.Header.Set("X-Hcimig-Event", c.Event)
-	req.Header.Set("X-Hcimig-Delivery", res.ID)
+	if c.Event != "" {
+		req.Header.Set("X-Hcimig-Event", c.Event)
+		req.Header.Set("X-Hcimig-Delivery", res.ID)
+	}
+	for k, v := range c.Header {
+		req.Header.Set(k, v)
+	}
 	if c.Secret != "" {
 		req.Header.Set("X-Hcimig-Signature", outSign(c.Secret, c.Body))
 	}
@@ -210,8 +225,8 @@ func postOut(c outCall) outResult {
 	}
 	defer resp.Body.Close()
 	res.Status = resp.StatusCode
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, outAnswerMax))
-	res.Answer = outLine(trace.Redact(string(b)), 300)
+	res.raw, _ = io.ReadAll(io.LimitReader(resp.Body, outAnswerMax))
+	res.Answer = outLine(trace.Redact(string(res.raw)), 300)
 	res.Took = time.Since(t0)
 	return res
 }

@@ -17,6 +17,7 @@ import (
 
 	"hcimig/internal/manager"
 	"hcimig/internal/netshut"
+	"hcimig/internal/sockets"
 	"hcimig/internal/source"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
@@ -78,6 +79,7 @@ var netWarmMax, netWarmSay = 2 * time.Minute, 10 * time.Second
 // netDoor is a network that is shut (*netshut.Door).
 type netDoor interface {
 	Beat() error
+	Holds(wait time.Duration) error
 	Stay(wait time.Duration) error
 	Open()
 	Ended() <-chan struct{}
@@ -106,6 +108,9 @@ var netHere = struct {
 	can   func() bool
 	needs func() source.NetNeeds
 	warm  func() netHelper
+	// hangUp closes what this machine's programs opened to other machines, and
+	// says how many connections that were.
+	hangUp func() (int, func())
 	// outlast has Windows tell this process only after its services that the
 	// machine goes down, at this level; false: it may be told before them.
 	outlast func(level int) bool
@@ -119,6 +124,7 @@ var netHere = struct {
 		withoutWindow(cmd)
 		return netProcess{netshut.Warm(cmd, selfPath())}
 	},
+	hangUp:  sockets.HangUp,
 	outlast: outlastServices,
 	clear:   netshut.Clear,
 }
@@ -309,11 +315,16 @@ func shutNetwork(c *mgrClient, lt *trace.Logger, cmd manager.Command, target str
 		not(fmt.Sprintf("the process that shuts it was not ready %s after its start (this machine is very slow to start programs now)", time.Since(warm.began).Round(time.Second)))
 		return
 	}
-	door, err := warm.h.Shut(netshut.Plan{Program: selfPath(), LetIn: append(managerAddrs(c), cmd.LetIn...), Servers: needs.Servers})
+	open := openNow(source.OpenFilesNow) // before the rest: it can take two seconds
+	plan := netshut.Plan{Program: selfPath(), LetIn: append(managerAddrs(c), cmd.LetIn...), Servers: needs.Servers}
+	hung, _ := netHere.hangUp()
+	sp.Set("closed", hung)
+	door, err := warm.h.Shut(plan)
 	if err != nil {
 		not(err.Error())
 		return
 	}
+	netHere.hangUp() // what called again before it was shut
 	n := &shutNet{job: cmd.Job, pass: cmd.Pass, since: time.Now(), door: door, gone: make(chan struct{})}
 	n.unhook = onSignal(func() { openNet(n, "hcimig is being stopped on this machine", trace.Warn) })
 	netKept.Lock()
@@ -328,8 +339,48 @@ func shutNetwork(c *mgrClient, lt *trace.Logger, cmd manager.Command, target str
 	if len(needs.Servers) > 0 {
 		sp.Set("file_servers", needs.Servers)
 	}
-	sp.EndMsg(nil, fmt.Sprintf("this machine's network is shut for everything but hcimig: open connections are cut, remote control too, and nobody can store anything here any more that the new VM would not have. "+
+	calls := ""
+	if hung > 0 {
+		calls = fmt.Sprintf("The %d connections that its programs had opened to other machines were closed first, so that none of these keeps a place for this machine. ", hung)
+	}
+	sp.EndMsg(nil, fmt.Sprintf("this machine's network is shut for everything but hcimig: open connections are cut, remote control too, and nobody can store anything here any more that the new VM would not have. "+calls+
 		"It opens by itself when the cutover does not happen, when the manager is not reached for %s, when no order comes for %s after the copy, and when hcimig ends or Windows restarts", pauseNoContact, pauseHoldMax))
+	if said := openWords(open); said != "" {
+		lt.Event(trace.Info, "source.net-shut", said, trace.F{"open_files": open.Files, "computers": open.Computers})
+	}
+}
+
+// openNow: what others have open in the shared folders at this moment. The final copy
+// waits two seconds for it at most.
+func openNow(ask func() (source.OpenFiles, bool)) source.OpenFiles {
+	said := make(chan source.OpenFiles, 1)
+	go func() {
+		open, _ := ask()
+		said <- open
+	}()
+	select {
+	case open := <-said:
+		return open
+	case <-time.After(2 * time.Second):
+		return source.OpenFiles{}
+	}
+}
+
+// openWords is that for the record; "" when nothing was open.
+func openWords(o source.OpenFiles) string {
+	if o.Files == 0 {
+		return ""
+	}
+	files, who := "a file", "another computer"
+	if o.Files > 1 {
+		files = fmt.Sprintf("%d files", o.Files)
+	}
+	if o.Computers > 1 {
+		who = fmt.Sprintf("%d other computers", o.Computers)
+	} else if o.Computers == 0 {
+		who = "others"
+	}
+	return "when this machine's network was shut, " + files + " in its shared folders could be written to by " + who + ": one that was being written to at that moment may be damaged"
 }
 
 // netThrough: hcimig's own ways are open, with new connections: the manager
@@ -363,21 +414,28 @@ func netThrough(c *mgrClient, cmd manager.Command, target string) error {
 // look at this machine mostly comes from one of them; the others are in the
 // order (Command.LetIn).
 func managerAddrs(c *mgrClient) (out []string) {
-	u, err := url.Parse(c.base)
-	if err != nil {
-		return nil
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	ips, _ := net.DefaultResolver.LookupIPAddr(ctx, u.Hostname())
-	for _, ip := range ips {
-		out = append(out, ip.IP.String())
-	}
-	if c.names != nil {
-		// A domain controller's own DNS service may be stopped by now.
-		if a := c.names.last(u.Hostname()); a != "" && !hasName(out, a) {
+	add := func(a string) {
+		if a != "" && !hasName(out, a) {
 			out = append(out, a)
 		}
+	}
+	// All that it is known at: this program may have to go on at another one.
+	c.mu.Lock()
+	at := append([]string{c.base}, c.places.but(c.base)...)
+	c.mu.Unlock()
+	for _, a := range at {
+		u, err := url.Parse(a)
+		if err != nil {
+			continue
+		}
+		ips, _ := net.DefaultResolver.LookupIPAddr(ctx, u.Hostname())
+		for _, ip := range ips {
+			add(ip.IP.String())
+		}
+		// A domain controller's own DNS service may be stopped by now.
+		add(c.names.last(u.Hostname()))
 	}
 	return out
 }

@@ -24,7 +24,7 @@ func TestLeftAloneLine(t *testing.T) {
 		level string
 		has   string
 	}{
-		{&Job{StartDest: true}, run, trace.Warn, "both will be on the network"},
+		{&Job{StartDest: true}, run, trace.Warn, "both will be on the network with the same name and, where the new VM keeps it, the same address"},
 		{&Job{StartDest: false}, run, trace.Info, "The new VM is not started"},
 		{&Job{StartDest: true}, img, trace.Info, "started from the hcimig image"},
 		{&Job{StartDest: true}, file, trace.Info, "a disk image file"},
@@ -33,9 +33,16 @@ func TestLeftAloneLine(t *testing.T) {
 		{&Job{StartDest: true, KeepMAC: true}, img, trace.Warn, "one MAC address on one network"},
 		{&Job{StartDest: false, KeepMAC: true}, img, trace.Info, "started from the hcimig image"},
 	} {
-		lvl, text := leftAloneLine(c.j, c.src, false)
+		lvl, text := leftAloneLine(c.j, c.src, false, false)
 		if lvl != c.level || !strings.Contains(text, c.has) || strings.HasSuffix(text, "while it is") || !strings.HasPrefix(text, "nothing is done to the source") {
 			t.Errorf("start %v, source %s: level %q text %q", c.j.StartDest, c.src.Name, lvl, text)
+		}
+	}
+	// Where a person starts the new VMs, hcimig does not start this one, whatever was chosen
+	// (the lab, 27 December: "the new VM is started as the last step of the cutover").
+	for off, has := range map[bool]string{false: "The new VM is not started; do not start it with the same address", true: "it was off before the cutover and stays off, as it is. Do not start the source while"} {
+		if lvl, text := leftAloneLine(&Job{StartDest: true, KeepMAC: true}, run, off, true); lvl != trace.Info || !strings.Contains(text, has) || strings.Contains(text, "is started") {
+			t.Errorf("by hand, off %v: level %q text %q", off, lvl, text)
 		}
 	}
 }

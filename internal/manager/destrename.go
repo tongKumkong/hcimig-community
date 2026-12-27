@@ -76,6 +76,11 @@ func (m *Manager) renameDestination(old, to string) (int, error) {
 		if j.Target != nil && j.Target.Destination == old {
 			j.Target.Destination, hit = to, true
 		}
+		for i := range j.LeftCopies {
+			if j.LeftCopies[i].Destination == old {
+				j.LeftCopies[i].Destination = to
+			}
+		}
 		if hit {
 			j.logStep(trace.Info, "job.option", trace.PhOK, fmt.Sprintf("its destination %s is called %s now", old, to), trace.F{"destination": to, "was": old})
 			n++

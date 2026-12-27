@@ -140,7 +140,8 @@ func TestASourceLeftOffIsSaidOff(t *testing.T) {
 	defer m.mu.Unlock()
 	src := &Node{ID: "s", Name: "s", Kind: "agent", LastSeen: time.Now(), Machine: &inventory.Machine{Platform: "vmware"}, Power: "off", PowerAt: time.Now()}
 	m.Nodes[src.ID] = src
-	j := &Job{ID: "j", Name: "j", SourceNode: src.ID, SourceAfter: "keep", StartDest: true, State: "cutover"}
+	m.Dests["h"] = &Destination{Name: "h", Driver: "hci"}
+	j := &Job{ID: "j", Name: "j", SourceNode: src.ID, Destination: "h", SourceAfter: "keep", StartDest: true, State: "cutover"}
 	m.Jobs["j"] = j
 	m.sourceOff(j, src)
 	l := strings.Join(j.Log, "\n")

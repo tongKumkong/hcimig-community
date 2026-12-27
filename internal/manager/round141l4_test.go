@@ -84,6 +84,30 @@ func TestWentBackShutDownHoldsNoWrites(t *testing.T) {
 	}
 }
 
+// The snapshot of the final copy may still be being removed when the report is made: that
+// is no reason to look at the source.
+func TestReportSaysThatTheSnapshotIsBeingRemoved(t *testing.T) {
+	made, gone := reportStep{Step: "source.snapshot", Result: "ok"}, reportStep{Step: "source.snapshot-remove", Result: "ok"}
+	for _, c := range []struct {
+		r    *reportMachine
+		say  string
+		bold bool
+	}{
+		{&reportMachine{FinalOK: true, Removing: true, Steps: []reportStep{made}}, "p.chg.going", false},
+		{&reportMachine{FinalOK: true, Steps: []reportStep{made, gone}}, "p.chg.gone", false},
+		{&reportMachine{FinalOK: true, Steps: []reportStep{made}}, "p.chg.notsaid", true},
+	} {
+		for _, lang := range []string{"en", "th"} {
+			w := reportWords[lang]
+			p := &reportPage{reportView: reportView{M: c.r, w: w}, W: w}
+			reportCtx{w: w, z: time.UTC}.changes(p)
+			if len(p.Changes) == 0 || p.Changes[0].Still != w[c.say] || w[c.say] == "" || p.Changes[0].Bold != c.bold {
+				t.Errorf("%s, %s: %+v", lang, c.say, p.Changes)
+			}
+		}
+	}
+}
+
 // The machine's own page gives the paused time the group report gives.
 func TestMachinePageSaysHowLongWritesWerePaused(t *testing.T) {
 	at := time.Date(2026, 12, 10, 21, 7, 22, 0, time.UTC)

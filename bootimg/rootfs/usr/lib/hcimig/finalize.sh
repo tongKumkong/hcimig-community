@@ -29,7 +29,12 @@
 #   restore_ip=0   do not give a Windows its fixed IP settings back (see winnet)
 #   card_addrs=<json>  [{"ip":"..","cidr":"..","gw":"..","dhcp":true}] per new card, in
 #                  order ({} where nothing is known): the address the new VM's
-#                  network has for it (a subnet of an SCP tenant; see cardaddrs)
+#                  network has for it (a subnet of an SCP tenant; see cardaddrs).
+#                  "set":true: a person chose it, and it is written into the copied
+#                  system, with "dns":"a b" where some were given. "was":"a b": the
+#                  addresses this card had on the source, its own first.
+#                  "tenant":true: the platform's tools would set it as well (see
+#                  linuxaddrs, and wn_refit for Windows)
 #   remove_old_tools=0  do not take the old platform's guest tools (VMware Tools,
 #                  open-vm-tools ...) out of the copied system (see oldtools)
 #   tools_report_token, tools_report_job, tools_report_url (base URLs,
@@ -109,6 +114,9 @@ label_like() { # new reference
   [ -n "$v" ] && setfattr -h -n security.selinux -v "$v" "$1" 2>/dev/null
   return 0
 }
+# plain_name TEXT: the name for which fstab writes a blank as "\040", and /dev/disk as
+# "\x20". For %b an octal number has a 0 in front: without it "\0401" is one sign.
+plain_name() { printf '%b' "$(sed -E 's/\\([0-7]{3})/\\0\1/g' <<< "$1")"; }
 part_of() { # disk-device partition-number -> partition device
   case "$1" in *[0-9]) echo "${1}p$2" ;; *) echo "$1$2" ;; esac
 }
@@ -218,6 +226,85 @@ old_boot() { # DEVICE
   fact partitions boot_sector "$1: $out"
 }
 # END oldboot -------------------------------------------------------------------
+# BEGIN newdisks ----------------------------------------------------------------
+# The disks that the new VM gets new and empty, as a person chose. `hcimig new-disks`
+# writes the partition table that such a disk had, and in its partitions new file systems
+# with the ids, names and features of the old ones, so that the system finds each of them
+# where it was, and with the same rights on its first folder. It comes before anything
+# here looks at the disks. A disk for which that does not work out stays empty: it is
+# named, and a system that mounts it is made to start without it, as for a disk that was
+# left out.
+NEW_DISKS=" "
+new_disks() {
+  local how n dev what name bad=0
+  jq -e 'any(.machine.disks[]?; .new != null)' "$JOB" >/dev/null 2>&1 || return 0
+  mark newdisks start
+  while read -r how n dev what; do
+    case "$how" in made|failed|rights) name=$(jq -r ".machine.disks[$n].name // \"disk $n\"" "$JOB" | tr -d '\000-\037') ;; esac
+    case "$how" in
+      made) NEW_DISKS="$NEW_DISKS$dev "
+        log "$name ($dev) is new and empty, as chosen: made again with $what"; fact newdisks "disk$n" "$dev: $what" ;;
+      rights) warn "$name is new and empty, as chosen, but its first folder does not have the permissions that it had: on a new volume every account that can sign in may write and delete. Set them on the new VM as they were on the source (Properties of the drive, Security). hcimig could not do it for $what" ;;
+      failed) bad=$((bad+1))
+        warn "$name was to be new and empty, and its file system could not be made: $what. The new VM starts without it. Make a file system on $dev there, for the same folder or drive letter" ;;
+      *) bad=$((bad+1)); warn "the disks that were to be new and empty could not be made: $how $n $dev $what" ;;
+    esac
+  done < <("${HCIMIG_BIN:-/usr/bin/hcimig}" new-disks "$JOB" 2>&1)
+  if [ "$bad" = 0 ]; then mark newdisks ok; else mark newdisks fail "$bad of them could not be made"; fi
+}
+# new_needed ROOT: the copied system needs what was on such a disk. The manager stops the
+# cutover then (RESULT needed=).
+new_needed() {
+  local l
+  [ "$NEW_DISKS" != " " ] && l=$("${HCIMIG_BIN:-/usr/bin/hcimig}" new-disks --needed "$1" "$JOB" 2>/dev/null) && [ -n "$l" ] || return 0
+  log "RESULT needed=$l"
+}
+# new_folders ROOT: what fstab of a Linux wants to find on such a disk: the folders that it
+# binds from there or mounts something at, and the SELinux label of the disk's first one.
+new_folders() {
+  local d src mp type opts s m o t l made sel=0
+  [ "$NEW_DISKS" != " " ] && [ -f "$1/etc/fstab" ] || return 0
+  case "$(sed -n 's/^[[:space:]]*SELINUX=[[:space:]]*\([a-z]*\).*/\1/p' "$1/etc/selinux/config" 2>/dev/null | tail -n 1)" in
+    ''|disabled) ;; *) [ -z "$(sel_label "$1/etc")" ] || sel=1 ;;
+  esac
+  while read -r src mp type opts; do
+    case "$mp" in /?*) ;; *) continue ;; esac
+    d=$(resolve_spec "$(plain_name "$src")"); [ -b "$d" ] || continue
+    case "$NEW_DISKS" in *" $d "*|*" /dev/$(lsblk -ndo PKNAME "$d" 2>/dev/null | head -n 1) "*) ;; *) continue ;; esac
+    mp=$(plain_name "${mp%/}"); t=$(mktemp -d); made=""
+    if mount "$d" "$t" 2>/dev/null; then
+      if [ "$sel" = 1 ]; then
+        l=$(guest_run 120 matchpathcon -n "$mp" 2>/dev/null)
+        grep -qE "$SEL_LABEL_RE" <<< "$l" && setfattr -h -n security.selinux -v "$l" "$t" 2>/dev/null && fact newdisks label "$mp: $l"
+      fi
+      while read -r s m o; do
+        s=$(plain_name "$s"); m=$(plain_name "$m")
+        case ",$o," in *,bind,*|*,rbind,*) ;; *) s="" ;; esac
+        for o in "$s" "$m"; do
+          case "$o" in */../*|*/..) continue ;; "$mp"/?*) ;; *) continue ;; esac
+          [ -d "$t${o#"$mp"}" ] || { mkdir -p "$t${o#"$mp"}" && made="$made${made:+, }$o"; }
+        done
+      done < <(awk '!/^[[:space:]]*(#|$)/ && NF > 3 {print $1, $2, $4}' "$1/etc/fstab")
+      umount "$t"
+      [ -z "$made" ] || { log "$mp is new and empty: made in it, because fstab names them: $made"; fact newdisks folders "$made"; }
+    fi
+    rmdir "$t"
+  done < <(awk '!/^[[:space:]]*(#|$)/ && NF > 2 {print $1, $2, $3, $4}' "$1/etc/fstab")
+}
+# END newdisks ------------------------------------------------------------------
+# let_go: a look at the copied disks between two copies (probe-guest) that was
+# ended in the middle, on slow storage, can have left its RAID sets, volumes or a
+# file system open. They were opened to be read only and would stay so: what has
+# to play back its journal could not be opened here, and nothing be changed.
+let_go() {
+  local i devs="" p=${0%/*}/probe-guest
+  [ -x "$p" ] || return 0
+  for i in $(seq 0 $((NDISK-1))); do devs="$devs $(jq -r ".targets[$i].device" "$JOB")"; done
+  HCIMIG_PROBE_DISKS=${devs# } "$p" --let-go >/dev/null 2>&1 ||
+    warn "an earlier look at the copied disks still has them open, for reading only. If this system is not found or cannot be changed now, restart the new VM and cut over again"
+}
+let_go
+new_disks
 mark partitions start
 udevadm settle -t 20 2>/dev/null
 for i in $(seq 0 $((NDISK-1))); do
@@ -299,6 +386,8 @@ md_report() {
     [ -d "$m" ] || continue
     n=${m%/md}; n=${n##*/}
     lvl=$(cat "$m/level" 2>/dev/null); want=$(cat "$m/raid_disks" 2>/dev/null)
+    # Put together before, to be read only: nothing could be changed on it.
+    [ "$(cat "$m/array_state" 2>/dev/null)" != readonly ] || mdadm --readwrite "/dev/$n" >/dev/null 2>&1
     deg=$(cat "$m/degraded" 2>/dev/null); st=$(cat "$m/array_state" 2>/dev/null)
     mem=$(ls "$MD_SYS/block/$n/slaves" 2>/dev/null | tr '\n' ' '); mem=${mem% }
     have=0; [ -n "$mem" ] && have=$(echo "$mem" | wc -w | tr -d ' ')
@@ -958,6 +1047,7 @@ HCIMIG_BIN=${HCIMIG_BIN:-/usr/bin/hcimig}
 HIVE_WHY=""    # why the last call failed
 HIVE_STATE=""  # what hive_load found (clean, applied, lost), or damaged
 WIN_DAMAGED="" # the registry file whose writing began and did not end (starts_result)
+WIN_TORN=""    # the registry file that is damaged in this copy already (starts_windows)
 
 # room_on PATH: free kilobytes of its file system.
 room_on() { df -Pk "$1" 2>/dev/null | awk 'NR==2{print $4}' | grep . || echo 0; }
@@ -1016,11 +1106,19 @@ hive_load() {
   esac
 }
 
+# HIVE_KNOWN: the registry files that were found whole, with nothing left for them in a log, or
+# that were written here. A big one is looked through (about a second) again only when it is
+# not the file any more that it was then (hive_is).
+declare -A HIVE_KNOWN=()
+hive_is() { stat -c '%d %i %s %y %z' "$1" 2>/dev/null; }
+hive_known() { [ -n "${HIVE_KNOWN[$1]:-}" ] && [ "${HIVE_KNOWN[$1]}" = "$(hive_is "$1")" ]; }
+
 # hive_put WORK HIVE NAME
 hive_put() {
   local out rc
+  hive_ask close "" || true # nobody has the file open while it is written
   out=$("$HCIMIG_BIN" hive put "$1" "$2" 2>&1); rc=$?
-  [ "$rc" = 0 ] && return 0
+  [ "$rc" = 0 ] && { HIVE_KNOWN[$2]=$(hive_is "$2"); return 0; }
   HIVE_WHY=$out
   [ "$rc" = 1 ] || { HIVE_STATE=damaged; WIN_DAMAGED=$3; warn "Windows: the registry file $3 on the new disk is damaged ($out): this Windows will not start. Make the final copy again"; }
   return 1
@@ -1028,33 +1126,200 @@ hive_put() {
 
 # hive_settle HIVE NAME: takes the log over at once, for all that reads HIVE
 # from here on. A log that cannot be taken over is left to hive_merge: a file
-# that is not changed here is still Windows' own business.
+# that is not changed here is still Windows' own business. A copy that is not of one
+# moment (read while Windows ran) can have a file of pieces that do not belong
+# together: Windows does not start with it (starts_windows).
 hive_settle() {
-  local w
-  w=$(hive_work "$1") || return 0
-  hive_load "$1" "$2" "$w" && [ "$HIVE_STATE" = applied ] && hive_put "$w" "$1" "$2"
+  local w f=$1 out rc settled=""
+  ! hive_known "$1" && w=$(hive_work "$1") || return 0
+  if hive_load "$1" "$2" "$w"; then
+    f=$w
+    case "$HIVE_STATE" in clean) settled=1 ;; applied) hive_put "$w" "$1" "$2" && settled=1 ;; esac
+  fi
+  out=$("$HCIMIG_BIN" hive check "$f" 2>&1); rc=$?
+  if [ "$rc $settled" = "0 1" ]; then HIVE_KNOWN[$1]=$(hive_is "$1"); else unset "HIVE_KNOWN[$1]"; fi
+  [ "$rc $WIN_TORN" != "1 " ] || {
+    WIN_TORN=$2; warn "Windows: the registry file $2 in this copy is damaged ($out): this Windows will not start. Make the final copy again"; }
   rm -f "$w"; return 0
 }
 
-# hive_merge HIVE NAME REGFILE: the lines of REGFILE into HIVE. When it fails,
+# hive_merge HIVE NAME REGFILE...: the lines of the REGFILEs into HIVE. When it fails,
 # HIVE is what it was and HIVE_WHY says why.
 hive_merge() {
-  local w out lost="" rc=1
-  w=$(hive_work "$1") || { HIVE_WHY="no room for a work copy, neither in memory nor on the volume"; return 1; }
-  if hive_load "$1" "$2" "$w"; then
-    [ "$HIVE_STATE" = lost ] && lost=$HIVE_WHY
-    if ! out=$(hivexregedit --merge --prefix "HKEY_LOCAL_MACHINE\\$2" "$w" "$3" 2>&1); then HIVE_WHY=$(printf '%s' "$out" | tail -1)
-    elif ! out=$("$HCIMIG_BIN" hive check "$w" 2>&1); then HIVE_WHY=$out
-    elif hive_put "$w" "$1" "$2"; then rc=0
-    fi
+  local hive=$1 name=$2 w out lost="" rc=1; shift 2
+  w=$(hive_work "$hive") || { HIVE_WHY="no room for a work copy, neither in memory nor on the volume"; return 1; }
+  if hive_known "$hive" && cp "$hive" "$w" 2>/dev/null; then HIVE_STATE=clean
+  else hive_load "$hive" "$name" "$w" || { rm -f "$w"; return 1; }; fi
+  [ "$HIVE_STATE" = lost ] && lost=$HIVE_WHY
+  if ! out=$(hivexregedit --merge --prefix "HKEY_LOCAL_MACHINE\\$name" "$w" "$@" 2>&1); then HIVE_WHY=$(printf '%s' "$out" | tail -1)
+  elif ! out=$("$HCIMIG_BIN" hive check "$w" 2>&1); then HIVE_WHY=$out
+  elif hive_put "$w" "$hive" "$name"; then rc=0
   fi
   rm -f "$w"
   if [ "$rc" = 0 ] && [ -n "$lost" ]; then
-    warn "Windows: the copy was made while Windows ran, and the last changes of its registry ($2, up to about an hour) were only in a log that cannot be taken over: $lost. The new VM has the settings of before them. To have them all, shut the source down and copy once more"
-    fact registry "log_$2" "lost: $lost"
+    warn "Windows: the copy was made while Windows ran, and the last changes of its registry ($name, up to about an hour) were only in a log that cannot be taken over: $lost. The new VM has the settings of before them. To have them all, shut the source down and copy once more"
+    fact registry "log_$name" "lost: $lost"
   fi
   return "$rc"
 }
+
+# soft_later REGFILE SAY WHAT: lines for SOFTWARE, the biggest file of a registry, which several
+# parts of the adaptation change; each time takes seconds. soft_write HIVE writes them all at
+# once, and then calls SAY 0|1 WHAT for each, which says how it went (HIVE_WHY). When they do
+# not go in together, each is tried by itself: one does not keep the others out.
+SOFT_REG=(); SOFT_SAY=(); SOFT_WHAT=()
+soft_later() { SOFT_REG+=("$1"); SOFT_SAY+=("$2"); SOFT_WHAT+=("${3:-}"); }
+soft_write() {
+  local i rc one CUR=registry
+  [ ${#SOFT_REG[@]} -gt 0 ] || return 0
+  hive_merge "$1" SOFTWARE "${SOFT_REG[@]}"; rc=$?
+  for i in "${!SOFT_REG[@]}"; do
+    one=$rc
+    [ "$rc" = 0 ] || [ ${#SOFT_REG[@]} = 1 ] || [ "$HIVE_STATE" = damaged ] || { hive_merge "$1" SOFTWARE "${SOFT_REG[$i]}"; one=$?; }
+    "${SOFT_SAY[$i]}" "$one" "${SOFT_WHAT[$i]}"
+  done
+  rm -f "${SOFT_REG[@]}"; SOFT_REG=(); SOFT_SAY=(); SOFT_WHAT=()
+}
+
+# hive_session: until hive_session_end one process answers for hivexget, hivexsh and
+# "hivexregedit --export". Each of these reads a whole file (20 to 100 MB) for one question, and
+# the adaptation of a Windows asks more than 400: more than half of the time that the machine
+# was off for it. The process keeps the files open; it has the library that those have, and
+# says what they say. A file that is another one by now is opened again. What it does not know,
+# and everything when it is not there, the tools are asked as ever.
+HIVE_PID=""   # that process
+HIVE_READER='
+use strict; use warnings; use Time::HiRes; use Win::Hivex; use Win::Hivex::Regedit qw(reg_export);
+my (%open, $out);
+sub add { my $s = shift; utf8::encode($s) if utf8::is_utf8($s); $out .= $s }
+sub text { my $s = shift; $s =~ s/(["\\])/\\$1/g; return $s }
+sub num { my ($h, $t, $v) = @_; my $n = eval { $t == 11 ? $h->value_qword($v) : $h->value_dword($v) }; return defined $n ? $n : -1 }
+sub hive {
+  my $f = shift; my $is = join " ", (Time::HiRes::stat($f))[0, 1, 7, 9, 10];
+  return $open{$f}[1] if $open{$f} && $open{$f}[0] eq $is;
+  delete $open{$f}; $open{$f} = [$is, Win::Hivex->open($f)]; return $open{$f}[1];
+}
+# The commands of hivexsh that only read. 1: it would end here with an error; 2: not known here.
+sub sh {
+  my $h = shift; my $root = $h->root; my $at = $root;
+  for my $line (@_) {
+    $line =~ /^[ \t\n\x0b\f\r]*([^ \t]*)[ \t]*(.*?)[ \t\n\x0b\f\r]*$/s; my ($do, $arg) = (lc $1, $2);
+    next if $do eq "" || $do =~ /^#/;
+    if ($do eq "cd" && $arg ne "" && $arg !~ /^\\\\/) {
+      my $to = $arg =~ /^\\/ ? $root : $at;
+      for my $e (split /\\/, $arg) {
+        next if $e eq "" || $e eq ".";
+        if ($e eq "..") { $to = $h->node_parent($to) if $to != $root } else { $to = $h->node_get_child($to, $e) or return 1 }
+      }
+      $at = $to;
+    } elsif ($do eq "ls" && $arg eq "") {
+      add("$_\n") for sort { lc $a cmp lc $b } map { my $n = $h->node_name($_); utf8::encode($n) if utf8::is_utf8($n); $n } $h->node_children($at);
+    } elsif ($do eq "lsval" && $arg ne "") {
+      my $v = $h->node_get_value($at, $arg eq "\@" ? "" : $arg) or return 1;
+      my ($t) = $h->value_type($v);
+      if ($t == 1 || $t == 2 || $t == 6) { add($h->value_string($v)); add("\n") }
+      elsif ($t == 4 || $t == 5 || $t == 11) { add(num($h, $t, $v) . "\n") }
+      elsif ($t == 7) { for my $s ($h->value_multiple_strings($v)) { add($s); add("\n") } }
+      else { add(($h->value_value($v))[1]) }
+    } elsif ($do eq "lsval") {
+      for my $v ($h->node_values($at)) {
+        my $n = $h->value_key($v); add($n eq "" ? "\"\@\"=" : "\"" . text($n) . "\"=");
+        my ($t) = $h->value_type($v);
+        if ($t == 1 || $t == 2 || $t == 6) { my $s = $h->value_string($v); add("str($t):") if $t != 1; add("\"" . text($s) . "\"") }
+        elsif ($t == 4 || $t == 5) { add(sprintf "dword:%08x", num($h, $t, $v) & 0xffffffff) }
+        else { add("hex($t):" . join ",", map { sprintf "%02x", $_ } unpack "C*", ($h->value_value($v))[1]) }
+        add("\n");
+      }
+    } else { return 2 }
+  }
+  return 0;
+}
+$| = 1;
+while (defined(my $q = <STDIN>)) {
+  chomp $q; my ($what, $f, @a) = split /\x1f/, $q, -1; pop @a; my $rc = 1; $out = "";
+  if ($what eq "close" || $what eq "end") { %open = (); $rc = 0 }
+  elsif ($what eq "sh") { eval { $rc = sh(hive($f), @a) } }
+  elsif ($what eq "export") {
+    eval {
+      my $h = hive($f); my $t = "Windows Registry Editor Version 5.00\n\n"; open(my $to, ">>", \$t) or die;
+      eval { reg_export($h, $a[0], $to, prefix => $a[1] eq "" ? undef : $a[1], unsafe_printable_strings => $a[2]); $rc = 0 }; close $to; add($t);
+    };
+  }
+  $out =~ s/([^ -\[\]-~])/sprintf "\\0%03o", ord $1/ge;
+  print $rc, " ", length $out, "\n", $out; last if $what eq "end";
+}'
+hive_session() {
+  [ -z "$HIVE_PID" ] || return 0
+  coproc HIVE_CO { exec perl -e "$HIVE_READER" 2>/dev/null; }
+  [ -n "${HIVE_CO[1]:-}" ] || return 0
+  exec {HIVE_SAYS}<&"${HIVE_CO[0]}" {HIVE_TOLD}>&"${HIVE_CO[1]}" {HIVE_TURN}<> <(:) || return 0
+  HIVE_PID=$HIVE_CO_PID; printf . >&"$HIVE_TURN"
+}
+# hive_session_end: nothing on the volume is open any more.
+hive_session_end() {
+  [ -n "$HIVE_PID" ] || return 0
+  hive_ask end "" || kill -9 "$HIVE_PID" 2>/dev/null
+  wait "$HIVE_PID" 2>/dev/null; exec {HIVE_SAYS}<&- {HIVE_TOLD}>&- {HIVE_TURN}<&-
+  HIVE_PID=""
+}
+# hive_ask WHAT FILE ARG...: its answer into HIVE_SAID, the status of the tool into HIVE_RC.
+# 1: there is no answer, ask the tool. One question at a time, for two parts of a pipeline can
+# ask at the same moment: it is the turn of who has the one byte out of HIVE_TURN.
+hive_ask() {
+  local t rc="" n=0 said=""
+  [ -n "$HIVE_PID" ] || return 1
+  case "$*" in *[$'\n\037']*) return 1 ;; esac
+  read -r -t 60 -N 1 -u "$HIVE_TURN" t || return 1
+  trap '' PIPE # it may have died
+  if { printf '%s\037' "$@"; echo; } 2>/dev/null >&"$HIVE_TOLD"; then
+    read -r -t 300 -u "$HIVE_SAYS" rc n && { [ "$n" = 0 ] || IFS= read -r -t 60 -N "$n" -u "$HIVE_SAYS" said; } || {
+      [ $? -le 128 ] || kill -9 "$HIVE_PID" 2>/dev/null # too late: it would be taken for the next answer
+      rc=""; }
+  fi
+  trap - PIPE
+  printf . >&"$HIVE_TURN"
+  case "$rc" in 0|1) HIVE_SAID=$said HIVE_RC=$rc ;; *) return 1 ;; esac
+}
+hivexget() {
+  local v=""
+  [ $# -lt 3 ] || v=${3:-@}
+  hive_ask sh "$1" "cd $2" "lsval $v" || { command hivexget "$@"; return; }
+  printf '%b' "$HIVE_SAID"; return "$HIVE_RC"
+}
+# hive_get VAR HIVE KEY VALUE [digits|upper|all]: the first line of a value into VAR (its digits
+# alone, in capitals, or all of its lines), without a process: for who asks a hundred times.
+hive_get() {
+  local got
+  if hive_ask sh "$2" "cd $3" "lsval ${4:-@}"; then printf -v got '%b' "${HIVE_SAID//\\0000/}"
+  else got=$(command hivexget "$2" "$3" "$4" 2>/dev/null | tr -d '\0'); fi
+  got=${got//$'\r'/}
+  case "${5:-}" in
+    all) while [[ $got == *$'\n' ]]; do got=${got%?}; done ;;
+    digits) got=${got%%$'\n'*}; got=${got//[!0-9]/} ;;
+    upper) got=${got%%$'\n'*}; got=${got^^} ;;
+    *) got=${got%%$'\n'*} ;;
+  esac
+  printf -v "$1" '%s' "$got"
+}
+hivexsh() { # what finalize.sh asks: FILE, the commands on standard input
+  local c=()
+  [ -n "$HIVE_PID" ] && [ $# = 1 ] || { command hivexsh "$@"; return; }
+  mapfile -t c
+  hive_ask sh "$1" "${c[@]}" || { printf '%s\n' "${c[@]}" | command hivexsh "$1"; return; }
+  printf '%b' "$HIVE_SAID"; return "$HIVE_RC"
+}
+hivexregedit() {
+  local a=("$@") as="" plain=0
+  if [ -n "$HIVE_PID" ] && [ "${1:-}" = --export ]; then
+    shift
+    while :; do
+      case "${1:-}" in --unsafe-printable-strings) plain=1; shift ;; --prefix) as=$2; shift 2 ;; *) break ;; esac
+    done
+    if [ $# = 2 ] && hive_ask export "$1" "$2" "$as" "$plain"; then printf '%b' "$HIVE_SAID"; return "$HIVE_RC"; fi
+  fi
+  command hivexregedit "${a[@]}"
+}
+
 # win_hibernated ROOT: a Windows that was hibernated, or shut down with Fast
 # Startup (the default of a PC), keeps its kernel in hiberfil.sys and wakes it
 # up at the next start: on the new VM a kernel made on other hardware, which
@@ -1173,10 +1438,15 @@ ac_task() {
       ac_report refused "task registration $id" "its path is $path, not \\hcimig-agent"
     fi
   fi
-  if hive_merge "$sw" SOFTWARE "$reg"; then ac_report removed "task $name (its registration in the registry)"
-  else ac_report refused "task $name (its registration)" "the registry could not be changed: $HIVE_WHY"; fi
-  rm -f "$reg"
+  soft_later "$reg" ac_task_said "$name"
+  soft_write "$sw"
   return 0
+}
+ac_task_said() {
+  CUR=agent-cleanup
+  if [ "$1" = 0 ]; then ac_report removed "task $2 (its registration in the registry)"
+  else ac_report refused "task $2 (its registration)" "the registry could not be changed: $HIVE_WHY"; fi
+  CUR=registry
 }
 ac_one() { # root linux|windows system-drive kind path
   local root=$1 os=$2 sd=$3 kind=$4 p=$5 rel gp rc top full base parent ci=0
@@ -1633,24 +1903,64 @@ leftover_hint() {
 # END kernels
 
 # BEGIN initramfs
-# ramdisk_ready KVER IMG: the ramdisk of this kernel already carries every
-# driver the new hardware needs to find the root disk (VirtIO, and IDE for a
-# VM that is run without VirtIO), in the ramdisk or built into the kernel.
-# Such a ramdisk is kept: rebuilding one takes half a minute per kernel (lab:
-# 33 of the 40 seconds a Linux adaptation took), and a system with several
-# kernels would spend minutes of the cutover on it. The disks are a copy,
-# byte for byte, so nothing else the ramdisk holds has changed.
-RAMDISK_NEEDS="virtio_blk virtio_scsi virtio_pci ata_piix sd_mod"
-# ramdisk_list IMG: the names of the files in a ramdisk of the guest. They are
+# A ramdisk that carries every driver with which the new VM's disk is found
+# (RAMDISK_NEEDS), in it or built into the kernel, is kept (ramdisk_ready): to
+# make one takes up to half a minute per kernel, and the source is off
+# meanwhile. The disks are a copy, byte for byte, so nothing else the ramdisk
+# holds has changed.
+# ramdisk_needs [ide]: these drivers. Those of the controllers that the disks
+# are on here, from the disk up to its bus, and those of VirtIO. IDE's too,
+# unless the manager says that it gives the new VM VirtIO disks (option
+# disk_after); it does not when the adaptation finds no driver for them (ide).
+# Not every driver a VM could need: a system from KVM or HCI has in its
+# ramdisk what its own disk is on, and was given new ones for nothing (the lab,
+# 2026-12-26: 100 s for five kernels, for want of virtio_scsi).
+RAMDISK_SYS=/sys
+RAMDISK_NEEDS="virtio_blk virtio_pci ata_piix sd_mod"
+ramdisk_needs() {
+  local d p m
+  { for d in ${TDISKS:-}; do
+      case "$d" in /dev/nvme*) echo nvme ;; esac   # one with several paths hangs below no card
+      p=$(readlink -f "$RAMDISK_SYS/class/block/${d##*/}/device") || continue
+      while case "$p" in "$RAMDISK_SYS"/devices/*) ;; *) false ;; esac; do
+        # A PCI bridge passes everything on without a driver. The one that is bound to
+        # it is for hot plugging, and ramdisks do not have it (SCP puts a VirtIO disk
+        # behind such a bridge; SUSE 11, 12 and 15 have that driver as a module).
+        case "$(cat "$p/class" 2>/dev/null)" in 0x06*) p=${p%/*}; continue ;; esac
+        # The driver's module; its own name where the kernel names none.
+        m=$(readlink "$p/driver/module") || m=$(readlink "$p/driver") || m=""
+        m=${m##*/}; case "$m" in "") ;; sd) echo sd_mod ;; *) echo "${m//-/_}" ;; esac
+        p=${p%/*}
+      done
+    done
+    echo virtio_blk; echo virtio_pci
+    [ -z "${1:-}" ] && [ "$(opt disk_after '')" = virtio ] || { echo ata_piix; echo sd_mod; }
+  } | awk '!s[$0]++' | tr '\n' ' '
+}
+# ramdisk_list IMG: the names of the files in a ramdisk of the guest, kept as
+# long as nobody writes to it: to unpack one takes a second or two, and they
+# are asked for several times in the cutover.
+RAMDISK_NAMES=/tmp/hcimig-ramdisk-names
+ramdisk_list() {
+  local f
+  f=$(ramdisk_kept "$1") || { ramdisk_read "$1"; return; }
+  [ -s "$f" ] || ramdisk_read "$1" > "$f"
+  cat "$f"; [ -s "$f" ]
+}
+ramdisk_kept() { # IMG: the file they are kept in; fails for one that is empty
+  local k
+  [ -s "$R$1" ] && k=$(stat -L -c '%d-%i-%s-%.9Z' "$R$1") && mkdir -p "$RAMDISK_NAMES" && echo "$RAMDISK_NAMES/$k"
+}
+# ramdisk_read IMG: they are
 # read from here: the guest's own tool takes five times as long (Rocky Linux 9:
-# 3 s and more), each ramdisk is looked at several times in the cutover, and
+# 3 s and more), and
 # some systems have no such tool (Red Hat / CentOS 4 and 5, Alpine). It is
 # asked where the list lacks the program that a start begins with: a ramdisk
 # packed in a way that is not known here. What it says needs that program too:
 # the tool of Ubuntu 14.04 and Debian 7 prints the file's name, and nothing more
 # of a ramdisk that has processor microcode in front. A ramdisk inside a unified
 # kernel image (one .efi file with the kernel) is always read from here.
-ramdisk_list() {
+ramdisk_read() {
   local img=$1 list="" t start='(^|[ /])(init|linuxrc)( |$)'
   case "$img" in
     *.efi)
@@ -1760,15 +2070,16 @@ plain_md_args() {
   [ -n "${PLAIN_MD_UUIDS:-}" ] && echo "rd[._]md[._]uuid=($(printf '%s\n' $PLAIN_MD_UUIDS | sed 's/./&[:-]*/g' | paste -sd'|' -))"
 }
 ramdisk_has() { # KVER IMG: only the drivers
-  local kver=$1 img=$2 list m
+  local kver=$1 img=$2 list m p
   list=$(ramdisk_list "$img")
   [ -n "$list" ] || { fact initramfs unreadable "$img"; return 1; }
   for m in $RAMDISK_NEEDS; do
-    grep -qs "/$m\.ko" "$R/lib/modules/$kver/modules.builtin" && continue
+    p=${m//_/[-_]}   # xen_blkfront is in xen-blkfront.ko
+    grep -qs "/$p\.ko" "$R/lib/modules/$kver/modules.builtin" && continue
     # A driver this kernel does not have at all (VirtIO before 2.6.25) is
     # not something a rebuild could add.
-    [ -n "$(find "$R/lib/modules/$kver" -name "$m.ko*" -print -quit 2>/dev/null)" ] || continue
-    printf '%s\n' "$list" | grep -q "/$m\.ko" || { fact initramfs lacks "$img: $m"; return 1; }
+    [ -n "$(find "$R/lib/modules/$kver" -name "$p.ko*" -print -quit 2>/dev/null)" ] || continue
+    printf '%s\n' "$list" | grep -q "/$p\.ko" || { fact initramfs lacks "$img: $m"; return 1; }
   done
   return 0
 }
@@ -1803,7 +2114,6 @@ ramdisk_steps() {
 RAMDISK_ROOM=1048576   # bytes that must stay free beside a new ramdisk
 RAMDISK_DIR=""         # where new ones are built, as the guest sees it
 RAMDISK_WHY=""         # why put_ramdisk did not put one in place
-RAMDISK_DID=""         # what add_drivers did to one
 mib() { echo $(( ($1 + 1048575) / 1048576 )); }
 ramdisk_dir() {
   local d n best="" most=-1
@@ -1965,23 +2275,27 @@ ramdisk_openers() { ramdisk_list "$1" | grep -oE '/(lvm|mdadm|cryptsetup|systemd
 #   - LVM's list of the old disks is in it: adding takes nothing out;
 #   - it is packed in a way that is not known here, or any check fails.
 add_drivers() {
-  local kver=$1 img=$2 new=$R$3 w="$R$RAMDISK_DIR/add" o c list base m p f d re old rc=1
+  local kver=$1 img=$2 new=$R$3 w="$R$RAMDISK_DIR/add" o c q list base m p f d re old rc=1
   [ "$(opt fix_rebuild_ramdisk 0)" != 1 ] && [ -s "$R$img" ] || return 1
   o=$(archive_main "$R$img" 3>&1 >/dev/null) && [ -n "$o" ] || return 1
+  # Packed quickly: that takes a third of the time, and the file grows by a
+  # tenth, or a sixth. As tightly as it was where /boot has no room for that.
   case "$(od -An -tx1 -j "$o" -N 6 "$R$img" | tr -d ' \n')" in
-    1f8b*) c="gzip -n -c" ;; fd377a585a00) c="xz --check=crc32 --lzma2=dict=1MiB -T0 -c" ;; 28b52ffd*) c="zstd -q -T0 -12 -c" ;; *) return 1 ;;
+    1f8b*) c="gzip -n -c" q="gzip -n -1 -c" ;; 28b52ffd*) c="zstd -q -T0 -12 -c" q="zstd -q -T0 -3 -c" ;;
+    fd377a585a00) c="xz --check=crc32 --lzma2=dict=1MiB -T0 -c" q="xz --check=crc32 --lzma2=preset=0,dict=1MiB -T0 -c" ;; *) return 1 ;;
   esac
+  [ "$(free_bytes "$R${img%/*}")" -lt $(( $(stat -L -c %s "$R$img") / 4 + RAMDISK_ROOM )) ] || c=$q
   rm -rf "$w"; mkdir -p "$w/t" || return 1
-  if unpack_from "$R$img" "$o" > "$w/main" && one_archive "$w/main"; then
-    list=$(archive_list "$R$img"); old=$(ramdisk_lvm "$img" "$list" "$w/main")
-    base=$(cpio -it --quiet < "$w/main" 2>/dev/null | grep -o -m 1 ".*lib/modules/$kver\(/\|\$\)"); base=${base%/}
+  if unpack_from "$R$img" "$o" > "$w/main" && cpio -it --quiet < "$w/main" > "$w/names" 2>/dev/null && one_archive "$w/main" "$w/names"; then
+    list=$(archive_main "$R$img" 3>/dev/null; cat "$w/names"); old=$(ramdisk_lvm "$img" "$list" "$w/main")
+    base=$(grep -o -m 1 ".*lib/modules/$kver\(/\|\$\)" "$w/names"); base=${base%/}
     if [ -n "$base" ] && [ "${old#*/devices/}" = "$old" ] && printf '%s\n' "$list" | grep -qE '/(systemd-)?udevd$' && ! printf '%s\n' "$list" | grep -qE 'by(-|\\x2d)(id|path)' &&
        ( cd "$w/t" && cpio -idm --quiet --no-absolute-filenames "$base" "$base/*" '*etc/cmdline.d/*' '*etc/crypttab' '*cryptroot/crypttab' '*conf/conf.d/*' < ../main ) 2>/dev/null &&
        ! grep -rqsE --exclude-dir=modules '/dev/disk/by-(id|path)|/dev/([sh]d[a-z]|cciss/|nvme[0-9]|mmcblk[0-9])' "$w/t"; then
       d=${base#./}; mkdir -p "$w/t/usr"
       case "$d" in usr/lib/*) [ -e "$w/t/lib" ] || ln -s usr/lib "$w/t/lib" ;; *) [ -e "$w/t/usr/lib" ] || ln -s ../lib "$w/t/usr/lib" ;; esac
       : > "$w/added"   # each file with the folders above it, which the kernel wants first
-      for m in $RAMDISK_MODS; do
+      for m in $RAMDISK_MODS $RAMDISK_NEEDS; do
         for f in $({ chroot "$R" modprobe -C /dev/null -S "$kver" --show-depends "$m" || modprobe -d "$R/" -C /dev/null -S "$kver" --show-depends "$m"; } 2>/dev/null | awk '$1 == "insmod" { print $2 }'); do
           # Unpacked: what opens a packed module is not in every ramdisk.
           f="$R/lib/modules/$kver/${f#*/lib/modules/"$kver"/}"; p=${f#"$R/lib/modules/$kver/"}; p=${p%.ko*}.ko
@@ -2004,7 +2318,8 @@ add_drivers() {
       if chroot "$R" depmod -b "$RAMDISK_DIR/add/t" "$kver" >/dev/null 2>&1 &&
          ( cd "$w/t" && { cat ../added; find "$base" -maxdepth 1 -type f -name 'modules.*'; } | sort -u | cpio -o -H newc -R 0:0 --quiet --append -F ../main ) 2>/dev/null &&
          { head -c "$o" "$R$img" && $c < "$w/main"; } > "$new" 2>/dev/null && unpack_from "$new" "$o" | cmp -s - "$w/main" &&
-         [ -z "$(comm -23 <(printf '%s\n' "$list" | sort -u) <(archive_list "$new" | sort -u))" ] && ramdisk_has "$kver" "$3" && { [ -z "$old" ] || [ -z "$(ramdisk_lvm "$3")" ]; }; then
+         { archive_main "$new" 3>/dev/null; cpio -it --quiet < "$w/main" 2>/dev/null; } > "$(ramdisk_kept "$3")" &&   # it was unpacked just now
+         [ -z "$(comm -23 <(printf '%s\n' "$list" | sort -u) <(ramdisk_list "$3" | sort -u))" ] && ramdisk_has "$kver" "$3" && { [ -z "$old" ] || [ -z "$(ramdisk_lvm "$3")" ]; }; then
         rc=0; RAMDISK_DID="the settings for the old disks were changed in"
         ! grep -q '\.ko$' "$w/added" || RAMDISK_DID="the missing drivers were added to"
       fi
@@ -2013,16 +2328,17 @@ add_drivers() {
   rm -rf "$w"; [ "$rc" = 0 ] || rm -f "$new"
   return "$rc"
 }
-# one_archive FILE: it holds one archive and nothing behind it. What stands
-# behind the first one would be written over when files are added to it.
+# one_archive FILE NAMES: it holds one archive, with these names, and nothing
+# behind it. What stands behind the first one would be written over when files
+# are added to it.
 one_archive() {
-  [ -z "$(archive_main "$1" 3>&1 >/dev/null)" ] && [ "$(archive_main "$1" 3>/dev/null | wc -l)" = "$(cpio -it --quiet < "$1" 2>/dev/null | wc -l)" ]
+  [ -z "$(archive_main "$1" 3>&1 >/dev/null)" ] && [ "$(archive_main "$1" 3>/dev/null | wc -l)" = "$(wc -l < "$2")" ]
 }
 # dracut_conf LINE: hcimig's settings for dracut, for the ramdisks of this
 # system's later kernels too.
 dracut_conf() {
   local f="$R/etc/dracut.conf.d/99-hcimig.conf" t
-  mkdir -p "${f%/*}"; t="$f.new"
+  mkdir -p "${f%/*}"; t="$f.$BASHPID"   # two ramdisks that are built at once both come here
   if printf '# added by hcimig: the machine moved to new hardware\n%s\n' "$1" > "$t" 2>/dev/null && [ "$(tail -n 1 "$t")" = "$1" ] && mv -f "$t" "$f"; then label_like "$f" "$R/etc/dracut.conf"
   else rm -f "$t"; warn "/etc/dracut.conf.d/99-hcimig.conf could not be written: a kernel update on the new VM may make a ramdisk without the drivers for a VirtIO disk"; fi
 }
@@ -2044,22 +2360,56 @@ build_ramdisk() {
       fi ;;
     update-initramfs) chroot "$R" env TMPDIR="$RAMDISK_DIR" mkinitramfs -o "$out" "$kver" ;;
     mkinitrd)
-      for m in $RAMDISK_MODS; do
+      for m in $(printf '%s\n' $RAMDISK_MODS $RAMDISK_NEEDS | awk '!s[$0]++'); do
         [ -n "$(find "$R/lib/modules/$kver" -name "$m.ko*" -print -quit 2>/dev/null)" ] && with="$with --with=$m"
       done
       # shellcheck disable=SC2086
       chroot "$R" mkinitrd -f $with "$out" "$kver" ;;
   esac
 }
-# new_ramdisk KVER IMG: a new ramdisk for this kernel, built aside with the
-# guest's own tool, checked, and put in place of IMG. IMG stays as it is
-# when any of it fails, and that is said.
-new_ramdisk() {
-  local kver=$1 img=$2 new="$RAMDISK_DIR/new-$1" t0=$SECONDS lost keep= added= t f
+# new_ramdisks KVER...: a new ramdisk for each of these kernels, side by side,
+# as many at a time as this VM has CPUs, and memory and room for. Each is
+# made by a process and in a folder of its own. What it has to say, and what it
+# found out, comes back as commands, and is said here in the order of the
+# kernels; put in place they are one after the other.
+new_ramdisks() {
+  local dir=$RAMDISK_DIR most n kver img to rc made
+  local -a pids
+  most=$(nproc)
+  for n in $(( $(free_bytes "$R$dir") / 536870912 )) $(awk '/^MemAvailable:/ { print int($2 / 393216) }' /proc/meminfo); do [ "$n" -ge "$most" ] || most=$n; done
+  [ "$most" -ge 1 ] || most=1
+  while [ $# -gt 0 ]; do
+    pids=()
+    for kver in "${@:1:most}"; do
+      mkdir -p "$R$dir/$kver"
+      ( exec {to}> "/tmp/ramdisk-$kver.said" >/dev/null 2>&1; RAMDISK_DIR=$dir/$kver
+        log() { echo "log ${*@Q}" >&"$to"; }; warn() { echo "warn ${*@Q}" >&"$to"; }; fact() { echo "fact ${*@Q}" >&"$to"; }
+        make_ramdisk "$kver" "$(ramdisk_of "$kver")" "$dir/new-$kver"; echo "rc=$?" >&"$to" ) &
+      pids+=($!)
+    done
+    wait "${pids[@]}"
+    for kver in "${@:1:most}"; do
+      rc=""; made=""; img=$(ramdisk_of "$kver"); . "/tmp/ramdisk-$kver.said"
+      case "$rc" in
+        0) place_ramdisk "$kver" "$img" "$dir/new-$kver" "$made" ;;
+        2) INITRD_KEPT=$((INITRD_KEPT+1)) ;;
+        *) [ -n "$rc" ] || warn "the ramdisk of kernel $kver could not be made: the work on it was ended. $img is as it was"; false ;;
+      esac || RAMDISK_BAD="$RAMDISK_BAD $kver"
+      rm -rf "/tmp/ramdisk-$kver.said" "$R$dir/$kver"
+    done
+    shift "$(( $# < most ? $# : most ))"
+  done
+}
+# make_ramdisk KVER IMG NEW: a new ramdisk for this kernel in NEW: IMG with the
+# drivers it lacks, or built with the guest's own tool, and checked. 1: it could
+# not be made, and that is said; 2: there is none, and none is needed. Called by
+# new_ramdisks, which hears on descriptor $to how long it took and what was done.
+make_ramdisk() {
+  local kver=$1 img=$2 new=$3 t0=$SECONDS lost added= log="/tmp/ramdisk-$1.log" RAMDISK_DID=""
   if add_drivers "$kver" "$img" "$new"; then added=1
-  elif ! build_ramdisk "$kver" "$new" "$img" >/tmp/ramdisk.log 2>&1 || [ ! -s "$R$new" ]; then
-    if [ "$INITRD_TOOL" = none ]; then warn "the ramdisk of kernel $kver lacks a driver for the new hardware, and no new one can be made: $(tail -1 /tmp/ramdisk.log); $img is as it was"
-    else warn "$INITRD_TOOL failed for kernel $kver: $(tail -2 /tmp/ramdisk.log | tr '\n' ' '); $img is as it was"; fi
+  elif ! build_ramdisk "$kver" "$new" "$img" >"$log" 2>&1 || [ ! -s "$R$new" ]; then
+    if [ "$INITRD_TOOL" = none ]; then warn "the ramdisk of kernel $kver lacks a driver for the new hardware, and no new one can be made: $(tail -1 "$log"); $img is as it was"
+    else warn "$INITRD_TOOL failed for kernel $kver: $(tail -2 "$log" | tr '\n' ' '); $img is as it was"; fi
     rm -f "$R$new"; return 1
   fi
   # add_drivers has looked through its own already.
@@ -2068,7 +2418,7 @@ new_ramdisk() {
     rm -f "$R$new"; fact initramfs lost_steps "$img: $lost"
     if kernel_has_ide "$kver"; then
       log "ramdisk: the one $INITRD_TOOL built for $kver had lost what the system needs to find its root disk ($lost): it is not used, $img is as it was. The VM stays on an IDE disk, which this kernel finds by itself"
-      INITRD_KEPT=$((INITRD_KEPT+1)); return 0
+      return 2
     fi
     warn "the ramdisk $INITRD_TOOL built for $kver had lost what the system needs to find its root disk ($lost): it is not used, $img is as it was. If the system does not find its disk, rebuild the ramdisk from its rescue CD"
     return 1
@@ -2077,6 +2427,12 @@ new_ramdisk() {
     rm -f "$R$new"; warn "the ramdisk $INITRD_TOOL built for kernel $kver does not carry the disk drivers of the new hardware: it is not used, $img is as it was"
     return 1
   fi
+  echo "made='$((SECONDS - t0)) $RAMDISK_DID'" >&"$to"
+}
+# place_ramdisk KVER IMG NEW SECONDS [WHAT WAS ADDED]: NEW takes the place of
+# IMG. IMG stays as it is when that fails, and it is said.
+place_ramdisk() {
+  local kver=$1 img=$2 new=$3 t0=$((SECONDS - ${4%% *})) did=${4#* } keep= t f
   if [ "$INITRD_TOOL" = mkinitrd ] && [ ! -e "$R$img.before-hcimig" ] && [ "$(free_bytes "$R${img%/*}")" -gt $(( $(stat -c %s "$R$img") + $(stat -c %s "$R$new") + RAMDISK_ROOM )) ]; then
     # The one this system started with for years stays beside it, for a
     # start that fails: boot the rescue CD and copy it back.
@@ -2085,8 +2441,10 @@ new_ramdisk() {
   if ! put_ramdisk "$new" "$img"; then
     rm -f "$R$new"; [ -z "$keep" ] || rm -f "$R$keep"
     warn "the new ramdisk of kernel $kver was not put in place: $RAMDISK_WHY$([ "$RAMDISK_BROKEN" = 1 ] || echo ". $img is as it was")"
+    RAMDISK_FULL="$RAMDISK_FULL $kver"
     return 1
   fi
+  f=$(ramdisk_kept "$new") && [ -s "$f" ] && cp "$f" "$(ramdisk_kept "$img")"   # the same file, compared
   rm -f "$R$new"
   if [ "$INITRD_TOOL" = update-initramfs ]; then
     # The tool's own note of the ramdisk it made (some releases do not
@@ -2095,7 +2453,7 @@ new_ramdisk() {
     [ ! -s "$f" ] || { t=$(mktemp); chroot "$R" sha1sum "$img" > "$t" 2>/dev/null && ! cmp -s "$t" "$f" && put_text "$t" "$f"; rm -f "$t"; }
     [ ! -d "$R/etc/initramfs/post-update.d" ] || chroot "$R" run-parts --arg="$kver" --arg="$img" /etc/initramfs/post-update.d >/dev/null 2>&1
   fi
-  if [ -n "$added" ]; then log "initramfs: $RAMDISK_DID $img ($((SECONDS - t0)) s)"; fact initramfs added "$img"
+  if [ -n "$did" ]; then log "initramfs: $did $img ($((SECONDS - t0)) s)"; fact initramfs added "$img"
   else log "initramfs rebuilt with $INITRD_TOOL: $img ($((SECONDS - t0)) s)${keep:+; the one it had is kept as $keep}"; fi
   fact initramfs seconds "$kver: $((SECONDS - t0))"
   [ -z "$keep" ] || fact initramfs before "$keep"
@@ -2126,11 +2484,113 @@ rebuild_in_place() {
   log "initramfs rebuilt with $INITRD_TOOL: $n ($((SECONDS - t0)) s)"; INITRD_REBUILT=$((INITRD_REBUILT+n))
 }
 
+# ready_ramdisks KVER...: looks at the ramdisk of each of these kernels, and
+# makes one where it lacks something.
+ready_ramdisks() {
+  local kver img todo="" make=""
+  local -a pids=()
+  # What they hold is read side by side; the looks find it kept.
+  for kver in "$@"; do img=$(ramdisk_of "$kver") && { ramdisk_list "$img" >/dev/null & pids+=($!); }; done
+  [ ${#pids[@]} = 0 ] || wait "${pids[@]}"
+  for kver in "$@"; do
+    img=$(ramdisk_of "$kver") || { RAMDISK_NONE="$RAMDISK_NONE $kver"; continue; }
+    case " $RAMDISK_TRIED " in *" $kver "*) RAMDISK_BAD="$RAMDISK_BAD $kver"; continue ;; esac   # none could be made just now
+    if ramdisk_ready "$kver" "$img"; then
+      log "ramdisk kept, it already carries the disk drivers of the new hardware: $img"; INITRD_KEPT=$((INITRD_KEPT+1))
+    # A system from before kernel 2.6.18 (Red Hat / CentOS 3 and 4): its
+    # ramdisk tool decides from the look of /dev what the ramdisk must
+    # do, and /dev here is not laid out as it knows it. Seen on CentOS
+    # 4.8: the rebuilt ramdisk had lost its LVM step and the system
+    # stopped with a kernel panic. Such a kernel has the IDE disk driver
+    # built in and finds the VM's IDE disk by itself, so the ramdisk the
+    # system has is left exactly as it is and the VM stays on IDE.
+    elif [ "$INITRD_TOOL" = mkinitrd ] && kernel_before "$kver" 2.6.18 && kernel_has_ide "$kver" && [ "$(opt fix_rebuild_ramdisk 0)" != 1 ]; then
+      log "ramdisk left as it is: $img (kernel $kver has the IDE disk driver built in and finds the new VM's IDE disk by itself; the ramdisk tool of a system this old is not run from outside it). The VM stays on an IDE disk"
+      fact initramfs left "$img: kernel $kver reaches an IDE disk by itself"
+      INITRD_KEPT=$((INITRD_KEPT+1))
+    else
+      todo="$todo $kver"
+    fi
+  done
+  if [ -n "$todo$RAMDISK_NONE" ] && ! ramdisk_dir; then
+    [ -z "$todo" ] || warn "no folder of this system can be written to build a ramdisk in (/var/tmp, /run, /tmp): the ramdisks are as they were"
+    RAMDISK_BAD="$RAMDISK_BAD$todo"
+  else
+    case "$INITRD_TOOL" in
+      none|dracut|update-initramfs|mkinitrd)
+        for kver in $todo; do
+          img=$(ramdisk_of "$kver")
+          case "$img" in *.efi)
+            warn "kernel $kver starts from one file that holds its ramdisk too ($img), and that ramdisk lacks a driver for the new hardware: hcimig does not make such a file anew. Make it on the source with the drivers $RAMDISK_MODS, then cut over again"
+            RAMDISK_BAD="$RAMDISK_BAD $kver"; continue ;;
+          esac
+          make="$make $kver"
+        done
+        [ -z "$make" ] || new_ramdisks $make ;;
+      mkinitcpio|mkinitfs)
+        # Also where no ramdisk was found at all: the tool knows its own names.
+        if [ -n "$todo" ] || [ "$INITRD_KEPT" = 0 ]; then
+          if [ "$INITRD_TOOL" = mkinitfs ]; then rebuild_in_place mkinitfs_all; else rebuild_in_place chroot "$R" mkinitcpio -P; fi
+        fi ;;
+      *) [ -z "$todo" ] || rebuild_in_place chroot "$R" mkinitrd ;;
+    esac
+  fi
+  if [ -n "$RAMDISK_DIR" ]; then
+    [ "$RAMDISK_BROKEN" = 1 ] || rm -rf "${R:?}$RAMDISK_DIR"
+    RAMDISK_DIR=""
+  fi
+}
+
+# ramdisks_can_wait: can the ramdisks of the kernels that this system does not
+# start by itself be looked at after its first start? The work that hcimig
+# places for that does it (tools_firstboot_linux): where systemd runs it, and
+# the manager takes what it says of them (option tools_report_ramdisks). Not
+# when the next start is of another kernel than the usual one (grub2-reboot).
+ramdisks_can_wait() {
+  case "$INITRD_TOOL" in dracut|update-initramfs) ;; *) return 1 ;; esac
+  [ "$(opt tools_report_ramdisks '')" = 1 ] && [ -n "$(opt tools_report_token '')" ] && [ -n "$(opt tools_report_url '')" ] && [ "$(opt fix_rebuild_ramdisk 0)" != 1 ] &&
+    [ -d "$R/etc/systemd/system" ] && { [ -e "$R/usr/lib/systemd/systemd" ] || [ -e "$R/lib/systemd/systemd" ]; } &&
+    ! grep -qs '^next_entry=.' "$R"/boot/grub/grubenv "$R"/boot/grub2/grubenv "$R"/boot/efi/EFI/*/grubenv &&
+    ! awk '$1 !~ /^#/ && $2 == "/boot" && $4 ~ /(^|,)(ro|noauto)(,|$)/ { f = 1 } END { exit !f }' "$R/etc/fstab" 2>/dev/null
+}
+# ramdisk_can_wait KVER: this one can: one in /boot, under its usual name, of a
+# kernel that has VirtIO.
+ramdisk_can_wait() {
+  case "$(ramdisk_of "$1")" in /boot/initramfs-*|/boot/initrd*) ! kernel_never_has virtio_blk "$1" ;; *) false ;; esac
+}
+# ramdisks_now: nothing was placed in the new system that would look at those
+# that could wait: they are looked at now.
+ramdisks_now() {
+  local later=$RAMDISK_LATER
+  [ -n "$later" ] && [ ! -s "$R/var/lib/hcimig-tools/ramdisks" ] || return 0
+  RAMDISK_LATER=""; log "the ramdisks of the other kernels ($later) are looked at now: nothing in the new system would do it"
+  ready_ramdisks $later
+}
+# ramdisks_left: for the manager, which names them after the cutover: the
+# kernels that this system does not start by itself, that got no ramdisk for
+# the new hardware and that do not find the new VM's disk with what they
+# have, each with why: "room" (it did not fit) or "tool".
+ramdisks_left() {
+  local k out="" bus=ide
+  [ "$VIRTIO_OK" = 0 ] || bus=virtio
+  for k in $RAMDISK_BAD; do
+    boot_kernels | grep -qxF -- "$k" && continue
+    case " $(kernel_finds "$k") " in *" $bus "*) continue ;; esac
+    case " $RAMDISK_FULL " in *" $k "*) out="$out room:$k" ;; *) out="$out tool:$k" ;; esac
+  done
+  [ -z "$out" ] || log "RESULT ramdisks_left=${INITRD_TOOL// /}$out"
+}
+
 INITRD_OK=0; INITRD_TOOL=none; INITRD_KEPT=0; INITRD_REBUILT=0
 RAMDISK_BAD=""; RAMDISK_BROKEN=0   # kernels whose ramdisk is no good; one was damaged
+RAMDISK_NONE=""; RAMDISK_TRIED=""  # kernels without one; those for which none could be made before
+RAMDISK_FULL=""                    # those whose new one could not be put in place
+RAMDISK_LATER=""                   # kernels whose ramdisk is looked at after the first start
 RAMDISK_MODS="virtio_blk virtio_scsi virtio_pci virtio_net ata_piix ahci sd_mod"
-rebuild_initramfs() {
-  local kvers kver img t m todo="" none="" f
+rebuild_initramfs() { # [ide]: a second time, for disks that go to IDE after all
+  local kvers kver img t m f first rest=""
+  RAMDISK_TRIED=""; [ -z "${1:-}" ] || RAMDISK_TRIED=$RAMDISK_BAD
+  RAMDISK_NEEDS=$(ramdisk_needs "$@"); RAMDISK_NONE=""; RAMDISK_FULL=""; RAMDISK_LATER=""
   INITRD_KEPT=0; INITRD_REBUILT=0; RAMDISK_BAD=""; RAMDISK_BROKEN=0; INITRD_TOOL=none; INITRD_OK=0
   kvers=$(guest_kernels); read_boot_entries
   fact initramfs kernels "$(echo $kvers)"
@@ -2166,50 +2626,22 @@ rebuild_initramfs() {
         done
       fi ;;
   esac
-  for kver in $kvers; do
-    img=$(ramdisk_of "$kver") || { none="$none $kver"; continue; }
-    if ramdisk_ready "$kver" "$img"; then
-      log "ramdisk kept, it already carries the disk drivers of the new hardware: $img"; INITRD_KEPT=$((INITRD_KEPT+1))
-    # A system from before kernel 2.6.18 (Red Hat / CentOS 3 and 4): its
-    # ramdisk tool decides from the look of /dev what the ramdisk must
-    # do, and /dev here is not laid out as it knows it. Seen on CentOS
-    # 4.8: the rebuilt ramdisk had lost its LVM step and the system
-    # stopped with a kernel panic. Such a kernel has the IDE disk driver
-    # built in and finds the VM's IDE disk by itself, so the ramdisk the
-    # system has is left exactly as it is and the VM stays on IDE.
-    elif [ "$INITRD_TOOL" = mkinitrd ] && kernel_before "$kver" 2.6.18 && kernel_has_ide "$kver" && [ "$(opt fix_rebuild_ramdisk 0)" != 1 ]; then
-      log "ramdisk left as it is: $img (kernel $kver has the IDE disk driver built in and finds the new VM's IDE disk by itself; the ramdisk tool of a system this old is not run from outside it). The VM stays on an IDE disk"
-      fact initramfs left "$img: kernel $kver reaches an IDE disk by itself"
-      INITRD_KEPT=$((INITRD_KEPT+1))
-    else
-      todo="$todo $kver"
-    fi
-  done
-  if [ -n "$todo$none" ] && ! ramdisk_dir; then
-    [ -z "$todo" ] || warn "no folder of this system can be written to build a ramdisk in (/var/tmp, /run, /tmp): the ramdisks are as they were"
-    RAMDISK_BAD=$todo
+  # The machine is off for the kernels that it starts by itself. The others can
+  # wait for the new system, unless one of these has no good ramdisk: then the
+  # others are what is left to start it with.
+  if ramdisks_can_wait; then
+    first=$(boot_kernels); ready_ramdisks $first
+    for kver in $(printf '%s\n' $kvers | grep -vxF -- "$first"); do
+      if [ -z "$RAMDISK_BAD$RAMDISK_NONE" ] && ramdisk_can_wait "$kver"; then RAMDISK_LATER="$RAMDISK_LATER $kver"; else rest="$rest $kver"; fi
+    done
+    [ -z "$rest" ] || ready_ramdisks $rest
   else
-    case "$INITRD_TOOL" in
-      none|dracut|update-initramfs|mkinitrd)
-        for kver in $todo; do
-          img=$(ramdisk_of "$kver")
-          case "$img" in *.efi)
-            warn "kernel $kver starts from one file that holds its ramdisk too ($img), and that ramdisk lacks a driver for the new hardware: hcimig does not make such a file anew. Make it on the source with the drivers $RAMDISK_MODS, then cut over again"
-            RAMDISK_BAD="$RAMDISK_BAD $kver"; continue ;;
-          esac
-          new_ramdisk "$kver" "$img" || RAMDISK_BAD="$RAMDISK_BAD $kver"
-        done ;;
-      mkinitcpio|mkinitfs)
-        # Also where no ramdisk was found at all: the tool knows its own names.
-        if [ -n "$todo" ] || [ "$INITRD_KEPT" = 0 ]; then
-          if [ "$INITRD_TOOL" = mkinitfs ]; then rebuild_in_place mkinitfs_all; else rebuild_in_place chroot "$R" mkinitcpio -P; fi
-        fi ;;
-      *) [ -z "$todo" ] || rebuild_in_place chroot "$R" mkinitrd ;;
-    esac
+    ready_ramdisks $kvers
   fi
-  if [ -n "$RAMDISK_DIR" ]; then
-    [ "$RAMDISK_BROKEN" = 1 ] || rm -rf "${R:?}$RAMDISK_DIR"
-    RAMDISK_DIR=""
+  RAMDISK_LATER=${RAMDISK_LATER# }
+  if [ -n "$RAMDISK_LATER" ]; then
+    fact initramfs later "$RAMDISK_LATER"
+    log "ramdisks: those of the kernels that this system does not start by itself ($RAMDISK_LATER) are looked at after its first start, in the new system: the machine is not off for them"
   fi
   # The kernels the system starts by itself decide: one of them without a
   # good ramdisk is not made up for by another kernel that has one.
@@ -2217,7 +2649,7 @@ rebuild_initramfs() {
   [ $((INITRD_KEPT + INITRD_REBUILT)) -gt 0 ] || INITRD_OK=0
   for kver in $(boot_kernels); do
     case " $RAMDISK_BAD " in *" $kver "*) INITRD_OK=0; continue ;; esac
-    case " $none " in *" $kver "*)
+    case " $RAMDISK_NONE " in *" $kver "*)
       [ -n "$(kernel_file "$kver")" ] && ! grep -qs '/virtio_blk\.ko' "$R/lib/modules/$kver/modules.builtin" && ! kernel_has_ide "$kver" || continue
       INITRD_OK=0; warn "kernel $kver, which this system starts by default, has no ramdisk that could be found" ;;
     esac
@@ -2434,6 +2866,7 @@ check_virtio() {
   VIRTIO_OK=0
   [ "$INITRD_OK" = 1 ] || { fact initramfs virtio "no: the ramdisk was not rebuilt"; return; }
   for kver in $(guest_kernels); do
+    case " $RAMDISK_LATER " in *" $kver "*) continue ;; esac
     img=$(ramdisk_of "$kver") || continue
     grep -qs 'virtio_blk' "$R/lib/modules/$kver/modules.builtin" && { n=$((n+1)); continue; }
     list=$(ramdisk_list "$img")
@@ -2460,7 +2893,7 @@ check_virtio() {
   # "/dev/hdc /media/cdrom auto ...,noauto,..." (the lab, 2026-12-05).
   if awk '$1 ~ /^\/dev\/(sd|hd|xvd)[a-z]/ && $3 !~ /^(iso9660|udf|iso9660,udf|udf,iso9660)$/ && $4 !~ /(^|,)(noauto|nofail)(,|$)/ && $2 !~ /(cdrom|cdrw|dvd|floppy)/ {f=1} END{exit !f}' "$R/etc/fstab" 2>/dev/null; then fact initramfs virtio "no: /etc/fstab still names a disk by a name of the old hardware"; return; fi
   VIRTIO_OK=1
-  fact initramfs virtio "yes: all $n ramdisk(s) carry virtio_blk"
+  fact initramfs virtio "yes: all $n ramdisk(s) carry virtio_blk${RAMDISK_LATER:+; those looked at after the first start: $RAMDISK_LATER}"
 }
 
 # BEGIN diskrules ---------------------------------------------------------------
@@ -2669,7 +3102,7 @@ lv_state() {
 # something is not looked at. Nothing for no such name.
 disk_state() {
   local s d c
-  s=$(printf '%b' "${1//[\"\']/}")   # "\040" is a space in fstab, "\x20" in a name under /dev/disk
+  s=$(plain_name "${1//[\"\']/}")
   case "$s" in
     /dev/disk/by-uuid/*) s=UUID=${s##*/} ;; /dev/disk/by-label/*) s=LABEL=${s#/dev/disk/by-label/} ;;
     /dev/disk/by-partuuid/*) s=PARTUUID=${s##*/} ;; /dev/disk/by-partlabel/*) s=PARTLABEL=${s#/dev/disk/by-partlabel/} ;;
@@ -2717,7 +3150,7 @@ is_absent() {
   elif [ "$ST" = path ]; then ST=open; else ST=out; fi
 }
 fix_absent() {
-  local f n s mp type opts ST o=nofail pass='' lines='' swaps='' lost='' names='' below='' more u unit
+  local f n s mp type opts ST o=nofail pass='' lines='' swaps='' lost='' names='' below='' more u unit idle away what
   FOLDERS_LOST=""; CRYPT_IS=(); unset CLOSED
   f=$R/etc/crypttab
   if [ -f "$f" ] && [ ! -L "$f" ]; then
@@ -2747,7 +3180,17 @@ fix_absent() {
     if [ -e "$R/sbin/mountall" ]; then ! grep -qs nobootwait "$R/sbin/mountall" || o=nobootwait,nofail
     elif ! grep -qs nofail "$R/sbin/fsck"; then pass=0; fi
   fi
+  # Where nothing is mounted on the source either: its next start would stop at the
+  # line, or not, and nobody knows. The new VM starts as the source works.
+  idle=$(opt not_mounted ""); away=""
+  while [ -n "$idle" ] && read -r n s mp type opts; do
+    case ",$opts," in *,nofail,*|*,noauto,*|*,nobootwait,*|*,_netdev,*|*systemd.automount*) continue ;; esac
+    [ "$type" != swap ] && grep -qxF -e "$mp" <<< "$idle" || continue
+    case "${mp%/}" in ''|/boot|/boot/efi|/efi|/usr|/var) continue ;; esac
+    lost="$lost ${mp%/}"; away="$away${away:+, }$mp"; lines="$lines $n"
+  done < <(awk '!/^[[:space:]]*(#|$)/ && NF > 2 {print NR, $1, $2, $3, ($4 == "" ? "-" : $4)}' "$f")
   while read -r n s mp type opts; do
+    case " $lines " in *" $n "*) continue ;; esac
     case ",$opts," in *,nofail,*|*,noauto,*|*,nobootwait,*|*,_netdev,*|*systemd.automount*) continue ;; esac
     case "$type" in ext[234]|ext4dev|xfs|btrfs|jfs|reiserfs|f2fs|nilfs2|vfat|msdos|exfat|ntfs*|swap|auto) ;; *) continue ;; esac
     [ "$mp" != / ] || continue
@@ -2778,7 +3221,9 @@ fix_absent() {
   if [ -n "$lines" ]; then
     set --; for n in $lines; do set -- "$@" -e "${n}s/^(([[:space:]]*[^[:space:]]+){3})[[:space:]]*\$/\\1 defaults/" -e "${n}s/^(([[:space:]]*[^[:space:]]+[[:space:]]+){3}[^[:space:]]+)/\\1,$o/" ${pass:+-e "${n}s/^(([[:space:]]*[^[:space:]]+[[:space:]]+){5})[0-9]+/\\1$pass/"}; done
     if edit_inplace "$f" -E "$@"; then
-      fact fstab change "/etc/fstab: $o added for $names${below:+, $below}${swaps:+${names:+, }swap $swaps}"
+      what=$names; for u in "$away" "$below" "${swaps:+swap $swaps}"; do what="$what${u:+${what:+, }$u}"; done
+      fact fstab change "/etc/fstab: $o added for $what"
+      [ -z "$away" ] || log "fstab: the source had nothing mounted at $away, which its fstab mounts at every start: the option $o was added, the start does not stop there"
       [ -z "$swaps" ] || log "fstab: no disk of this VM has the swap area $swaps: the option $o was added, the start does not wait for it"
       [ -z "$names" ] || warn "no disk of this VM has what fstab mounts at $names: the disk was left out of the copy, or the source had it no longer. So that the new VM starts without it, the option $o was added to the line on the new VM. The folder is empty there${below:+, and what belongs below it or comes from it is not mounted either ($below)}: see to it that no service works in it before its disk is added"
     else FOLDERS_LOST="$FOLDERS_LOST${FOLDERS_LOST:+${names:+, }}$names"; fi
@@ -2878,15 +3323,19 @@ nic_model_ids() {
   esac
 }
 
-# The network cards of this VM, in hardware order (one MAC address a line).
+# The network cards of this VM, in hardware order (one MAC address a line). Not
+# the one it has for the copy alone (option copy_mac): the platform takes that
+# out before the copied system starts.
 # HCIMIG_LOCAL_MACS replaces the list in tests.
 local_macs() {
-  if [ -n "${HCIMIG_LOCAL_MACS+x}" ]; then printf '%s\n' $HCIMIG_LOCAL_MACS; return; fi
   local p
-  for p in /sys/class/net/*; do
-    [ -e "$p/device" ] || continue
-    printf '%s %s\n' "$(readlink -f "$p/device")" "$(cat "$p/address" 2>/dev/null)"
-  done | sort | awk '$2 != "" {print $2}'
+  if [ -n "${HCIMIG_LOCAL_MACS+x}" ]; then printf '%s\n' $HCIMIG_LOCAL_MACS
+  else
+    for p in /sys/class/net/*; do
+      [ -e "$p/device" ] || continue
+      printf '%s %s\n' "$(readlink -f "$p/device")" "$(cat "$p/address" 2>/dev/null)"
+    done | sort | awk '$2 != "" {print $2}'
+  fi | awk -v copy="$(opt copy_mac "")" 'copy == "" || tolower($0) != tolower(copy)'
 }
 
 # What this system's own network settings ask of a wired card, one entry a
@@ -2973,6 +3422,7 @@ netplan_rules() {
     k ~ /^renderer:/ { rend[id] = val(k); next }
     k ~ /^dhcp4:/ { dhcp[id] = (tolower(val(k)) ~ /^(true|yes|on|y)$/); next }
     k ~ /^dhcp-identifier:/ { cid[id] = val(k); next }
+    k ~ /^activation-mode:/ { hand[id] = (val(k) ~ /^(manual|off)$/); next }
     k ~ /^match:/ { has[id] = 1; at[id] = file; m = 1; mi = i; list = 0; next }
     !m { next }
     k ~ /^name:/ { name[id] = val(k) }
@@ -2980,11 +3430,13 @@ netplan_rules() {
     list && k ~ /^- / { drv[id] = drv[id] (drv[id] != "" ? " " : "") words(substr(k, 3)); next }
     { list = 0 }
     k ~ /^driver:/ { drv[id] = val(k); list = 1 }
-    END { for (j = 1; j <= n; j++) { id = all[j]; print at[id] "|" (set[id] != "" ? set[id] : (id in has) ? name[id] : id) "|" mac[id] "|" drv[id] "|" how(id) } }'
+    END { for (j = 1; j <= n; j++) { id = all[j]; print at[id] "|" (set[id] != "" ? set[id] : (id in has) ? name[id] : id) "|" mac[id] "|" drv[id] "|" how(id) "|" (hand[id] ? "hand" : "") } }'
 }
 ifcfg_rules() {
-  local f n m
-  ifcfg_get() { sed -n "s/^[[:space:]]*$1=//p" "$f" | tr -d "\"' " | tail -n 1; }
+  local f n m members
+  # The last one counts, without its quotes and without a comment behind it.
+  ifcfg_get() { sed -n "/^[[:space:]]*$1=/{s///;s/[[:space:]]#.*//;s/[\"' \r]//g;h;};\${x;p;}" "$f"; }
+  members=$(cat "$R"/etc/sysconfig/network/ifcfg-* | sed -nE "s/^[[:space:]]*(BRIDGE_PORTS|BONDING_SLAVE[_0-9]*)=//p" | tr "\"'\n" '   ')   # SUSE's
   for f in "$R"/etc/sysconfig/network-scripts/ifcfg-* "$R"/etc/sysconfig/network/ifcfg-*; do
     [ -f "$f" ] || continue
     # (ifcfg-eth0-range0: more addresses for eth0, no card.)
@@ -2997,15 +3449,24 @@ ifcfg_rules() {
       case "$f:$n" in
         # SUSE 9 and 10 name the file after the card's address or place.
         *-id-??:??:??:??:??:??) m=$(printf '%s' "${n##*-id-}" | tr A-Z a-z); n="" ;;
-        *-bus-*) echo "${f#"$R"}|||path:${n##*-bus-}|$(ifcfg_knows "")"; continue ;;
+        *-bus-*) echo "${f#"$R"}|||path:${n##*-bus-}|$(ifcfg_knows "")|$(ifcfg_starts)"; continue ;;
         # Red Hat: a profile without DEVICE is for the card with that address,
         # or for any; the file's name is only the profile's.
         */network-scripts/*:eth[0-9]*|*/network-scripts/*:en[sopx][0-9a-f]*|*/network-scripts/*:em[0-9]*|*/network-scripts/*:p[0-9]*) ;;
         */network-scripts/*) n="" ;;
       esac
     fi
-    echo "${f#"$R"}|$n|$m||$(ifcfg_knows "$n")"
+    echo "${f#"$R"}|$n|$m||$(ifcfg_knows "$n")|$(ifcfg_starts)"
   done
+}
+# ifcfg_starts: the last word of an entry (card_rules), for the file ifcfg_rules
+# reads. A member of a bond, a team or a bridge comes up with that.
+ifcfg_starts() {
+  [ "$words" = start ] || return 0
+  case " $members " in *" $n "*) return ;; esac
+  case "$(ifcfg_get ONBOOT | tr A-Z a-z)/$(ifcfg_get STARTMODE | tr A-Z a-z)" in no/*|n/*|false/*|f/*|0/*|*/manual|*/off)
+    [ -n "$(ifcfg_get MASTER)$(ifcfg_get TEAM_MASTER)$(ifcfg_get BRIDGE)" ] || { echo hand; return; } ;; esac
+  case "$f:$(ifcfg_get NM_CONTROLLED | tr A-Z a-z)" in */network-scripts/*:no|*/network-scripts/*:n|*/network-scripts/*:false) ;; */network-scripts/*) nm_used "$(ifcfg_get UUID)" "${f#"$R"}" ;; esac
 }
 # ifcfg_knows NAME: for the file ifcfg_rules reads. SUSE's wicked has changed
 # its own default from the card's address to an identifier it keeps by the
@@ -3035,24 +3496,44 @@ nm_knows() {
 dhclient_knows() {
   if cat "$R"/etc/dhcp/dhclient*.conf "$R"/etc/dhclient*.conf | grep -v '^[[:space:]]*#' | grep -E 'send[[:space:]]+dhcp-client-identifier' | grep -Eqv '=[[:space:]]*hardware'; then echo same; else echo card; fi
 }
+# nm_used UUID [FILE]: when NetworkManager last had this profile up, in seconds
+# of the clock, 0 when it never had; nothing where it does not start in this
+# system. An ifcfg file without a UUID has the MD5 sum of its name as one.
+nm_used() {
+  local id=$1 t="$R/var/lib/NetworkManager/timestamps"
+  [ -n "$id" ] || [ -z "${2:-}" ] || id=$(printf '%s' "$2" | md5sum | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12}).*/\1-\2-\3-\4-\5/')
+  [ -n "$id" ] && [ -s "$t" ] && nm_starts || return 0
+  awk -F= -v id="$id" 'tolower($1) == tolower(id) { t = $2 + 0 } END { printf "%.0f\n", t }' "$t"
+}
 nm_rules() { # FOLDER
-  local f n m w
+  local f n m w s
   for f in "$1"/*; do
     [ -f "$f" ] && grep -Eq '^type=(ethernet|802-3-ethernet)[[:space:]]*$' "$f" || continue
     n=$(ini_get "$f" connection interface-name); [ -n "$n" ] || n=$(ini_get "$f" match interface-name | tr ';|&' '   ')
     m=$(ini_get "$f" ethernet mac-address)$(ini_get "$f" 802-3-ethernet mac-address)
     w=""; case "$(ini_get "$f" ipv4 method)" in auto) w=$(nm_knows "$(ini_get "$f" ipv4 dhcp-client-id)") ;; esac
-    echo "${f#"$R"}|$n|$(printf '%s' "$m" | tr A-Z a-z)|$(ini_get "$f" match driver | tr ';' ' ')|$w"
+    s=
+    if [ "$words" = start ]; then
+      s=$(nm_used "$(ini_get "$f" connection uuid)")
+      case "$(ini_get "$f" connection autoconnect):$(ini_get "$f" connection master)$(ini_get "$f" connection controller)" in false:|no:|0:) s=hand ;; esac
+    fi
+    echo "${f#"$R"}|$n|$(printf '%s' "$m" | tr A-Z a-z)|$(ini_get "$f" match driver | tr ';' ' ')|$w|$s"
   done
 }
 ifupdown_rules() {
-  local f
+  local f up
+  # The cards it brings up are named in lines of their own, in any of the files,
+  # or by the bridge or bond that takes them (Proxmox); with a pattern among them
+  # ("auto /eth*") nothing is said of the others.
+  up=$(cat "$R"/etc/network/interfaces "$R"/etc/network/interfaces.d/* | awk '
+    $1 ~ /^(auto|allow-.*|bridge[-_]ports|(bond[-_])?slaves|ovs_(ports|bonds))$/ { for (i = 2; i <= NF; i++) if ($i == "all" || $i ~ /[\/*?[]/) all = 1; else printf " %s", $i }
+    END { if (all) print " *" }')
   for f in "$R"/etc/network/interfaces "$R"/etc/network/interfaces.d/*; do
     [ -f "$f" ] || continue
     # A bridge, a bond or a VLAN is no card, whatever it is called (vmbr0). A
     # member of a bond is one, and Debian has it repeat the mode of the bond.
-    awk -v f="${f#"$R"}" -v dhclient="$(dhclient_knows)" '
-      function flush() { if (cur != "" && (member || !other)) print f "|" cur "|||" how; cur = how = ""; member = other = 0 }
+    awk -v f="${f#"$R"}" -v dhclient="$(dhclient_knows)" -v up="$up " '
+      function flush() { if (cur != "" && (member || !other)) print f "|" cur "|||" how "|" (index(up, " " cur " ") || index(up, " * ") ? "" : "hand"); cur = how = ""; member = other = 0 }
       $1 == "iface" { flush(); if ($3 ~ /^inet6?$/ && $4 != "loopback") cur = $2; if ($3 == "inet" && $4 == "dhcp") how = dhclient; next }
       $1 == "client" && how != "" { how = "same" }
       $1 ~ /^(auto|allow-.*|mapping|source.*)$/ { flush(); next }
@@ -3074,22 +3555,25 @@ networkd_rules() { # FOLDER...: of two files with one name the one in the first 
       w=id; case "$(ini_get "$f" DHCPv4 ClientIdentifier)$(ini_get "$f" DHCP ClientIdentifier)" in mac) w=card ;; esac ;; esac
     t=$(ini_get "$f" Match Path)
     d=$(ini_get "$f" Match PermanentMACAddress); [ -n "$d" ] || d=$(ini_get "$f" Match MACAddress)
+    case "$(ini_get "$f" Link ActivationPolicy)" in manual|down|always-down) w="$w|hand" ;; *) w="$w|" ;; esac
     echo "${f#"$R"}|$(ini_get "$f" Match Name)|$(printf '%s' "$d" | tr A-Z a-z)|${t:+path:$t}$([ -n "$t" ] || ini_get "$f" Match Driver)|$w"
   done
 }
 networkd_on() { local l; for l in "$R"/etc/systemd/system/*.wants/systemd-networkd.service "$R"/usr/lib/systemd/system/*.wants/systemd-networkd.service; do [ -L "$l" ] || [ -e "$l" ] && return 0; done; return 1; }
 # card_rules [DIR] [how]: all of them. With DIR (netplan_made) what the system's
 # own netplan makes of its files is read instead of these. With "how" the fifth
-# word of an entry is there too.
+# word of an entry is there too (nic_leases); with "start" the sixth: "hand" for
+# one the system does not bring up by itself, else when it was up last (nm_used).
 card_rules() {
+  local words=${2:-}
   {
     if [ -n "${1:-}" ]; then networkd_rules "$1/run/systemd/network"; nm_rules "$1/run/NetworkManager/system-connections"; else netplan_rules; fi
     ifcfg_rules; nm_rules "$R/etc/NetworkManager/system-connections"; ifupdown_rules
     if networkd_on; then networkd_rules "$R/etc/systemd/network" "$R/usr/lib/systemd/network" "$R/lib/systemd/network"; else networkd_rules "$R/etc/systemd/network"; fi
-  } 2>/dev/null | tr -d '\r' | awk -F'|' -v how="${2:-}" '
+  } 2>/dev/null | tr -d '\r' | awk -F'|' -v how="$words" '
     $2 != "" && $2 !~ /[] *?[!]/ && ($2 !~ /^[A-Za-z][A-Za-z0-9_-]*$/ || length($2) > 15 ||
       $2 ~ /^(lo$|bond|br|team|vlan|virbr|docker|veth|tun|tap|wl|ww|dummy|ib|sit|gre|wg|vnet|ovs)/) { next }
-    { l = $1 "|" $2 "|" $3 "|" $4 (how != "" ? "|" $5 : "") } !s[l]++ { print l }' | sort -t'|' -s -k2,2V
+    { l = $1 "|" $2 "|" $3 "|" $4 (how == "how" ? "|" $5 : how == "start" ? "|" $6 : "") } !s[l]++ { print l }' | sort -t'|' -s -k2,2V
 }
 # The names these settings give their wired cards, in natural order (ens160
 # before ens192, eth0 before eth1).
@@ -3364,10 +3848,13 @@ NICS_SKIP=; NICS_DONE=
 # source read from outside the system's own settings say it: the entry for the
 # old card's address, else the next one; where they give a pattern, a name that
 # fits it. A card no entry gives a name to gets none: the system names it.
-CARD_NAME=(); CARD_OLD=(); CARD_NEW=(); CARD_DRV=()
+# CARD_SLOT: what Linux calls the card by its slot on VMware ("ens192"), where
+# the platform said it. CARD_PLACE: which of the source's cards it is, when the
+# new VM has none for some of them (0: they are all here).
+CARD_NAME=(); CARD_OLD=(); CARD_NEW=(); CARD_DRV=(); CARD_SLOT=(); CARD_PLACE=()
 name_cards() { # RULES HOW: "image" (its cards are not known), "boot" (started from the boot image), "platform" or "inside"
-  local f n m d i k hit name taken=" " rn=() rm=() used=() said=() from
-  [ -z "$1" ] || while IFS='|' read -r f n m d; do rn+=("$n"); rm+=("$m"); used+=(""); done <<< "$1"
+  local f n m d i k hit name taken=" " rn=() rm=() rs=() used=() said=() from kept spare="" known left=() out=() p=0 last=0 row=0
+  [ -z "$1" ] || while IFS='|' read -r f n m d k; do rn+=("$n"); rm+=("$m"); rs+=("$k"); used+=(""); done <<< "$1"
   nc_pattern() { case "$1" in *[]\ \*\?\[!]*) return 0 ;; esac; return 1; }
   nc_outside() { [ "$2" != inside ] || ! printf '%s' "${CARD_NAME[$1]}" | grep -Eq '^[A-Za-z][A-Za-z0-9_.-]{0,14}$'; }
   nc_give() { # CARD ENTRY
@@ -3376,13 +3863,14 @@ name_cards() { # RULES HOW: "image" (its cards are not known), "boot" (started f
     # An entry without a name: nothing speaks against the one the boot image saw.
     [ -n "$name" ] || [ "$3" != boot ] || name=${CARD_NAME[$1]}
     if nc_pattern "$name"; then
-      from=; [ "$3" != boot ] || from=${CARD_NAME[$1]}
+      from=${CARD_SLOT[$1]:-}; [ "$3" != boot ] || from=${CARD_NAME[$1]}
       name=$(fitting_name "${rn[$2]}" "$taken" "$from") || name=""
       [ -z "$name" ] || { f="card $(($1+1)) gets the name \"$name\": the network settings of this system are for cards called \"${rn[$2]}\""; log "NICs: $f"; fact nics name "$f"; }
     else
       used[$2]=1
       if [ "$3" = image ]; then f="card $(($1+1)) of this VM takes the name \"$name\" from the network settings of the system (the source reported no network cards)"
       else f="card $(($1+1)) is \"$name\" in this system's own network settings (the source reported \"${CARD_NAME[$1]}\")"; fi
+      [ -z "$spare" ] || f="$f. There are settings for more cards than this machine has:$spare"
       [ -z "$name" ] || [ "$name" = "${CARD_NAME[$1]}" ] || { log "NICs: $f"; fact nics name "$f"; }
     fi
     CARD_NAME[$1]=$name; taken="$taken$name "
@@ -3406,24 +3894,61 @@ name_cards() { # RULES HOW: "image" (its cards are not known), "boot" (started f
         hit=""; nc_pattern "${rn[$k]}" || used[$k]=1
       done
       if [ "$hit" = none ] && [ -n "$name" ]; then hit=""
-      else rn+=("$n"); rm+=(""); used+=(""); hit=$((${#rn[@]} - 1)); fi
+      else rn+=("$n"); rm+=(""); rs+=(""); used+=(""); hit=$((${#rn[@]} - 1)); fi
     fi
-    [ -n "$hit" ] || for k in "${!rn[@]}"; do [ -n "${rn[$k]}" ] && [ "${rn[$k]}" = "${CARD_NAME[$i]}" ] && [ -z "${used[$k]}" ] && { hit=$k; break; }; done
+    for n in "${CARD_NAME[$i]}" "${CARD_SLOT[$i]:-}"; do
+      [ -z "$hit" ] && [ -n "$n" ] || continue
+      for k in "${!rn[@]}"; do [ "${rn[$k]}" = "$n" ] && [ -z "${used[$k]}" ] && { hit=$k; break; }; done
+    done
     [ -z "$hit" ] || nc_give "$i" "$hit" "$2"
   done
+  # The cards of the source that the new VM has none for (option cards_left) can have
+  # a name in these settings as well. One that is tied to the address of such a card
+  # is no other's. The other names are for the cards here that have none yet and for
+  # the rest of those left out, by their places on the source ("out").
+  for i in "${CARD_PLACE[@]}"; do [ "${i:-0}" -le "$last" ] || last=$i; done
+  [ "$last" = 0 ] || mapfile -t left < <(opt cards_left "[]" | jq -r '.[] | split(" ")[0]' 2>/dev/null)
+  while [ "$p" -lt "$last" ] || [ "${#left[@]}" -gt 0 ]; do
+    p=$((p+1)); case " ${CARD_PLACE[*]} " in *" $p "*) continue ;; esac
+    m=${left[0]:-}; left=("${left[@]:1}"); hit=""
+    [ -z "$m" ] || for k in "${!rn[@]}"; do [ -z "${used[$k]}" ] && fits "$m" "${rm[$k]}" && { used[$k]=1; hit=1; }; done
+    [ -n "$hit" ] || out+=("$p")
+  done
+  # More names than cards: what a template or an earlier card left behind is among
+  # them. The cards take those the system brings up by itself, and of these the
+  # ones NetworkManager had up last, where it knows them all.
+  k=${#out[@]}; known=$(printf '%s' "${CARD_OLD[@]}")
+  for i in "${!CARD_NAME[@]}"; do [ -z "${said[$i]:-}" ] && nc_outside "$i" "$2" && k=$((k+1)); done
+  f=$(for i in "${!rn[@]}"; do [ -z "${used[$i]}" ] && [ -n "${rn[$i]}" ] && ! nc_pattern "${rn[$i]}" && { [ -z "${rm[$i]}" ] || [ -z "$known" ]; } && echo "${rn[$i]}|${rs[$i]}"; done | awk -F'|' -v want="$k" '
+    !($1 in at) { at[$1] = ++n; name[n] = $1; r[n] = 3 }
+    $2 == "hand" { next }
+    { i = at[$1]; r[i] = 1; if ($2 == "") blind = 1; else if ($2 + 0 > t[i] + 0) t[i] = $2 + 0; if (t[i] + 0 > last) last = t[i] + 0 }
+    END {
+      for (i = 1; i <= n; i++) if (r[i] == 1 && !blind && t[i] + 0 < last - 3600) r[i] = 2
+      for (p = 1; p <= 3; p++) for (i = 1; i <= n; i++) if (r[i] == p && got < want) { got++; keep[i] = 1 }
+      for (i = 1; i <= n; i++) print (keep[i] ? "+" : "-") name[i] }')
+  kept=$(printf '%s\n' "$f" | sed -n 's/^+//p'); spare=$(printf '%s\n' "$f" | sed -n 's/^-/ /p' | tr -d '\n')
+  # Fewer names than cards: nobody set up some of them, and such a card is the
+  # likeliest to be left out.
+  k=$((k - $(grep -c . <<< "$kept"))); [ "$k" -le "${#out[@]}" ] || k=${#out[@]}
+  [ "$k" = 0 ] || log "NICs: this system has settings for fewer cards than the source had. The one(s) without are taken to be card(s) ${out[*]:${#out[@]}-k} of the source, which the new VM has no card for"
+  out=("${out[@]:0:${#out[@]}-k}")
   # The others, in order: a name; an entry that only has an address (an image's
   # card); a pattern, which can be for several cards; and last a name that is
   # tied to an address this machine did not have.
   for i in "${!CARD_NAME[@]}"; do
     [ -z "${said[$i]:-}" ] && nc_outside "$i" "$2" || continue
-    hit=""
-    for f in plain address pattern other; do
+    hit=""; row=$((row+1)); k=$row
+    for p in "${out[@]}"; do [ "$p" -gt "${CARD_PLACE[$i]:-0}" ] || k=$((k+1)); done
+    n=$([ "$k" = "$row" ] || printf '%s\n' "$kept" | sed -n "${k}p")
+    [ -z "$n" ] || for k in "${!rn[@]}"; do [ "${rn[$k]}" = "$n" ] && [ -z "${used[$k]}" ] && { hit=$k; break; }; done
+    [ -n "$hit" ] || for f in plain address pattern other; do
       for k in "${!rn[@]}"; do
         n=${rn[$k]}; m=${rm[$k]}; [ -z "${used[$k]}" ] || continue
         # An entry for the address of another card of the source is that one's.
         case " ${CARD_OLD[*]} " in *" ${m:-none} "*) continue ;; esac
         case "$f" in
-          plain) [ -n "$n" ] && ! nc_pattern "$n" && { [ -z "$m" ] || [ -z "${CARD_OLD[$i]}" ]; } ;;
+          plain) [ -n "$n" ] && ! nc_pattern "$n" && { [ -z "$m" ] || [ -z "${CARD_OLD[$i]}" ]; } && case "$spare " in *" $n "*) false ;; esac ;;
           address) [ -z "$n" ] && [ -n "$m" ] && [ -z "${CARD_OLD[$i]}" ] ;;
           pattern) nc_pattern "$n" ;;
           other) [ -n "$n" ] ;;
@@ -3493,15 +4018,16 @@ local_name() { # MAC
   if [ -n "${HCIMIG_LOCAL_NAMES+x}" ]; then printf '%s\n' $HCIMIG_LOCAL_NAMES | sed -n "s/^$1=//p"; return; fi
   for p in /sys/class/net/*; do [ -e "$p/device" ] && [ "$(cat "$p/address" 2>/dev/null)" = "$1" ] && echo "${p##*/}"; done
 }
+nm_starts() { [ -n "$(ls -d "$R"/etc/systemd/system/*.wants/NetworkManager.service "$R"/etc/rc.d/rc[35].d/S*NetworkManager 2>/dev/null)" ]; }
 nm_by_itself() {
-  [ -n "$(ls -d "$R"/etc/systemd/system/*.wants/NetworkManager.service "$R"/etc/rc.d/rc[35].d/S*NetworkManager 2>/dev/null)" ] &&
+  nm_starts &&
     ! cat "$R"/usr/lib/NetworkManager/conf.d/*.conf "$R"/etc/NetworkManager/NetworkManager.conf "$R"/etc/NetworkManager/conf.d/*.conf 2>/dev/null | grep -Eq '^[[:space:]]*no-auto-default[[:space:]]*='
 }
 # cards_fit RULES new|old: does one of these entries fit a card of this VM, or
 # (old) of the source, whatever driver and place it had there?
 cards_fit() {
   local f n m d i
-  while IFS='|' read -r f n m d; do
+  while IFS='|' read -r f n m d _; do
     for i in "${!CARD_NAME[@]}"; do
       if [ "$2" = old ]; then card_fits "${CARD_NAME[$i]}" "${CARD_OLD[$i]}" "" "$n" "$m" "" && return 0
       else card_fits "${CARD_NAME[$i]}" "${CARD_NEW[$i]}" "${CARD_DRV[$i]}" "$n" "$m" "$d" && return 0; fi
@@ -3547,7 +4073,7 @@ fix_nics() {
   NICS_SKIP=; NICS_DONE="interface names pinned to the new MAC addresses"
   # Whose word counts for the names (name_cards).
   how=$(jq -r 'if .machine.boot_image then "boot" elif .machine.platform == "image" then "image" elif (.machine.platform // "linux") == "linux" then "inside" else "platform" end' "$JOB")
-  asked=$(card_rules)
+  asked=$(card_rules "" start)
   nics=$(opt nics "")
   if [ -z "$nics" ] && [ "$(opt keep_mac 0)" = 1 ]; then
     nics=$(jq -c '[.machine.nics[]? | {name:.name, old_mac:.mac, mac:.mac}]' "$JOB")
@@ -3577,10 +4103,11 @@ fix_nics() {
   fi
   # The names: whichever way the cards were paired (in order, by the
   # manager's list, or with the same addresses).
-  CARD_NAME=(); CARD_OLD=(); CARD_NEW=(); CARD_DRV=()
-  while IFS='|' read -r name old new; do
-    CARD_NAME+=("$name"); CARD_OLD+=("$old"); CARD_NEW+=("$new"); CARD_DRV+=("$(card_driver "$new" "${#CARD_NEW[@]}")")
-  done < <(echo "$nics" | jq -r '.[] | [(.name // "" | gsub("[|\n]"; " ")), (.old_mac // "" | ascii_downcase), (.mac // "" | ascii_downcase)] | join("|")')
+  CARD_NAME=(); CARD_OLD=(); CARD_NEW=(); CARD_DRV=(); CARD_SLOT=(); CARD_PLACE=()
+  while IFS='|' read -r name old new i to; do
+    CARD_NAME+=("$name"); CARD_OLD+=("$old"); CARD_NEW+=("$new"); CARD_DRV+=("$(card_driver "$new" "${#CARD_NEW[@]}")"); CARD_SLOT+=("$i"); CARD_PLACE+=("$to")
+  done < <(echo "$nics" | jq -r --argjson m "$(jq -c '.machine.nics // []' "$JOB")" '.[] | (.old_mac // "" | ascii_downcase) as $o | ([$m[] | select($o != "" and (.mac // "" | ascii_downcase) == $o)][0] // {}) as $s
+    | [(.name // "" | gsub("[|\n]"; " ")), $o, (.mac // "" | ascii_downcase), ($s.slot // "" | gsub("[^a-z0-9]"; "")), ($s.place // 0 | tostring)] | join("|")')
   name_cards "$asked" "$how"
   nic_leases "$how"
   [ "$how" != inside ] || cards_fit "$asked" old || was=0
@@ -3696,11 +4223,11 @@ fix_nics() {
     for f in "$R/etc/udev/rules.d/70-persistent-net.rules" "$R/etc/udev/rules.d/30-net_persistent_names.rules"; do
       [ -f "$f" ] && { [ -n "$pinned" ] || [ "$(opt keep_mac 0)" != 1 ]; } && { : > "$f"; log "${f#$R}: cleared (its rules are for the old hardware)"; }
     done
-    log "NICs: names pinned:${pinned:- none}; settings files updated to the new address: $moved"
+    log "NICs: names pinned:${pinned:- none}; settings files updated to the new MAC address: $moved"
   else
     # A rule of an earlier run of this script would be misread by this udev.
     [ -f "$rules" ] && grep -q 'written by hcimig' "$rules" && { rm -f "$rules"; log "${rules#$R}: removed (this system's udev would not understand it)"; }
-    log "NICs: no naming rule for this system; settings files updated to the new address: $moved"
+    log "NICs: no naming rule for this system; settings files updated to the new MAC address: $moved"
   fi
   nics_drivers "$(card_rules)"
   nics_judge "$was"
@@ -3932,7 +4459,32 @@ sel_bare() {
   perl -e '
     my $m = `uname -m`; chomp $m; $/ = "\0";
     my ($nr, $of, $none) = ($m eq "x86_64" ? 192 : $m eq "aarch64" ? 9 : exit 3, "security.selinux", 0);   # lgetxattr
-    while (my $p = <STDIN>) { chomp $p; print "$p\0" if syscall($nr, $p, $of, $none, $none) <= 0 }'
+    while (my $p = <STDIN>) { chomp $p; my $n = syscall($nr, $p, $of, $none, $none); print "$p\0" if $n == 0 || $n < 0 && $! != 95 }'   # 95: a file system that has no labels (an EFI partition)
+}
+# sel_new: what was put below $dirs since the mark, a zero byte after each. Whoever puts a
+# file somewhere changes its folder too, and a file that is only written to keeps its label.
+# So the folders are gone through, eight branches at once, and then what is in those that
+# changed: a walk over every file took 2 to 8 seconds of a cutover, and 47 on a busy storage
+# (the lab, 2026-12-27). It uses what selinux_labels has worked out.
+sel_new() {
+  local t i k p b=() part=() no=() new=(-cnewer "$SEL_MARK" ${ahead[@]+"${ahead[@]}"})
+  t=$(mktemp -d) || return 1
+  # The folders that may hold millions of files of the machine's own work
+  # are not walked: nothing that runs here writes there.
+  for p in var/lib/docker var/lib/containers var/lib/kubelet var/www var/spool var/lib/mysql var/lib/pgsql var/lib/libvirt/images; do no+=(-o -path "$root/$p"); done
+  no=(\( "${no[@]:1}" \) -prune -o)
+  while IFS= read -r -d '' p; do b+=("$p"); done < <(timeout 60 find "${dirs[@]}" -maxdepth 2 "${no[@]}" -type d -path "$root/*/*/*" -print0 2>/dev/null)
+  timeout 60 find "${dirs[@]}" -maxdepth 1 "${no[@]}" -type d "${new[@]}" -print0 > "$t/top" 2>/dev/null &
+  for k in 0 1 2 3 4 5 6 7; do
+    part=(); for ((i=k; i<${#b[@]}; i+=8)); do part+=("${b[i]}"); done
+    [ ${#part[@]} -eq 0 ] || timeout 300 find "${part[@]}" "${no[@]}" -type d "${new[@]}" -print0 > "$t/$k" 2>/dev/null &
+  done
+  wait; b=()
+  while IFS= read -r -d '' p; do b+=("$p"); done < <(cat "$t"/*)
+  for ((i=0; i<${#b[@]}; i+=500)); do
+    timeout 300 find "${b[@]:i:500}" -maxdepth 1 "${no[@]}" \( -type f -o -type d -o -type l \) "${new[@]}" -print0 2>/dev/null
+  done | sort -zu
+  rm -rf "$t"
 }
 selinux_labels() { # ROOT
   local root=$1 mode d p l n=0 bad=0 now="" clock dirs=() files=() ahead=() asked=""
@@ -3947,13 +4499,9 @@ selinux_labels() { # ROOT
   done
   # What is newer than this moment was not written here: the source's clock was ahead.
   clock=$(($(sel_clock) - SEL_CLOCK)); now=$(mktemp) && [ "${clock#-}" -le 1 ] && ahead=(! -cnewer "$now")
-  # The folders that may hold millions of files of the machine's own work
-  # are not walked: nothing that runs here writes there.
   while IFS= read -r -d '' p; do
     case "$p" in *$'\n'*) ;; *) files+=("$p") ;; esac
-  done < <(timeout 300 find "${dirs[@]}" \( -path "$root/var/lib/docker" -o -path "$root/var/lib/containers" -o -path "$root/var/lib/kubelet" \
-      -o -path "$root/var/www" -o -path "$root/var/spool" -o -path "$root/var/lib/mysql" -o -path "$root/var/lib/pgsql" -o -path "$root/var/lib/libvirt/images" \) -prune \
-      -o \( -type f -o -type d -o -type l \) -cnewer "$SEL_MARK" ${ahead[@]+"${ahead[@]}"} -print0 2>/dev/null | sel_bare)
+  done < <(sel_new | sel_bare)
   rm -f "$SEL_MARK" "$now"; SEL_MARK=""
   [ ${#files[@]} -gt 0 ] || { fact selinux files_without_label 0; return 0; }
   [ ${#files[@]} -le 2000 ] || { bad=$((${#files[@]} - 2000)); files=("${files[@]:0:2000}"); }
@@ -4039,14 +4587,23 @@ starts_result() {
   fi
   # Begun and not finished (hive_put): whatever else went well.
   [ -z "${WIN_DAMAGED:-}" ] || { STARTS=no; STARTS_WHY="the registry file $WIN_DAMAGED of its Windows was damaged while it was written (see the WARN lines): make the final copy again"; }
+  # Not begun at all (win_left_open).
+  [ -z "${WIN_OPEN:-}" ] || { STARTS=no; STARTS_WHY=$WIN_OPEN; }
   why=$(printf '%s' "$STARTS_WHY" | tr '\r\n|' '   ' | cut -c1-600)
   log "RESULT starts=${STARTS:-unknown}${why:+|$why}"
+}
+starts_windows() { # DEVICE, after fix_windows
+  if [ -n "$WIN_TORN" ]; then starts_is no "the registry file $WIN_TORN of the Windows on $1 is damaged in this copy: make the final copy again"
+  elif [ "$WINDOWS_DONE" != 0 ]; then starts_is yes
+  else starts_is unknown "the Windows on $1 could not be given the drivers for the new VM's disk (see the WARN lines)"; fi
 }
 # not_opened DEVICE FSTYPE WORDS: a file system the boot image cannot open,
 # with the kernel's own reason where it gave one.
 not_opened() {
-  local k
-  k=$(dmesg 2>/dev/null | grep -F "${1##*/}" | tail -n 1 | sed 's/^\[[^]]*\] *//')
+  local k d
+  # The kernel calls a volume by its number (dm-0), not by its name.
+  d=$(readlink -f "$1") || d=$1
+  k=$(dmesg 2>/dev/null | grep -wF -e "${1##*/}" -e "${d##*/}" | tail -n 1 | sed 's/^\[[^]]*\] *//')
   k=$(printf '%s' "${k:-$3}" | tr '\r\n' '  ' | cut -c1-200)
   case "$3" in *"unknown filesystem type"*)
     # Whether that matters is known when a system was found or not.
@@ -4119,6 +4676,19 @@ cpu_wanted() {
   esac
 }
 
+# linux_ramdisks [ide]: the ramdisk step. ide: once more after check_virtio,
+# where the disks go to IDE after all (a name in fstab, a kernel without the
+# driver) and the ramdisks were looked at for VirtIO alone.
+linux_ramdisks() {
+  [ -z "${1:-}" ] || case "$VIRTIO_OK $RAMDISK_NEEDS" in 1*|*ata_piix*) return 0 ;; esac
+  mark initramfs start
+  rebuild_initramfs "$@"
+  fact initramfs tool "$INITRD_TOOL"
+  if [ "$INITRD_OK" = 1 ]; then log "RESULT initramfs=$INITRD_TOOL ok"; else log "RESULT initramfs=$INITRD_TOOL failed"; fi
+  if [ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 0 ]; then mark initramfs ok "ramdisks kept: all $INITRD_KEPT need nothing more to find the disk of the new hardware"
+  elif [ "$INITRD_OK" = 1 ]; then mark initramfs ok "$INITRD_REBUILT ramdisk(s) made ready for the new hardware, $INITRD_KEPT kept (tool: $INITRD_TOOL)"; else mark initramfs fail "the initramfs was not rebuilt (tool: $INITRD_TOOL); see the WARN lines"; fi
+}
+
 fix_linux_root() { # device [mount options]
   local dev=$1 mopts=${2:-} spec mp fstype rest d bl sub
   mark mount start
@@ -4182,6 +4752,8 @@ fix_linux_root() { # device [mount options]
   else
     mark mount ok "Linux root $dev mounted (its fstab has no separate /boot, /usr or /var)"
   fi
+  new_needed "$R"
+  new_folders "$R"
 
   if [ "$ADAPT" != 1 ]; then
     # Left as it is: opened only to take hcimig's own agent out of the copy.
@@ -4209,12 +4781,7 @@ fix_linux_root() { # device [mount options]
   # The old platform's tools, before the ramdisk is made again.
   linux_old_tools "$R"
   lvm_guest "$R"       # before the ramdisk is made again: it can carry LVM's settings
-  mark initramfs start
-  rebuild_initramfs
-  fact initramfs tool "$INITRD_TOOL"
-  if [ "$INITRD_OK" = 1 ]; then log "RESULT initramfs=$INITRD_TOOL ok"; else log "RESULT initramfs=$INITRD_TOOL failed"; fi
-  if [ "$INITRD_OK" = 1 ] && [ "$INITRD_REBUILT" = 0 ]; then mark initramfs ok "ramdisks kept: all $INITRD_KEPT need nothing more to find the disk of the new hardware"
-  elif [ "$INITRD_OK" = 1 ]; then mark initramfs ok "$INITRD_REBUILT ramdisk(s) made ready for the new hardware, $INITRD_KEPT kept (tool: $INITRD_TOOL)"; else mark initramfs fail "the initramfs was not rebuilt (tool: $INITRD_TOOL); see the WARN lines"; fi
+  linux_ramdisks
   if [ "$(opt fix_names 1)" = 1 ]; then
     CUR=grub; guess_aliases "$(BOOT_FILES)"; guess_names "$(BOOT_FILES)" "$dev"   # /boot is mounted now: the boot loader may use such names too
     NAMES_CHANGED=0; mark fstab start; fix_device_names fstab "$(FSTAB_FILES)"; fix_absent; disk_rules; mark fstab ok "$NAMES_CHANGED file(s) changed to names that fit the new hardware"
@@ -4225,6 +4792,7 @@ fix_linux_root() { # device [mount options]
   fix_iscsi
   plain_md_check "$R"
   check_virtio
+  linux_ramdisks ide
   # One fixed line the manager looks for (it only gets this script's log).
   if [ "$VIRTIO_OK" = 1 ]; then log "RESULT virtio=yes (the guest can start from a VirtIO disk)"; else log "RESULT virtio=no (the disk stays on IDE)"; fi
   starts_linux
@@ -4236,10 +4804,12 @@ fix_linux_root() { # device [mount options]
   fix_nics
   nic_linkdelay
   fix_cloud_init
+  la_set
   ca_linux
   if [ -n "$NICS_SKIP" ]; then mark nics skip "$NICS_SKIP"; else mark nics ok "$NICS_DONE"; fi
   # The platform's tools, installed by themselves at the first start.
   tools_firstboot_linux "$R"
+  CUR=initramfs; ramdisks_now; ramdisks_left
   selinux_labels "$R"   # the last step that may run a program of the guest
   agent_cleanup "$R" linux
   LINUX_DONE=1
@@ -4503,9 +5073,9 @@ win_own_card() {
   if [ -z "$e1000" ] && [ -n "$rtl" ]; then echo rtl8139; else echo e1000; fi
 }
 
-# win_device_path SOFTWAREHIVE: let Windows find the copied driver packages.
+# win_device_path SOFTWAREHIVE: let Windows find the copied driver packages (soft_write).
 win_device_path() {
-  local sw=$1 reg cur rc
+  local sw=$1 reg cur
   cur=$(hivexget "$sw" '\Microsoft\Windows\CurrentVersion' DevicePath 2>/dev/null | tr -d '\r' | head -1)
   case "$cur" in *hcimig-virtio*) return 0 ;; esac
   [ -n "$cur" ] || cur='%SystemRoot%\inf'
@@ -4514,12 +5084,14 @@ win_device_path() {
   [ -d "$(dirname "$(dirname "$(dirname "$sw")")")/Drivers/hcimig-virtio/nusb3" ] && cur="$cur;%SystemRoot%\\Drivers\\hcimig-virtio\\nusb3"
   reg=$(mktemp)
   printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion]\r\n"DevicePath"=hex(2):%s,00,00\r\n\r\n' "$(utf16hex "$cur")" > "$reg"
-  hive_merge "$sw" SOFTWARE "$reg"; rc=$?
-  rm -f "$reg"; return "$rc"
+  soft_later "$reg" win_device_path_said
+}
+win_device_path_said() {
+  [ "$1" = 0 ] || warn "Windows: could not tell Windows where the other VirtIO drivers are ($HIVE_WHY); the disk driver itself is in place"
 }
 
 # win_trust_drivers SOFTWAREHIVE: let a Windows before 10 / Server 2016
-# install the platform's drivers that were copied in.
+# install the platform's drivers that were copied in (soft_write).
 #
 # Such a Windows installs a driver by itself only when it can check the
 # signature of its catalogue. The platform's drivers for these systems are
@@ -4611,15 +5183,17 @@ CERTS
     log "driver signatures: the tools image does not carry the three certificates expected for this Windows; nothing is added, and Windows will ask for the copied drivers it cannot check"
     fact registry driver_trust "not added: certificates not found in the tools image"; return 0
   fi
-  if hive_merge "$sw" SOFTWARE "$reg"; then
-    rm -f "$reg"; WIN_TRUST=1
+  soft_later "$reg" win_trust_said "$ver|$added|$kept"
+}
+win_trust_said() { # 0|1 VERSION|ADDED|THERE ALREADY
+  local ver added kept; IFS='|' read -r ver added kept <<<"$2"
+  if [ "$1" = 0 ]; then
+    WIN_TRUST=1
     log "driver signatures: this Windows (version $ver) cannot check the signature of the platform's drivers on its own (the roots of their authority are missing in a Windows of this age without root updates). The certificates the tools image carries for it are added to the machine's certificate stores, as the platform's installer does:$added${kept:+ (there already:$kept)}. Undo: certmgr.msc (Computer account), delete them there"
     fact registry driver_trust "added:$added"
-    return 0
+  else
+    warn "driver signatures: the certificates could not be written ($HIVE_WHY); Windows will ask for the copied drivers it cannot check"
   fi
-  rm -f "$reg"
-  warn "driver signatures: the certificates could not be written ($HIVE_WHY); Windows will ask for the copied drivers it cannot check"
-  return 1
 }
 # END winvirtio ----------------------------------------------------------------
 
@@ -4652,13 +5226,52 @@ CERTS
 # cannot be reached is normal (the new VM may sit in another network):
 # the install runs exactly the same, and only its local log says that the
 # reports were not sent.
+#
+# Where the manager wants it (option tools_report_look), the new system says with
+# the same code which ports it has open to other machines, with the time its
+# clock shows: hcimig-report look, beside the install and after it, until the
+# manager has heard enough. What it did is in the same log, on Windows in
+# %SystemRoot%\Temp\hcimig-ports.log.
+#
+# The same program starts the services that somebody had started by hand on the old
+# machine (option ran_by_hand), as they are not there after a restart, and says which
+# of these and of those that start with the system (ran_auto) do not run: the names
+# are in look.services beside its settings.
 TOOLS_SCHEDULED=""
 TOOLS_REPORT=""
+TOOLS_LOOK=""
+TOOLS_OWN=""   # look.services is there
+OWN_PLACED=""  # ... in a system that will read it
+
+# look_result: the program will be started with the new system.
+look_result() {
+  [ -n "$TOOLS_LOOK" ] || return 0
+  log "RESULT look=placed"
+  [ -z "$TOOLS_OWN" ] || { OWN_PLACED=1; log "RESULT services=placed"; }
+}
+
+# own_services DIR: writes look.services.
+own_services() {
+  local how
+  for how in auto by_hand; do
+    opt "ran_$how" '' | tr ';' '\n' | sed -n "s/^..*\$/${how#by_} &/p"
+  done > "$1/look.services"
+  [ -s "$1/look.services" ] || { rm -f "$1/look.services"; return 0; }
+  TOOLS_OWN=1
+  log "first start: the new system also says which of $(grep -c . "$1/look.services") services that ran on the old machine do not run"
+  [ -z "$(opt ran_by_hand '')" ] || log "first start: these ran there and are set to start by hand; the new system starts them: $(opt ran_by_hand '' | sed 's/;/, /g')"
+}
+
+# own_left: what was to be started and will not be is said.
+own_left() {
+  [ -n "$OWN_PLACED" ] || [ -z "$(opt ran_by_hand '')" ] ||
+    warn "these services ran on the old machine and are set to start by hand, and hcimig cannot start them on this system: $(opt ran_by_hand '' | sed 's/;/, /g'). Start them on the new VM"
+}
 
 # win_volume_begin: a new Windows volume is being adapted. Every volume is
 # mounted at the same path, so what was made new on the one before says
 # nothing about this one.
-win_volume_begin() { WIN_FRESH_SET=""; }
+win_volume_begin() { WIN_FRESH_SET=""; WIN_TORN=""; SOFT_REG=(); SOFT_SAY=(); SOFT_WHAT=(); }
 
 # win_sd_hex dir|file: the security descriptor (hex) of hcimig's own
 # folders and files in a Windows: owner and group Administrators, nothing
@@ -4699,6 +5312,11 @@ win_lock_tree() {
   WIN_LOCK=$a
 }
 
+# log_aside FILE: what hcimig's script of the first start wrote in an earlier migration of
+# this machine keeps its words under another name. The look at a new VM that does not
+# start (cmd/hcimig/guestwhy.go) takes a log of this name for this VM's own.
+log_aside() { [ ! -f "$1" ] || [ -L "$1" ] || mv -fT -- "$1" "$1.before" 2>/dev/null || :; }
+
 # win_fresh_dir WINDOWS-FOLDER NAME: a folder of hcimig's own under the copied
 # Windows's Temp folder, made NEW: the path is in WIN_DIR. What the system
 # runs from there at its first start runs as the system account, and
@@ -4711,7 +5329,7 @@ win_lock_tree() {
 # first-start script itself, before it runs anything from it (own_cmd_lines),
 # and before that offline, here (win_lock_tree).
 win_fresh_dir() {
-  local win=$1 name=$2 tmp e had=""
+  local win=$1 name=$2 tmp e had="" n
   WIN_DIR=""
   tmp=$(ci "$win" Temp 2>/dev/null) || tmp="$win/Temp"
   [ ! -L "$tmp" ] || { warn "first start: the Temp folder of this Windows is a link; nothing is placed there"; return 1; }
@@ -4727,6 +5345,9 @@ win_fresh_dir() {
       if [ -e "$e" ] || [ -L "$e" ]; then warn "first start: a folder named $name that the copied system already held could not be removed; nothing is placed there"; return 1; fi
     done <<< "$(find "$tmp" -maxdepth 1 -iname "$name" 2>/dev/null)"
     [ -z "$had" ] || log "first start: the copied system already held a folder named $name in its Temp folder (from the source, or from an earlier adaptation): removed whole, nothing of it is used"
+    if [ "$name" = hcimig-firstboot ]; then
+      for n in vmtools oldtools net hw vss disks services ports; do log_aside "$tmp/hcimig-$n.log"; done
+    fi
     mkdir "$tmp/$name" 2>/dev/null || return 1
     win_lock_tree "$tmp/$name" || :   # before anything is in it; again, and judged, when it is filled
     WIN_FRESH[$tmp/$name]=1
@@ -4805,6 +5426,10 @@ tools_report_prog() {
   log "the report program could not be placed; the new VM reports with its own means"
 }
 
+# tools_look_asked: does the new system go on saying which ports it has open? Not one
+# before Windows 7: the program for it cannot (cmd/hcimig-report, look_old.go).
+tools_look_asked() { [ "$(opt tools_report_look '')" = 1 ] && [ -z "${WIN_NT60:-}" ]; }
+
 # tools_report_place DIR linux|windows [WHAT]: writes the report settings
 # (and, for Linux, report.sh) into DIR. Nothing when the manager gave no
 # code or a value does not look as expected. WHAT: who reports, for the
@@ -4813,7 +5438,7 @@ tools_report_prog() {
 tools_report_place() {
   local dir=$1 os=$2 what=${3:-guest tools: the install} tok job url pin fp lim rty
   local re_rty='^[0-9 ]{0,20}$' re_tok='^[0-9a-f]{32,64}$' re_job='^[A-Za-z0-9_-]{1,64}$' re_url='^[][A-Za-z0-9.:/ _-]{8,600}$' re_pin='^[A-Za-z0-9+/=;]{0,400}$' re_fp='^[0-9a-fA-F ]{0,400}$' re_lim='^[0-9]{1,3}$'
-  TOOLS_REPORT=""
+  TOOLS_REPORT=""; TOOLS_LOOK=""; TOOLS_OWN=""
   tok=$(opt tools_report_token ''); job=$(opt tools_report_job ''); url=$(opt tools_report_url '')
   pin=$(opt tools_report_pin ''); fp=$(opt tools_report_fp ''); lim=$(opt tools_report_limit 15)
   rty=$(opt tools_report_retry '10 30')
@@ -4834,6 +5459,11 @@ tools_report_place() {
   tools_report_prog "$dir" "$os"
   TOOLS_REPORT=1
   log "$what reports to the manager ($url) when the new VM can reach it"
+  if tools_look_asked && { [ -x "$dir/hcimig-report" ] || [ -e "$dir/hcimig-report.exe" ]; }; then
+    echo 'look=1' >> "$dir/report.conf" && TOOLS_LOOK=1
+    log "first start: the new system also says which ports it has open to other machines again"
+    own_services "$dir"
+  fi
   [ -n "${3:-}" ] || fact tools report "arranged: $url"
 }
 
@@ -5013,9 +5643,10 @@ for TOOL in $TOOLS; do
 done
 [ -n "$sent" ] || [ -n "$over" ] && break
 done
-# How the install ended has to arrive: left for hcimig-report later, which
-# runs this script again with these words (run-once.sh, finish).
-case "$EV" in ok|gave-up)
+# How the install ended, and what became of the ramdisks, has to arrive: left
+# for hcimig-report later, which runs this script again with these words
+# (run-once.sh, finish).
+case "$EV" in ok|gave-up|ramdisks)
   if [ -n "$sent" ] || [ -n "$over" ]; then rm -f "$D/later-$EV"
   else printf '%s\n' "$EV" "$TRY" "$STATUS" "$SECS" "$FROM" "$WRAP" > "$D/later-$EV"; fi ;;
 esac
@@ -5201,6 +5832,121 @@ exit 0
 REP
 }
 
+# ramdisks_place DIR: the list of the ramdisks that wait (RAMDISK_LATER) and the
+# script that looks at them in the new system (run-once.sh starts it). What was
+# changed for the new disks in LVM's settings or in RAID sets stands in every
+# ramdisk: then all of them are made anew.
+ramdisks_place() {
+  local k
+  { echo "tool $INITRD_TOOL"; echo "needs $RAMDISK_NEEDS"
+    [ -z "${LVM_CHANGED:-}${PLAIN_MD_UUIDS:-}" ] || echo "anew 1"
+    for k in $RAMDISK_LATER; do echo "later 0 $k $(ramdisk_of "$k")"; done
+  } > "$1/ramdisks.sh" && mv "$1/ramdisks.sh" "$1/ramdisks" && ramdisks_sh > "$1/ramdisks.sh" && tail -n 1 "$1/ramdisks.sh" | grep -qx '# end' && return
+  rm -f "$1/ramdisks" "$1/ramdisks.sh"   # no room: they do not wait (ramdisks_now)
+}
+ramdisks_sh() {
+  cat <<'RAM'
+#!/bin/sh
+# Placed by hcimig at migration. The old machine was off only for the ramdisk of
+# the kernel that this system starts by itself. Those of its other kernels are
+# looked at here: one that lacks a driver for the disk of this machine is made
+# anew with the system's own tool. One after the other, behind everything else
+# that runs; a restart goes on with those that are left. A new one is made
+# aside and looked through before it takes the place of the old one, which stays
+# when anything fails. The file "ramdisks" is the list and the record: a line
+# "later TRIES KERNEL FILE" becomes kept, made, gone or failed.
+D=/var/lib/hcimig-tools
+L=$D/ramdisks
+LOG=/var/log/hcimig-vmtools.log
+note() { echo "$(date) hcimig: ramdisks: $*" >> "$LOG"; }
+of() { sed -n "s/^$1 //p" "$L" | head -n 1; }
+# is WORDS...: what the list says of kernel $K from now on.
+is() {
+  awk -v k="$K" -v l="$*" '$1 == "later" && $3 == k { print l; next } { print }' "$L" > "$L.new" && [ -s "$L.new" ] && sync && mv -f "$L.new" "$L" && sync ||
+    { note "the list cannot be written: the rest waits for the next start"; exit 0; }
+}
+room() { # DIR: the bytes that root can write there
+  stat -f -c '%T %a %f %b %S' "$1" 2>/dev/null | awk '{ n = $2; if ($1 ~ /^ext/) { r = int($4 / 50); n = $3 - (r > 4096 ? 4096 : r) } printf "%.0f\n", (n > 0 ? n * $5 : 0) }'
+}
+names() { if [ "$TOOL" = dracut ]; then lsinitrd "$1"; else lsinitramfs "$1"; fi 2>/dev/null; } # FILE: what is in it
+lacks() { # NAMES: the first driver that this kernel has, and they do not hold
+  for m in $NEEDS; do
+    m=$(echo "$m" | sed 's/_/[-_]/g')
+    grep -qs "/$m\.ko" "/lib/modules/$K/modules.builtin" && continue
+    [ -n "$(find "/lib/modules/$K/" -name "$m.ko*" 2>/dev/null | head -n 1)" ] || continue
+    grep -q "/$m\.ko" "$1" || { echo "$m" | sed 's/\[-_\]/_/g'; return; }
+  done
+}
+opens() { for p in $ROOTON; do grep -qE "(bin|systemd)/(systemd-)?$p( |\$)" "$1" && echo "$p"; done; } # NAMES: the programs that open the root here
+make() { # a new one in $T/new
+  if [ "$TOOL" = dracut ]; then TMPDIR=$T timeout 3600 dracut -f "$T/new" "$K"; else TMPDIR=$T timeout 3600 mkinitramfs -o "$T/new" "$K"; fi && [ -s "$T/new" ]
+}
+# put: it takes the place of the old one: written beside it where there is room
+# for both; else in its room, and a copy of the old one is in $D until that is
+# done (back puts it there again, also after a restart).
+put() {
+  new=$(stat -c %s "$T/new"); old=$(stat -c %s "$I"); free=$(room "${I%/*}")
+  if [ "$free" -ge $((new + 1048576)) ]; then
+    cp "$T/new" "$I.hcimig-new" && sync && cmp -s "$T/new" "$I.hcimig-new" && chown --reference="$I" "$I.hcimig-new" && chmod --reference="$I" "$I.hcimig-new" &&
+      mv -f "$I.hcimig-new" "$I" && sync && return 0
+    rm -f "$I.hcimig-new"; return 1
+  fi
+  [ $((free + old)) -ge $((new + 1048576)) ] && cp "$I" "$L.copy" && sync && cmp -s "$I" "$L.copy" && mv "$L.copy" "$L.old" && sync || { rm -f "$L.copy"; return 1; }
+  cat "$T/new" > "$I" && sync && cmp -s "$T/new" "$I" && rm -f "$L.old" && return 0
+  back; return 1
+}
+back() {
+  [ -f "$L.old" ] || return 0
+  cat "$L.old" > "$I" && sync && cmp -s "$L.old" "$I" && rm -f "$L.old" && return 0
+  mv -f "$L.old" "/var/lib/${I##*/}.before-hcimig"; note "$I is broken; a good copy is /var/lib/${I##*/}.before-hcimig"
+}
+TOOL=$(of tool); NEEDS=$(of needs); ANEW=$(of anew)
+from=$(wc -l < "$LOG"); t0=$(date +%s)
+T=; most=-1
+for d in /var/tmp /run /tmp; do
+  [ -d "$d" ] || continue
+  rm -rf "$d/hcimig-ramdisk.first"; n=$(room "$d")
+  [ "${n:-0}" -le "$most" ] || [ "$most" -ge 1073741824 ] || { most=$n; T=$d/hcimig-ramdisk.first; }
+done
+[ -n "$T" ] && mkdir -m 700 "$T" || { note "no folder to make a ramdisk in"; exit 0; }
+trap 'rm -rf "${T:?}"' EXIT
+ROOTON=$(for m in / /usr; do
+    findmnt -n -o FSTYPE "$m"; lsblk -n -s -o TYPE "$(findmnt -n -o SOURCE "$m" | sed 's/\[.*//')"
+  done 2>/dev/null | sed -n 's/^lvm$/lvm/p; s/^crypt$/cryptsetup clevis/p; s/^raid.*/mdadm/p; s/^btrfs$/btrfs/p; s/^zfs.*/zpool/p' | sort -u)
+while l=$(of later) && [ -n "$l" ]; do
+  n=${l%% *}; l=${l#* }; K=${l%% *}; I=${l#* }
+  back
+  [ -d "/lib/modules/$K" ] && [ -s "$I" ] || { note "kernel $K is not there any more"; is gone "$K"; continue; }
+  names "$I" > "$T/names"
+  why=$(lacks "$T/names")
+  [ -z "$ANEW" ] && [ -z "$(find /etc/lvm -maxdepth 1 -name 'lvm*.conf' -newer "$I" 2>/dev/null)" ] || why=${why:-the settings that were changed}
+  [ -n "$why" ] || { note "$I is kept: it has the drivers for the disk of this machine"; is kept "$K"; continue; }
+  [ "$n" -lt 2 ] || { note "$I: the system went down twice while a new one was made; it is not tried again"; is failed "tool:$K"; continue; }
+  is later $((n + 1)) "$K" "$I"
+  note "$I lacks $why: a new one is made with $TOOL"
+  opens "$T/names" > "$T/opened"; code=tool
+  if make && names "$T/new" > "$T/names" && [ -s "$T/names" ]; then
+    lost=$(lacks "$T/names"; opens "$T/names" | grep -vxF -f - "$T/opened")
+    if [ -n "$lost" ]; then note "the new one has not all that this system needs ($(echo $lost)): it is not used"
+    elif put; then
+      code=
+      if [ "$TOOL" = update-initramfs ]; then # its note of what it made, and those that want to be told
+        [ ! -s "/var/lib/initramfs-tools/$K" ] || sha1sum "$I" > "/var/lib/initramfs-tools/$K"
+        [ ! -d /etc/initramfs/post-update.d ] || run-parts --arg="$K" --arg="$I" /etc/initramfs/post-update.d
+      fi
+    else code=room; note "the new one could not be put in place ($(($(room "${I%/*}") / 1048576)) MiB are free in ${I%/*}; it needs $(($(stat -c %s "$T/new") / 1048576)) MiB)"; fi
+  fi
+  if [ -z "$code" ]; then note "$I is made anew"; is made "$K"; else note "$I is as it was"; is failed "$code:$K"; fi
+  rm -f "$T/new" "$T/names" "$T/opened"
+done
+# For the manager (run-once.sh, report.sh): how many, how many of them failed, the
+# seconds, the first line of the log, and the words.
+made=$(grep -c '^made ' "$L"); kept=$(grep -c '^kept ' "$L"); bad=$(grep -c '^failed ' "$L")
+echo "$((made + kept + bad)) $bad $(($(date +%s) - t0)) $from tool=$TOOL;made=$made;kept=$kept;left=$(sed -n 's/^failed //p' "$L" | tr '\n' ',')" > "$L.new" && mv -f "$L.new" "$L.done" && rm -f "$L"
+# end
+RAM
+}
+
 guest_has_virtio_serial() { # ROOT
   local k
   for k in "$1"/lib/modules/*/; do
@@ -5211,16 +5957,42 @@ guest_has_virtio_serial() { # ROOT
   grep -qs '^CONFIG_VIRTIO_CONSOLE=y' "$1"/boot/config-* 2>/dev/null && return 0
   return 1
 }
+# first_only BY: the first-start script stands there without the tools.
+first_only() {
+  log "first start: the new system says once that it is up and tells its routers its addresses (by $1; it removes itself, log /var/log/hcimig-vmtools.log)"
+  look_result
+}
+# first_fresh ROOT: what stands there for a first start goes. It is of an earlier
+# migration of this machine, or of an earlier run on these disks: its count of tries
+# ends this one's before it begins, its installer would run where none is asked for,
+# and two more lines in rc.local start the installer twice at the same time.
+first_fresh() {
+  local f t had=""
+  log_aside "$1/var/log/hcimig-vmtools.log"
+  for f in "$1/var/lib/hcimig-tools" "$1/etc/systemd/system/hcimig-vmtools.service" "$1/etc/systemd/system/multi-user.target.wants/hcimig-vmtools.service"; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    rm -rf -- "$f"; had=1
+  done
+  for f in "$1/etc/rc.d/rc.local" "$1/etc/rc.local" "$1/etc/init.d/after.local"; do
+    [ -f "$f" ] && [ ! -L "$f" ] && grep -q 'hcimig-vmtools' "$f" || continue
+    t=$(mktemp); sed '/hcimig-vmtools/d' "$f" > "$t"; put_text "$t" "$f"; rm -f "$t"; had=1
+  done
+  [ -z "$had" ] || log "first start: what an earlier migration or adaptation had placed for it in this system was taken out"
+}
 tools_firstboot_linux() { # ROOT
-  local root=$1 tools dst unit f rc="" t n
+  local root=$1 tools="" dst unit f rc="" t n off="" why=""
   local -a files=()
   TOOLS_SCHEDULED=""
-  [ "$(opt guest_tools 1)" = 1 ] || { log "guest tools: not asked for (switched off, in Settings or for this migration)"; return; }
+  first_fresh "$root"
+  # Without the tools the script is placed all the same: the system says once
+  # that it is up, with which addresses, tells its routers of them, and looks
+  # whether what it served is there again.
+  [ "$(opt guest_tools 1)" = 1 ] || { off=1; log "guest tools: not asked for (switched off, in Settings or for this migration)"; }
   # Tools that came along with the copy (the source ran on this platform):
   # the step is placed all the same. The installer leaves them as they are,
   # and run-once.sh tells the platform that the new VM has them, which
   # nothing else would.
-  if [ -e "$root/usr/local/VMOptimizationTools" ] || [ -L "$root/usr/local/VMOptimizationTools" ]; then
+  if [ -z "$off" ] && { [ -e "$root/usr/local/VMOptimizationTools" ] || [ -L "$root/usr/local/VMOptimizationTools" ]; }; then
     log "guest tools: already installed in this system; the platform is told at the first start"; fact tools present "already installed"
   fi
   if [ ! -d "$root/etc/systemd/system" ] || { [ ! -e "$root/usr/lib/systemd/systemd" ] && [ ! -e "$root/lib/systemd/systemd" ]; }; then
@@ -5240,16 +6012,18 @@ tools_firstboot_linux() { # ROOT
       done
     fi
     if [ -n "$rc" ] && [ "$rc" != etc/init.d/after.local ] && [ ! -x "$root/$rc" ]; then
-      log "guest tools: this system does not start with systemd and its /$rc is not set to run; install the platform's tools by hand after its first start"
-      fact tools state "not scheduled: no systemd, rc.local switched off"; return
+      [ -n "$off" ] || { log "guest tools: this system does not start with systemd and its /$rc is not set to run; install the platform's tools by hand after its first start"
+        fact tools state "not scheduled: no systemd, rc.local switched off"; }
+      return
     fi
     if [ -z "$rc" ]; then
       if [ -e "$root/etc/SuSE-release" ] && [ -d "$root/etc/init.d" ]; then rc=etc/init.d/after.local
       elif [ -d "$root/etc/rc.d/init.d" ]; then rc=etc/rc.d/rc.local
       elif [ -d "$root/etc/init.d" ] && [ -e "$root/etc/debian_version" ]; then rc=etc/rc.local
       else
-        log "guest tools: this system does not start with systemd and has no rc.local; install the platform's tools by hand after its first start"
-        fact tools state "not scheduled: no systemd"; return
+        [ -n "$off" ] || { log "guest tools: this system does not start with systemd and has no rc.local; install the platform's tools by hand after its first start"
+          fact tools state "not scheduled: no systemd"; }
+        return
       fi
     fi
   fi
@@ -5257,32 +6031,42 @@ tools_firstboot_linux() { # ROOT
   # system none of whose kernels has that driver (before 2.6.32; seen on
   # CentOS 5.4: the installer ended with "channelser.virtserial0.0 not exist
   # and does not support installation" at each of its three tries) cannot
-  # run them: nothing is placed, and the job does not wait for a report.
-  if ! guest_has_virtio_serial "$root"; then
-    log "guest tools: not for this system (none of its kernels has the VirtIO serial driver the platform's tools need); nothing is placed in it"
-    fact tools state "not scheduled: no VirtIO serial driver in this system's kernels"; return
-  fi
-  tools=$(tools_dir)
-  if [ -z "$tools" ] || [ ! -f "$tools/install.sh" ] || [ ! -f "$tools/VMOptimizationToolsLinux.tar.gz" ]; then
-    log "guest tools: no tools image with a Linux installer in a CD drive of this VM; install the platform's tools by hand after the first start"
-    fact tools state "not scheduled: no tools image"; return
-  fi
+  # run them: they are not placed, and the job does not wait for a report.
   dst="$root/var/lib/hcimig-tools"
-  for f in install.sh VMOptimizationToolsLinux.tar.gz busybox_x64 busybox_x86 sangfor-uos-ca-certificates.deb; do
-    [ -f "$tools/$f" ] && files+=("$tools/$f")
-  done
-  # Only systems with dpkg can take the .deb path of the installer.
-  { [ -e "$root/usr/bin/dpkg" ] || [ -e "$root/bin/dpkg" ]; } && [ -f "$tools/VMOptimizationTools.deb" ] && files+=("$tools/VMOptimizationTools.deb")
+  if [ -n "$off" ]; then :
+  elif ! guest_has_virtio_serial "$root"; then
+    log "guest tools: not for this system (none of its kernels has the VirtIO serial driver the platform's tools need); they are not placed in it"
+    fact tools state "not scheduled: no VirtIO serial driver in this system's kernels"
+  else
+    tools=$(tools_dir)
+    if [ -z "$tools" ] || [ ! -f "$tools/install.sh" ] || [ ! -f "$tools/VMOptimizationToolsLinux.tar.gz" ]; then
+      tools=""
+      log "guest tools: no tools image with a Linux installer in a CD drive of this VM; install the platform's tools by hand after the first start"
+      fact tools state "not scheduled: no tools image"
+    fi
+  fi
+  if [ -n "$tools" ]; then
+    for f in install.sh VMOptimizationToolsLinux.tar.gz busybox_x64 busybox_x86 sangfor-uos-ca-certificates.deb; do
+      [ -f "$tools/$f" ] && files+=("$tools/$f")
+    done
+    # Only systems with dpkg can take the .deb path of the installer.
+    { [ -e "$root/usr/bin/dpkg" ] || [ -e "$root/bin/dpkg" ]; } && [ -f "$tools/VMOptimizationTools.deb" ] && files+=("$tools/VMOptimizationTools.deb")
+  fi
   # A system started with a file system that these copies have filled misses
   # more than the tools.
-  if ! mkdir -p "$dst" 2>/dev/null || ! win_room "$dst" "${files[@]}" || ! cp -f "${files[@]}" "$dst/" 2>/dev/null; then
-    rm -rf -- "$dst"
+  if [ -n "$tools" ] && { ! mkdir -p "$dst" 2>/dev/null || ! win_room "$dst" "${files[@]}" || ! cp -f "${files[@]}" "$dst/" 2>/dev/null; }; then
+    tools=""; rm -rf -- "$dst"
     warn "guest tools: not installed by hcimig: their installer does not fit into /var/lib of this system ($(( $(room_on "$root/var/lib") / 1024 )) MB free). Make room on the new VM, then install the platform's tools by hand"
-    fact tools state "not scheduled: no room in /var/lib"; return
+    fact tools state "not scheduled: no room in /var/lib"
+  fi
+  if [ -z "$tools" ]; then
+    [ -n "$(opt tools_report_token '')" ] && [ -n "$(opt tools_report_url '')" ] && mkdir -p "$dst" 2>/dev/null || return 0
   fi
   cat > "$dst/run-once.sh" <<'RUN'
 #!/bin/sh
-# Placed by hcimig at migration: installs the platform's guest tools.
+# Placed by hcimig at migration: installs the platform's guest tools, and says
+# that this system is up. Where no tools came with it (install.sh is not here)
+# it does the second alone.
 # No time limit anywhere: how long the installer takes depends on the system
 # (it rebuilds the initramfs), so it is judged by how it ends, not by a
 # clock. It runs beside the start of the system, which does not wait for it.
@@ -5294,6 +6078,33 @@ D=/var/lib/hcimig-tools
 U=/etc/systemd/system/hcimig-vmtools.service
 LOG=/var/log/hcimig-vmtools.log
 cd "$D" || exit 0
+# look: which ports this system has open to other machines, and its time, said to
+# the manager until it has heard enough (hcimig-report look), where the migration
+# arranged it. Called beside the install, which may take minutes, and again at
+# its end: that call waits for the first one, or goes on with it after a restart.
+look() {
+  [ -x "$D/hcimig-report" ] && grep -q '^look=1' "$D/report.conf" 2>/dev/null &&
+    "$D/hcimig-report" look "$D" "$LOG" </dev/null >/dev/null 2>&1
+  return 0
+}
+# Reports to the manager (report.sh, only when the migration arranged it):
+# never in the way of the install. The one at the start goes in the
+# background; the last one of a run comes after the installer has ended.
+# A manager that cannot be reached changes nothing here.
+rep() { [ -f "$D/report.sh" ] && sh "$D/report.sh" "$@" </dev/null >/dev/null 2>&1; return 0; }
+# ramdisks: those that waited for this start (ramdisks.sh), behind everything
+# else that runs here. What became of them is said beside what follows; it ends
+# before this script does ($said).
+said=
+ramdisks() {
+  if [ -f "$D/ramdisks" ]; then
+    io=; command -v ionice >/dev/null 2>&1 && io="ionice -c3"
+    nice -n 10 $io sh "$D/ramdisks.sh" </dev/null >> "$LOG" 2>&1
+  fi
+  [ -f "$D/ramdisks.done" ] || return 0
+  { rep ramdisks $(cat "$D/ramdisks.done"); rm -f "$D/ramdisks.done"; } &
+  said=$!
+}
 # finish: the install is over (its status is $1). A last report that reached
 # nobody is said again first, for a day at most (hcimig-report later): the
 # new VM may have been started without its network. Then everything hcimig
@@ -5304,31 +6115,55 @@ cd "$D" || exit 0
 # 90 seconds and the installer was stopped in the middle, Rocky 9.6,
 # 2026-12-03).
 finish() {
+  [ -n "$said" ] || ramdisks   # a restart came in between
+  [ -z "$said" ] || wait "$said"
   if [ -x "$D/hcimig-report" ] && ls "$D"/later-* >/dev/null 2>&1; then
     "$D/hcimig-report" later "$D" sh "$D/report.sh" </dev/null >> "$LOG" 2>&1
   fi
+  # Installed: the installer's copies take no room while the ports are watched.
+  [ "$1" = 0 ] && for f in "$D"/*; do
+    case "$f" in */run-once.sh|*/report.*|*/hcimig-report|*/ended|*/look.*|*/ramdisks*) ;; *) rm -rf "$f" ;; esac
+  done
+  look
+  if [ -f "$D/ramdisks" ]; then [ -z "$ann" ] || wait "$ann"; exit 0; fi   # its list cannot be written: at the next start
   systemctl disable hcimig-vmtools.service >/dev/null 2>&1
   rm -f "$U" /etc/systemd/system/multi-user.target.wants/hcimig-vmtools.service
   for f in /etc/rc.d/rc.local /etc/rc.local /etc/init.d/after.local; do
     [ -f "$f" ] && [ ! -L "$f" ] && grep -q 'hcimig-vmtools' "$f" 2>/dev/null && sed -i '/hcimig-vmtools/d' "$f"
   done
   # The report code goes, whatever the result.
-  rm -f "$D/report.conf" "$D/report.sh" "$D/hcimig-report" "$D/ended" "$D"/.report-* "$D"/later*
+  rm -f "$D/report.conf" "$D/report.sh" "$D/hcimig-report" "$D/ended" "$D"/.report-* "$D"/later* "$D"/look.* "$D"/ramdisks*
   # Installed: the copies are not needed any more. Failed three times: they
   # stay, so the installer can be run by hand.
   [ "$1" = 0 ] && cd / && rm -rf "$D"
+  # systemd ends what still runs of a service when its script ends.
+  [ -z "$ann" ] || wait "$ann"
   exit 0
 }
+# This system's addresses are on another card than before. Its routers are
+# told, beside everything else (hcimig-report announce: five minutes from the
+# first address on; an address that another machine has is left alone).
+ann=
+if [ -x "$D/hcimig-report" ]; then
+  "$D/hcimig-report" announce </dev/null >> "$LOG" 2>&1 &
+  ann=$!
+fi
 [ -f "$D/ended" ] && finish "$(cat "$D/ended")"
 n=$(cat "$D/attempts" 2>/dev/null); case "$n" in ''|*[!0-9]*) n=0 ;; esac
-n=$((n + 1)); echo "$n" > "$D/attempts"
-# Reports to the manager (report.sh, only when the migration arranged it):
-# never in the way of the install. The one at the start goes in the
-# background; the last one of a run comes after the installer has ended.
-# A manager that cannot be reached changes nothing here.
-rep() { [ -f "$D/report.sh" ] && sh "$D/report.sh" "$@" </dev/null >/dev/null 2>&1; return 0; }
+n=$((n + 1))
+if [ ! -f ./install.sh ]; then
+  echo "$n" > "$D/attempts"
+  look &
+  rep up "$n"
+  finish 0
+fi
 ev=try; [ "$n" = 1 ] && ev=start
 rep "$ev" "$n" &
+look &
+# Before the installer: it refuses while a kernel has a ramdisk without
+# VirtIO. A restart in this time is none of its three tries.
+ramdisks
+echo "$n" > "$D/attempts"
 echo "$(date) hcimig: installing the platform's guest tools (install.sh -scmtinstall), try $n of 3" >> "$LOG"
 l0=$(wc -l < "$LOG" 2>/dev/null); t0=$(date +%s 2>/dev/null)
 bash ./install.sh -scmtinstall </dev/null >> "$LOG" 2>&1
@@ -5354,13 +6189,21 @@ fi
 if [ "$rc" != 0 ] && [ "$n" -lt 3 ]; then
   echo "$(date) hcimig: it is tried again at the next start of this system" >> "$LOG"
   rep failed "$n" "$rc" "$secs" "$l0" retry-next-start
+  look
+  [ -z "$said" ] || wait "$said"
   exit 0
 fi
 echo "$rc" > "$D/ended"
 if [ "$rc" = 0 ]; then rep ok "$n" "$rc" "$secs" "$l0" done; else rep gave-up "$n" "$rc" "$secs" "$l0" left-for-a-run-by-hand; fi
 finish "$rc"
 RUN
-  tools_report_place "$dst" linux
+  if [ -n "$tools" ]; then tools_report_place "$dst" linux
+  else
+    tools_report_place "$dst" linux "first start: the new system"
+    # Nothing that could say anything, or no room: nothing stays there.
+    [ -n "$TOOLS_REPORT" ] && [ -s "$dst/report.sh" ] && [ -s "$dst/run-once.sh" ] || { rm -rf -- "$dst"; return 0; }
+  fi
+  [ -z "${RAMDISK_LATER:-}" ] || [ -z "$TOOLS_REPORT" ] || [ -n "$rc" ] || ramdisks_place "$dst"
   chmod 0755 "$dst/run-once.sh" "$dst/install.sh" 2>/dev/null
   if [ -n "$rc" ]; then
     # Two marked lines, before a closing "exit 0" when the file has one
@@ -5384,16 +6227,19 @@ RUN
     n=$?; rm -f "$t"
     if [ "$n" != 0 ]; then
       rm -rf -- "$dst"
+if [ -z "$tools" ]; then log "first start: /$rc could not be written: the new system does not say that it is up"; return; fi
       warn "guest tools: not installed by hcimig: /$rc, which would start their installer, could not be written. Install the platform's tools by hand after the first start"
       fact tools state "not scheduled: /$rc could not be written"; return
     fi
     label_like "$root/$rc" "$root/etc"
     label_like "$dst" "$root/var/lib"
     for f in "$dst"/*; do label_like "$f" "$root/var/lib"; done
+    [ -n "$tools" ] || { first_only "/$rc"; return; }
     TOOLS_SCHEDULED=linux
     log "guest tools: the platform's tools will be installed by themselves at the first start of this system, from /$rc (no systemd here; result in /var/log/hcimig-vmtools.log)"
     fact tools state "scheduled for the first start"
     log "RESULT tools=scheduled"
+    look_result
     return
   fi
   unit="$root/etc/systemd/system/hcimig-vmtools.service"
@@ -5415,6 +6261,7 @@ TimeoutStartSec=infinity
 [Install]
 WantedBy=multi-user.target
 UNIT
+  [ -n "$tools" ] || sed -i "s/^Description=.*/Description=First start after the migration: says that this system is up (placed by hcimig)/" "$unit"
   mkdir -p "$root/etc/systemd/system/multi-user.target.wants"
   ln -sf ../hcimig-vmtools.service "$root/etc/systemd/system/multi-user.target.wants/hcimig-vmtools.service"
   # SELinux: new files made from outside carry no label.
@@ -5422,10 +6269,12 @@ UNIT
   label_like "$root/etc/systemd/system/multi-user.target.wants/hcimig-vmtools.service" "$root/etc/systemd/system"
   label_like "$dst" "$root/var/lib"
   for f in "$dst"/*; do label_like "$f" "$root/var/lib"; done
+  [ -n "$tools" ] || { first_only hcimig-vmtools.service; return; }
   TOOLS_SCHEDULED=linux
   log "guest tools: the platform's tools will be installed by themselves at the first start of this system (result in /var/log/hcimig-vmtools.log)"
   fact tools state "scheduled for the first start"
   log "RESULT tools=scheduled"
+  look_result
 }
 
 # tools_firstboot_windows ROOT CS: copies the installer into the system and
@@ -5785,6 +6634,24 @@ win_cpu_drivers() {
   log "processor drivers: switched off in this Windows (build $bld), which a driver made for a real processor can stop with a blue screen on a virtual one. Their Start value before: $was. The first start looks at them once more (%SystemRoot%\\Temp\\hcimig-hw.log). Undo: put the old Start value back under Services"
   fact registry processor_drivers "off (Start=4), before: $was"
 }
+
+# win_vbs_must HIVE CS REG: a Windows can be told never to start without its own
+# hypervisor, which Credential Guard and memory integrity need. In a VM that takes
+# nested virtualization; where the new one does not have it, Windows would stop at
+# its first start. There it may start without from now on. What else is set for these
+# functions stays, and they run again where the hypervisor can.
+VBS_OUT=""
+win_vbs_must() {
+  local v
+  VBS_OUT=""
+  grep -qw hypervisor "${CPUINFO:-/proc/cpuinfo}" && ! grep -qwE 'vmx|svm' "${CPUINFO:-/proc/cpuinfo}" || return 0
+  v=$(hivexget "$1" "\\$2\\Control\\DeviceGuard" Mandatory 2>/dev/null | tr -d '\r\n ')
+  case "${v#dword:}" in 1|00000001) ;; *) return 0 ;; esac
+  printf '[HKEY_LOCAL_MACHINE\\SYSTEM\\%s\\Control\\DeviceGuard]\r\n"Mandatory"=dword:00000000\r\n\r\n' "$2" >> "$3"
+  VBS_OUT=1
+  log "Windows was told not to start without its own hypervisor (Mandatory = 1 under Control\\DeviceGuard), and nested virtualization, which that takes, is off for this VM. The value is 0 here, so that it starts: Credential Guard, memory integrity and hotpatching do not run. To have them, switch nested virtualization on for this VM where the platform offers it. Undo: the value back to 1"
+  fact registry vbs_mandatory "0, before: 1"
+}
 # hw_cmd_lines: the script for that, Windows line ends.
 hw_cmd_lines() {
   local id find=""
@@ -5974,6 +6841,13 @@ win_policy_name() {
     '') echo 'not set' ;; *) echo "value $1" ;;
   esac
 }
+# win_was HIVE CS NAME KEY VALUE: a number that the source had in its registry, nothing when it had
+# none. An earlier run of the adaptation can have changed it on these disks for a first start that
+# has not ended (a start from the last copy that is made once more, a new VM that was restarted in
+# the middle): the one-time service keeps the source's as NAME then, and goes with that start.
+win_was() {
+  { hivexget "$1" "\\$2\\Services\\hcimig-vmtools" "$3" 2>/dev/null || hivexget "$1" "\\$2\\$4" "$5" 2>/dev/null; } | tr -dc '0-9' | cut -c1-9
+}
 win_disks_online() { # ROOT HIVE CS REGFILE
   local root=$1 hive=$2 cs=$3 reg=$4 win swh bld old K='HKEY_LOCAL_MACHINE\SYSTEM'
   DISKS_SCHEDULED=""; DISKS_OLD=""
@@ -5981,7 +6855,7 @@ win_disks_online() { # ROOT HIVE CS REGFILE
   win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || return 0
   swh=$(ci "$win" System32 config SOFTWARE 2>/dev/null) && bld=$(hivexget "$swh" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -dc '0-9')
   [ -n "${bld:-}" ] && [ "$bld" -ge 6000 ] || return 0
-  old=$(hivexget "$hive" "\\$cs\\Services\\partmgr\\Parameters" SanPolicy 2>/dev/null | tr -dc '0-9' | cut -c1-9)
+  old=$(win_was "$hive" "$cs" WasSanPolicy 'Services\partmgr\Parameters' SanPolicy)
   if [ "$old" = 1 ]; then
     fact registry new_disk_policy "online already: nothing to do"
     return 0
@@ -5998,6 +6872,38 @@ win_disks_online() { # ROOT HIVE CS REGFILE
   fact registry new_disk_policy "online for the first start, then back to: $(win_policy_name "$old")"
 }
 
+# win_iscsi HIVE CS REGFILE: a disk that came from iSCSI storage is a plain disk of this VM
+# now. This Windows would sign in to that storage again at its first start, by the list of
+# favourite targets that its initiator keeps, and open the original as well: two Windows on
+# one volume damage it. A target whose disks were all copied leaves that list. One of disks
+# that were not copied stays on it: the system needs it. (Linux: fix_iscsi.)
+ISCSI_OUT=""
+win_iscsi() {
+  local hive=$1 cs=$2 reg=$3 how t a k s n cls="\\$2\\Control\\Class\\{4D36E97B-E325-11CE-BFC1-08002BE10318}"
+  ISCSI_OUT=""
+  while IFS=$'\t' read -r how t; do
+    case "$t" in ""|*[!A-Za-z0-9.:_-]*) continue ;; esac
+    n=0
+    while IFS= read -r a; do
+      while IFS= read -r k; do # one for each session with it: its name, "#" and the session
+        s=${k%#*}; [ "${s,,}" = "${t,,}" ] || continue
+        n=$((n+1)); [ "$how" = copied ] || continue
+        printf '[-HKEY_LOCAL_MACHINE\\SYSTEM%s\\PersistentTargets\\%s]\r\n\r\n' "$cls\\$a" "$k" >> "$reg"
+      done < <(printf 'cd %s\nls\n' "$cls\\$a\\PersistentTargets" | hivexsh "$hive" 2>/dev/null | tr -d '\r')
+    done < <(printf 'cd %s\nls\n' "$cls" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -E '^[0-9]{4}$')
+    [ "$n" -gt 0 ] || continue # it was signed in to by hand, for that time only
+    if [ "$how" = copied ]; then
+      ISCSI_OUT=1
+      log "iSCSI: $t is taken off this Windows' list of favourite targets: its disks are plain disks of this VM now, and the originals are not opened"
+      fact registry iscsi "no longer signs in to $t (its disks are plain disks now)"
+    else
+      log "iSCSI: this Windows signs in to $t by itself, for disks that were not copied: left so. The old server must stay off that storage"
+      fact registry iscsi "still signs in to $t by itself (disks not copied)"
+    fi
+  done < <(jq -r '[.machine.disks[]?.name] as $have | .machine.iscsi[]? | select((.target // "") != "")
+    | (if all(.luns[]; any(.[]; . as $d | $have | index($d) != null)) then "copied" else "left" end) + "\t" + .target' "$JOB" 2>/dev/null)
+}
+
 # win_crash_screen HIVE CS: a Windows that stops at its first start restarts
 # by itself, and after the second time it shows its repair, which has no
 # driver for a VirtIO disk and finds no Windows. The stop code, the one line
@@ -6006,7 +6912,7 @@ win_disks_online() { # ROOT HIVE CS REGFILE
 CRASH_SCHEDULED=""; CRASH_OLD=""
 win_crash_screen() {
   CRASH_SCHEDULED=""
-  CRASH_OLD=$(hivexget "$1" "\\$2\\Control\\CrashControl" AutoReboot 2>/dev/null | tr -dc '0-9' | cut -c1-9)
+  CRASH_OLD=$(win_was "$1" "$2" WasAutoReboot 'Control\CrashControl' AutoReboot)
   [ "$CRASH_OLD" = 0 ] || CRASH_SCHEDULED=1
 }
 
@@ -6087,31 +6993,41 @@ win_ps_major() {
 
 # win_back_services HIVE CS: the services hcimig stopped on the source
 # before the final copy (option start_services, the agent's own list: a
-# service before those that depend on it). The first start starts them as
+# service before those that depend on it; start_services_named has them all
+# when one of the names has a blank). The first start starts them as
 # soon as the network is set. Left to Windows, one with "Automatic (Delayed
 # Start)", as SQL Server's setup makes it since 2022, came two minutes after
 # the others (the lab: 141 of 432 s without the service), and one that
 # somebody had started by hand did not come at all. How they start is not
 # changed. On a node of a failover cluster the cluster starts its own, which
-# are set to manual.
+# are set to manual. Prints them with "; " between two.
 win_back_services() {
-  local hive=$1 cs=$2 n out="" clus
+  local hive=$1 cs=$2 n out="" clus all
   clus=$(hivexget "$hive" "\\$cs\\Services\\ClusSvc" Start 2>/dev/null)
-  for n in $(opt start_services ''); do
-    case "$n" in *[!A-Za-z0-9_.\$-]*) continue ;; esac
+  all=$(opt start_services_named '')
+  [ -n "$all" ] || all=$(opt start_services '' | tr ' ' ';')
+  while IFS= read -r n; do
+    case "$n" in ''|*[!A-Za-z0-9_.\$#\(\)+@\ -]*) continue ;; esac
     case "$clus" in *2) case "$(hivexget "$hive" "\\$cs\\Services\\$n" Start 2>/dev/null)" in *3) continue ;; esac ;; esac
-    out="$out $n"
-  done
-  printf '%s' "${out# }"
+    out="$out${out:+; }$n"
+  done < <(tr ';' '\n' <<< "$all")
+  printf '%s' "$out"
 }
 
-FIRSTBOOT_PLACED=""
+FIRSTBOOT_PLACED=""; FIRSTBOOT_GONE=""
 firstboot_windows() {
   local root=$1 cs=$2 reg=$3 win fb up="" psold="" swh bld="" svcs="" n K='HKEY_LOCAL_MACHINE\SYSTEM'
-  FIRSTBOOT_PLACED=""
+  FIRSTBOOT_PLACED=""; FIRSTBOOT_GONE=""; TOOLS_LOOK=""; TOOLS_OWN=""
   win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || return 0
-  [ -z "$(opt start_services '')" ] || svcs=$(win_back_services "$(ci "$win" System32 config SYSTEM)" "$cs")
-  [ -n "$TOOLS_SCHEDULED$NET_SCHEDULED${NETKVM_SCHEDULED:-}${HW_SCHEDULED:-}${VSS_SCHEDULED:-}${DISKS_SCHEDULED:-}${CRASH_SCHEDULED:-}${OLDTOOLS_SCHEDULED:-}$svcs" ] || return 0
+  [ -z "$(opt start_services '')$(opt start_services_named '')" ] || svcs=$(win_back_services "$(ci "$win" System32 config SYSTEM)" "$cs")
+  [ -n "$TOOLS_SCHEDULED$NET_SCHEDULED${NETKVM_SCHEDULED:-}${HW_SCHEDULED:-}${VSS_SCHEDULED:-}${DISKS_SCHEDULED:-}${CRASH_SCHEDULED:-}${OLDTOOLS_SCHEDULED:-}$svcs" ] || {
+    # The service of an earlier migration, or of an earlier run on these disks,
+    # would do at this start what is asked for no more.
+    hivexsh "$(ci "$win" System32 config SYSTEM)" <<<"cd \\$cs\\Services\\hcimig-vmtools" >/dev/null 2>&1 || return 0
+    printf '[-%s\\%s\\Services\\hcimig-vmtools]\r\n\r\n' "$K" "$cs" >> "$reg"; FIRSTBOOT_GONE=1
+    log "first start: the service that an earlier migration or adaptation had placed for it in this Windows is taken out"
+    return 0
+  }
   # The reporter script needs PowerShell 2.0. Vista has none, Server 2008
   # has 1.0 or none, a Server Core may have none: there hcimig's own program
   # writes the report too (hcimig-report self). Without that program such a
@@ -6170,6 +7086,11 @@ firstboot_windows() {
            else echo 'if not "%OWN%"=="failed" if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.ps1" set REP=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%FB%\hcimig-report.ps1"'; fi)"
       # A start of Windows while the last report is still tried (:late).
       printf '%s\r\n' 'if exist "%FB%\hcimig-late.flag" goto late'
+      # Which ports this Windows has open to other machines again, beside
+      # everything else ("look" in the comment above). It writes its own log:
+      # cmd cannot write to a file that a program in the background has open.
+      tools_look_asked && printf '%s\r\n' \
+        'if not "%OWN%"=="failed" if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.exe" start "" /b "%FB%\hcimig-report.exe" look "%FB%" "%SystemRoot%\Temp\hcimig-ports.log" <nul >nul 2>&1'
     fi
     # A start of Windows that comes while the old-tools part runs: the
     # parts before it are done (oldtools_cmd_lines).
@@ -6205,9 +7126,9 @@ firstboot_windows() {
       # "sc start" does not wait for the service. One that Windows has
       # started already is said so (1056), nothing more.
       printf '%s\r\n' "echo %DATE% %TIME% hcimig: starting the services that were stopped on the old machine before the final copy: $svcs >> \"%SystemRoot%\\Temp\\hcimig-services.log\""
-      for n in $svcs; do
+      while IFS= read -r n; do
         printf '%s\r\n' "sc start \"$n\" >> \"%SystemRoot%\\Temp\\hcimig-services.log\" 2>&1"
-      done
+      done <<< "${svcs//; /$'\n'}"
     fi
     if [ -n "${VSS_SCHEDULED:-}" ]; then
       printf '%s\r\n' \
@@ -6251,6 +7172,10 @@ firstboot_windows() {
         ':late' \
         'if not "%OWN%"=="failed" if exist "%FB%\later-*" if exist "%FB%\hcimig-report.exe" echo late > "%FB%\hcimig-late.flag"' \
         'if not "%OWN%"=="failed" if exist "%FB%\hcimig-late.flag" if exist "%FB%\report.conf" "%FB%\hcimig-report.exe" later "%FB%" %REP% <nul >> "%LOG%" 2>&1'
+      # The ports: waits for the one in the background, or goes on with it.
+      tools_look_asked && printf '%s\r\n' \
+        'if not "%OWN%"=="failed" if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.exe" echo late > "%FB%\hcimig-late.flag"' \
+        'if not "%OWN%"=="failed" if exist "%FB%\report.conf" if exist "%FB%\hcimig-report.exe" "%FB%\hcimig-report.exe" look "%FB%" "%SystemRoot%\Temp\hcimig-ports.log" <nul >nul 2>&1'
     fi
     printf '%s\r\n' \
       'cd /d "%SystemRoot%\Temp"' \
@@ -6291,8 +7216,18 @@ firstboot_windows() {
   # the script; that one is left alone. The service keeps the name it had
   # when it only installed the tools (the name proven on the lab).
   regchain "$K" "$cs" Services hcimig-vmtools >> "$reg"
+  [ -z "${WN_FREE:-}" ] || printf '%s' "$WN_FREE" >> "$reg" # the names of the old cards (wn_names_free)
   printf '[%s\\%s\\Services\\hcimig-vmtools]\r\n"Type"=dword:00000010\r\n"Start"=dword:00000002\r\n"ErrorControl"=dword:00000000\r\n"ObjectName"="LocalSystem"\r\n"DisplayName"="hcimig: first start after the migration (network settings, platform guest tools), once"\r\n"ImagePath"=hex(2):%s,00,00\r\n\r\n' \
     "$K" "$cs" "$(utf16hex '%SystemRoot%\System32\cmd.exe /c start "hcimig" /min %SystemRoot%\System32\cmd.exe /c %SystemRoot%\Temp\hcimig-firstboot\hcimig-run.cmd')" >> "$reg"
+  # What the source had of what is changed for the first start only (win_was).
+  [ -z "${CRASH_SCHEDULED:-}" ] || printf '[%s\\%s\\Services\\hcimig-vmtools]\r\n"WasAutoReboot"="%s"\r\n\r\n' "$K" "$cs" "${CRASH_OLD:-none}" >> "$reg"
+  [ -z "${DISKS_SCHEDULED:-}" ] || printf '[%s\\%s\\Services\\hcimig-vmtools]\r\n"WasSanPolicy"="%s"\r\n\r\n' "$K" "$cs" "${DISKS_OLD:-none}" >> "$reg"
+  [ -z "${DHCP_OLD:-}" ] || printf '[%s\\%s\\Services\\hcimig-vmtools]\r\n"WasDhcpStart"="%s"\r\n\r\n' "$K" "$cs" "$DHCP_OLD" >> "$reg"
+  if [ -n "${DHCP_BACK:-}" ]; then
+    printf '[%s\\%s\\Services\\Dhcp]\r\n"Start"=dword:%08x\r\n\r\n' "$K" "$cs" "$DHCP_OLD" >> "$reg"
+    log "network: a first start of these disks did not end, and left the Windows service DHCP Client at \"$(win_start_name "$DHCP_BACK")\": it is \"$(win_start_name "$DHCP_OLD")\" again, as on the source"
+    fact registry dhcp_client "back to $(win_start_name "$DHCP_OLD"), was $(win_start_name "$DHCP_BACK")"
+  fi
   if [ -n "${CRASH_SCHEDULED:-}" ]; then
     regchain "$K" "$cs" Control CrashControl >> "$reg"
     printf '[%s\\%s\\Control\\CrashControl]\r\n"AutoReboot"=dword:00000000\r\n\r\n' "$K" "$cs" >> "$reg"
@@ -6681,15 +7616,15 @@ ot_signin() {
     printf '\r\n[-%s%s\\Notify\\%s]\r\n\r\n' "$K" "$key" "$sub" >> "$reg"
     out="$out${out:+, }$sub ($(ot_line "$dll" 80))"
   done < <(printf 'cd %s\nls\n' "$key\\Notify" | hivexsh "$sw" 2>/dev/null | tr -d '\r')
-  if [ -n "$out" ]; then
-    if hive_merge "$sw" SOFTWARE "$reg"; then
-      log "old platform tools: a library of VMware Tools is taken out of the sign-in process of this Windows, which it would stop with a blue screen at each shutdown off VMware: $out. Its entry was moved, with its values, from Winlogon\\Notify to Winlogon\\hcimig-Notify (SOFTWARE); the file stays, VMware's uninstaller needs it"
-      fact oldtools signin "taken out: $out"
-    else
-      warn "Windows: a library of VMware Tools in the sign-in process could not be taken out ($HIVE_WHY): $out. This Windows may stop with a blue screen at each shutdown. On the new VM, rename that file in System32 and restart"
-    fi
+  if [ -n "$out" ]; then soft_later "$reg" ot_signin_said "$out"; else rm -f "$reg"; fi
+}
+ot_signin_said() { # 0|1 WHAT
+  if [ "$1" = 0 ]; then
+    log "old platform tools: a library of VMware Tools is taken out of the sign-in process of this Windows, which it would stop with a blue screen at each shutdown off VMware: $2. Its entry was moved, with its values, from Winlogon\\Notify to Winlogon\\hcimig-Notify (SOFTWARE); the file stays, VMware's uninstaller needs it"
+    fact oldtools signin "taken out: $2"
+  else
+    warn "Windows: a library of VMware Tools in the sign-in process could not be taken out ($HIVE_WHY): $2. This Windows may stop with a blue screen at each shutdown. On the new VM, rename that file in System32 and restart"
   fi
-  rm -f "$reg"
 }
 
 # win_old_tools ROOT SYSTEMHIVE CS REGFILE: see the head of this block.
@@ -7151,6 +8086,41 @@ ca_in() { # IP CIDR: the address is in that network
   [ $(( $(ca_int "$1") & m )) = $(( $(ca_int "${2%/*}") & m )) ]
 }
 ca_mask() { local m=$(( (0xffffffff << (32 - $1)) & 0xffffffff )); echo "$((m >> 24 & 255)).$((m >> 16 & 255)).$((m >> 8 & 255)).$((m & 255))"; } # LENGTH
+# ca_chosen FILTER: the cards a person gave another address, by their index.
+ca_chosen() { opt card_addrs "" | jq -r "[to_entries[] | select(.value.set == true and ($1)) | .key] | join(\" \")" 2>/dev/null; }
+# ca_way I: has another card the machine's default gateway? With one for card I as well its answers would
+# go out by the wrong one (a second card for backups). By the source's word, as the manager says it
+# (gatewayCards): 0: yes, and it keeps it or gets its new one; 1: card I had it itself; 2: the source did
+# not say (an older agent, a machine that is read from outside), or none has it any more.
+ca_way() {
+  local k g a rc=2
+  while read -r k g; do
+    if [ "$k" = "$1" ]; then
+      # Not where that is in a tagged VLAN: its settings stay as they are.
+      for a in $(jq -r --argjson k "$k" '.machine.nics[$k] | (.within.on // {}) as $on | .addrs[]? | select($on[split("/")[0]] != null)' "$JOB" 2>/dev/null); do ! ca_in "$g" "$a" || g=""; done
+      [ -z "$g" ] || return 1
+    fi
+    [ "$k" != "$1" ] && [ "$(ca_get "$k" set)" = true ] && [ -z "$(ca_get "$k" gw)" ] && [ "$(ca_get "$k" dhcp)" != true ] && ! ca_in "$g" "$(ca_get "$k" cidr)" || rc=0
+  done < <(jq -r '.machine | select(.boot_image != true) | (.nics // []) | to_entries[] | select((.value.gateway // "") != "") | "\(.key) \(.value.gateway)"' "$JOB" 2>/dev/null)
+  return $rc
+}
+# ca_not_set WHY INDEX...: the address chosen for these cards is not on the new VM.
+# 1: only a line, where the platform's tools set it after their install (ca_linux).
+ca_not_set() {
+  local why=$1 i s="" g tell=log; shift
+  for i in "$@"; do
+    [ "$(ca_get "$i" tenant)" = true ] && [ "$(opt guest_tools 1)" = 1 ] || tell=warn
+    g=$(ca_get "$i" gw); s="$s${s:+; }card $((i+1)): $(ca_get "$i" ip)/$(ca_bits "$(ca_get "$i" cidr)")${g:+, gateway $g}"
+  done
+  $tell "network: the new address was not set ($s): $why. Set it on the new VM's console after its first start"
+  log "RESULT new-addrs=not-set $why"
+}
+# ca_old "OLD=NEW ...": the old addresses, for grep -E, in a line that is no comment.
+ca_old() {
+  local w a=""
+  for w in $1; do [ "${w%=*}" = - ] || [ "${w%=*}" = "${w#*=}" ] || { w=${w%=*}; a="$a${a:+|}${w//./[.]}"; }; done
+  [ -z "$a" ] || printf '^([^#;]*[^#;0-9.])?(%s)([^0-9]|$)' "$a"
+}
 # ca_linux: a Linux keeps its own network files. When they fix an address
 # that the new network does not have, the platform's tools set the right one
 # after their install (seen on a CentOS 7, 2026-12-14): a line in the record.
@@ -7161,6 +8131,7 @@ ca_linux() {
   for i in $(seq 0 $((n-1))); do
     ip=$(ca_get "$i" ip); cidr=$(ca_get "$i" cidr)
     [ -n "$ip$cidr" ] || return 0   # a card on a network nothing is known of: the address may be its
+    [ "$(ca_get "$i" set)" != true ] || [ "$(ca_get "$i" tenant)" = true ] || return 0   # only a tenant's subnet has tools that set it
     want="${want:+$want; }card $((i+1)): ${ip:-an address given by the network} in ${cidr:-its network}$([ -n "$(ca_get "$i" gw)" ] && echo ", gateway $(ca_get "$i" gw)")"
   done
   for a in $GUEST_ADDRS; do
@@ -7178,8 +8149,734 @@ ca_linux() {
     warn "network: this Linux has the fixed address(es) $lost in its own network settings, and the new VM's network has others for it ($want). hcimig does not change them, and the platform's tools, which would set the address, are not installed here: set it (or DHCP) on the new VM's console after the first start"
   fi
   fact nics card_addrs "not fitting: $lost; $want"
+  a=$(la_named "$R" "$(printf '%s= ' $lost)" | grep -vxFf <(la_names "$R" | sed 's|^|/|') | head -n 20 | paste -sd '|' -)
+  [ -z "$a" ] || log "RESULT old-addr-in=$a"
 }
 # END cardaddrs
+
+# BEGIN linuxaddrs ---------------------------------------------------------------
+# A person gave a card another address for the new VM (option card_addrs, an
+# entry with "set"), because the new VM stands in another network than its
+# source: a shop's server that moves to the head office. A Linux keeps its
+# addresses in files of its own, in one of six forms: ifcfg files (Red Hat and
+# SUSE), /etc/network/interfaces, netplan, NetworkManager's connections and
+# systemd-networkd. In every file that fixes the old address the new one is
+# written in that file's own form, with its prefix or mask, its gateway, and its
+# name servers when some were given. A card that asked DHCP gets the address as
+# a fixed one. With it goes what belongs to the old network and would be wrong:
+# network and broadcast addresses, the default route where it has a file of its
+# own, and routes through the old gateway, which go through the new one. A
+# further address of the card, and a route through another router of the old
+# network, have nothing that takes their place: they become comments
+# ("# hcimig, old network: ...") and are named. What is in the new network too
+# stays, and all of it where the card stays in its network and only its address
+# is another one.
+#
+# All of it or nothing. The files are changed in a copy, read again there by
+# other code than the one that wrote them, and only then written. A file that is
+# not as expected leaves the whole system as it was, and the record says what a
+# person has to do. Entries of the option: ip, cidr, gw, dns ("a b"), was (the
+# addresses the card had on the source, its own first).
+LA_DONE="" # "192.0.2.10=198.51.100.20 ...": the old address and the new one
+#
+# What the programs below share. They read one file: mode "read" says what is
+# in it (say), mode "write" prints it for the new network. was, ob: the old address
+# and its length; ogw: the old gateway, or the routers of a card without one; nets: the networks
+# of its further addresses, away: those that it is not in any more; ip, bits, gw, dns: the new
+# ones; conv: the card asked DHCP.
+LA_AWK='
+function ip4(s) { return s ~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+$/ }
+function bare(s) { sub(/\/.*/, "", s); return s }
+function num(s, p) { split(s, p, /[.]/); return ((p[1] * 256 + p[2]) * 256 + p[3]) * 256 + p[4] }
+function dot(n, i, s) { for (i = 0; i < 4; i++) { s = n % 256 (i ? "." s : ""); n = int(n / 256) } return s }
+function plen(m, n, b) { if (m !~ /[.]/) return m + 0; n = num(m); for (b = 0; n >= 2147483648 && b < 32; b++) n = (n - 2147483648) * 2; return b }
+function class(a) { a += 0; return a < 128 ? 8 : a < 192 ? 16 : 24 } # what counts without a mask
+function start(a, b) { return dot(int(num(a) / 2 ^ (32 - b)) * 2 ^ (32 - b)) }
+function innet(s, n, b) { b = substr(n, index(n, "/") + 1); return start(s, b) == start(bare(n), b) }
+function among(s, l, i, n, o) { s = bare(s); n = ip4(s) ? split(l, o, " ") : 0; for (i = 1; i <= n; i++) if (innet(s, o[i])) return 1; return 0 }
+function inold(s) { return among(s, (ob + 0 > 0 ? was "/" ob " " : "") away) } # in a network of the card that it is no longer in: away, those of further addresses
+function isdef(d) { return d == "" || d ~ /^(default|0[.]0[.]0[.]0(\/0)?|0\/0)$/ }
+function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+function say(k, s) { print k "|" s >> out }
+function no(s, f) { f = FILENAME; sub(/^.*\/new\//, "/", f); say("no", f ": " s) }
+function names(before, between, after, j, s) { for (j = 1; j <= nd; j++) s = s (j > 1 ? between : "") D[j]; return before s after }
+# KEY=value, as a shell or an ini file has it.
+function key(l) { if (l !~ /^[[:space:]]*[A-Za-z_][A-Za-z_0-9-]*[[:space:]]*=/) return ""; sub(/=.*/, "", l); return trim(l) }
+function val(l) { sub(/^[^=]*=/, "", l); sub(/[[:space:]]#.*/, "", l); gsub(/["\047\r]/, "", l); return trim(l) }
+function put(l, v, q, c) {
+  c = match(l, /[[:space:]]+#.*/) ? substr(l, RSTART) : ""
+  match(l, /^[^=]*=[[:space:]]*/); q = substr(l, RLENGTH + 1, 1); if (q !~ /["\047]/) q = ""
+  return substr(l, 1, RLENGTH) q v q c
+}
+# Every whole address a of a line becomes b.
+function swap(l, a, b, r, i) {
+  while (a != "" && (i = index(l, a))) {
+    r = r substr(l, 1, i - 1) ((substr(" " l, i, 1) ~ /[0-9.]/ || substr(l, i + length(a), 1) ~ /[0-9]/) ? a : b); l = substr(l, i + length(a))
+  }
+  return r l
+}
+function own(l) { return was != "" ? swap(swap(l, was "/" ob, ip "/" bits), was, ip) : l }
+function other(l, o, n, i) { l = own(l); n = gw != "" ? split(ogw, o, " ") : 0; for (i = 1; i <= n; i++) if (!stays(o[i])) l = swap(l, o[i], gw); return l }
+function gone(l) { return "# hcimig, old network: " l }
+function stays(a) { return same || ip4(bare(a)) && start(bare(a), bits) == net }
+# A further address of the card. The new one can be one of them: it takes the place of the first then,
+# and is not there twice. one: a tenant s subnet, where a card has no other beside it.
+function twice(a) { return was != "" && was != ip && bare(a) == ip }
+function keeps(a) { return !one && !twice(a) && stays(a) }
+function further(l, a) { if (keeps(a)) return l; if (!twice(a)) say("left", "address " bare(a)); return gone(l) }
+# What takes the place of a default gateway, and of any next hop: itself, the new one, or nothing.
+function dway(h) { return gw != "" ? gw : stays(h) ? h : "" }
+function dgw(l, a) { if (dway(a) != "") return swap(l, a, dway(a)); say("left", "route default via " a); return gone(l) } # the card s default route
+function via(h) { return !inold(h) || stays(h) ? h : (index(" " ogw " ", " " h " ") && gw != "") ? gw : "" }
+# A route in the words of "ip route" and "route add", or in the columns of SUSE.
+function hop(l, f, n, i) {
+  n = split(trim(l), f, /[[:space:]]+/)
+  for (i = 1; i < n; i++) if (f[i] ~ /^(via|gw)$/ && ip4(f[i + 1])) return f[i + 1]
+  return FILENAME ~ /sysconfig\/network\// && ip4(f[2]) ? f[2] : ""
+}
+# Is it the default route of this card? In a file for the whole system only where its router is
+# in a network of the card, or the card is named.
+function ours(l, h) {
+  if (h == "" || l !~ /(^|[[:space:]])(default|0[.]0[.]0[.]0(\/0)?|0\/0)([[:space:]]|$)/) return 0
+  return FILENAME !~ /(network\/|static-)routes$/ || inold(h) || among(h, nets) || dev != "" && l ~ ("(^|[[:space:]])" dev "([[:space:]]|$)")
+}
+function hops(l, h) { h = hop(l); if (ours(l, h)) say("hop", "default|" h); else if (inold(h)) say("hop", "net|" h) }
+function route(l, h, v) {
+  h = hop(l); v = ours(l, h) ? dway(h) : via(h)
+  if (h != "" && v == "") { say("left", "route " trim(l)); return gone(l) }
+  return own(h != "" ? swap(l, h, v) : ob + 0 > 0 ? swap(l, start(was, ob) "/" ob, net "/" bits) : l)
+}
+BEGIN {
+  nd = split(dns, D, /[[:space:]]+/); mask = dot(2 ^ 32 - 2 ^ (32 - bits)); net = start(ip, bits); bcast = dot(num(net) + 2 ^ (32 - bits) - 1)
+  same = !one && ip4(was) && start(was, bits) == net; if (same && mode == "read") say("same", 1)
+  blank = "                                                                                "
+}
+'
+declare -A LA_FORM
+LA_FORM[ifcfg]='
+function isaddr(k) { return k ~ /^IPADDR/ && k !~ /_(START|END)$/ }
+function dnsn(j) { for (j = 1; j <= nd; j++) print "DNS" j "=" D[j] }
+{ L[NR] = $0; k = key($0); if (k != "") { if (!(k in v)) K[++nk] = k; v[k] = val($0) } }
+END {
+  rh = FILENAME ~ /network-scripts/
+  for (i = 1; i <= nk; i++) if (isaddr(K[i])) { a = v[K[i]]; if (!conv && bare(a) == was) { m = K[i]; n++ } if (a ~ /:/) six = six " " a }
+  if (conv) m = "BOOTPROTO"; else if (n != 1) { no(n ? "the address stands in it " n " times" : "the address is not where it was expected"); exit }
+  # IPADDR and IPADDR0 are the same on Red Hat, and so are the words that go with them.
+  s = conv ? "" : substr(m, 7); o = s == "" ? "0" : s == "0" ? "" : s
+  p = v[m] ~ /\// ? substr(v[m], index(v[m], "/") + 1) : ""
+  split("PREFIX PREFIXLEN NETMASK", c, " ")
+  for (i = 1; i <= 3 && !conv && p == ""; i++) { if ((c[i] s) in v) p = v[c[i] s]; if (p == "" && (c[i] o) in v) p = v[c[i] o] }
+  if (!conv) ob = p == "" ? class(was) : plen(p)
+  if (mode == "read") {
+    x = FILENAME; sub(/.*\/ifcfg-/, "", x); say("dev", x); if (v["DEVICE"] != "" && v["DEVICE"] != x) say("dev", v["DEVICE"])
+    say("ob", ob)
+    for (i = 1; i <= nk; i++) if (rh && !conv && K[i] ~ /^GATEWAY0?$/ && ip4(v[K[i]])) say("hop", "default|" v[K[i]])
+    if (v["DNS1"] v["DNS2"] != "") say("dns", 1)
+    if (v["IPV6INIT"] !~ /^(no|NO|false|0)$/) six = six " " v["IPV6ADDR"]
+    if (trim(six) != "") say("six", trim(six))
+    exit
+  }
+  for (i = 1; i <= nk; i++) if (isaddr(K[i]) && K[i] != m && ip4(bare(v[K[i]])) && !keeps(v[K[i]])) off[substr(K[i], 7)] = 1
+  for (i = 1; i <= NR; i++) {
+    l = L[i]; k = key(l); a = val(l); b = k; x = ""; w = 0
+    if (match(k, /^(IPADDR|PREFIXLEN|PREFIX|NETMASK|BROADCAST|NETWORK|GATEWAY|LABEL|SCOPE)/)) { w = 1; b = substr(k, 1, RLENGTH); x = substr(k, RLENGTH + 1) }
+    mine = x == s || x == o
+    if (w && conv) l = gone(l) # without effect as long as the card asked DHCP
+    else if (k == "" || a == "") ;
+    else if (k == m) l = put(l, conv ? (rh ? "none" : "static") : a ~ /\// ? ip "/" bits : ip)
+    else if (rh && k ~ /^GATEWAY0?$/) l = dgw(l, a)
+    else if (mine && b ~ /^PREFIX/) l = put(l, bits)
+    else if (mine && b == "NETMASK") l = put(l, mask)
+    else if (mine && b == "BROADCAST") l = put(l, bcast)
+    else if (mine && b == "NETWORK") l = put(l, net)
+    else if (w && (x in off)) l = b == "IPADDR" ? further(l, a) : gone(l)
+    else if (rh && k ~ /^DNS[0-9]+$/) { if (nd) { if (!dd++) dnsn(); continue } l = swap(l, was, ip) }
+    else l = other(l)
+    print l
+    if (k == m && !added++) {
+      if (conv) print "IPADDR=" ip (rh ? "" : "/" bits)
+      if (p == "" && (rh || !conv)) print "NETMASK=" mask
+      if (rh && addgw) print "GATEWAY=" gw
+      if (rh && adddns) dnsn()
+    }
+  }
+}'
+# Red Hat: route-*, rule-* and static-routes; SUSE: routes and ifroute-*.
+LA_FORM[routes]='
+{ L[NR] = $0; k = key($0); if (match(k, /^(ADDRESS|NETMASK|GATEWAY)[0-9]+$/)) { match(k, /[0-9]+$/); J[NR] = substr(k, RSTART) + 0; B[NR] = substr(k, 1, RSTART - 1); A[J[NR], B[NR]] = val($0); if (J[NR] >= top) top = J[NR] + 1 } }
+END {
+  # The numbered form is read up to its first gap: what stays closes up.
+  for (j = kept = 0; j < top; j++) {
+    h = A[j, "GATEWAY"]; d = A[j, "ADDRESS"]; if (h d == "") continue
+    d = d "/" plen(A[j, "NETMASK"])
+    if (mode == "read") { if (isdef(d) || inold(h)) say("hop", (isdef(d) ? "default" : "net") "|" h); continue }
+    H[j] = isdef(d) ? dway(h) : via(h)
+    if (h != "" && H[j] == "") { NO[j] = -1; say("left", "route " d " via " h) } else NO[j] = kept++
+  }
+  for (i = 1; i <= NR; i++) {
+    l = L[i]
+    if (mode == "read") { if (!(i in J) && l !~ /^[[:space:]]*#/) hops(l); continue }
+    if (i in J) { j = J[i]; if (NO[j] < 0) l = gone(l); else { if (B[i] == "GATEWAY") l = put(l, H[j]); sub(/[0-9]+[[:space:]]*=/, NO[j] "=", l) } }
+    else if (l !~ /^[[:space:]]*(#|$)/) l = route(l)
+    print l
+  }
+}'
+# What stands in a file for the whole system: the default route of Red Hat, the
+# name servers of SUSE, of systemd-resolved, of all.
+LA_FORM[vars]='
+{
+  k = key($0); a = val($0); l = $0
+  if (FILENAME ~ /sysconfig\/network$/ && k == "GATEWAY" && (inold(a) || among(a, nets))) { if (mode == "read") say("hop", "default|" a); else l = a == ogw ? dgw(l, a) : stays(a) ? l : gone(l) }
+  else if (FILENAME ~ /resolv.conf$/ && $1 == "nameserver" || k == "NETCONFIG_DNS_STATIC_SERVERS" || FILENAME ~ /resolved.conf$/ && k == "DNS" && a != "") {
+    if (mode == "read") { say("dns", 1); next }
+    if (!nd) l = swap(l, was, ip)
+    else if (k != "") l = put(l, dns)
+    else if (dd++) next
+    else l = names("nameserver ", "\nnameserver ", "")
+  }
+  if (mode == "write") print l
+}'
+LA_FORM[interfaces]='
+function base(s) { sub(/:.*/, "", s); return s }
+{
+  L[NR] = $0; a = $1; b = $2
+  if (a ~ /^(iface|auto|allow-.*|mapping|source.*|no-auto-down|no-scripts|template|rename)$/) { st = 0; if (a == "iface") { st = ++ns; name[st] = b; how[st] = $3 " " $4; if (conv && how[st] == "inet dhcp" && base(b) == base(dev)) { me = st; n++ } } }
+  S[NR] = st; W[NR] = a ~ /^#/ ? "" : a; V[NR] = b
+  if (!st || W[NR] == "") next
+  if ($0 ~ /\\$/) cont[st] = 1
+  if (a == "address" && how[st] ~ /^inet /) { adr[st] = bare(b); if (b ~ /\//) p[st] = substr(b, index(b, "/") + 1); if (!conv && adr[st] == was) { me = st; n++ } }
+  if (a == "address" && how[st] ~ /^inet6 /) six[st] = b
+  if (a == "netmask") p[st] = b
+}
+END {
+  if (n > 1) { no("the address stands in it " n " times"); exit }
+  if (n) { dev = name[me]; if (!conv) ob = p[me] == "" ? class(was) : plen(p[me]) }
+  for (i = 1; i <= ns; i++) if (base(name[i]) == base(dev) && cont[i]) { no("a setting in it goes on in the next line"); exit }
+  if (mode == "read") {
+    if (n) { say("dev", dev); say("ob", ob) }
+    for (i = 1; i <= ns; i++) if (base(name[i]) == base(dev) && six[i] != "") say("six", six[i])
+    for (i = 1; i <= NR; i++) if (S[i] && base(name[S[i]]) == base(dev)) {
+      if (W[i] == "gateway" && ip4(V[i])) say("hop", "default|" V[i])
+      if (W[i] ~ /^dns-nameservers?$/) say("dns", 1)
+      if (W[i] ~ /(up|down)$/) hops(L[i])
+    }
+    exit
+  }
+  # The default route can stand with a further address that goes: it stands with the new address then.
+  way = addgw ? gw : ""
+  for (i = 1; i <= NR; i++) if (S[i] && W[i] == "gateway" && ip4(V[i]) && base(name[S[i]]) == base(dev)) { if (S[i] == me || keeps(adr[S[i]])) has = 1; else had = V[i] }
+  if (had != "" && !has) way = dway(had)
+  for (i = 1; i <= NR; i++) {
+    l = L[i]; st = S[i]; a = W[i]; b = V[i]
+    if (!st || a == "" || base(name[st]) != base(dev) || how[st] !~ /^inet /) { print l; continue }
+    match(l, /^[[:space:]]*/); ind = substr(l, 1, RLENGTH)
+    if (a ~ /(up|down)$/) {
+      # "up ip addr add 192.0.2.11/24 dev eth0" is a further address.
+      x = l ~ /(addr(ess)? +(add|del)|ifconfig)/ ? l : ""
+      while (x != "" && match(x, /[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+/)) { y = substr(x, RSTART, RLENGTH); if ((inold(y) || twice(y)) && y != was && !keeps(y)) { l = further(l, y); break } x = substr(x, RSTART + RLENGTH) }
+      if (l == L[i]) { l = route(l); if (l !~ /^#/) l = other(l) }
+    } else if (st != me && keeps(adr[st])) { if (a == "gateway" && ip4(b)) l = dgw(l, b) }
+    else if (st != me) { # another entry of the same card
+      if (a == "iface" && how[st] == "inet static") sub(/static[[:space:]]*$/, "manual", l)
+      else if (a == "address") l = further(l, b)
+      else if (a ~ /^(netmask|network|broadcast|gateway|pointopoint|metric|scope)$/) { if (a == "gateway" && ip4(b) && dway(b) == "") say("left", "route default via " b); l = gone(l) }
+    }
+    else if (a == "iface") { if (conv) sub(/dhcp[[:space:]]*$/, "static", l) }
+    else if (a == "address") l = swap(l, b, b ~ /\// ? ip "/" bits : ip)
+    else if (a == "netmask") l = swap(l, b, b ~ /[.]/ ? mask : bits)
+    else if (a == "network" && ip4(b)) l = swap(l, b, net)
+    else if (a == "broadcast" && ip4(b)) l = swap(l, b, bcast)
+    else if (a == "gateway") l = dgw(l, b)
+    else if (a ~ /^dns-nameservers?$/) { if (nd) { if (dd++) continue; l = ind "dns-nameservers " dns } else l = swap(l, was, ip) }
+    else l = other(l)
+    print l
+    if (st == me && a == (conv ? "iface" : "address")) {
+      if (conv) { ind = ind "\t"; print ind "address " ip }
+      if (p[me] == "") print ind "netmask " mask
+      if (way != "") print ind "gateway " way
+      if (adddns) print ind "dns-nameservers " dns
+    }
+  }
+}'
+# netplan is YAML. Each line gets the entry and the keys it stands under; what
+# is written in brackets has to end in its own line. An address can be the name
+# of an item too, with settings below it ("- 192.0.2.10/24:", then "label: ...").
+LA_FORM[netplan]='
+function leaf(s) { s = trim(s); gsub(/^["\047]|["\047]$/, "", s); return s }
+function flow(s) { sub(/^[^[]*\[/, "", s); sub(/\][^]]*$/, "", s); return s } # what is between the brackets
+function refill(l, x, j) { j = index(l, "["); return substr(l, 1, j) x substr(l, match(l, /\][^]]*$/)) }
+function field(s, k) { if (!match(s, "(^|[{, ])" k ":[^,}]*")) return ""; s = substr(s, RSTART, RLENGTH); sub(/^[^:]*:/, "", s); return leaf(s) }
+function seen(a) { if (!conv && bare(a) == was) { n++; id = E[NR]; ob = substr(a, index(a, "/") + 1) } else if (a ~ /:/) six[E[NR]] = six[E[NR]] " " a }
+# What a route goes through on the new VM: "" when it goes, "-" when it has no router.
+function thru(to, h, x) {
+  if (!ip4(h)) return "-"
+  if (mode == "read") { if (isdef(to) || inold(h)) say("hop", (isdef(to) ? "default" : "net") "|" h); return h }
+  x = isdef(to) ? dway(h) : via(h)
+  if (x == "") say("left", "route " to " via " h)
+  return x
+}
+{
+  L[NR] = $0; t = $0; sub(/[[:space:]]+#.*/, "", t); sub(/[[:space:]]+$/, "", t); c = match(t, /[^[:space:]]/)
+  if (!c || substr(t, c, 1) == "#" || t ~ /^(---|[.][.][.])/) next
+  t = substr(t, c)
+  while (t ~ /^-([[:space:]]|$)/) { # an item: below its key, or in the same column
+    while (top && C[top] > c) top--
+    K[++top] = "-"; C[top] = c + .5; I[top] = ++items; match(t, /^-[[:space:]]*/); c += RLENGTH; t = substr(t, RLENGTH + 1)
+  }
+  if (match(t, /^("[^"]*"|\047[^\047]*\047|[^]["\047{}:,][^:]*):([[:space:]]|$)/)) {
+    while (top && C[top] >= c) top--
+    x = substr(t, 1, RLENGTH); sub(/:[[:space:]]*$/, "", x); K[++top] = leaf(x); C[top] = c; I[top] = I[top - 1]; t = substr(t, RLENGTH + 1)
+  }
+  V[NR] = trim(t); E[NR] = top > 2 ? K[2] ">" K[3] : ""; P[NR] = ""; for (j = 4; j <= top; j++) P[NR] = P[NR] (j > 4 ? ">" : "") K[j]
+  N[NR] = I[top]; COL[NR] = c; p = P[NR]
+  if (p == "addresses" && V[NR] ~ /^\[/) { nf = split(flow(V[NR]), f, ","); for (j = 1; j <= nf; j++) seen(leaf(f[j])) }
+  if (p == "addresses>-") seen(A[N[NR]] = leaf(V[NR]))
+  if (p ~ /^addresses>->[^>]*$/) seen(A[N[NR]] = K[top])
+  if (p == "routes>-") { T[N[NR], "to"] = field(V[NR], "to"); T[N[NR], "via"] = field(V[NR], "via") }
+  if (p ~ /^routes>->/) T[N[NR], K[top]] = leaf(V[NR])
+  if (V[NR] ~ /^\[/ && V[NR] !~ /\]$/ || V[NR] ~ /^\{/ && V[NR] !~ /\}$/ || V[NR] ~ /^[&*]/) odd[E[NR]] = 1
+  # With DHCP: the entry of that name, or the only one that asks it.
+  if (conv && p == "dhcp4" && tolower(leaf(V[NR])) ~ /^(true|yes|on|y)$/) { asks[E[NR]] = 1; nasks++; only = E[NR] }
+  if (conv && (top == 3 && K[3] == dev || p ~ /^(set-name|match>name)$/ && leaf(V[NR]) == dev)) called = E[NR]
+  if (p ~ /^(addresses|networkmanager)/) has[E[NR]] = 1
+}
+END {
+  if (conv && id == "") { id = asks[called] ? called : nasks == 1 ? only : ""; if (id == "" || has[id]) { no(id == "" ? "nothing in it says which entry is for this card" : "the card has settings beside DHCP"); exit } }
+  if (n > 1) { no("the address stands in it " n " times"); exit }
+  if (id == "") { if (mode == "write") for (i = 1; i <= NR; i++) print L[i]; exit }
+  if (odd[id]) { no("a setting in it is written over several lines"); exit }
+  if (mode == "read") { if (n || conv) { say("id", id); say("ob", ob) } if (six[id] != "") say("six", trim(six[id])) }
+  for (i = 1; i <= NR; i++) if (E[i] == id) { # the routes, each with what becomes of it
+    p = P[i]
+    if (p ~ /^nameservers/) { ns = 1; if (p ~ />/ && !child) child = COL[i]; if (p ~ />addresses/ || V[i] ~ /addresses:/) { nsa = 1; if (mode == "read") say("dns", 1) } }
+    if (p ~ /^routes>-/ && !(N[i] in R)) R[N[i]] = thru(T[N[i], "to"], T[N[i], "via"])
+    if (p ~ /^routes>-/ && R[N[i]] != "") stay = 1
+    if (mode != "read") continue
+    if (p == "gateway4") say("hop", "default|" leaf(V[i]))
+    if (p == "routes") { nf = split(flow(V[i]), f, "}"); for (j = 1; j <= nf; j++) thru(field(f[j], "to"), field(f[j], "via")) }
+    if (p ~ />ipv4[.](address[0-9]*|gateway)$/) { nf = split(leaf(V[i]), f, /[\/,;]/); if (ip4(f[nf]) && f[nf] != was) say("hop", "default|" f[nf]) } # NetworkManager s own words
+  }
+  if (mode == "read") exit
+  for (i = 1; i <= NR; i++) {
+    l = L[i]; p = P[i]; v = V[i]; if (E[i] != id || p == "") { print l; continue }
+    ind = substr(blank, 1, COL[i] - 1)
+    if (p == (conv ? "dhcp4" : "addresses") && !added++) {
+      if (conv) { print ind "addresses: [" ip "/" bits "]"; l = swap(l, v, "false") }
+      if (addgw) print ind "gateway4: " gw
+      if (adddns && !ns) print ind "nameservers:\n" ind "  addresses: " names("[", ", ", "]")
+    }
+    if (p == "addresses" && v ~ /^\[/) {
+      nf = split(flow(v), f, ","); x = ""
+      for (j = 1; j <= nf; j++) { a = leaf(f[j]); if (a == "") continue; if (bare(a) != was && ip4(bare(a)) && !keeps(a)) further(l, a); else x = x (x != "" ? ", " : "") trim(swap(f[j], was "/" ob, ip "/" bits)) }
+      l = refill(l, x)
+    } else if (p ~ /^addresses>-/) {
+      a = A[N[i]]
+      if (bare(a) == was) l = swap(l, a, ip "/" bits)
+      else if (ip4(bare(a)) && !keeps(a)) l = told[N[i]]++ ? gone(l) : further(l, a)
+    } else if (p == "gateway4") l = dgw(l, leaf(v))
+    else if (p == "routes" && v ~ /^\[/) {
+      nf = split(flow(v), f, "}"); x = ""
+      for (j = 1; j <= nf; j++) { sub(/^[, ]+/, "", f[j]); if (f[j] == "") continue; a = field(f[j], "via"); b = thru(field(f[j], "to"), a); if (b != "") x = x (x != "" ? ", " : "") swap(swap(f[j], a, b), was, ip) "}" }
+      l = x == "" ? gone(l) : refill(l, x)
+    } else if (p == "routes") l = stay ? l : gone(l)
+    else if (p ~ /^routes>-/) l = R[N[i]] == "" ? gone(l) : swap(p ~ />(via|-)$/ ? swap(l, T[N[i], "via"], R[N[i]]) : l, was, ip)
+    else if (p !~ /^nameservers/) l = other(l)
+    else if (!nd) l = swap(l, was, ip)
+    else if (p == "nameservers" && v ~ /^\{/) { if (match(l, /addresses:[[:space:]]*\[[^]]*\]/)) l = substr(l, 1, RSTART - 1) names("addresses: [", ", ", "]") substr(l, RSTART + RLENGTH); else sub(/\{/, names("{addresses: [", ", ", "], "), l) }
+    else if (p == "nameservers" && !nsa) l = l "\n" substr(blank, 1, child - 1) names("addresses: [", ", ", "]")
+    else if (p == "nameservers>addresses" && v ~ /^\[/) l = refill(l, names("", ", ", ""))
+    else if (p == "nameservers>addresses>-") { if (dd++) continue; match(l, /^[[:space:]]*-[[:space:]]*/); x = substr(l, 1, RLENGTH); l = names(x, "\n" x, "") }
+    print l
+  }
+}'
+LA_FORM[nm]='
+{
+  L[NR] = $0; if ($0 ~ /^[[:space:]]*\[/) { sec = $0; gsub(/[][[:space:]]/, "", sec) } S[NR] = sec
+  k = key($0); if (sec == "ipv6" && k ~ /^address(es)?[0-9]*$/) six = six " " val($0)
+  if (sec != "ipv4") next
+  split(val($0), f, /[;,\/[:space:]]+/); F[NR] = f[1]; G[NR] = f[2]; H[NR] = f[3] # address, length, router
+  if (conv ? k == "method" && f[1] == "auto" : k ~ /^address(es)?[0-9]*$/ && f[1] == was) { m = NR; n++; if (!conv) ob = f[2] }
+}
+END {
+  if (n != 1) { no(n ? "the address stands in it " n " times" : "the address is not where it was expected"); exit }
+  if (mode == "read") {
+    say("ob", ob); if (six != "") say("six", trim(six))
+    for (i = 1; i <= NR; i++) if (S[i] == "ipv4") {
+      k = key(L[i]); h = H[i]
+      if (k ~ /^address(es)?[0-9]*$/ && ip4(h) && h != "0.0.0.0") say("hop", "default|" h)
+      if (k == "gateway" && ip4(F[i])) say("hop", "default|" F[i])
+      if (k ~ /^routes?[0-9]*$/ && ip4(h) && (F[i] == "0.0.0.0" || inold(h))) say("hop", (F[i] == "0.0.0.0" ? "default" : "net") "|" h)
+      if (k == "dns" && F[i] != "") say("dns", 1)
+    }
+    exit
+  }
+  # The default route can stand with a further address that goes: it stands with the new address then.
+  way = addgw ? gw : ""
+  for (i = 1; i <= NR; i++) if (S[i] == "ipv4") {
+    k = key(L[i]); if (k == "gateway" && ip4(F[i])) has = 1
+    if (k ~ /^address(es)?[0-9]*$/ && ip4(H[i]) && H[i] != "0.0.0.0") { if (i == m || keeps(F[i])) has = 1; else had = H[i] }
+  }
+  if (had != "" && !has) way = dway(had)
+  for (i = 1; i <= NR; i++) {
+    l = L[i]; k = key(l); h = H[i]
+    if (k == "" || S[i] == "ipv6") { print l; continue }
+    if (S[i] != "ipv4") l = other(l)
+    else if (i == m) {
+      b = ip4(h) && h != "0.0.0.0"; x = b ? dway(h) : way; if (b && x == "") say("left", "route default via " h)
+      if (conv) l = put(l, "manual") "\naddress1=" ip "/" bits (x != "" ? "," x : "")
+      else l = put(l, k ~ /^addresses/ ? ip ";" bits ";" (x != "" ? x : "0.0.0.0") ";" : ip "/" bits (x != "" ? "," x : ""))
+      if (adddns) l = l "\n" names("dns=", ";", ";")
+    } else if (k ~ /^address(es)?[0-9]*$/ && ip4(F[i])) {
+      l = further(l, F[i])
+      if (ip4(h) && h != "0.0.0.0") { if (l == L[i]) l = swap(l, h, dway(h) != "" ? dway(h) : h); else if (dway(h) == "") say("left", "route default via " h) }
+    }
+    else if (k == "gateway" && ip4(F[i])) l = dgw(l, F[i])
+    else if (k ~ /^routes?[0-9]*$/ && ip4(h) && h != "0.0.0.0") {
+      x = F[i] == "0.0.0.0" ? dway(h) : via(h)
+      if (x == "") { off[k "_options"] = 1; say("left", "route " F[i] "/" G[i] " via " h); l = gone(l) } else l = swap(l, h, x)
+    } else if (k in off) l = gone(l)
+    else if (k == "dns") l = nd ? put(l, names("", ";", ";")) : swap(l, was, ip)
+    else l = other(l)
+    print l
+  }
+}'
+LA_FORM[networkd]='
+{
+  L[NR] = $0; if ($0 ~ /^[[:space:]]*\[/) { sec = $0; gsub(/[][[:space:]]/, "", sec); sn++ } S[NR] = sec; N[NR] = sn
+  k = key($0); a = val($0); if (sec == "Route") T[sn, k] = a
+  if (conv && sec == "Network" && k == "DHCP") { m = NR; n++ }
+  if (k == "Address") {
+    if (!conv && bare(a) == was) { m = NR; n++; ob = a ~ /\// ? substr(a, index(a, "/") + 1) : 32 }
+    else if (a ~ /:/) six = six " " a; else if (sec == "Address" && !keeps(a)) off[sn] = 1
+  }
+  if (k == "Peer" && sec == "Address") peer[sn] = 1
+}
+END {
+  if (n > 1 || !n && !more) { no(n ? "the address stands in it " n " times" : "the address is not where it was expected"); exit }
+  if (n && S[m] == "Address" && peer[N[m]]) { no("the address is one end of a line between two machines (Peer)"); exit }
+  if (mode == "read") { if (n) say("ob", ob); if (six != "") say("six", trim(six)) }
+  for (i = 1; i <= NR; i++) {
+    l = L[i]; k = key(l); a = val(l); s = S[i]
+    if (mode == "read") {
+      x = s == "Network" || isdef(T[N[i], "Destination"])
+      if (k == "Gateway" && ip4(a) && (x || inold(a))) say("hop", (x ? "default" : "net") "|" a)
+      if (k == "DNS" && s == "Network") say("dns", 1)
+      continue
+    }
+    if (l ~ /^[[:space:]]*([#;]|$)/) { print l; continue }
+    if (s == "Route" && !(N[i] in R)) { h = T[N[i], "Gateway"]; d = T[N[i], "Destination"]; R[N[i]] = !ip4(h) ? "-" : isdef(d) ? dway(h) : via(h); if (R[N[i]] == "") say("left", "route " (d == "" ? "default" : d) " via " h) }
+    if (n && i == m) l = conv ? put(l, tolower(a) ~ /^(ipv4|v4)$/ ? "no" : "ipv6") "\nAddress=" ip "/" bits : put(l, ip "/" bits)
+    else if (s == "Address" && (N[i] in off)) l = k == "Address" ? further(l, a) : gone(l)
+    else if (k == "Address" && ip4(bare(a))) l = further(l, a)
+    else if (k == "Broadcast" && n && N[i] == N[m]) l = put(l, bcast)
+    else if (s == "Route") l = R[N[i]] == "" ? gone(l) : k == "Gateway" && ip4(a) ? put(l, R[N[i]]) : swap(l, was, ip)
+    else if (k == "Gateway" && ip4(a)) l = dgw(l, a)
+    else if (k == "DNS") { if (nd) { if (dd++) continue; l = names("DNS=", "\nDNS=", "") } else l = swap(l, was, ip) }
+    else if (k != "") l = other(l)
+    print l
+    if (n && s == "Network" && (S[m] == s ? i == m : l ~ /\[Network\]/) && !added++) {
+      if (addgw) print "Gateway=" gw
+      if (adddns) print names("DNS=", "\nDNS=", "")
+    }
+  }
+}'
+# la_names ROOT: this system's files that can hold a network setting. No links:
+# what one of them points to may be the boot image's own file.
+la_names() {
+  local f
+  (cd "$1" && for f in etc/sysconfig/network-scripts/{ifcfg,route,rule}-* etc/sysconfig/network etc/sysconfig/static-routes etc/sysconfig/network/{ifcfg-*,ifroute-*,routes,config} \
+      etc/network/interfaces etc/network/interfaces.d/* etc/netplan/*.yaml etc/NetworkManager/system-connections/* etc/systemd/network/*.network etc/systemd/network/*.network.d/*.conf etc/systemd/resolved.conf etc/resolv.conf; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    case "$f" in *.bak|*.orig|*.rpmsave|*.rpmnew|*.dpkg-*|*~|*/ifcfg-lo) ;; *) printf '%s\n' "$f" ;; esac
+  done)
+}
+la_form() { # NAME
+  case "$1" in
+    etc/sysconfig/network*/ifcfg-*) echo ifcfg ;;
+    etc/network/interfaces*) echo interfaces ;;
+    etc/netplan/*) echo netplan ;;
+    etc/NetworkManager/*) echo nm ;;
+    etc/systemd/network/*) echo networkd ;;
+    etc/sysconfig/network|etc/sysconfig/network/config|etc/systemd/resolved.conf|etc/resolv.conf) echo vars ;;
+    *) echo routes ;;
+  esac
+}
+la_awk() { # read|write NAME [more]: more, a file that does not fix the address itself
+  local d=$dns; [ -z "$d" ] || [ "$(la_form "$2")" != vars ] || d=$LA_DNS   # one list for the whole system
+  awk -v mode="$1" -v more="${3:+1}" -v out="$LA_T/say" -v was="$W" -v ip="$ip" -v bits="$bits" -v gw="$gw" -v dns="$d" -v ob="$ob" -v ogw="$ogw" \
+    -v addgw="$addgw" -v adddns="$adddns" -v dev="$dev" -v id="$id" -v conv="$conv" -v one="$one" -v nets="$nets" -v away="$away" "$LA_AWK${LA_FORM[$(la_form "$2")]}" "$LA_T/new/$2"
+}
+la_said() { sed -n "s/^$1|//p" "$LA_T/say"; }
+la_fixed() { (GUEST_ADDRS=""; ga_linux "$1"; echo "$GUEST_ADDRS"); } # ROOT: all addresses its files fix
+la_seen() { jq -r --argjson i "$1" '((.machine.nics // [])[$i].seen // []) | map(split("/")[0] | select(test("^[0-9.]+$"))) | join(" ")' "$JOB" 2>/dev/null; } # I
+# la_with ADDRESS: the files that fixed it before this step, in the array main.
+la_with() {
+  local f
+  main=()
+  while IFS= read -r f; do ga_of "$LA_T/was/$f" | sed 's|/.*||' | grep -qxF -- "$1" && main+=("$f"); done < <(la_names "$LA_T/was")
+  [ "${#main[@]}" -gt 0 ]
+}
+# la_asks I: the files that have card I ask DHCP, in the array main.
+la_asks() {
+  local f n m d w
+  main=(); dev=${CARD_NAME[$1]:-}
+  while IFS='|' read -r f n m d w; do
+    [ -n "$w" ] && card_fits "$dev" "${CARD_NEW[$1]:-}" "${CARD_DRV[$1]:-}" "$n" "$m" "$d" || continue
+    printf '%s\n' "${main[@]}" | grep -qxF -- "${f#/}" || main+=("${f#/}")
+  done < <(card_rules "" how)
+  [ "${#main[@]}" = 1 ] && [ -f "$LA_T/new/${main[0]}" ]
+}
+# la_earlier I...: an earlier run on these disks has set all of it: a start from the last copy prepares
+# them again. Each new address is there then, and where a card had another one before, the first of its
+# old ones is gone, unless another card got that. What is there of them stayed, and makes room for nothing.
+# (A card whose new network gives the address by DHCP can have it in no file.)
+la_earlier() {
+  local i h ip was there new=" " rc=1
+  there=" $(la_fixed "$LA_T/was") "; for i in "$@"; do new="$new$(ca_get "$i" ip) "; done
+  for i in "$@"; do
+    ip=$(ca_get "$i" ip); was=$(ca_get "$i" was); was=${was:-$(la_seen "$i")}
+    case "$there" in *" $ip "*) ;; *) [ "$(ca_get "$i" dhcp)" = true ] || return 1 ;; esac
+    case " $was " in *" $ip "* | "  ") continue ;; esac
+    h=${was%% *}
+    case "$there" in *" $h "*) case "$new" in *" $h "*) ;; *) return 1 ;; esac ;; *" $ip "*) rc=0 ;; esac
+  done
+  return $rc
+}
+# la_way I: another card has the default route: the source says so (ca_way), or the files as they are now.
+la_way() {
+  local f rc
+  ca_way "$1"; rc=$?; [ $rc = 2 ] || return $rc
+  while IFS= read -r f; do
+    awk -v form="$(la_form "$f")" '
+      function def(d) { return d == "" || d ~ /^(default|0[.]0[.]0[.]0(\/0)?|0\/0)$/ }
+      function over() { if (sec == "[Route]" && via && def(to)) hit = 1; via = 0; to = "" }
+      { sub(/\r$/, ""); gsub(/["\047]/, "") }
+      /^[[:space:]]*([#;]|$)/ { next }
+      /^[[:space:]]*\[/ { over(); sec = $1; next }
+      /^[[:space:]]*(ONBOOT=no|STARTMODE=(off|manual)|autoconnect=false)[[:space:]]*$/ { off = 1 } # of a card that is not used
+      form ~ /^(ifcfg|vars)$/ && /^[[:space:]]*GATEWAY0?=[1-9]/ { hit = 1 }
+      form == "routes" && (/^[[:space:]]*ADDRESS[0-9]+=0[.]0[.]0[.]0/ || /(^|[[:space:]])(default|0[.]0[.]0[.]0(\/0)?|0\/0)[[:space:]]+(via |gw |[1-9])/) { hit = 1 }
+      form == "interfaces" && (/^[[:space:]]*gateway[[:space:]]+[1-9]/ || /^[[:space:]]*(pre-|post-)?up[[:space:]].*route[[:space:]].*(default|0[.]0[.]0[.]0(\/0)?|0\/0)[[:space:]]/) { hit = 1 }
+      form == "netplan" && (/gateway4:[[:space:]]*[1-9]/ || /(^|[^a-z])to:[[:space:]]*(default|0[.]0[.]0[.]0\/0|0\/0)/) { hit = 1 }
+      form == "nm" && sec == "[ipv4]" && /^(address[0-9]*=[0-9.\/]+,[1-9]|addresses[0-9]*=[0-9.]+;[0-9]+;[1-9]|gateway=[1-9]|routes?[0-9]*=0[.]0[.]0[.]0)/ { hit = 1 }
+      form == "networkd" { k = $0; sub(/[[:space:]]*=.*/, "", k); v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); if (k == "Destination") to = v; if (k == "Gateway" && v ~ /^[1-9]/) { via = 1; if (sec == "[Network]") hit = 1 } }
+      END { over(); exit !hit || off }' "$LA_T/new/$f" && return 0
+  done < <(la_names "$LA_T/new")
+  return 1
+}
+# la_card I: the settings of card I, in the copy. 1: that cannot be done, and
+# LA_WHY says why.
+la_card() {
+  local i=$1 W="" ob="" ogw="" addgw="" adddns="" conv="" dev="" id="" ip bits gw dns="" was seen f h new one="" all="" nets="" away="" beside=""
+  local -a main=() more=() devs=()
+  ip=$(ca_get "$i" ip); bits=$(ca_bits "$(ca_get "$i" cidr)"); gw=$(ca_get "$i" gw); was=$(ca_get "$i" was)
+  ca_ip4 "$ip" && [ -n "$bits" ] || { LA_WHY="the new address is not complete"; return 1; }
+  ca_ip4 "$gw" || gw=""
+  for h in $(ca_get "$i" dns | tr ',' ' '); do ca_ip4 "$h" && dns="$dns${dns:+ }$h"; done
+  # Read from outside, the source did not say which address the card had. Its
+  # platform may have seen it: that tells one card from another (NIC.Seen).
+  [ -n "$was" ] || [ -z "$LA_EARLIER" ] || was=$(la_seen "$i")
+  if [ -z "$was" ]; then
+    f=$(la_fixed "$LA_T/was")
+    [ "$f" != "$ip" ] || { LA_SET[$i]="-=$ip"; return 0; }   # done by an earlier run
+    seen=$(la_seen "$i")
+    for h in $f; do case " $seen " in *" $h "*) was="$was${was:+ }$h" ;; esac; done
+    [ -n "$was" ] || case "${#CARD_NEW[@]}:$f" in
+      *:) was=$seen ;;
+      *" "*|[!01]:*|??*:*) [ -n "$seen" ] || { LA_WHY="nothing says which of its cards had the address(es) $f"; return 1; }; was=$seen ;;   # none of them is this card's
+      *) was=$f ;;
+    esac
+  fi
+  new=$ip; LA_WAS="$LA_WAS $was"; [ "$(ca_get "$i" tenant)" != true ] || one=1
+  # One of its own was chosen. Where its network is the same all of them come along and none makes
+  # room for it: only the gateway and the DNS servers can be new, and they stand with the first.
+  # Else it takes the place of the first, as any other.
+  h=$was
+  case " $was " in
+    *" $ip "*) h="${was%% *} $ip $was"   # after an earlier run it is the first itself
+      [ -n "$one" ] || ! ca_in "${was%% *}" "$ip/$bits" || case " $(la_fixed "$LA_T/was") " in *" $ip "*) all=1 ;; esac
+      W=${was%% *}; [ -z "$all" ] || W=$ip ;;
+    *) [ -z "$LA_EARLIER" ] || for W in $was; do la_with "$W" || break; done ;;
+  esac
+  [ -z "$LA_EARLIER" ] || case " $(la_fixed "$LA_T/was") " in *" $ip "*) LA_SET[$i]="${W:--}=$ip"; return 0 ;; esac
+  for W in $h; do la_with "$W" || continue; [ -z "$all" ] || ip=$W; break; done
+  if [ "${#main[@]}" = 0 ]; then
+    W=${was%% *}; W=${W:--}
+    la_with "$ip" && { LA_SET[$i]="$W=$ip"; return 0; }   # done by an earlier run
+    # A tenant's subnet with DHCP gives the chosen address to a card that asks.
+    [ "$(ca_get "$i" dhcp)" != true ] || { la_asks "$i"; [ "${#main[@]}" = 0 ] || { log "network: card $((i+1)) asks DHCP, and its new network gives it $ip"; return 0; }; }
+    la_asks "$i" || { LA_WHY="none of its network files fixes the address card $((i+1)) had${was:+ ($was)}, and not just one asks DHCP for it"; return 1; }
+    conv=1
+  fi
+  : > "$LA_T/say"
+  for f in "${main[@]}"; do la_awk read "$f"; done
+  LA_WHY=$(la_said no | head -n 1); [ -z "$LA_WHY" ] || return 1
+  ob=$(la_said ob | head -n 1); id=$(la_said id | head -n 1); h=$(la_said dev | head -n 1); dev=${h:-$dev}; mapfile -t devs < <(la_said dev | sort -u)
+  # The networks of its further addresses, with their lengths. Where one does not come along, a
+  # router there cannot be reached any more, so its routes go as well.
+  for h in $was; do
+    [ "$h" != "$W" ] || continue
+    f=$(jq -r --argjson i "$i" '(.machine.nics // [])[$i] | ((.addrs // []) + (.seen // []))[]' "$JOB" 2>/dev/null | grep -m 1 -E "^${h//./[.]}/[0-9]+$"); f=${f:-${ob:+$h/$ob}}
+    [ -n "$f" ] || continue
+    nets="$nets${nets:+ }$f"
+    [ -z "$all" ] && [ "$h" != "$new" ] && { [ -n "$one" ] || { ! ca_in "$W" "$ip/$bits" && ! ca_in "$h" "$ip/$bits"; }; } && away="$away${away:+ }$f"
+  done
+  [ -z "$away" ] || { : > "$LA_T/say"; for f in "${main[@]}"; do la_awk read "$f"; done; }
+  # What goes with it in other files.
+  while IFS= read -r f; do
+    printf '%s\n' "${main[@]}" | grep -qxF -- "$f" && continue
+    case "$f" in
+      etc/sysconfig/network|etc/sysconfig/static-routes|etc/sysconfig/network/routes|etc/sysconfig/network/config|etc/systemd/resolved.conf) ;;
+      etc/resolv.conf) ! grep -qiE '^[#;].*(generated|managed by|do not edit|dynamic)' "$LA_T/new/$f" || continue ;;   # written anew by a program
+      etc/sysconfig/network*/*route-*|etc/sysconfig/network-scripts/rule-*) h=${f##*/}; h=${h#*route-}; h=${h#rule-}; printf '%s\n' "${devs[@]}" | grep -qxF -- "$h" || continue ;;
+      etc/network/*) [ -n "$dev" ] || continue ;;
+      etc/netplan/*) [ -n "$id" ] || continue ;;
+      etc/systemd/network/*) printf '%s\n' "${main[@]}" | sed 's/[.]network.*//' | grep -qxF -- "${f%%.network*}" || continue ;;
+      *) continue ;;
+    esac
+    more+=("$f"); la_awk read "$f" more
+  done < <(la_names "$LA_T/new")
+  # The old gateway: the default route's. A card without one had a router for each
+  # of its routes, and the new gateway is the only one known in its new network.
+  ogw=$(la_said hop | sed -n 's/^default|//p' | head -n 1)
+  [ -n "$ogw" ] || ogw=$(la_said hop | sed 's/.*|//' | sort -u | paste -sd ' ' -)
+  # A default route that it did not have it gets only where no other card has one: when the
+  # others are done, and one that asked DHCP before the rest.
+  if [ -n "$gw" ] && [ -z "$(la_said hop)" ]; then
+    case "$LA_LATE " in
+      *" $i "*) if la_way "$i"; then beside=$gw; gw=""; else addgw=1; fi ;;
+      *) if [ -n "$conv" ]; then LA_LATE=" $i$LA_LATE"; else LA_LATE="$LA_LATE $i"; fi; return 0 ;;
+    esac
+  fi
+  [ -z "$dns" ] || [ -n "$(la_said dns)" ] || adddns=1
+  for f in "${main[@]}" "${more[@]}"; do
+    h=more; ! printf '%s\n' "${main[@]}" | grep -qxF -- "$f" || h=""
+    la_awk write "$f" $h > "$LA_T/out" || { LA_WHY="/$f could not be read"; return 1; }
+    cat "$LA_T/out" > "$LA_T/new/$f"
+  done
+  LA_WHY=$(la_said no | head -n 1); [ -z "$LA_WHY" ] || return 1
+  case "$addgw${main[*]}" in 1*etc/sysconfig/network/ifcfg-*) echo "default $gw - -" >> "$LA_T/new/etc/sysconfig/network/routes" ;; esac
+  # Red Hat: more addresses of the card in files of their own. Set aside under a
+  # name that its network service and NetworkManager both pass over.
+  [ -n "$conv" ] || for h in "${devs[@]}"; do
+    for f in "$LA_T/new/etc/sysconfig/network-scripts/ifcfg-$h":* "$LA_T/new/etc/sysconfig/network-scripts/ifcfg-$h"-range*; do
+      [ -f "$f" ] || continue
+      case "$f" in *.bak) continue ;; esac
+      seen=$(sed -n -E "s/^[[:space:]]*IPADDR(_START|_END)?=[\"']?([0-9.]+).*/\2/p" "$f" | paste -sd -)
+      if [ "$seen" != "$ip" ] || [ "$W" = "$ip" ]; then
+        [ -n "$one" ] || { [ -z "$(la_said same)" ] && ! ca_in "${seen%%-*}" "$ip/$bits"; } || continue
+        echo "left|address $seen" >> "$LA_T/say"
+      fi
+      mv "$f" "$f.hcimig.bak"
+    done
+  done
+  [ -z "$conv" ] || [ -n "$dns$(la_said dns)" ] || LA_NODNS="$LA_NODNS $((i+1))"
+  [ -z "$all" ] || W=$new
+  h=$W; [ -n "$all" ] || [ "$W" != "$new" ] || h=${was%% *}   # the first made room in an earlier run
+  LA_SET[$i]="$h=$new"
+  LA_LEFT="$LA_LEFT$(la_said left)"$'\n'; [ -n "$(la_said same)" ] || LA_SIX=$(echo $LA_SIX $(la_said six))
+  LA_LOG+=("card $((i+1)): ${conv:+an address from DHCP }$([ "$W" = - ] || echo "$W${ob:+/$ob}") -> $new/$bits${gw:+, gateway ${ogw:+$ogw -> }$gw}${beside:+, no default gateway ($beside): the machine has one already}${dns:+, name servers $dns}")
+}
+la_plan() { local rc; netplan_made; rc=$?; [ $rc != 0 ] || rm -rf "$NETPLAN_MADE"; return $rc; } # does the system's own netplan take its files?
+# la_back: what la_write did (its did), undone.
+la_back() {
+  local f
+  for f in "${did[@]}"; do
+    case "$f" in +*) rm -f "$R/${f#+}" ;; -*) mv "$R/${f#-}.hcimig.bak" "$R/${f#-}" ;; *) put_text "$LA_T/was/$f" "$R/$f" ;; esac
+  done
+}
+# la_write: the copy into the system, or back again when one file does not take it.
+la_write() {
+  local f g plan=""
+  local -a did=()
+  # What its netplan refused before the change says nothing of the change.
+  if diff -rq "$LA_T/was/etc/netplan" "$LA_T/new/etc/netplan" 2>/dev/null | grep -q .; then la_plan && plan=1; fi
+  while IFS= read -r f; do
+    f=${f#./}; g=$R/$f
+    case "$f" in *.hcimig.bak) continue ;; esac
+    if [ ! -e "$LA_T/new/$f" ]; then
+      mv "$g" "$g.hcimig.bak" && did+=("-$f") || { LA_WHY="/$f could not be renamed"; break; }
+    elif [ ! -e "$LA_T/was/$f" ]; then
+      did+=("+$f"); mkdir -p "${g%/*}"
+      cat "$LA_T/new/$f" > "$g" 2>/dev/null && cmp -s "$LA_T/new/$f" "$g" || { LA_WHY="/$f could not be written"; break; }
+      chmod 644 "$g"; label_like "$g" "${g%/*}"
+    elif ! cmp -s "$LA_T/was/$f" "$LA_T/new/$f"; then
+      put_text "$LA_T/new/$f" "$g" || { LA_WHY="/$f could not be written"; break; }
+      did+=("$f")
+    fi
+  done < <(cd "$LA_T" && { (cd was && find . -type f); (cd new && find . -type f); } | sort -u)
+  if [ -z "$LA_WHY" ] && [ -n "$plan" ] && { la_plan; [ $? = 2 ]; }; then
+    LA_WHY="this system's own netplan refuses the changed file: $(printf '%s' "$NETPLAN_SAID" | sed 's|/run/hcimig-netplan||g' | grep -v '^$' | grep -v -i 'too open' | head -n 3 | tr -s '\r\n ' ' ' | cut -c1-240 | sed 's/ $//')"
+  fi
+  [ -z "$LA_WHY" ] || { la_back; return 1; }
+  LA_FILES=$(printf '%s\n' "${did[@]}" | grep . | sed 's|^[-+]*|/|' | paste -sd ' ' -)
+}
+# la_cloud: cloud-init writes the network files it made anew at every start, or
+# when it takes this for a new machine. Its files say how to stop that.
+la_cloud() {
+  local f=etc/cloud/cloud.cfg.d/99-hcimig-network.cfg g
+  [ -f "$R/etc/cloud/cloud.cfg" ] && [ ! -e "$R/etc/cloud/cloud-init.disabled" ] || return 0
+  ! cat "$R/etc/cloud/cloud.cfg" "$R"/etc/cloud/cloud.cfg.d/*.cfg 2>/dev/null | tr -d ' \042\047' | grep -A1 '^network:' | grep -q '^\(network:{\)*config:disabled' || return 0
+  while IFS= read -r g; do
+    ! cmp -s "$LA_T/was/$g" "$LA_T/new/$g" || continue
+    case "$g" in *cloud-init*) ;; *) grep -qi '^#.*cloud-init' "$LA_T/was/$g" || continue ;; esac
+    mkdir -p "$LA_T/new/${f%/*}"
+    printf '# written by hcimig: the addresses in this system were changed at the migration.\n# cloud-init would write the old ones again.\nnetwork: {config: disabled}\n' > "$LA_T/new/$f"
+    return 0
+  done < <(la_names "$LA_T/was")
+}
+# la_named ROOT: files under /etc that still name one of the old addresses, not in
+# a comment: a web server that listens on it, /etc/hosts. They are a person's to
+# change: what such a line means is known to its program only.
+la_named() { # ROOT "OLD=NEW ..."
+  local a; a=$(ca_old "$2")
+  [ -n "$a" ] || return 0
+  find "$1/etc" -xdev -type f -size -2048 ! -name '*.bak' ! -name '*~' ! -name '*.orig' ! -name '*.rpmsave' ! -name '*.rpmnew' ! -name '*.dpkg-*' ! -path '*/.git/*' ! -path '*/etc/cloud/*' ! -path '*/etc/resolv.conf' \
+    -exec grep -lIE "$a" {} + 2>/dev/null | sed "s|^$1||" | sort
+}
+# la_set: all cards a person gave another address.
+la_set() {
+  local i n f w p in LA_T LA_WHY="" LA_LEFT="" LA_SIX="" LA_NODNS="" LA_FILES="" LA_WAS="" LA_LATE="" LA_EARLIER="" LA_DNS
+  local -a LA_LOG=() LA_SET=()   # LA_SET: "OLD=NEW" by card
+  LA_DONE=""
+  n=$(ca_chosen true); [ -n "$n" ] || return 0
+  LA_T=$(mktemp -d); mkdir "$LA_T/was"
+  while IFS= read -r f; do mkdir -p "$LA_T/was/${f%/*}" && cat "$R/$f" > "$LA_T/was/$f"; done < <(la_names "$R")
+  cp -r "$LA_T/was" "$LA_T/new"
+  LA_DNS=$(for i in $n; do for w in $(ca_get "$i" dns | tr ',' ' '); do ! ca_ip4 "$w" || echo "$w"; done; done | awk '!s[$0]++' | paste -sd ' ' -)
+  ! la_earlier $n || LA_EARLIER=1
+  for i in $n; do la_card "$i" || break; done
+  [ -n "$LA_WHY" ] || for i in $LA_LATE; do la_card "$i" || break; done
+  if [ -z "$LA_WHY" ]; then # read again, by other code than the one that wrote it
+    p=" $(la_fixed "$LA_T/new") "
+    for w in "${LA_SET[@]}"; do
+      [[ "$p" == *" ${w#*=} "* ]] || LA_WHY="the change could not be read again"
+      # The old address may still be there as the new one of another card.
+      [[ "$p" != *" ${w%=*} "* || "${LA_SET[*]} " == *"=${w%=*} "* ]] || LA_WHY=${LA_WHY:-the old address ${w%=*} stands in more than one of its settings}
+    done
+  fi
+  [ -n "$LA_WHY" ] || { la_cloud; la_write; }
+  if [ -n "$LA_WHY" ]; then
+    ca_not_set "$LA_WHY" $n
+  else
+    LA_DONE=${LA_SET[*]}
+    for f in "${LA_LOG[@]}"; do log "network: $f"; fact nics new_address "$f"; done
+    [ -z "$LA_DONE" ] || log "network: the new address was written in: ${LA_FILES:-nothing, it was there already}"
+    [ -z "$LA_DONE" ] || log "RESULT new-addrs=$LA_DONE"
+    [ -z "$LA_NODNS" ] || warn "network: card$LA_NODNS had its DNS servers from DHCP, and none were given for the new address: set them on the new VM"
+    in=$(printf '%s' "$LA_LEFT" | grep . | awk '!s[$0]++' | paste -sd '|' - | sed 's/|/, /g')
+    [ -z "$in$LA_SIX" ] || warn "network: ${in:+these settings of the old network are not on the new VM: $in. Set there what the machine still needs}${LA_SIX:+${in:+. }IPv6 is as on the source: $LA_SIX. Change it on the new VM if its new network has other addresses}"
+    # Of the source's, those that no network file sets any more. (A second run finds them gone.)
+    p=""; for w in $LA_WAS; do find "$LA_T/new" -type f -exec grep -lE "$(ca_old "$w=")" {} + | grep -q . || p="$p $w="; done
+    in=$(la_named "$R" "$LA_DONE$p $(printf '%s' "$LA_LEFT" | sed -n 's/^address \([0-9.]*\)$/\1=/p')" | head -n 20 | paste -sd '|' -)
+    [ -z "$in" ] || log "RESULT old-addr-in=$in"
+    # The boot image looks for this system's addresses before the start: as they are now.
+    p=" $(la_fixed "$LA_T/was") "; w=$GUEST_ADDRS; GUEST_ADDRS=""
+    ga_linux "$R"; for f in $w; do case "$p" in *" $f "*) ;; *) ga_add "$f" ;; esac; done
+  fi
+  rm -rf "$LA_T"
+}
+# END linuxaddrs -----------------------------------------------------------------
 
 # BEGIN winnet -----------------------------------------------------------------
 # A migrated Windows gets its fixed (static) IPv4 settings back by itself.
@@ -7193,23 +8890,28 @@ ca_linux() {
 # start, before the tools: it waits for the new card (by its MAC address)
 # and sets the same settings with netsh.
 #
-# Which new card gets which settings is never guessed:
-#   1. the source's own agent saw the addresses per card (a Windows agent
-#      inside the running source): a card is found by its address, and the
-#      source's card N is the new VM's card N (as for Linux, nics block);
-#   2. otherwise when the new VM has exactly one card and the registry
-#      holds exactly one fixed configuration (the same settings on several
-#      interfaces, an old adapter and its successor, count as one);
-#   3. otherwise, for a machine read from the boot image, by the place of
-#      each card on its PCI bus, when that is clear for all (wn_places);
-#   4. otherwise nothing is applied and the record names every fixed
-#      configuration, for the engineer to type.
+# Which new card gets which settings is never guessed (wn_decide). The source's
+# card N is the new VM's card N (as for Linux, nics block), and which card of the
+# source an interface was is known by what the agent saw on it, by the card's
+# hardware address, which Windows keeps since 10 / Server 2016, by its place in
+# the VM, or by an address the platform saw (wn_cards). Where nothing of that is
+# there:
+#   - when the new VM has exactly one card and the registry holds exactly one
+#     fixed configuration (the same settings on several interfaces, an old
+#     adapter and its successor, count as one), they belong together;
+#   - for a machine read from the boot image, the place of each card on its
+#     PCI bus decides, when that is clear for all (wn_places);
+#   - otherwise the record names the configuration, for the engineer to type.
 # Besides IPv4 the same script gives back, each checked afterwards (see
-# wn_read and wn_more_cmd): IPv6 DNS servers (from Vista / Server 2008 on),
-# WINS servers, the connection's DNS suffix, NetBIOS over TCP/IP on or off,
-# and DNS registration set by hand. Not given back, only named: a fixed
-# IPv6 address (found, not read whole: wn_ip6_static), a VLAN id set in the
-# card's driver, adapters that are not a card (teams, virtual switches).
+# wn_read, wn_more_cmd and wn_ps1): the fixed routes of the card, fixed IPv6
+# addresses and routes, an MTU set by hand (wn_store_read), IPv6 DNS servers
+# (from Vista / Server 2008 on), WINS servers, the connection's DNS suffix,
+# NetBIOS over TCP/IP on or off, DNS registration set by hand, what was unticked
+# on the card, firewall rules for this card, and last the connection's name
+# (wn_names_cmd). A card that takes its address from DHCP gets what else was set
+# by hand on it, and one that was switched off is switched off again. Not given
+# back, only named: a VLAN id set in the card's driver, adapters that are not a
+# card (teams, virtual switches).
 # Before Vista netsh has other words for all of it: "interface ip" for
 # "interface ipv4", addr= for address=, dns and wins for dnsservers and
 # winsservers, show address for show addresses (WN_OLD).
@@ -7220,9 +8922,13 @@ WIN_NETCLASS='{4D36E972-E325-11CE-BFC1-08002BE10318}'
 NET_SCHEDULED=""; NET_RESULT=""
 WN_N=0
 WN_NAME=(); WN_ADDR=(); WN_GW=(); WN_GWM=(); WN_IFM=(); WN_DNS=(); WN_NOTE=(); WN_VIRT=(); WN_SIG=()
-WN_GUID=(); WN_GIVE=(); WN_WINS=(); WN_SUFFIX=(); WN_DNS6=(); WN_NBT=(); WN_DREG=()
-declare -A WN_IP6=()
-WN_OLD=0; WN_IP6_LOOSE=""
+WN_GUID=(); WN_GIVE=(); WN_WINS=(); WN_SUFFIX=(); WN_DNS6=(); WN_NBT=(); WN_DREG=(); WN_DHCP=(); WN_RAWNAME=()
+WN_PLAIN=(); WN_PNP=(); WN_OFF=(); WN_FW=(); WN_TUNE=(); WN_SHUT=()
+# Cards a person gave another address (option card_addrs): their indexes; 1 when that
+# is every card of the new VM; "OLD=NEW ..." of those that are set; what goes with them.
+WN_NEW=""; WN_ALL=""; WN_NEWADDRS=""; WN_GONE=""; WN_STAY=""; WN_LEFT=""
+declare -A WN_BYLUID=() WN_IP6=() WN_ROUTE4=() WN_ROUTE6=() WN_MTU=() WN_MTU6=() WN_SKIP=() WN_RULE=() WN_RULESAID=() WN_FWOFF=() WN_MACOF=()
+WN_OLD=0; WN_BUILD=""; WN_LOOSE=""; WN_ODD=0; WN_ANYROUTE=""; WN_FREE=""
 
 # wn_vals HIVE KEY VALUE: the IPv4 addresses in a value (multi-string or a
 # comma / space separated string), one a line, in their order; anything
@@ -7250,7 +8956,7 @@ wn_prefix() {
 # wn_safe TEXT: a connection name as it may appear in the Windows script
 # and the record (letters, digits and a few signs; cmd's special
 # characters can never get in).
-wn_safe() { printf '%s' "$1" | tr -cd 'A-Za-z0-9 ._#+-' | cut -c1-60; }
+wn_safe() { local s=${1//[!A-Za-z0-9 ._#+-]/}; printf '%s' "${s:0:60}"; }
 
 # wn_ip6_hex ADDR: an IPv6 address as 32 hex digits; fails for anything
 # else (a zone "%1", an IPv4 tail, text).
@@ -7295,102 +9001,239 @@ wn_ip6_str() {
 # wn_ip6 ADDR: the address in its short form, or fails.
 wn_ip6() { local h; h=$(wn_ip6_hex "$1") || return 1; wn_ip6_str "$h"; }
 
-# wn_ip6_static HIVE CS: fixed IPv6 addresses kept in the system's settings,
-# into WN_IP6[{GUID}] (by interface) and WN_IP6_LOOSE (of no interface
-# found). From Vista on Windows keeps addresses set by hand (netsh, the
-# dialog) in its persistent store, Control\Nsi\{eb004a01-...} (the IPv6
-# module), table 10 (unicast addresses): one value per address, named
-# <interface LUID, 16 hex digits><address, 32 hex digits>, the data a
-# binary record whose layout (prefix length, lifetimes) is not documented.
-# So the addresses are FOUND, not given back. The LUID is matched to an
-# interface by the card's NetLuidIndex and *IfType (class key): LUID =
-# IfType<<48 | NetLuidIndex<<24, written little-endian. Written from
-# memory of that store, not checked against a real system: a value that
-# does not look so is left alone. Only global (2000::/3) and unique local
+# wn_store HIVE CS MODULE TABLE: the records of one table of the store that
+# wn_store_read is about, one a line: the name and the data in hex digits.
+wn_store() {
+  printf 'cd %s\nlsval\n' "\\$2\\Control\\Nsi\\{eb004a0$3-9b1a-11d4-9123-0050047759bc}\\$4" | hivexsh "$1" 2>/dev/null \
+    | tr -d '\r,' | tr A-F a-f | sed -nE 's/^"([0-9a-f]{16,})"=hex\(3\):([0-9a-f]*)$/\1 \2/p'
+}
+wn_byte() { echo $((16#${1:$(($2*2)):2})); } # HEX N: byte N as a number
+wn_le32() { local x=${1:$(($2*2)):8}; echo $((16#${x:6:2}${x:4:2}${x:2:2}${x:0:2})); } # HEX N: the number in bytes N to N+3
+wn_ip4_str() { echo "$((16#${1:0:2})).$((16#${1:2:2})).$((16#${1:4:2})).$((16#${1:6:2}))"; } # HEX8
+
+# wn_store_read HIVE CS: what Windows from Vista on keeps of its cards beside
+# their keys under Tcpip\Parameters\Interfaces: fixed routes of a card (netsh,
+# New-NetRoute, "route -p" with "if"), fixed IPv6 addresses, an MTU set by hand,
+# and which addresses are not used for calls to others ("skip as source").
+# They stand in its persistent store, Control\Nsi\{eb004a00-...} for IPv4 and
+# {eb004a01-...} for IPv6, under the id of the card (its LUID: IfType<<48 |
+# NetLuidIndex<<24, written little-endian). The new VM's card has another, so
+# they stay behind with the old one, and nobody is told: the machine answers,
+# and does not find what lies behind its second line.
+# The records are not documented. Read off a Windows 10 and a Server 2025 on
+# the lab (2026-12-25), by setting each kind and looking:
+#   10  an address   name: card, address (4 bytes and 4 of 0; IPv6: 16)
+#                    data: byte 16 the prefix length, byte 17 "skip as source"
+#   16  a route      name: 4 of 0, network, prefix length, 15 of 0 (IPv6: 19),
+#                    card twice, next hop (4 and 4 of 0; IPv6: 16; 0: on the link)
+#                    data: bytes 12 to 15 the metric (ff each: automatic)
+#   18  an MTU       name: card twice; data: bytes 0 to 3
+# A route of no card (card 0: "route -p" without "if") finds its card by its
+# gateway and comes over by itself. A record that looks otherwise is counted
+# (WN_ODD), never guessed at. Of IPv6 only global (2000::/3) and unique local
 # (fc00::/7) addresses count; link-local ones Windows makes by itself.
-wn_ip6_static() {
-  local hive=$1 cs=$2 nsi cls sub idx typ luid g n h a
-  local -a VN=()
-  local -A BYLUID=()
-  WN_IP6=(); WN_IP6_LOOSE=""
-  nsi="\\$cs\\Control\\Nsi\\{eb004a01-9b1a-11d4-9123-0050047759bc}\\10"
+#   WN_IP6[{GUID}]     "address/length ..." (without a length: not read)
+#   WN_ROUTE4[{GUID}], WN_ROUTE6[{GUID}]   "network/length,next hop or -,metric or - ..."
+#   WN_MTU[{GUID}], WN_MTU6[{GUID}]     WN_SKIP[{GUID}] " 192.0.2.11 2001:db8::11 "
+#   WN_LOOSE           addresses and routes of a card that is not known
+#   WN_ANYROUTE        the routes of no card, in the form of WN_ROUTE4 (wn_refit)
+wn_store_read() {
+  local hive=$1 cs=$2 cls sub idx typ g n d m v a w h len gate met zero=0000000000000000
+  WN_BYLUID=(); WN_IP6=(); WN_ROUTE4=(); WN_ROUTE6=(); WN_MTU=(); WN_MTU6=(); WN_SKIP=(); WN_LOOSE=""; WN_ODD=0; WN_ANYROUTE=""
+  while read -r a m g; do WN_ANYROUTE="${WN_ANYROUTE:+$WN_ANYROUTE }$a/$(wn_prefix "$m"),$g,-"; done < <(printf 'cd %s\nlsval\n' "\\$cs\\Services\\Tcpip\\Parameters\\PersistentRoutes" |
+    hivexsh "$hive" 2>/dev/null | tr -d '\r' | sed -nE 's/^"([0-9.]+),([0-9.]+),([0-9.]+),[0-9]+"=.*/\1 \2 \3/p')
+  [ "${WN_OLD:-0}" = 1 ] && return 0
   cls="\\$cs\\Control\\Class\\$WIN_NETCLASS"
-  mapfile -t VN < <(printf 'cd %s\nlsval\n' "$nsi" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -oE '^"[0-9A-Fa-f]{48}"=' | tr -d '"=' | tr A-F a-f)
-  [ "${#VN[@]}" = 0 ] && return 0
   for sub in $(printf 'cd %s\nls\n' "$cls" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -E '^[0-9]{4}$'); do
-    g=$(wn_raw "$hive" "$cls\\$sub" NetCfgInstanceId | head -1 | tr a-z A-Z)
-    idx=$(wn_raw "$hive" "$cls\\$sub" NetLuidIndex | head -1 | tr -cd '0-9')
-    typ=$(wn_raw "$hive" "$cls\\$sub" '*IfType' | head -1 | tr -cd '0-9')
+    hive_get g "$hive" "$cls\\$sub" NetCfgInstanceId upper
+    hive_get idx "$hive" "$cls\\$sub" NetLuidIndex digits
+    hive_get typ "$hive" "$cls\\$sub" '*IfType' digits
     [ -n "$g" ] && [ -n "$idx" ] && [ -n "$typ" ] || continue
-    luid=$(printf '000000%02x%02x%02x%02x%02x' $((idx & 255)) $(((idx >> 8) & 255)) $(((idx >> 16) & 255)) $((typ & 255)) $(((typ >> 8) & 255)))
-    BYLUID[$luid]=$g
+    WN_BYLUID[$(printf '000000%02x%02x%02x%02x%02x' $((idx & 255)) $(((idx >> 8) & 255)) $(((idx >> 16) & 255)) $((typ & 255)) $(((typ >> 8) & 255)))]=$g
   done
-  for n in "${VN[@]}"; do
-    h=${n:16:32}
-    case "$h" in 2*|3*|fc*|fd*) ;; *) continue ;; esac
-    a=$(wn_ip6_str "$h")
-    g=${BYLUID[${n:0:16}]:-}
-    if [ -n "$g" ]; then WN_IP6[$g]="${WN_IP6[$g]:+${WN_IP6[$g]} }$a"
-    else WN_IP6_LOOSE="${WN_IP6_LOOSE:+$WN_IP6_LOOSE }$a"; fi
-    log "network: a fixed IPv6 address in the system's settings: $a (interface ${g:-not found, LUID ${n:0:16}})"
+  for m in 0 1; do
+    w=$((m*24+8)); v=4; [ "$m" = 1 ] && v=6   # digits of an address: 8, or 32
+    while read -r n d; do
+      [ "${#n}" = $((m*16+32)) ] || { WN_ODD=$((WN_ODD+1)); continue; }
+      h=${n:16:$w}; g=${WN_BYLUID[${n:0:16}]:-}; len=""
+      if [ "$m" = 1 ]; then case "$h" in 2*|3*|fc*|fd*) a=$(wn_ip6_str "$h") ;; *) continue ;; esac; else a=$(wn_ip4_str "$h"); fi
+      [ "${#d}" -ge 36 ] && { len=$(wn_byte "$d" 16); { [ "$len" -ge 1 ] && [ "$len" -le $((m*96+32)) ]; } || len=""; }
+      [ -n "$len" ] && [ "$(wn_byte "$d" 17)" = 1 ] && [ -n "$g" ] && WN_SKIP[$g]="${WN_SKIP[$g]:- }$a "
+      [ "$m" = 1 ] || continue   # the IPv4 addresses are read from the card's key
+      if [ -n "$g" ]; then WN_IP6[$g]="${WN_IP6[$g]:+${WN_IP6[$g]} }$a${len:+/$len}"
+      else WN_LOOSE="${WN_LOOSE:+$WN_LOOSE, }address $a${len:+/$len}"; fi
+    done < <(wn_store "$hive" "$cs" "$m" 10)
+    while read -r n d; do
+      # 4 of 0, network, length, 15 or 19 of 0, card, card, next hop
+      if [ "${#n}" != $((m*48+96)) ] || [ "${n:0:8}" != 00000000 ] || [ "${n:$((w+10)):$((m*8+30))}" != "$(printf "%0$((m*8+30))d" 0)" ] ||
+         [ "${n:$((m*32+48)):16}" != "${n:$((m*32+64)):16}" ] || [ "${#d}" -lt 32 ]; then WN_ODD=$((WN_ODD+1)); continue; fi
+      [ "${n:$((m*32+48)):16}" = "$zero" ] && continue
+      len=$(wn_byte "$n" $((w/2+4))); [ "$len" -le $((m*96+32)) ] || { WN_ODD=$((WN_ODD+1)); continue; }
+      h=${n:8:$w}; gate=${n:$((m*32+80)):$w}
+      if [ -z "${gate//0/}" ]; then gate=-; elif [ "$m" = 1 ]; then gate=$(wn_ip6_str "$gate"); else gate=$(wn_ip4_str "$gate"); fi
+      if [ "$m" = 1 ]; then a=$(wn_ip6_str "$h"); else a=$(wn_ip4_str "$h"); fi
+      met=-; [ "${d:24:8}" = ffffffff ] || met=$(wn_le32 "$d" 12)
+      g=${WN_BYLUID[${n:$((m*32+48)):16}]:-}
+      if [ -z "$g" ]; then WN_LOOSE="${WN_LOOSE:+$WN_LOOSE, }route $a/$len$([ "$gate" = - ] || echo " via $gate")"
+      elif [ "$m" = 1 ]; then WN_ROUTE6[$g]="${WN_ROUTE6[$g]:+${WN_ROUTE6[$g]} }$a/$len,$gate,$met"
+      else WN_ROUTE4[$g]="${WN_ROUTE4[$g]:+${WN_ROUTE4[$g]} }$a/$len,$gate,$met"; fi
+    done < <(wn_store "$hive" "$cs" "$m" 16)
+    while read -r n d; do
+      { [ "${#n}" = 32 ] && [ "${n:0:16}" = "${n:16:16}" ] && [ "${#d}" -ge 8 ]; } || continue
+      g=${WN_BYLUID[${n:0:16}]:-}; len=$(wn_le32 "$d" 0)
+      [ -n "$g" ] && [ "$len" -ge 576 ] && [ "$len" -lt 65536 ] && [ "$len" != 1500 ] || continue
+      if [ "$len" -gt 1500 ]; then [ "$m" = 1 ] || log "network: a card had an MTU of $len (large frames): they are a matter of the new card's driver and of its network, and nothing is set"
+      elif [ "$m" = 1 ]; then WN_MTU6[$g]=$len
+      else WN_MTU[$g]=$len; fi
+    done < <(wn_store "$hive" "$cs" "$m" 18)
   done
+  [ "$WN_ODD" = 0 ] || log "network: $WN_ODD record(s) of this Windows' store of addresses and routes look otherwise than on the systems they were read off: left alone"
+}
+# wn_routes_said LIST: "network/length,next hop,metric ..." in words.
+wn_routes_said() {
+  local r p g m s=""
+  for r in $1; do IFS=, read -r p g m <<<"$r"; s="$s, $p $([ "$g" = - ] && echo "on the link" || echo "via $g")$([ "$m" = - ] || echo " metric $m")"; done
+  printf '%s' "${s#, }"
 }
 
 # wn_old HIVE: 1 for a Windows older than Vista / Server 2008 (read from
 # the SOFTWARE hive beside HIVE, as win_virtio_net does), else 0.
 wn_old() {
+  local bld; bld=$(wn_build "$1")
+  if [ -n "$bld" ] && [ "$bld" -lt 6000 ]; then echo 1; else echo 0; fi
+}
+# wn_build HIVE: the build number of this Windows, or nothing.
+wn_build() {
   local sw ver="" bld=""
   sw=$(ci "$(dirname "$1")" SOFTWARE) && {
     ver=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentVersion 2>/dev/null | tr -d '\r' | head -1)
     bld=$(hivexget "$sw" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -dc '0-9')
   }
   case "$ver" in 5.*) bld=${bld:-2600} ;; esac
-  if [ -n "$bld" ] && [ "$bld" -lt 6000 ]; then echo 1; else echo 0; fi
+  printf '%s' "$bld"
 }
 
-# wn_read HIVE CS: every interface with fixed IPv4 settings, into WN_*:
-#   WN_NAME  its connection name ("Ethernet0"), or its id
-#   WN_ADDR  "ip/mask ip/mask ..." in the registry's order
+# wn_iscard ID CHARACTERISTICS: is the device with this id a network card? A team, a virtual
+# switch and the adapter of a program are made by software, which is how the agent tells them too
+# (inventory.SoftAdapter). Cards are on every other bus, also on one that the maker's own driver
+# stands for: B06BDRV, EBDRV, MLX4, the on-board cards of many servers. A bus with a number for
+# its name is NVIDIA's, for the cards of its boards, or the one of Windows' virtual Wi-Fi: there
+# the driver has said what it is, in the card's class key (4: physical). Of a USB one only the
+# agent knows whether the machine works with it (wn_teams); FireWire (V1394) is no network here.
+wn_iscard() { case "${1^^}" in ''|ROOT\\*|SWD\\*|SW\\*|BTH\\*|COMPOSITEBUS\\*|USB\\*|V1394\\*) return 1 ;; '{'*) [ $((${2:-0} & 4)) != 0 ] ;; esac; }
+
+# wn_read HIVE CS: every interface with fixed IPv4 settings, and every card that
+# takes its address from DHCP, into WN_*:
+#   WN_DHCP  1 for one with DHCP (WN_ADDR is then the address it had last, or -)
+#   WN_PLAIN 1 for one with DHCP on which nothing was set by hand: kept to see
+#            which card is which, and for its name
+#   WN_NAME  its connection name ("Ethernet0"), or its id; WN_RAWNAME as it is
+#   WN_ADDR  "ip/mask ip/mask ..." in the registry's order, those that are not
+#            used for calls to others ("skip as source") last
 #   WN_GW    gateways; WN_DNS  DNS servers (in order)
 #   WN_GWM   the gateways' metrics, one per gateway (0: automatic)
 #   WN_IFM   the interface metric when one is set by hand, else empty
 #   WN_NOTE  what is set there but is not given back ("; " separated):
-#            a fixed IPv6 address, a VLAN id of the card's driver, a virtual
-#            adapter, and on Windows before Vista IPv6 DNS servers
-#   WN_GIVE  the settings besides IPv4 that the first start gives back
-#            (in words): WN_WINS WINS servers, WN_SUFFIX the connection's
-#            DNS suffix, WN_DNS6 IPv6 DNS servers, WN_NBT NetBIOS over
-#            TCP/IP (1 on, 2 off), WN_DREG DNS registration (off|suffix);
-#            before Vista also WN_IFM, for which its netsh has no word
-#   WN_VIRT  the adapter's id when it is not a card (team, virtual switch,
-#            VPN), else empty
+#            a VLAN id of the card's driver, a virtual adapter, a fixed IPv6
+#            address without a length, on Windows before Vista IPv6 DNS servers,
+#            before Windows 8 the ticks and firewall rules below
+#   WN_SHUT  1 for a card that somebody switched off in Windows
+#   WN_GIVE  the settings besides IPv4 that the first start gives back, in words
+#            (wn_give): WN_ROUTE4, WN_ROUTE6 its fixed routes, WN_IP6 fixed IPv6
+#            addresses, WN_MTU, WN_MTU6 (these by its id, wn_store_read), WN_WINS
+#            WINS servers, WN_SUFFIX the connection's DNS suffix, WN_DNS6 IPv6
+#            DNS servers, WN_NBT NetBIOS over TCP/IP (1 on, 2 off), WN_DREG DNS
+#            registration (off|suffix), WN_OFF what was unticked on the card
+#            (ms_server ms_msclient ms_tcpip6), WN_FW firewall rules for this
+#            card, in words (WN_RULE and WN_FWOFF hold them for wn_ps1), WN_TUNE
+#            values of TCP in the card's own key; before Vista also WN_IFM, for
+#            which its netsh has no word
+#   WN_PNP   the device's id; WN_VIRT  the same when it is not a card (team,
+#            virtual switch, VPN), else empty
 #   WN_SIG   the settings in one string, to see two that are the same
 wn_read() {
-  local hive=$1 cs=$2 key g ips masks i ip m p addr gw gwm ifm dns name pnp note give v d cls sub
+  local hive=$1 cs=$2 key g G dhcp i ip m p addr gw gwm ifm dns name raw pnp what note nlb v d cls sub old=${WN_OLD:-0} n s pol
   local -a IA=() MA=() GA=() GM=()
-  local -A CLASSOF=()
-  WN_N=0
+  local -A CLASSOF=() DEVOF=() LINK=() RULES=() FWOFF=()
+  WN_N=0; WN_RULE=(); WN_RULESAID=(); WN_FWOFF=()
   key="\\$cs\\Services\\Tcpip\\Parameters\\Interfaces"
   cls="\\$cs\\Control\\Class\\$WIN_NETCLASS"
+  for sub in $(printf 'cd %s\nls\n' "$cls" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -E '^[0-9]{4}$'); do
+    hive_get v "$hive" "$cls\\$sub" NetCfgInstanceId upper; [ -n "$v" ] || continue
+    CLASSOF[$v]=$sub; hive_get s "$hive" "$cls\\$sub" DeviceInstanceID upper; DEVOF[$v]=$s
+  done
+  if [ "$old" = 0 ]; then
+    # What each service is bound to: a card that TCP/IP has and file sharing has
+    # not was unticked there (Server 2008 R2, 10 and 2025 on the lab, 2026-12-25).
+    for v in Tcpip Tcpip6 LanmanServer LanmanWorkstation; do
+      LINK[$v]=$(hivexget "$hive" "\\$cs\\Services\\$v\\Linkage" Bind 2>/dev/null | grep -oE '\{[0-9A-Fa-f-]{36}\}' | tr a-z A-Z | sort -u | tr '\n' ' ')
+    done
+    # Firewall rules that hold for single cards ("|IF={...}|"; a rule with a Thai
+    # name is written in hex digits here), and cards the firewall is off for.
+    pol="\\$cs\\Services\\SharedAccess\\Parameters\\FirewallPolicy"
+    while IFS= read -r n; do
+      v=$(wn_raw "$hive" "$pol\\FirewallRules" "$n"); s=$(wn_safe "$(printf '%s' "$v" | sed -nE 's/.*\|Name=([^|@][^|]*)\|.*/\1/p')"); s=${s:-$(wn_safe "$n")}
+      [[ $n =~ ^[A-Za-z0-9\ ._{}()-]{1,120}$ ]] || { log "network: the firewall rule \"$s\" holds for one card, and its name has signs that the first-start script cannot hold: left as it is"; continue; }
+      WN_RULE[$n]=$(printf '%s' "$v" | grep -oiE '\|IF=\{[0-9A-F-]{36}\}' | tr a-z A-Z | cut -d= -f2 | sort -u | tr '\n' ' '); WN_RULESAID[$n]=$s
+      for d in ${WN_RULE[$n]}; do RULES[$d]="${RULES[$d]:+${RULES[$d]}, }$s"; done
+    done < <(hivexregedit --export --unsafe-printable-strings "$hive" "$pol\\FirewallRules" 2>/dev/null | tr -d '\r' | grep -iE '^".*(\|IF=\{|7c,00,49,00,46,00,3d,00,7b)' | sed -E 's/^"([^"]*)"=.*/\1/')
+    for v in DomainProfile:Domain StandardProfile:Private PublicProfile:Public; do
+      s=$(wn_raw "$hive" "$pol\\${v%:*}" DisabledInterfaces | grep -oE '\{[0-9A-Fa-f-]{36}\}' | tr a-z A-Z | sort -u | tr '\n' ' ')
+      [ -z "$s" ] || WN_FWOFF[${v#*:}]=$s
+      for d in $s; do FWOFF[$d]="${FWOFF[$d]:+${FWOFF[$d]}, }${v#*:}"; done
+    done
+  fi
   for g in $(printf 'cd %s\nls\n' "$key" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -E '^\{[0-9A-Fa-f-]+\}$'); do
-    [ "$(wn_raw "$hive" "$key\\$g" EnableDHCP | head -1)" = 0 ] || continue
-    mapfile -t IA < <(wn_raw "$hive" "$key\\$g" IPAddress)
-    mapfile -t MA < <(wn_raw "$hive" "$key\\$g" SubnetMask)
-    addr=""
+    G=${g^^}; dhcp=""
+    hive_get raw "$hive" "\\$cs\\Control\\Network\\$WIN_NETCLASS\\$g\\Connection" Name
+    # These disks were adapted before: the name as it was (wn_names_free).
+    [[ $raw =~ ^(.+)\ \(before\ the\ move(\ [0-9]+)?\)$ ]] && raw=${BASH_REMATCH[1]}
+    name=$(wn_safe "$raw")
+    # Windows 7 does not name the device at every connection.
+    hive_get pnp "$hive" "\\$cs\\Control\\Network\\$WIN_NETCLASS\\$g\\Connection" PnPInstanceId upper; [ -n "$pnp" ] || pnp=${DEVOF[$G]:-}
+    hive_get v "$hive" "$key\\$g" EnableDHCP
+    if [ "$v" != 0 ]; then
+      dhcp=1; hive_get v "$hive" "$key\\$g" DhcpIPAddress; IA=("$v"); hive_get v "$hive" "$key\\$g" DhcpSubnetMask; MA=("$v")
+    else
+      mapfile -t IA < <(wn_raw "$hive" "$key\\$g" IPAddress)
+      mapfile -t MA < <(wn_raw "$hive" "$key\\$g" SubnetMask)
+    fi
+    addr=""; v=""
     for i in "${!IA[@]}"; do
       ip=${IA[$i]}; m=${MA[$i]:-}
-      printf '%s' "$ip" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || continue
+      [[ $ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
       [ "$ip" = 0.0.0.0 ] && continue
       p=$(wn_prefix "$m"); [ -n "$p" ] || { log "network: $ip on interface $g has no usable mask ($m); left out"; continue; }
-      addr="$addr $ip/$m"
+      case "${WN_SKIP[$G]:-}" in *" $ip "*) v="$v $ip/$m" ;; *) addr="$addr $ip/$m" ;; esac
     done
-    addr=${addr# }
+    addr="$addr$v"; addr=${addr# }
+    [ -n "$dhcp" ] && addr=${addr:--}
     [ -n "$addr" ] || continue
+    # Network Load Balancing: a set of servers shares some of these addresses. The new
+    # card is not in the set, and beside the other servers they would be a second
+    # machine's. Since Windows Server 2008 NLB lists them (seen on 2025); before, they
+    # are all but the one that it has as this server's own.
+    v=""; nlb="\\$cs\\Services\\WLBS\\Parameters\\Interface\\$g"
+    [ -n "$dhcp" ] || v=$(wn_raw "$hive" "$nlb" ClusterIPAddress | head -1)
+    case " $addr" in *" ${v:-none}/"*)
+      s=$(wn_raw "$hive" "$nlb" VirtualIPAddresses | tr '\n' ' '); d=""
+      [ -n "${s// /}" ] || d=$(wn_raw "$hive" "$nlb" DedicatedIPAddress | head -1)
+      case " $addr" in *" ${d:-none}/"*) ;; *) d="" ;; esac
+      v=" $v $s "; s=""; nlb=""
+      for ip in $addr; do
+        case "$v" in
+          *" ${ip%/*} "*) nlb="${nlb:+$nlb }${ip%/*}" ;;
+          *) if [ -n "$d" ] && [ "${ip%/*}" != "$d" ]; then nlb="${nlb:+$nlb }${ip%/*}"; else s="$s $ip"; fi ;;
+        esac
+      done
+      # One with no address of its own keeps what it has, or nobody reaches it.
+      [ -z "$s" ] || { addr=${s# }; log "network: not given back on \"${name:-$g}\": $nlb, which the servers of its Network Load Balancing cluster share. The new card is not in the cluster yet"; } ;;
+    esac
     # The gateways and, in the same order, their metrics (seen on the lab:
     # a Windows 7 set up with netsh has metric 1, which used to be named as
     # "type this by hand" on every such machine).
-    mapfile -t GA < <(wn_vals "$hive" "$key\\$g" DefaultGateway)
-    mapfile -t GM < <(wn_raw "$hive" "$key\\$g" DefaultGatewayMetric)
+    GA=(); GM=()
+    [ -n "$dhcp" ] || { mapfile -t GA < <(wn_vals "$hive" "$key\\$g" DefaultGateway); mapfile -t GM < <(wn_raw "$hive" "$key\\$g" DefaultGatewayMetric); }
     gw=""; gwm=""
     for i in "${!GA[@]}"; do
       [ "${GA[$i]}" = 0.0.0.0 ] && continue
@@ -7398,56 +9241,99 @@ wn_read() {
       gw="$gw ${GA[$i]}"; gwm="$gwm $((10#${m:-0}))"
     done
     gw=${gw# }; gwm=${gwm# }
-    dns=$(wn_vals "$hive" "$key\\$g" NameServer | tr '\n' ' '); dns=${dns% }
-    name=$(wn_safe "$(wn_raw "$hive" "\\$cs\\Control\\Network\\$WIN_NETCLASS\\$g\\Connection" Name | head -1)")
-    pnp=$(wn_raw "$hive" "\\$cs\\Control\\Network\\$WIN_NETCLASS\\$g\\Connection" PnPInstanceId | head -1 | tr a-z A-Z)
-    note=""; give=""
-    WN_WINS[$WN_N]=""; WN_SUFFIX[$WN_N]=""; WN_DNS6[$WN_N]=""; WN_NBT[$WN_N]=""; WN_DREG[$WN_N]=""
-    # Given back at the first start (wn_more_cmd).
-    v=$(wn_vals "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NameServerList | tr '\n' ' '); v=${v% }
-    [ -n "$v" ] && { WN_WINS[$WN_N]=$v; give="$give; WINS servers $v"; }
-    v=$(wn_raw "$hive" "$key\\$g" Domain | head -1 | tr -cd 'A-Za-z0-9.-' | cut -c1-200)
-    [ -n "$v" ] && { WN_SUFFIX[$WN_N]=$v; give="$give; DNS suffix of the connection $v"; }
-    ifm=$(wn_raw "$hive" "$key\\$g" InterfaceMetric | head -1 | tr -cd '0-9' | cut -c1-4); ifm=$((10#${ifm:-0})); [ "$ifm" = 0 ] && ifm=""
-    v=""; for d in $(wn_raw "$hive" "\\$cs\\Services\\Tcpip6\\Parameters\\Interfaces\\$g" NameServer | tr ', ' '\n\n' | grep ':'); do
+    hive_get dns "$hive" "$key\\$g" NameServer all; [ -z "$dns" ] || dns=$(wn_vals "$hive" "$key\\$g" NameServer | tr '\n' ' '); dns=${dns% }
+    hive_get ifm "$hive" "$key\\$g" InterfaceMetric digits; ifm=${ifm:0:4}; ifm=$((10#${ifm:-0})); [ "$ifm" = 0 ] && ifm=""
+    note=""
+    WN_WINS[$WN_N]=""; WN_SUFFIX[$WN_N]=""; WN_DNS6[$WN_N]=""; WN_NBT[$WN_N]=""; WN_DREG[$WN_N]=""; WN_OFF[$WN_N]=""; WN_FW[$WN_N]=""; WN_TUNE[$WN_N]=""; WN_SHUT[$WN_N]=""
+    WN_GUID[$WN_N]=$g; WN_NAME[$WN_N]=${name:-$g}; WN_RAWNAME[$WN_N]=$raw; WN_PNP[$WN_N]=$pnp; WN_DHCP[$WN_N]=$dhcp; WN_PLAIN[$WN_N]=""; WN_VIRT[$WN_N]=""
+    WN_ADDR[$WN_N]=$addr; WN_GW[$WN_N]=$gw; WN_GWM[$WN_N]=$gwm; WN_DNS[$WN_N]=$dns; WN_IFM[$WN_N]=$ifm
+    what=""; case "$pnp" in '{'*) what=$(wn_raw "$hive" "$cls\\${CLASSOF[$G]:-none}" Characteristics | head -1 | tr -cd '0-9' | cut -c1-9) ;; esac
+    [ -z "$pnp" ] || wn_iscard "$pnp" "$what" || WN_VIRT[$WN_N]=$pnp
+    # A default route by one of the gateways is the gateway itself, which goes
+    # with the address.
+    v=""; for d in ${WN_ROUTE4[$G]:-}; do
+      case "$d" in 0.0.0.0/0,*) s=${d#*,}; case " $gw " in *" ${s%,*} "*) continue ;; esac ;; esac
+      v="$v $d"
+    done; WN_ROUTE4[$G]=${v# }
+    v=""; for d in ${WN_IP6[$G]:-}; do
+      case "$d" in */*) v="$v $d" ;; *) note="$note; fixed IPv6 address $d (its prefix length could not be read): type it on the new card (netsh interface ipv6 add address)" ;; esac
+    done; WN_IP6[$G]=${v# }
+    hive_get v "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NameServerList all
+    [ -z "$v" ] || v=$(wn_vals "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NameServerList | tr '\n' ' '); WN_WINS[$WN_N]=${v% }
+    hive_get v "$hive" "$key\\$g" Domain; v=${v//[!A-Za-z0-9.-]/}; WN_SUFFIX[$WN_N]=${v:0:200}
+    hive_get s "$hive" "\\$cs\\Services\\Tcpip6\\Parameters\\Interfaces\\$g" NameServer all
+    v=""; for d in $(printf '%s' "$s" | tr ', ' '\n\n' | grep ':'); do
       d=$(wn_ip6 "$d") || { log "network: \"$d\" in the IPv6 DNS servers of interface $g is not an IPv6 address; left out"; continue; }
       v="$v $d"
     done; v=${v# }
-    if [ -n "$v" ] && [ "${WN_OLD:-0}" = 1 ]; then note="$note; IPv6 DNS servers $v (type them by hand: Windows older than Vista / Server 2008)"
-    elif [ -n "$v" ]; then WN_DNS6[$WN_N]=$v; give="$give; IPv6 DNS servers $v"; fi
+    if [ -n "$v" ] && [ "$old" = 1 ]; then note="$note; IPv6 DNS servers $v (type them by hand: Windows older than Vista / Server 2008)"
+    else WN_DNS6[$WN_N]=$v; fi
     # NetBIOS over TCP/IP: 1 on, 2 off (0, the default: as DHCP says, on for fixed settings).
-    v=$(wn_raw "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NetbiosOptions | head -1 | tr -cd '0-9')
-    case "$v" in 1) WN_NBT[$WN_N]=1; give="$give; NetBIOS over TCP/IP on" ;; 2) WN_NBT[$WN_N]=2; give="$give; NetBIOS over TCP/IP off" ;; esac
+    hive_get v "$hive" "\\$cs\\Services\\NetBT\\Parameters\\Interfaces\\Tcpip_$g" NetbiosOptions digits
+    case "$v" in 1|2) WN_NBT[$WN_N]=$v ;; esac
     # "Register this connection's addresses in DNS" off, or "use this
     # connection's suffix in DNS registration" on (both not the default).
-    [ "$(wn_raw "$hive" "$key\\$g" RegistrationEnabled | head -1)" = 0 ] && { WN_DREG[$WN_N]=off; give="$give; its addresses not registered in DNS"; }
-    [ -z "${WN_DREG[$WN_N]}" ] && [ "$(wn_raw "$hive" "$key\\$g" RegisterAdapterName | head -1)" = 1 ] && { WN_DREG[$WN_N]=suffix; give="$give; registered in DNS also under the connection's suffix"; }
-    v=${WN_IP6[$(printf '%s' "$g" | tr a-z A-Z)]:-}
-    [ -n "$v" ] && note="$note; fixed IPv6 address(es) $v: not given back (the prefix length and an IPv6 gateway are not read): type them on the new card (netsh interface ipv6 add address)"
-    [ "${WN_OLD:-0}" = 1 ] && [ -n "$ifm" ] && give="$give; interface metric $ifm"
-    WN_GIVE[$WN_N]=${give#; }
+    hive_get v "$hive" "$key\\$g" RegistrationEnabled; hive_get s "$hive" "$key\\$g" RegisterAdapterName
+    if [ "$v" = 0 ]; then WN_DREG[$WN_N]=off; elif [ "$s" = 1 ]; then WN_DREG[$WN_N]=suffix; fi
+    # Unticked on this card, and rules for it alone. Windows can be told so by
+    # command from Windows 8 / Server 2012 on.
+    v=""; case " ${LINK[Tcpip]:-} " in *" $G "*)
+      case " ${LINK[LanmanServer]:-} " in "  "|*" $G "*) ;; *) v="$v ms_server" ;; esac
+      case " ${LINK[LanmanWorkstation]:-} " in "  "|*" $G "*) ;; *) v="$v ms_msclient" ;; esac
+      case " ${LINK[Tcpip6]:-} " in "  "|*" $G "*) ;; *) v="$v ms_tcpip6" ;; esac ;;
+    esac; v=${v# }
+    case " $v " in *" ms_tcpip6 "*) WN_IP6[$G]=""; WN_ROUTE6[$G]=""; WN_DNS6[$WN_N]=""; unset "WN_MTU6[$G]" ;; esac
+    s="${RULES[$G]:+; firewall rule(s) for this card: ${RULES[$G]}}${FWOFF[$G]:+; the firewall switched off for this card (${FWOFF[$G]})}"
+    if [ -n "${WN_BUILD:-}" ] && [ "$WN_BUILD" -lt 9200 ]; then
+      [ -n "$v" ] && note="$note; no tick at $(wn_off_said "$v") on this card: take it away on the new one too (the connection's properties)"
+      [ -n "$s" ] && note="$note$s: choose the new card there (Windows Firewall with Advanced Security)"
+      [ -z "$dhcp" ] && case "${WN_SKIP[$G]:-}" in *" ${addr%%/*} "*) note="$note; ${addr%%/*} was not used for outgoing traffic (skip as source), like every address of this card: take it off the new card and add it again (netsh interface ipv4 add address, with skipassource=true)" ;; esac
+    else WN_OFF[$WN_N]=$v; WN_FW[$WN_N]=${s#; }; fi
+    # What a maker's guide has people write into the card's own key.
+    for d in TcpAckFrequency TCPNoDelay TcpDelAckTicks; do
+      hive_get v "$hive" "$key\\$g" "$d"; [[ $v =~ ^[0-9]{1,3}$ ]] && WN_TUNE[$WN_N]="${WN_TUNE[$WN_N]:+${WN_TUNE[$WN_N]} }$d=$v"
+    done
+    # A card that somebody switched off (ConfigFlags, bit 0).
+    [ -n "$pnp" ] && hive_get v "$hive" "\\$cs\\Enum\\$pnp" ConfigFlags && [[ $v =~ ^[0-9]{1,9}$ ]] && [ $((v & 1)) = 1 ] && WN_SHUT[$WN_N]=1
     # A VLAN id is a setting of the card's driver (its class key).
-    if [ "${#CLASSOF[@]}" = 0 ]; then
-      CLASSOF[none]=1
-      for sub in $(printf 'cd %s\nls\n' "$cls" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -E '^[0-9]{4}$'); do
-        v=$(wn_raw "$hive" "$cls\\$sub" NetCfgInstanceId | head -1 | tr a-z A-Z)
-        [ -n "$v" ] && CLASSOF[$v]=$sub
-      done
-    fi
-    sub=${CLASSOF[$(printf '%s' "$g" | tr a-z A-Z)]:-}
+    sub=${CLASSOF[$G]:-}
     if [ -n "$sub" ]; then
-      v=$(wn_raw "$hive" "$cls\\$sub" VlanID | head -1 | tr -cd '0-9'); [ -n "$v" ] && [ "$v" != 0 ] && note="$note; VLAN id $v was set in the old card's driver and the new card does not carry it: put the new VM's card on a network with VLAN $v on the platform (HCI: the virtual network or port the card is connected to), or set VLAN id $v in the new card's driver if its port passes tagged traffic"
+      hive_get v "$hive" "$cls\\$sub" VlanID digits; [ -n "$v" ] && [ "$v" != 0 ] && note="$note; VLAN id $v was set in the old card's driver and the new card does not carry it: put the new VM's card on a network with VLAN $v on the platform (HCI: the virtual network or port the card is connected to), or set VLAN id $v in the new card's driver if its port passes tagged traffic"
     fi
-    WN_VIRT[$WN_N]=""
-    case "$pnp" in
-      ""|PCI\\*|VMBUS\\*|XENVIF\\*|XENBUS\\*) ;;
-      *) WN_VIRT[$WN_N]=$pnp ;;
-    esac
-    WN_GUID[$WN_N]=$g; WN_NAME[$WN_N]=${name:-$g}; WN_ADDR[$WN_N]=$addr; WN_GW[$WN_N]=$gw; WN_DNS[$WN_N]=$dns
-    WN_GWM[$WN_N]=$gwm; WN_IFM[$WN_N]=$ifm
-    WN_NOTE[$WN_N]=${note#; }; WN_SIG[$WN_N]="$addr|$gw|$dns"
+    WN_NOTE[$WN_N]=${note#; }; WN_SIG[$WN_N]="$addr|$gw|$dns${dhcp:+|dhcp $G}"
+    wn_give "$WN_N"
+    if [ -n "$dhcp" ] && [ -z "${WN_GIVE[$WN_N]}${WN_NOTE[$WN_N]}" ]; then
+      wn_iscard "$pnp" "$what" || continue # a tunnel, an adapter of a program
+      WN_PLAIN[$WN_N]=1
+    fi
     WN_N=$((WN_N+1))
   done
+}
+# wn_give K: WN_GIVE[K], what interface K gets besides its IPv4 addresses, in words.
+wn_give() {
+  local k=$1 G=${WN_GUID[$1]^^} s=""
+  [ -n "${WN_ROUTE4[$G]:-}" ] && s="$s; fixed routes: $(wn_routes_said "${WN_ROUTE4[$G]}")"
+  [ -n "${WN_IP6[$G]:-}" ] && s="$s; fixed IPv6 address(es) ${WN_IP6[$G]}"
+  [ -n "${WN_ROUTE6[$G]:-}" ] && s="$s; fixed IPv6 routes: $(wn_routes_said "${WN_ROUTE6[$G]}")"
+  [ -n "${WN_MTU[$G]:-}" ] && s="$s; MTU ${WN_MTU[$G]}"
+  [ -n "${WN_MTU6[$G]:-}" ] && s="$s; IPv6 MTU ${WN_MTU6[$G]}"
+  [ -n "${WN_WINS[$k]:-}" ] && s="$s; WINS servers ${WN_WINS[$k]}"
+  [ -n "${WN_SUFFIX[$k]:-}" ] && s="$s; DNS suffix of the connection ${WN_SUFFIX[$k]}"
+  [ -n "${WN_DHCP[$k]:-}" ] && [ -n "${WN_DNS[$k]}" ] && s="$s; DNS servers ${WN_DNS[$k]}"
+  [ -n "${WN_DNS6[$k]:-}" ] && s="$s; IPv6 DNS servers ${WN_DNS6[$k]}"
+  case "${WN_NBT[$k]:-}" in 1) s="$s; NetBIOS over TCP/IP on" ;; 2) s="$s; NetBIOS over TCP/IP off" ;; esac
+  case "${WN_DREG[$k]:-}" in off) s="$s; its addresses not registered in DNS" ;; suffix) s="$s; registered in DNS also under the connection's suffix" ;; esac
+  { [ "${WN_OLD:-0}" = 1 ] || [ -n "${WN_DHCP[$k]:-}" ]; } && [ -n "${WN_IFM[$k]:-}" ] && s="$s; interface metric ${WN_IFM[$k]}"
+  [ -n "${WN_OFF[$k]:-}" ] && s="$s; no tick at $(wn_off_said "${WN_OFF[$k]}")"
+  [ -n "${WN_FW[$k]:-}" ] && s="$s; ${WN_FW[$k]}"
+  [ -n "${WN_TUNE[$k]:-}" ] && s="$s; ${WN_TUNE[$k]//=/ }"
+  WN_GIVE[$k]=${s#; }
+}
+# wn_off_said "ms_server ...": what is unticked, as Windows calls it.
+wn_off_said() {
+  local c s=""
+  for c in $1; do case "$c" in ms_server) s="$s, File and Printer Sharing" ;; ms_msclient) s="$s, Client for Microsoft Networks" ;; ms_tcpip6) s="$s, IPv6" ;; esac; done
+  printf '%s' "${s#, }"
 }
 
 # wn_place HIVE CS K: where the card of interface K sat and what it is, as
@@ -7456,17 +9342,196 @@ wn_read() {
 # Vista on it ends in "(bus,device,function)", before that it is a sentence in
 # the language of the system with these three numbers and no other.
 wn_place() {
-  local pnp loc
-  pnp=$(wn_raw "$1" "\\$2\\Control\\Network\\$WIN_NETCLASS\\${WN_GUID[$3]}\\Connection" PnPInstanceId | head -1)
+  local pnp=${WN_PNP[$3]:-} loc kind
   loc=$(wn_raw "$1" "\\$2\\Enum\\$pnp" LocationInformation | head -1)
   [[ $loc =~ \(([0-9]+),([0-9]+),([0-9]+)\)$ ]] || [[ $loc =~ ^[^0-9]*([0-9]+)[^0-9]+([0-9]+)[^0-9]+([0-9]+)[^0-9]*$ ]] || return 0
   loc=$(printf '0000:%02x:%02x.%x' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))")
-  [[ ${pnp,,} =~ ^pci\\ven_([0-9a-f]{4})\&dev_([0-9a-f]{4}) ]] && echo "$loc ${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+  kind=$(wn_kind "$3"); [ -z "$kind" ] || echo "$loc $kind"
+}
+# wn_kind K: what card interface K was ("8086:100f"), where its device's id says it.
+wn_kind() {
+  local pnp=${WN_PNP[$1]:-}
+  if [[ ${pnp,,} =~ ^pci\\ven_([0-9a-f]{4})\&dev_([0-9a-f]{4}) ]]; then echo "${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+  elif [[ ${pnp,,} =~ \&pci_([0-9a-f]{4})([0-9a-f]{4}) ]]; then echo "${BASH_REMATCH[2]}:${BASH_REMATCH[1]}"; fi # behind its maker's bus driver
+}
+# wn_seat HIVE CS K: the same in the words a platform has for it
+# (inventory.NIC.Seat), one a line: VMware's slot number is the device's UINumber,
+# Hyper-V's id of the card on its bus the last part of the device's name.
+wn_seat() {
+  local pnp=${WN_PNP[$3]:-} n p
+  case "$pnp" in
+    VMBUS\\*) p=${pnp##*\\}; echo "vmbus:${p,,}" ;;
+    PCI\\*)
+      n=$(wn_raw "$1" "\\$2\\Enum\\$pnp" UINumber | head -1 | tr -cd '0-9')
+      [ -n "$n" ] && [[ ${pnp,,} =~ ^pci\\ven_([0-9a-f]{4})\&dev_([0-9a-f]{4}) ]] && echo "slot:$n ${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+      p=$(wn_place "$1" "$2" "$3"); [ -z "$p" ] || echo "pci:$p" ;;
+  esac
+}
+# wn_mac_is HIVE CS K MAC12: does Windows know the card of interface K by this
+# hardware address? From Windows 10 / Server 2016 on it writes each card's down.
+# Before, the name of a PCI Express device ends in its serial number, which is
+# made of the address (000C29FFFFB1662400): both halves of it, in either order.
+wn_mac_is() {
+  local v m=$4 a b s had=""
+  [ "${#m}" = 12 ] || return 1
+  for v in PermanentAddress CurrentAddress; do
+    s=$(hivexget "$1" "\\$2\\Control\\NetworkSetup2\\Interfaces\\${WN_GUID[$3]}\\Kernel" "$v" 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+    [ "$s" = "$m" ] && return 0
+    [ "${#s}" = 12 ] && had=1
+  done
+  [ -z "$had" ] || return 1
+  case "${WN_PNP[$3]:-}" in PCI\\*) ;; *) return 1 ;; esac
+  s=${WN_PNP[$3]##*\\}; s=${s,,}; [[ $s =~ ^[0-9a-f]{16,18}$ ]] || return 1
+  a=${m:0:6}; b=${m:6:6}
+  { [[ $s == *$a* ]] || [[ $s == *${a:4:2}${a:2:2}${a:0:2}* ]]; } && { [[ $s == *$b* ]] || [[ $s == *${b:4:2}${b:2:2}${b:0:2}* ]]; }
+}
+# wn_when HIVE CS K: when Windows last saw the card of interface K come and go
+# (from Windows 8 on), and when it was installed; hex digits that compare as
+# text, with the kind before them.
+wn_when() {
+  hivexregedit --export --unsafe-printable-strings "$1" "\\$2\\Enum\\${WN_PNP[$3]}\\Properties\\{83da6326-97a6-4088-9453-a1923f573b29}" 2>/dev/null | tr -d '\r' | tr A-F a-f | awk '
+    /^\[/ { p = ""; if ($0 ~ /\\(0000)?0066(\\00000000)?\]$/) p = "come"; else if ($0 ~ /\\(0000)?0064(\\00000000)?\]$/) p = "made"; else if ($0 ~ /\\(0000)?0067(\\00000000)?\]$/) p = "gone"; next }
+    p != "" && /^(@|"data")=hex\([0-9a-f]*\):([0-9a-f][0-9a-f],){7}[0-9a-f][0-9a-f]$/ { sub(/^[^:]*:/, ""); n = split($0, b, ","); s = ""; for (i = n; i > 0; i--) s = s b[i]; at[p] = s }
+    END { if (at["come"] != "") print "come " at["come"]; if (at["made"] != "") print "made " at["made"]; if (at["gone"] != "") print "gone " at["gone"] }'
+}
+
+# wn_cards HIVE CS AGENT: which card of the source was each interface?
+#   WN_CARD[K]  the number of the card in .machine.nics; WN_HOW[K] how it is known
+#   WN_PAST[K]  1 for an adapter of earlier hardware: another one is that card now;
+#               "unseen": the boot image sees no such card; "same": counted already
+#   WN_TWO[N]   card N has two different configurations and nothing tells which
+#   WN_BYDATE[N]  "K OTHER...": all that tells is that adapter K was installed last
+# What tells it: the agent, which names each card by the id under which Windows
+# keeps its settings. Where it does not (a source read through its platform, an
+# agent of before 2026-12-26) or this Windows has no such id, the surest first:
+# the address, where the agent saw it on a card; the card's hardware address; its
+# place in the VM; an address the platform saw; the name of the connection. Each
+# only when it fits exactly one card.
+declare -A WN_CARD=() WN_HOW=() WN_PAST=() WN_TWO=() WN_CARDNO=() WN_BYDATE=()
+wn_cards() {
+  local hive=$1 cs=$2 agent=$3 o i m s e a n ip hits how lvl w best seats g old
+  local -a MAC=() SEAT=() SAW=() ADDR=() CALL=() LVL=() L=() ID=() SAID=()
+  WN_CARD=(); WN_HOW=(); WN_PAST=(); WN_TWO=(); WN_CARDNO=(); WN_BYDATE=()
+  while IFS=$'\037' read -r m s e a w g n; do
+    [ -z "$w" ] || WN_CARDNO[${#MAC[@]}]=$w
+    MAC+=("$m"); SEAT+=("$s"); SAW+=(" $e "); ADDR+=(" $a "); ID+=("$g"); CALL+=("$n")
+  done < <(jq -r '(.machine.nics // [])[] | [(.mac // "" | ascii_downcase | gsub("[^0-9a-f]"; "")), (.seat // ""), ((.seen // []) | map(split("/")[0]) | join(" ")),
+      ((.addrs // []) | map(split("/")[0]) | join(" ")), (.place // "" | tostring), (.guid // "" | ascii_upcase | gsub("[^0-9A-F-]"; "")), (.name // "")] | map(gsub("[[:cntrl:]]"; " ")) | join("\u001f")' "$JOB" 2>/dev/null)
+  for ((o=0; o<WN_N; o++)); do
+    [ -z "${WN_VIRT[$o]}" ] || continue
+    ip=${WN_ADDR[$o]%%/*}; [ "$ip" = - ] && ip=""
+    for lvl in 5 4 3 2 1; do
+      hits=""
+      case $lvl in
+        5) [ "$agent" = 1 ] && [ -n "$ip" ] || continue; how="its agent saw $ip there"
+           for i in "${!ADDR[@]}"; do case "${ADDR[$i]}" in *" $ip "*) hits="$hits $i" ;; esac; done ;;
+        4) how="Windows knows it by the card's MAC address"
+           for i in "${!MAC[@]}"; do wn_mac_is "$hive" "$cs" "$o" "${MAC[$i]}" && hits="$hits $i"; done ;;
+        3) how="it sat at the same place in the VM"; seats=$(wn_seat "$hive" "$cs" "$o")
+           for i in "${!SEAT[@]}"; do
+             [ -n "${SEAT[$i]}" ] || continue
+             while IFS= read -r w; do
+               [ "${w%% *}" = "${SEAT[$i]%% *}" ] || continue
+               case "${SEAT[$i]}" in *' '*) [[ ${w#* } == "${SEAT[$i]#* }"* ]] || continue ;; esac
+               hits="$hits $i"; break
+             done <<<"$seats"
+           done ;;
+        2) [ -n "$ip" ] || continue; how="the platform saw $ip there"
+           for i in "${!SAW[@]}"; do case "${SAW[$i]}" in *" $ip "*) hits="$hits $i" ;; esac; done ;;
+        1) [ "$agent" = 1 ] && [ -n "${WN_RAWNAME[$o]}" ] || continue; how="its connection has that name"
+           for i in "${!CALL[@]}"; do [ "${CALL[$i]}" = "${WN_RAWNAME[$o]}" ] && hits="$hits $i"; done ;;
+      esac
+      set -- $hits
+      [ $# = 1 ] && { WN_CARD[$o]=$1; WN_HOW[$o]=$how; LVL[$o]=$lvl; break; }
+    done
+  done
+  for ((o=0; o<WN_N; o++)); do
+    [ -z "${WN_VIRT[$o]}" ] || continue
+    g=$(wn_guid "$o"); g=${g//[\{\}]/}
+    for i in "${!ID[@]}"; do
+      [ "${ID[$i]}" = "$g" ] || continue
+      [ "${WN_CARD[$o]:-}" = "$i" ] || LVL[$o]=0
+      WN_CARD[$o]=$i; WN_HOW[$o]="its agent names it"; SAID[$o]=1; break
+    done
+  done
+  # Several adapters that all were this card (its type was changed, or it was
+  # replaced and kept its address): the one the agent names, by its id or by the
+  # name of its connection; the one with the surest sign; the one that came last.
+  # What the agent says counts no longer where another one came after it and is
+  # still there: the card was replaced since the agent looked.
+  for i in "${!MAC[@]}"; do
+    L=(); best=0; old=""; m=""
+    for o in "${!WN_CARD[@]}"; do [ "${WN_CARD[$o]}" = "$i" ] && { L+=("$o"); [ -z "${SAID[$o]:-}" ] || m=$o; [ "${LVL[$o]}" -gt "$best" ] && best=${LVL[$o]}; }; done
+    [ "${#L[@]}" -gt 1 ] || continue
+    if [ -n "$m" ]; then
+      wn_after "$hive" "$cs" "$m" "${L[@]}" && old=1 || { for o in "${L[@]}"; do [ "$o" = "$m" ] || { WN_PAST[$o]=1; unset "WN_CARD[$o]"; }; done; continue; }
+    fi
+    for o in "${L[@]}"; do [ "${LVL[$o]}" = "$best" ] || { WN_PAST[$o]=1; unset "WN_CARD[$o]"; }; done
+    L=(); for o in "${!WN_CARD[@]}"; do [ "${WN_CARD[$o]}" = "$i" ] && L+=("$o"); done
+    [ "${#L[@]}" -gt 1 ] || continue
+    m=""; [ "$agent" != 1 ] || [ -z "${CALL[$i]}" ] || [ -n "$old" ] || for o in "${L[@]}"; do [ "${WN_RAWNAME[$o]}" != "${CALL[$i]}" ] || m="$m $o"; done
+    set -- $m; m=""; [ $# != 1 ] || m=$1
+    m=${m:-$(wn_last "$hive" "$cs" come "${L[@]}")}
+    [ -n "$m" ] || { m=$(wn_last "$hive" "$cs" made "${L[@]}"); [ -z "$m" ] || WN_BYDATE[$i]="$m ${L[*]}"; }
+    [ -z "$m" ] || { for o in "${L[@]}"; do [ "$o" = "$m" ] || { WN_PAST[$o]=1; unset "WN_CARD[$o]"; }; done; continue; }
+    [ "$(for o in "${L[@]}"; do printf '%s\n' "${WN_SIG[$o]}"; done | sort -u | grep -c .)" = 1 ] || WN_TWO[$i]=1
+  done
+}
+# wn_before: a Windows that ran on another computer once still has the settings of the
+# cards that it had there. An adapter whose card this machine cannot have is one of those,
+# where another one fits: a VM has no card behind a bus driver of its maker (wn_iscard), and
+# the boot image says what cards a machine has (.nics[].pci), if it has a driver for them all.
+wn_before() {
+  local k has kind now="" old="" gone=1
+  has=$(jq -r 'if .machine.boot_image // false then [(.machine.nics // [])[] | .pci // "- -" | split(" ") | last] | join(" ")
+    elif (.machine.platform // "") | IN("vmware", "hyperv", "nutanix", "scp") then "vm" else "" end' "$JOB" 2>/dev/null)
+  case " $has " in '  '|*' - '*) return 0 ;; ' vm ') ;; *) gone=unseen ;; esac
+  for ((k=0; k<WN_N; k++)); do
+    [ -z "${WN_VIRT[$k]}" ] && [ -n "${WN_PNP[$k]}" ] || continue # (a Windows 7 may not say which device it is)
+    kind=$(wn_kind "$k")
+    case "$has:${WN_PNP[$k]^^}" in vm:PCI\\*|vm:VMBUS\\*|vm:XEN*) now=1; continue ;; vm:*) ;; *) [ -n "$kind" ] || continue ;; esac
+    case " $has " in *" ${kind:--} "*) now=1 ;; *) [ -n "${WN_CARD[$k]:-}" ] || old="$old $k" ;; esac
+  done
+  [ -z "$now" ] || for k in $old; do WN_PAST[$k]=$gone; done
+}
+# wn_last HIVE CS come|made K...: the one of these interfaces whose card came
+# (or was installed) last; nothing unless Windows says it of all of them.
+wn_last() {
+  local hive=$1 cs=$2 w=$3 o a all; shift 3
+  all=$(for o in "$@"; do a=$(wn_when "$hive" "$cs" "$o" | sed -n "s/^$w //p"); echo "${a:-none} $o"; done | sort)
+  o=$(printf '%s\n' "$all" | tail -1)
+  case "$all" in *none*) ;; *) [ "$(printf '%s\n' "$all" | grep -c "^${o% *} ")" = 1 ] && echo "${o#* }" ;; esac
+}
+# wn_after HIVE CS K OTHER...: did one of the others come after the card of
+# interface K, and has not gone since? The cards of a machine come together when
+# its Windows starts: ten minutes apart is another start, or a card put in later.
+wn_after() {
+  local hive=$1 cs=$2 k=$3 o w a="" b="" g="" at; shift 3
+  while read -r w at; do [ "$w" = come ] && a=$at; done < <(wn_when "$hive" "$cs" "$k")
+  [ -n "$a" ] || return 1
+  for o in "$@"; do
+    [ "$o" != "$k" ] || continue
+    b=""; g=""
+    while read -r w at; do case "$w" in come) b=$at ;; gone) g=$at ;; esac; done < <(wn_when "$hive" "$cs" "$o")
+    [ -n "$b" ] && [ $((16#$b - 16#$a)) -gt 6000000000 ] && [[ ! $g > $b ]] && return 0
+  done
+  return 1
+}
+# wn_every: is it known of every card of the source which interface it was? A
+# configuration that is left over then belongs to earlier hardware.
+wn_every() {
+  local i n o
+  n=$(jq '(.machine.nics // []) | length' "$JOB" 2>/dev/null); [ "${n:-0}" -gt 0 ] || return 1
+  for ((i=0; i<n; i++)); do
+    for o in "${!WN_CARD[@]}"; do [ "${WN_CARD[$o]}" = "$i" ] && continue 2; done
+    return 1
+  done
 }
 # wn_places HIVE CS K...: which card of a machine read from the boot image
-# does each configuration K belong to? The image knows the cards' addresses
-# and places (.nics[].pci) and not their settings, Windows the settings and
-# places and not the addresses. PLACED[K] becomes the number of the card.
+# does each configuration K belong to, where no hardware address tells it (a
+# Windows before 10)? The image knows the cards' addresses and places
+# (.nics[].pci) and not their settings, Windows the settings and places and not
+# the addresses. PLACED[K] becomes the number of the card.
 # Fails, with the reason in WN_WHY, unless every configuration meets
 # exactly one card and no two the same: an adapter of earlier hardware, or
 # buses that are numbered in another way, end here.
@@ -7489,37 +9554,50 @@ wn_places() {
     case "$hits" in
       ''|*[!0-9]*) WN_WHY="\"${WN_NAME[$k]}\" fits $([ -n "$hits" ] && echo "more than one" || echo none) of the source's cards by its place on the PCI bus"; return 1 ;;
     esac
-    case " ${PLACED[*]} " in *" $hits "*) WN_WHY="two different fixed configurations belong to the source's card $((hits + 1)) by its place on the PCI bus"; return 1 ;; esac
+    case " ${PLACED[*]} ${WN_CARD[*]} " in *" $hits "*) WN_WHY="two different fixed configurations belong to the source's card $(wn_no "$hits") by its place on the PCI bus"; return 1 ;; esac
     PLACED[$k]=$hits
   done
 }
+# wn_no I: the number of the source's card I as people count it.
+wn_no() { echo "${WN_CARDNO[$1]:-$(( $1 + 1 ))}"; }
 
+# wn_addrs K: the addresses of interface K with their prefix lengths.
+wn_addrs() { local a s=""; for a in ${WN_ADDR[$1]}; do [ "$a" = - ] || s="$s ${a%/*}/$(wn_prefix "${a#*/}")"; done; printf '%s' "${s# }"; }
 # wn_desc K: the settings of interface K in words, for the record.
 wn_desc() {
-  local k=$1 a s=""
-  for a in ${WN_ADDR[$k]}; do s="$s ${a%/*}/$(wn_prefix "${a#*/}")"; done
-  printf '"%s": address%s, gateway %s, DNS %s' "${WN_NAME[$k]}" "$s" "${WN_GW[$k]:-none}" "${WN_DNS[$k]:-none}"
+  local k=$1 a
+  a=$(wn_addrs "$k")
+  if [ -n "${WN_DHCP[$k]}" ]; then printf '"%s": DHCP%s%s' "${WN_NAME[$k]}" "${a:+ (its last address was $a)}" "${WN_GIVE[$k]:+, with ${WN_GIVE[$k]}}"
+  else printf '"%s": address %s, gateway %s, DNS %s' "${WN_NAME[$k]}" "$a" "${WN_GW[$k]:-none}" "${WN_DNS[$k]:-none}"; fi
 }
-# wn_short K: the same, short, for the RESULT line.
+# wn_whole K: the same with what a card with fixed settings gets besides.
+wn_whole() { wn_desc "$1"; [ -n "${WN_DHCP[$1]}" ] || printf '%s' "${WN_GIVE[$1]:+, also: ${WN_GIVE[$1]}}"; }
+# wn_short K: the same, short, for the RESULT line. The manager takes every word
+# with a mask there for an address of the new VM (scheduledAddrs): routes are
+# only counted.
 wn_short() {
-  local k=$1 a s=""
-  for a in ${WN_ADDR[$k]}; do s="$s ${a%/*}/$(wn_prefix "${a#*/}")"; done
-  printf '%s:%s' "${WN_NAME[$k]}" "$s"
+  local k=$1 G r
+  if [ -n "${WN_DHCP[$k]}" ]; then printf '%s: DHCP' "${WN_NAME[$k]}"; else printf '%s: %s' "${WN_NAME[$k]}" "$(wn_addrs "$k")"; fi
   [ -n "${WN_GW[$k]}" ] && printf ' gw %s' "${WN_GW[$k]// /,}"
   [ -n "${WN_DNS[$k]}" ] && printf ' dns %s' "${WN_DNS[$k]// /,}"
+  G=$(wn_guid "$k"); r=$(printf '%s\n' ${WN_ROUTE4[$G]:-} ${WN_ROUTE6[$G]:-} | grep -c .); [ "$r" = 0 ] || printf ' routes %s' "$r"
   return 0
 }
+wn_guid() { printf '%s' "${WN_GUID[$1]}" | tr a-z A-Z; }
 
 # wn_card_cmd K MAC N: the lines of hcimig-net.cmd for one card: a
 # subroutine :setN with the netsh commands, and the call that finds the
-# card and runs it.
+# card and runs it. A card with DHCP is only looked for.
 wn_card_cmd() {
-  local k=$1 mac=$2 n=$3 a first=1 i=1 d gw1="" g m gi=0 old=${WN_OLD:-0}
+  local k=$1 mac=$2 n=$3 a first=1 i=1 d gw1="" g m gi=0 old=${WN_OLD:-0} more skip G
   local -a GWM=(${WN_GWM[$k]:-})
-  mac=$(printf '%s' "$mac" | tr a-z A-Z | tr : -)
+  mac=$(printf '%s' "$mac" | tr a-z A-Z | tr : -); G=$(wn_guid "$k")
   set -- ${WN_ADDR[$k]}
-  printf '%s\r\n' "set MAC=$mac" "set OLD=${WN_NAME[$k]}" "set IP1=${1%/*}" "call :card set$n"
-  [ -n "${WN_GIVE[$k]:-}" ] && { printf '%s\r\n' "if defined NIC call :more$n"; wn_more_cmd "$k" "$n" >> "$WN_SUBS"; }
+  printf '%s\r\n' "set MAC=$mac" "set OLD=${WN_NAME[$k]}"
+  if [ -n "${WN_DHCP[$k]:-}" ]; then printf '%s\r\n' 'call :dcard'; else printf '%s\r\n' "set IP1=${1%/*}" "call :card set$n"; fi
+  more=$(wn_more_cmd "$k" "$n")
+  [ -n "$more" ] && { printf '%s\r\n' "if defined NIC call :more$n"; printf '%s\n' "$more" >> "$WN_SUBS"; }
+  [ -z "${WN_DHCP[$k]:-}" ] || return 0
   {
     printf ':set%s\n' "$n"
     for g in ${WN_GW[$k]}; do gw1=$g; break; done
@@ -7537,7 +9615,11 @@ wn_card_cmd() {
         printf 'netsh interface ipv4 set address name="%%NIC%%" source=static address=%s mask=%s%s%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "${a%/*}" "${a#*/}" "${gw1:+ gateway=$gw1}" "${gw1:+${m:+ gwmetric=$m}}"
         first=0
       else
-        printf 'netsh interface ipv4 add address name="%%NIC%%" address=%s mask=%s >> "%%NLOG%%" 2>&1 || call :has %s || set /a SBAD+=1\n' "${a%/*}" "${a#*/}" "${a%/*}"
+        # "Skip as source": an address that answers and is not used for calls to
+        # others. netsh has the word from Windows 8 on (before, by an update).
+        skip="netsh interface ipv4 add address name=\"%NIC%\" address=${a%/*} mask=${a#*/}"
+        case "${WN_SKIP[$G]:-}" in *" ${a%/*} "*) skip="$skip skipassource=true >> \"%NLOG%\" 2>&1 || call :has ${a%/*} || $skip >> \"%NLOG%\" 2>&1 && call :noskip ${a%/*}" ;; *) skip="$skip >> \"%NLOG%\" 2>&1" ;; esac
+        printf '%s || call :has %s || set /a SBAD+=1\n' "$skip" "${a%/*}"
       fi
     done
     for g in ${WN_GW[$k]}; do
@@ -7548,42 +9630,99 @@ wn_card_cmd() {
       printf 'netsh interface ipv4 add route prefix=0.0.0.0/0 interface="%%NIC%%" nexthop=%s%s >> "%%NLOG%%" 2>&1\n' "$g" "${m:+ metric=$m}"
     done
     [ "$old" = 0 ] && [ -n "${WN_IFM[$k]:-}" ] && printf 'netsh interface ipv4 set interface interface="%%NIC%%" metric=%s >> "%%NLOG%%" 2>&1\n' "${WN_IFM[$k]}"
-    for d in ${WN_DNS[$k]}; do
-      if [ "$old" = 1 ]; then
-        printf 'netsh interface ip %s dns name="%%NIC%%" %s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "$([ "$i" = 1 ] && echo set || echo add)" "$([ "$i" = 1 ] && echo "source=static addr=$d" || echo "addr=$d index=$i")"
-      elif [ "$i" = 1 ]; then
-        printf 'netsh interface ipv4 set dnsservers name="%%NIC%%" source=static address=%s validate=no >> "%%NLOG%%" 2>&1 || netsh interface ipv4 set dnsservers name="%%NIC%%" source=static address=%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "$d" "$d"
-      else
-        printf 'netsh interface ipv4 add dnsservers name="%%NIC%%" address=%s index=%s validate=no >> "%%NLOG%%" 2>&1 || netsh interface ipv4 add dnsservers name="%%NIC%%" address=%s index=%s >> "%%NLOG%%" 2>&1 || set /a SBAD+=1\n' "$d" "$i" "$d" "$i"
-      fi
-      i=$((i+1))
-    done
+    for d in ${WN_DNS[$k]}; do printf '%s || set /a SBAD+=1\n' "$(wn_dns_cmd "$d" "$i")"; i=$((i+1)); done
     printf 'exit /b 0\n'
   } >> "$WN_SUBS"
 }
+# wn_dns_cmd SERVER N: the netsh line for the Nth DNS server of the card.
+wn_dns_cmd() {
+  local d=$1 i=$2 c
+  if [ "${WN_OLD:-0}" = 1 ]; then
+    printf 'netsh interface ip %s dns name="%%NIC%%" %s >> "%%NLOG%%" 2>&1' "$([ "$i" = 1 ] && echo set || echo add)" "$([ "$i" = 1 ] && echo "source=static addr=$d" || echo "addr=$d index=$i")"
+    return
+  fi
+  if [ "$i" = 1 ]; then c="netsh interface ipv4 set dnsservers name=\"%NIC%\" source=static address=$d"; else c="netsh interface ipv4 add dnsservers name=\"%NIC%\" address=$d index=$i"; fi
+  printf '%s validate=no >> "%%NLOG%%" 2>&1 || %s >> "%%NLOG%%" 2>&1' "$c" "$c"
+}
+# wn_ip6_forms ADDR: how Windows may print it: a single group of zeros shortened
+# or not.
+wn_ip6_forms() { local b; b=$(wn_ip6_str "$(wn_ip6_hex "$1")" single); echo "$1"; [ "$b" = "$1" ] || echo "$b"; }
 
 # wn_more_cmd K N: the subroutine :moreN of hcimig-net.cmd, run once the
-# card was found (NIC, MAC): the settings of WN_GIVE besides IPv4. netsh for
-# the IPv6 DNS servers and the WINS servers; the rest has no netsh word and
-# is written into the new adapter's own keys with reg.exe (its interface id
-# read from getmac's "Transport Name", \Device\Tcpip_{id}, by :guid; a new
-# VM that is started without its network has none there). Then
+# card was found (NIC, MAC): the settings of WN_GIVE besides IPv4 addresses.
+# netsh for routes, IPv6, the MTU, DNS and WINS servers; the rest has no netsh
+# word and is written into the new adapter's own keys with reg.exe (its
+# interface id read from getmac's "Transport Name", \Device\Tcpip_{id}, by
+# :guid; a new VM that is started without its network has none there). Then
 # it waits until every one is in place (looking every 3 s for 30 s), sets
-# them once more if not, and logs each one: done, or FAILED (NXBAD).
+# them once more if not, and logs each one: done, or FAILED (NXBAD). What
+# only PowerShell can set is in hcimig-net.ps1 (wn_ps1). Nothing is printed when
+# there is nothing of this for the card.
 wn_more_cmd() {
-  local k=$1 n=$2 d i=1 t a1 a2 old=${WN_OLD:-0} sp=" " IFK='HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%' NBK='HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_%NGUID%'
+  local k=$1 n=$2 d i=1 t a p g m G A4='netsh interface ipv4' A6='netsh interface ipv6' old=${WN_OLD:-0} sp=" " IFK='HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\%NGUID%' NBK='HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_%NGUID%' TO='>> "%NLOG%" 2>&1'
   local -a SETL=() CHK=() WHAT=()
   [ "$old" = 1 ] && sp="" # its reg.exe puts tabs around the kind of a value
+  G=$(wn_guid "$k")
+  # Routes. The old card's stay in Windows' store under the number that card had
+  # and are listed with it: only a line with the new card's number (NIX) counts,
+  # and for IPv4 one of no card (number 0: "route -p"). Where the same route was
+  # set both ways, that one is in force already, and netsh refuses the other: "The
+  # object already exists" (Server 2008 R2 on the lab, 2026-12-26).
+  for d in ${WN_ROUTE4[$G]:-}; do
+    IFS=, read -r p g m <<<"$d"; [ "$g" = - ] && g=""; [ "$m" = - ] && m=""
+    SETL+=("$A4 add route prefix=$p interface=\"%NIC%\"${g:+ nexthop=$g}${m:+ metric=$m} store=persistent $TO")
+    CHK+=("$A4 show route store=persistent 2>nul | findstr /r /c:\" $p  *%NIX%  *$g\" >nul 2>&1")
+    [ -z "$g" ] || CHK[-1]="$A4 show route store=persistent 2>nul | findstr /r /c:\" $p  *%NIX%  *$g *\$\" /c:\" $p  *0  *$g *\$\" >nul 2>&1"
+    WHAT+=("the route to $p$([ -n "$g" ] && echo " via $g")")
+  done
+  [ -n "${WN_MTU[$G]:-}" ] && {
+    SETL+=("$A4 set subinterface \"%NIC%\" mtu=${WN_MTU[$G]} store=persistent $TO")
+    CHK+=("$A4 show subinterfaces 2>nul | findstr /e /l /c:\"  %NIC%\" | findstr /r /c:\"^ *${WN_MTU[$G]} \" >nul 2>&1")
+    WHAT+=("MTU ${WN_MTU[$G]}")
+  }
+  for d in ${WN_IP6[$G]:-}; do
+    a=${d%/*}; p="$A6 add address interface=\"%NIC%\" address=$d"
+    case "${WN_SKIP[$G]:-}" in *" $a "*) SETL+=("$p skipassource=true store=persistent $TO || $p store=persistent $TO && call :noskip $a") ;; *) SETL+=("$p store=persistent $TO") ;; esac
+    t=""; for g in $(wn_ip6_forms "$a"); do t="$t /c:\" $g \""; done
+    CHK+=("$A6 show addresses interface=\"%NIC%\" 2>nul | findstr /i /l$t >nul 2>&1")
+    WHAT+=("the IPv6 address $d")
+  done
+  for d in ${WN_ROUTE6[$G]:-}; do
+    IFS=, read -r p g m <<<"$d"; [ "$g" = - ] && g=""; [ "$m" = - ] && m=""
+    SETL+=("$A6 add route prefix=$p interface=\"%NIC%\"${g:+ nexthop=$g}${m:+ metric=$m} store=persistent $TO")
+    t=""; for a in $(wn_ip6_forms "${p%/*}"); do
+      if [ -n "$g" ]; then for i in $(wn_ip6_forms "$g"); do t="$t /c:\" $a/${p#*/}  *%NIX%  *$i *\$\""; done; else t="$t /c:\" $a/${p#*/}  *%NIX%  *\""; fi
+    done
+    CHK+=("$A6 show route store=persistent 2>nul | findstr /r /i$t >nul 2>&1")
+    WHAT+=("the route to $p$([ -n "$g" ] && echo " via $g")")
+  done
+  [ -n "${WN_MTU6[$G]:-}" ] && {
+    SETL+=("$A6 set subinterface \"%NIC%\" mtu=${WN_MTU6[$G]} store=persistent $TO")
+    CHK+=("$A6 show subinterfaces 2>nul | findstr /e /l /c:\"  %NIC%\" | findstr /r /c:\"^ *${WN_MTU6[$G]} \" >nul 2>&1")
+    WHAT+=("IPv6 MTU ${WN_MTU6[$G]}")
+  }
+  i=1
+  if [ -n "${WN_DHCP[$k]:-}" ]; then
+    for d in ${WN_DNS[$k]}; do
+      SETL+=("$(wn_dns_cmd "$d" "$i")")
+      CHK+=("netsh interface $([ "$old" = 1 ] && echo 'ip show dns' || echo 'ipv4 show dnsservers') name=\"%NIC%\" 2>nul | findstr /r /c:\"[ :]$d *\$\" >nul 2>&1")
+      WHAT+=("DNS server $d"); i=$((i+1))
+    done
+    [ "$old" = 0 ] && [ -n "${WN_IFM[$k]:-}" ] && {
+      SETL+=("$A4 set interface interface=\"%NIC%\" metric=${WN_IFM[$k]} $TO")
+      CHK+=("$A4 show interfaces 2>nul | findstr /e /l /c:\"  %NIC%\" | findstr /r /c:\"^ *[0-9][0-9]*  *${WN_IFM[$k]} \" >nul 2>&1")
+      WHAT+=("interface metric ${WN_IFM[$k]}")
+    }
+  fi
+  i=1
   for d in ${WN_DNS6[$k]:-}; do
     if [ "$i" = 1 ]; then
       SETL+=("netsh interface ipv6 set dnsservers name=\"%NIC%\" source=static address=$d validate=no >> \"%NLOG%\" 2>&1 || netsh interface ipv6 set dnsservers name=\"%NIC%\" source=static address=$d >> \"%NLOG%\" 2>&1")
     else
       SETL+=("netsh interface ipv6 add dnsservers name=\"%NIC%\" address=$d index=$i validate=no >> \"%NLOG%\" 2>&1 || netsh interface ipv6 add dnsservers name=\"%NIC%\" address=$d index=$i >> \"%NLOG%\" 2>&1")
     fi
-    # Windows may print an address with one zero group shortened or not.
-    a1=$d; a2=$(wn_ip6_str "$(wn_ip6_hex "$d")" single)
-    t="/c:\"[ :]$a1 *\$\""; [ "$a2" != "$a1" ] && t="$t /c:\"[ :]$a2 *\$\""
-    CHK+=("netsh interface ipv6 show dnsservers name=\"%NIC%\" 2>nul | findstr /r /i $t >nul 2>&1")
+    t=""; for a in $(wn_ip6_forms "$d"); do t="$t /c:\"[ :]$a *\$\""; done
+    CHK+=("netsh interface ipv6 show dnsservers name=\"%NIC%\" 2>nul | findstr /r /i$t >nul 2>&1")
     WHAT+=("IPv6 DNS server $d")
     i=$((i+1))
   done
@@ -7625,11 +9764,18 @@ wn_more_cmd() {
     CHK+=("reg query \"$IFK\" /v InterfaceMetric 2>nul | find \"$(printf '0x%x' "${WN_IFM[$k]}")\" >nul 2>&1")
     WHAT+=("interface metric ${WN_IFM[$k]}")
   fi
+  for d in ${WN_TUNE[$k]:-}; do
+    SETL+=("if defined NGUID reg add \"$IFK\" /v ${d%=*} /t REG_DWORD /d ${d#*=} /f >> \"%NLOG%\" 2>&1")
+    CHK+=("reg query \"$IFK\" /v ${d%=*} 2>nul | find \"$(printf '0x%x' "${d#*=}")\" >nul 2>&1")
+    WHAT+=("${d%=*} ${d#*=} (it counts from the next start of Windows on)")
+  done
+  [ "${#SETL[@]}" -gt 0 ] || return 0
   printf ':more%s\n' "$n"
   printf '%s\n' "echo %DATE% %TIME% hcimig: network: \"%NIC%\" also gets: ${WN_GIVE[$k]} >> \"%NLOG%\"" 'set XTRY=0'
   if printf '%s\n' "${SETL[@]}" | grep -q NGUID; then
     printf '%s\n' 'call :guid' "if not defined NGUID echo %DATE% %TIME% hcimig: network: the interface id of \"%NIC%\" (%MAC%) is neither in getmac's answer nor found by its name: the settings kept in its own keys cannot be written >> \"%NLOG%\""
   fi
+  if printf '%s\n' "${CHK[@]}" | grep -q NIX; then printf '%s\n' 'call :idx'; fi
   printf ':more%s_set\n' "$n"
   printf '%s\n' "${SETL[@]}"
   printf '%s\n' 'set XWAIT=0'
@@ -7650,62 +9796,464 @@ wn_more_cmd() {
   printf 'exit /b 0\n'
 }
 
+# wn_ps1: the lines of hcimig-net.ps1, for what a Windows from 8 / Server 2012 on
+# is told by PowerShell only: what was unticked on a card, the firewall rules for
+# single cards, the cards the firewall is switched off for, a first address that
+# is not used for outgoing traffic. Nothing is printed
+# when there is nothing of it. Each is looked at afterwards and logged like the
+# others; how many failed is written into hcimig-net-ps1.end, last of all.
+#   WN_MACOF[{GUID}]  the new card that takes the place of the old one
+wn_ps1() {
+  local k g G r p s ms out="" gone
+  for k in "${!WN_OFF[@]}"; do
+    G=$(wn_guid "$k"); [ -n "${WN_OFF[$k]}" ] && [ -n "${WN_MACOF[$G]:-}" ] || continue
+    for s in ${WN_OFF[$k]}; do out="$out
+Untick '${WN_MACOF[$G]}' '$s' '$(wn_off_said "$s")'"; done
+  done
+  # netsh marks only an address it adds, never the first one of a card, and that
+  # one has the mark only where every address has it (wn_read).
+  for ((k=0; k<WN_N; k++)); do
+    G=$(wn_guid "$k"); s=${WN_ADDR[$k]%%/*}
+    [ -z "${WN_DHCP[$k]}" ] && [ -n "${WN_MACOF[$G]:-}" ] || continue
+    case "${WN_SKIP[$G]:-}" in *" $s "*) out="$out
+Skip '${WN_MACOF[$G]}' '$s'" ;; esac
+  done
+  for r in "${!WN_RULE[@]}"; do
+    ms=""; for g in ${WN_RULE[$r]}; do [ -n "${WN_MACOF[$g]:-}" ] && ms="$ms,'${WN_MACOF[$g]}'"; done
+    [ -n "$ms" ] || { log "network: the firewall rule \"${WN_RULESAID[$r]}\" holds for a card that is gone: left as it is"; continue; }
+    out="$out
+Rule '$r' @(${ms#,})"
+  done
+  for p in "${!WN_FWOFF[@]}"; do
+    ms=""; for g in ${WN_FWOFF[$p]}; do [ -n "${WN_MACOF[$g]:-}" ] && ms="$ms,'${WN_MACOF[$g]}'"; done
+    [ -n "$ms" ] && out="$out
+Open '$p' @(${ms#,})"
+  done
+  [ -n "$out" ] || return 0
+  cat <<'PS1'
+# Placed by hcimig at migration, run once by hcimig-net.cmd: what this Windows had
+# set on its network cards and netsh has no word for.
+$PID | Set-Content "$env:FB\hcimig-net-ps1.pid"
+$bad = 0
+function Say($t) { "$(Get-Date) hcimig: network: $t" }
+function Card($m) { Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.MacAddress -eq $m } | Select-Object -First 1 -ExpandProperty Name }
+function Done($ok, $what) { if ($ok) { Say "done: $what" } else { $script:bad += 1; Say "FAILED: not in place: $what, see above" } }
+function Untick($m, $id, $said) {
+  $n = Card $m
+  if ($n) { Disable-NetAdapterBinding -Name $n -ComponentID $id }
+  Done ($n -and (Get-NetAdapterBinding -Name $n -ComponentID $id).Enabled -eq $false) "no tick at $said on `"$n`" ($m)"
+}
+function Skip($m, $ip) {
+  $n = Card $m
+  if ($n) { Set-NetIPAddress -InterfaceAlias $n -IPAddress $ip -SkipAsSource $true }
+  Done ($n -and (Get-NetIPAddress -InterfaceAlias $n -IPAddress $ip).SkipAsSource -eq $true) "$ip on `"$n`" is not used for outgoing traffic"
+}
+function Rule($id, $ms) {
+  $n = @($ms | ForEach-Object { Card $_ })
+  if ($n.Count -eq $ms.Count) { Set-NetFirewallRule -Name $id -InterfaceAlias $n }
+  $r = Get-NetFirewallRule -Name $id
+  $has = @($r | Get-NetFirewallInterfaceFilter | Select-Object -ExpandProperty InterfaceAlias)
+  Done ($n.Count -eq $ms.Count -and @($n | Where-Object { $has -notcontains $_ }).Count -eq 0) "the firewall rule `"$($r.DisplayName)`" holds for `"$($n -join '", "')`""
+}
+function Open($p, $ms) {
+  $n = @($ms | ForEach-Object { Card $_ })
+  if ($n.Count -eq $ms.Count) { Set-NetFirewallProfile -Name $p -DisabledInterfaceAliases $n }
+  $has = @((Get-NetFirewallProfile -Name $p).DisabledInterfaceAliases)
+  Done ($n.Count -eq $ms.Count -and @($n | Where-Object { $has -notcontains $_ }).Count -eq 0) "the firewall ($p) is off for `"$($n -join '", "')`""
+}
+PS1
+  printf '%s\n$bad | Set-Content "$env:FB\\hcimig-net-ps1.bad"\nRename-Item "$env:FB\\hcimig-net-ps1.bad" hcimig-net-ps1.end\n' "${out#?}"
+}
+
+# wn_autoname NAME: a connection name that Windows made itself.
+wn_autoname() { [[ $1 =~ ^(Ethernet|Local\ Area\ Connection)(\ ?[0-9]+)?$ ]]; }
+# wn_names_free HIVE CS LIST: Windows refuses a name that another card has, and
+# the source's own card, which is gone, still has it. WN_FREE: the lines that give
+# that one another name in the registry (firstboot_windows adds them). It is done
+# here and not at the first start: Windows reads the names when it starts, and
+# keeps them in more places than one. From Windows 10 / Server 2016 on, these are
+# two keys that only its own service can write; before, a table of all cards there
+# ever were, in which Server 2008 R2 took the old card for the new one of the same
+# name, so that netsh answered "Element not found". (Both on real ones, 2026-12-25.)
+wn_names_free() {
+  local hive=$1 cs=$2 k mac g n now want free had K='HKEY_LOCAL_MACHINE\SYSTEM' NET="Control\\Network\\$WIN_NETCLASS"
+  local KEPT='Properties\{a111f1f4-5923-47c0-9a68-d0bafb577901}\0010' ALL='Control\Nsi\{eb004a11-9b1a-11d4-9123-0050047759bc}\10'
+  had=$(hivexregedit --export --unsafe-printable-strings "$hive" "\\$cs\\$NET" 2>/dev/null | tr -d '\r' | sed -nE 's/^"Name"=(str\([0-9]+\):)?"(.*)"$/\2/p')
+  WN_FREE=""
+  while read -r k mac; do
+    [ -n "$k" ] || continue
+    g=${WN_GUID[$k]}; want=${WN_RAWNAME[$k]}; now=$(wn_raw "$hive" "\\$cs\\$NET\\$g\\Connection" Name | head -1); free="$want (before the move)"; n=1
+    if [ "$now" != "$want" ]; then free=$now # adapted before
+    else while grep -qixF -- "$free" <<<"$had"; do n=$((n+1)); free="$want (before the move $n)"; done; fi
+    WN_FREE+="[$K\\$cs\\$NET\\$g\\Connection]"$'\r\n'"\"Name\"=\"$free\""$'\r\n\r\n'
+    now="Control\\NetworkSetup2\\Interfaces\\$g"
+    [ -z "$(wn_raw "$hive" "\\$cs\\$now\\Kernel" IfAlias)" ] || WN_FREE+="[$K\\$cs\\$now\\Kernel]"$'\r\n'"\"IfAlias\"=\"$free\""$'\r\n\r\n'
+    # (Properties are kept with a type of their own.)
+    ! hivexregedit --export --unsafe-printable-strings "$hive" "\\$cs\\$now\\$KEPT" 2>/dev/null | grep -qE '^@=hex\(ffff0012\):' ||
+      WN_FREE+="[$K\\$cs\\$now\\$KEPT]"$'\r\n'"@=hex(ffff0012):$(utf16hex "$free"),00,00"$'\r\n\r\n'
+    # The table: a value for each card, with the name's length in bytes at 4 and
+    # the name from 6 on, in a field of 514 bytes.
+    now=$(hivexregedit --export --unsafe-printable-strings "$hive" "\\$cs\\$ALL" 2>/dev/null | tr -d '\r' | awk -v old="$(utf16hex "$want")" -v new="$(utf16hex "$free")" '
+      /^"[0-9a-fA-F]+"=hex\(3\):/ {
+        i = index($0, ":"); n = split(substr($0, i + 1), b, ","); o = split(old, w, ","); m = split(new, f, ",")
+        if (n < 520 || b[5] != sprintf("%02x", o % 256) || b[6] != sprintf("%02x", int(o / 256))) next
+        for (j = 1; j <= o; j++) if (b[6 + j] != w[j]) next
+        b[5] = sprintf("%02x", m % 256); b[6] = sprintf("%02x", int(m / 256))
+        for (j = 1; j <= 514; j++) b[6 + j] = j <= m ? f[j] : "00"
+        s = b[1]; for (j = 2; j <= n; j++) s = s "," b[j]; print substr($0, 1, i) s "\r" }')
+    [ -z "$now" ] || WN_FREE+="[$K\\$cs\\$ALL]"$'\r\n'"$now"$'\n\r\n'
+  done <<<"$3"
+}
+
+# wn_names_cmd LIST: LIST has "K MAC" a line: the lines that give each new card
+# the name its connection had, for programs and scripts that ask for a card by
+# its name. Two cards may want each other's: all get a name between, then the
+# right one. Last of all, and only logged: a card works with any name.
+wn_names_cmd() {
+  local k mac n=0 a="" b=""
+  while read -r k mac; do
+    [ -n "$k" ] || continue
+    n=$((n+1))
+    a="$a
+set MAC=$mac
+set WANT=${WN_RAWNAME[$k]}
+set NN=$n
+call :name_take"
+    b="$b
+set WANT=${WN_RAWNAME[$k]}
+set NN=$n
+call :name_give"
+  done <<<"$1"
+  [ "$n" -gt 0 ] || return 0
+  printf '%s\n' "${a#?}" "${b#?}"
+  cat >> "$WN_SUBS" <<'CMD'
+rem call :name_take  - the card with MAC %MAC% is to be called %WANT%: notes its present name in
+rem NHAD%NN%. A card that is not there yet gets it when this runs again.
+:name_take
+set NHAD%NN%=
+set NTRY=0
+:name_look
+set NIC=
+for /f "tokens=1 delims=," %%a in ('getmac /v /fo csv /nh 2^>nul ^| find /i "%MAC%"') do set NIC=%%~a
+if defined NIC goto name_has
+set /a NTRY+=1
+if %NTRY% LSS 12 ping -n 6 127.0.0.1 >nul
+if %NTRY% LSS 12 goto name_look
+set NBAD=1
+exit /b 1
+:name_has
+if "%NIC%"=="%WANT%" exit /b 0
+if not "%NIC%"=="hcimig card %NN%" netsh interface set interface name="%NIC%" newname="hcimig card %NN%" >> "%NLOG%" 2>&1 || exit /b 1
+set NHAD%NN%=%NIC%
+exit /b 0
+:name_give
+call set NHAD=%%NHAD%NN%%%
+if not defined NHAD exit /b 0
+netsh interface set interface name="hcimig card %NN%" newname="%WANT%" >> "%NLOG%" 2>&1 && goto name_done
+netsh interface set interface name="hcimig card %NN%" newname="%NHAD%" >> "%NLOG%" 2>&1
+echo %DATE% %TIME% hcimig: network: the connection "%NHAD%" keeps that name: Windows did not take "%WANT%", the name it had before, see above >> "%NLOG%"
+exit /b 0
+:name_done
+echo %DATE% %TIME% hcimig: network: done: the connection "%NHAD%" has the name it had before: "%WANT%" >> "%NLOG%"
+exit /b 0
+CMD
+}
+
+# wn_nameok NAME: can this connection name be written into a script? (A comma
+# would cut it in getmac's list.)
+wn_nameok() { [[ $1 =~ ^[A-Za-z0-9\ ._#+()@-]{1,120}$ ]]; }
+
+# wn_decide HIVE CS AGENT: which configuration goes to which new card (NEW, of
+# win_network). Fills TARGET ("K:MAC"), LOST (fixed ones that belong to a card
+# nobody can name), WN_MACOF and NAMES, and sets WHY where a reason stands
+# already.
+wn_decide() {
+  local hive=$1 cs=$2 agent=$3 k i j v6 G on=0 others differ
+  local -a DISTINCT=() L=()
+  local -A SEEN=()
+  # An adapter of earlier hardware is found by another one being that card now.
+  wn_cards "$hive" "$cs" "$agent"
+  wn_before
+  # The date of its installation alone is a guess: a card that was tried and taken
+  # out again has the later one. Said where the adapters differ in what they have.
+  for i in "${!WN_BYDATE[@]}"; do
+    L=(${WN_BYDATE[$i]}); j=${L[0]}; L=("${L[@]:1}"); others=""; differ=""
+    for k in "${L[@]}"; do
+      [ "$k" != "$j" ] || continue
+      others="$others; $(wn_whole "$k")"
+      [ -n "${WN_PLAIN[$k]}" ] && [ -n "${WN_PLAIN[$j]}" ] || [ "${WN_SIG[$k]}|${WN_GIVE[$k]}" = "${WN_SIG[$j]}|${WN_GIVE[$j]}" ] || differ=1
+    done
+    [ -z "$differ" ] || warn "network: $([ "${#L[@]}" = 2 ] && echo two || echo "${#L[@]}") adapters of this Windows fit the source's card $(wn_no "$i"), and all it says of them is which one was installed last. That one is taken: $(wn_whole "$j"). Not taken: ${others#; }. Look at the IP address of the new VM's card $((i+1)) after its first start; if it needs the other settings, set them there"
+  done
+  L=()
+  # A source with one card and no sign which adapter it is: the one that came
+  # last, at its last start. What another one has is from before.
+  if [ "${#NEW[@]}" = 1 ] && [ "$agent" != 1 ] && [ "${#WN_CARD[@]}" = 0 ] && [ "$(jq '(.machine.nics // []) | length' "$JOB" 2>/dev/null)" = 1 ]; then
+    for ((k=0; k<WN_N; k++)); do [ -n "${WN_VIRT[$k]}${WN_PAST[$k]:-}" ] || L+=("$k"); done
+    [ "${#L[@]}" -gt 1 ] && j=$(wn_last "$hive" "$cs" come "${L[@]}") && [ -n "$j" ] && {
+      for k in "${L[@]}"; do [ "$k" = "$j" ] || WN_PAST[$k]=1; done
+      WN_CARD[$j]=0; WN_HOW[$j]="of its adapters this Windows saw that one last"
+    }
+    L=()
+  fi
+  for k in "${!WN_PAST[@]}"; do
+    for ((j=0; j<WN_N; j++)); do
+      [ -z "${WN_VIRT[$j]}${WN_PAST[$j]:-}${WN_DHCP[$k]}${WN_DHCP[$j]}" ] && [ "${WN_SIG[$k]}" = "${WN_SIG[$j]}" ] || continue
+      log "network: \"${WN_NAME[$k]}\" has the same settings as \"${WN_NAME[$j]}\" (an adapter of earlier hardware): counted once"
+      WN_PAST[$k]=same; break
+    done
+  done
+  # The same settings on several interfaces (an old adapter and the one that
+  # replaced it) are one configuration: that of the card that is there.
+  for ((k=0; k<WN_N; k++)); do
+    [ -z "${WN_VIRT[$k]}${WN_DHCP[$k]}${WN_PAST[$k]:-}" ] || continue
+    j=${SEEN[${WN_SIG[$k]}]:-}
+    if [ -n "$j" ]; then
+      log "network: \"${WN_NAME[$k]}\" has the same settings as \"${WN_NAME[$j]}\" (an adapter of earlier hardware): counted once"
+      { [ -n "${WN_CARD[$k]:-}" ] && [ -z "${WN_CARD[$j]:-}" ]; } || { WN_PAST[$k]=same; continue; }
+      WN_PAST[$j]=same
+    fi
+    SEEN[${WN_SIG[$k]}]=$k
+  done
+  for ((k=0; k<WN_N; k++)); do [ -n "${WN_VIRT[$k]}${WN_DHCP[$k]}${WN_PAST[$k]:-}" ] || DISTINCT+=("$k"); done
+  WN_WHY="an agent inside the source would have told"
+  if [ "${#NEW[@]}" = 1 ] && [ "$agent" != 1 ] && [ "${#WN_CARD[@]}" = 0 ]; then
+    # Nothing ties them, but there is only one of each.
+    L=("${DISTINCT[@]}")
+    [ "${#L[@]}" -gt 0 ] || for ((k=0; k<WN_N; k++)); do [ -n "${WN_VIRT[$k]}${WN_PAST[$k]:-}" ] || L+=("$k"); done
+    [ "${#L[@]}" = 1 ] && { WN_CARD[${L[0]}]=0; WN_HOW[${L[0]}]="there is one card, and one $([ -n "${WN_DHCP[${L[0]}]}" ] && echo adapter || echo "fixed configuration") in the system"; }
+  elif [ "$BOOT" = 1 ] && [ "${#NEW[@]}" -gt 1 ] && ! wn_every; then
+    for k in "${DISTINCT[@]}"; do [ -n "${WN_CARD[$k]:-}" ] || L+=("$k"); done
+    if [ "${#L[@]}" -gt 0 ] && wn_places "$hive" "$cs" "${L[@]}"; then
+      for k in "${L[@]}"; do WN_CARD[$k]=${PLACED[$k]}; WN_HOW[$k]="the card at the same place of its PCI bus: $(jq -r --argjson i "${PLACED[$k]}" '.machine.nics[$i].pci' "$JOB")"; done
+    fi
+  fi
+  for k in "${!WN_CARD[@]}"; do [ -n "${WN_SHUT[$k]}" ] || on=1; done
+  for ((k=0; k<WN_N; k++)); do
+    [ -z "${WN_VIRT[$k]}" ] && [ "${WN_PAST[$k]:-}" != same ] || continue
+    i=${WN_CARD[$k]:-}
+    if [ -n "${WN_PAST[$k]:-}" ] || { [ -z "$i" ] && { [ -n "${WN_DHCP[$k]}" ] || wn_every; }; }; then
+      [ -z "${WN_PLAIN[$k]}" ] || continue
+      if [ "${WN_PAST[$k]:-}" = unseen ]; then warn "network: not given back: $(wn_desc "$k"): the boot image sees no such network card ($(wn_kind "$k")) in this machine. If the server still uses this address, set it by hand on the new VM, which may need one more network card for it"
+      else log "network: \"${WN_NAME[$k]}\" is none of the source's cards today (an adapter of earlier hardware, or a card that the new VM was not to have): its settings are not given back: $(wn_desc "$k")"; fi
+      G=${WN_ADDR[$k]%%/*}; fact network unmatched "${WN_NAME[$k]}: no card of the source had ${G/#-/these settings}"
+    elif [ -z "$i" ]; then LOST+=("$k")
+    elif [ -n "${WN_TWO[$i]:-}" ]; then
+      [ -n "${WN_DHCP[$k]}" ] || LOST+=("$k")
+      WN_WHY="two different configurations belong to the source's card $(wn_no "$i"), and nothing says which one it has today"
+    elif [ "$i" -ge "${#NEW[@]}" ] && [ "${#NEW[@]}" -gt 0 ]; then
+      [ -z "${WN_PLAIN[$k]}" ] || continue
+      warn "network: the settings of \"${WN_NAME[$k]}\" belong to the source's card $(wn_no "$i"), and the new VM has only ${#NEW[@]} card(s): not given back: $(wn_desc "$k")"
+      WHY=${WHY:-the new VM has fewer cards than the source}
+    elif [ -n "$WHY" ]; then [ -n "${WN_DHCP[$k]}" ] || LOST+=("$k")
+    else
+      G=$(wn_guid "$k"); WN_MACOF[$G]=$(printf '%s' "${NEW[$i]}" | tr a-z: A-Z-)
+      if [ -n "${WN_SHUT[$k]}" ] && [ "$on" = 1 ]; then
+        log "network: \"${WN_NAME[$k]}\", the source's card $(wn_no "$i"), was switched off in its Windows: the new card $((i+1)) (${NEW[$i]}) is switched off too at the first start, and gets none of its settings: $(wn_desc "$k")"
+        fact network switched_off "$(wn_desc "$k")"
+        SHUT="$SHUT $((i+1))=${WN_MACOF[$G]}"; unset "WN_MACOF[$G]"; continue
+      fi
+      if [ "$WN_OLD" = 0 ] && [ -n "${WN_RAWNAME[$k]}" ] && { [ -z "${WN_PLAIN[$k]}" ] || ! wn_autoname "${WN_RAWNAME[$k]}"; }; then
+        if wn_nameok "${WN_RAWNAME[$k]}"; then NAMES="$NAMES$k ${WN_MACOF[$G]}"$'\n'
+        else log "network: the name of the connection \"${WN_NAME[$k]}\" has signs that the first-start script cannot hold: its card keeps the name Windows gives it"; fi
+      fi
+      [ -z "${WN_PLAIN[$k]}" ] || continue
+      TARGET+=("$k:${NEW[$i]}")
+      log "network: \"${WN_NAME[$k]}\" was the source's card $(wn_no "$i") (${WN_HOW[$k]}): its settings go to the new card $((i+1)) (${NEW[$i]})"
+      [ "$agent" = 1 ] || continue
+      # IPv6 addresses the agent saw on that card: a fixed one is given back
+      # with the rest; the others came from the network (router advertisement,
+      # DHCPv6), which gives them to the new card too.
+      v6=$(jq -r --argjson i "$i" '[((.machine.nics // [])[$i].addrs // [])[] | split("/")[0] | select(test(":")) | select(test("^(fe80|::1$)"; "i") | not)] | join(" ")' "$JOB" 2>/dev/null)
+      [ -n "$v6" ] && [ -z "${WN_IP6[$G]:-}" ] && log "network: the source's card $(wn_no "$i") also had the IPv6 address(es) $v6; no fixed IPv6 address of that card was found in the system's settings, so they are taken to come from the network (router advertisement, DHCPv6), which gives them to the new card the same way"
+    fi
+  done
+  [ "${#LOST[@]}" -gt 0 ] && [ -z "$WHY" ] || return 0
+  case "$WN_WHY" in "two different"*) WHY=$WN_WHY; return ;; esac
+  if [ "$agent" = 1 ]; then WHY="none of the fixed addresses was on a card of the source when its agent last reported"
+  elif [ "${#NEW[@]}" = 1 ]; then WHY="this VM has one network card and the system has ${#DISTINCT[@]} different fixed configurations; which one belongs to it is not known ($WN_WHY)"
+  else WHY="this VM has ${#NEW[@]} network cards and nothing says which fixed configuration belongs to which card ($WN_WHY)"; fi
+}
+
+# wn_chosen SOURCE: a card that a person gave another address gets it whatever is known
+# of the source's card: where that one asked DHCP, or nothing says which settings were
+# its, or (SOURCE is not 1) they are not to be given back, an entry without them.
+# Works on what win_network and wn_decide found.
+wn_chosen() {
+  local i k n
+  [ "$1" = 1 ] || { TARGET=(); LOST=(); NAMES=""; SHUT=""; }
+  for i in $WN_NEW; do
+    [ "$i" -lt "${#NEW[@]}" ] || { ca_not_set "the new VM has only ${#NEW[@]} card(s)" "$i"; continue; }
+    SHUT=$(for n in $SHUT; do [ "${n%%=*}" = "$((i+1))" ] || printf ' %s' "$n"; done)
+    for n in "${TARGET[@]}"; do [ "${n#*:}" != "${NEW[$i]}" ] || continue 2; done
+    k=""; [ "$1" != 1 ] || for n in "${!WN_CARD[@]}"; do [ "${WN_CARD[$n]}" != "$i" ] || [ -n "${WN_PAST[$n]:-}${WN_VIRT[$n]}" ] || k="$k $n"; done
+    k=${k# }
+    case "$k" in ''|*' '*)
+      k=$WN_N; WN_N=$((WN_N+1))
+      WN_GUID[$k]="{NEW$i}"; WN_NAME[$k]="card $((i+1))"; WN_RAWNAME[$k]=""; WN_ADDR[$k]=-; WN_GW[$k]=""; WN_DNS[$k]=""; WN_DHCP[$k]=1
+      WN_VIRT[$k]=""; WN_GIVE[$k]=""; WN_NOTE[$k]=""; WN_SHUT[$k]=""; WN_SIG[$k]="" ;;
+    esac
+    WN_PLAIN[$k]=""; TARGET+=("$k:${NEW[$i]}")
+  done
+}
+# wn_new_said HIVE ROOT: the lines for the manager about the addresses a person
+# chose, and what the boot image looks for before the start.
+wn_new_said() {
+  local a f p s=""
+  if [ -n "$WN_NEWADDRS" ]; then
+    log "RESULT new-addrs=${WN_NEWADDRS# }"
+    # Not one of its old addresses is set again where every card has a chosen one.
+    p=" $WN_GONE "; [ -z "$WN_ALL" ] || p=" $(GUEST_ADDRS=""; ga_windows "$1"; echo "$GUEST_ADDRS") "
+    f=$GUEST_ADDRS; GUEST_ADDRS=""
+    for a in $WN_NEWADDRS $WN_STAY; do ga_add "${a#*=}"; done
+    for a in $f; do case "$p" in *" $a "*) ;; *) ga_add "$a" ;; esac; done
+  fi
+  a=$(ca_old "$WN_NEWADDRS$WN_LEFT"); [ -n "$a" ] || return 0
+  f=$(ci "$2" Windows System32 2>/dev/null) || f=$(ci "$2" WINNT System32 2>/dev/null) || return 0
+  p=$(ci "$f" drivers etc hosts 2>/dev/null) && grep -qE "$a" "$p" && s='|\Windows\System32\drivers\etc\hosts'
+  p=$(ci "$f" inetsrv config applicationHost.config 2>/dev/null) && grep -qE "$a" "$p" && s="$s"'|\Windows\System32\inetsrv\config\applicationHost.config'
+  [ -z "$s" ] || log "RESULT old-addr-in=${s#|}"
+}
+
+# wn_way K I: another card has the machine's default gateway, and K had none: the source says so
+# (ca_way), or the settings of the others.
+wn_way() {
+  local e rc
+  [ -z "${WN_GW[$1]}" ] || return 1
+  ca_way "$2"; rc=$?; [ $rc = 2 ] || return $rc
+  for e in "${TARGET[@]}"; do [ "${e%%:*}" = "$1" ] || [ -z "${WN_GW[${e%%:*}]}" ] || return 0; done
+  return 1
+}
+# wn_refit K I: the new card I of interface K is on a network with addresses of
+# its own (option card_addrs): the address chosen for it is set, with the source's
+# other settings; or, when the network gives it by DHCP and the source's does not
+# fit there, the card keeps DHCP (fails then). Of the routes those stay whose
+# next hop is in the new network.
+wn_refit() {
+  local k=$1 i=$2 cip cidr gw bits a0 a r g same="" stay="" dns="" keep="" lost="" G had=${WN_ADDR[$1]} set asked=${WN_DHCP[$1]} one="" beside=""
+  cip=$(ca_get "$i" ip); cidr=$(ca_get "$i" cidr); gw=$(ca_get "$i" gw); bits=$(ca_bits "$cidr"); set=$(ca_get "$i" set); G=$(wn_guid "$k")
+  [ -n "$bits" ] || return 0
+  [ "$(ca_get "$i" tenant)" != true ] || one=1   # a tenant's subnet: the card has no other address beside it
+  a0=${had%% *}
+  # One of its own addresses was chosen. Where its network is the same all of them come along: it
+  # goes first, and none makes room for it. Else it takes the place of the first, as any other.
+  case " $had" in *" $cip/"*) [ -n "$one" ] || ! ca_in "${a0%/*}" "$cidr" || {
+    for a in $had; do [ "${a%/*}" = "$cip" ] && keep=$a || stay="$stay $a"; done
+    had="$keep$stay"; WN_ADDR[$k]=$had; keep=""; stay=""; } ;;
+  esac
+  a0=${WN_ADDR[$k]%% *}; a0=${a0%/*}
+  if [ -n "$cip" ] && ca_ip4 "$cip" && { [ -z "$asked" ] || { [ "$set" = true ] && [ "$(ca_get "$i" dhcp)" != true ]; }; }; then
+    [ "$a0" != "$cip" ] || [ "$set" = true ] || return 0
+    for a in $(ca_get "$i" dns | tr ',' ' '); do ca_ip4 "$a" && dns="$dns${dns:+ }$a"; done
+    # Its own old address as a DNS server (a domain controller) becomes the new one.
+    [ -n "$dns" ] || for a in ${WN_DNS[$k]}; do [ "$a" != "$a0" ] || a=$cip; dns="$dns${dns:+ }$a"; done
+    WN_DNS[$k]=$dns
+    [ -z "$asked" ] || [ -n "$dns" ] || warn "network: no DNS servers are known for the new card $((i+1)), and none were given with its new address: set them on the new VM"
+    [ "$a0" != - ] || { a0=$(ca_get "$i" was); a0=${a0%% *}; a0=${a0:--}; }
+    ! ca_ip4 "$gw" || ! wn_way "$k" "$i" || { beside=$gw; gw=""; }
+    log "network: the new card $((i+1)) gets the address that was chosen for it: $cip/$bits${gw:+, gateway $gw}${beside:+, no default gateway ($beside): the machine has one already}. \"${WN_NAME[$k]}\" had $([ "$a0" = - ] && echo "none that is known" || echo "$a0") on the source; its DNS servers and other settings stay unless others were given"
+    fact network new_address "${WN_NAME[$k]}: $a0 -> $cip/$bits${gw:+ gw $gw}"
+    # Its further addresses: those of the new network stay, and all of them where the
+    # card stays in its network and only its address is another one.
+    ! ca_in "$a0" "$cidr" || same=1
+    for a in ${had#"${had%% *}"}; do
+      [ "${a%/*}" != "$cip" ] || continue
+      if [ -z "$one" ] && { [ -n "$same" ] || ca_in "${a%/*}" "$cidr"; }; then stay="$stay $a"; else lost="$lost ${a%/*}"; fi
+    done
+    [ -z "$lost" ] || warn "network: \"${WN_NAME[$k]}\" also had the address(es)$lost on the source: not set on the new VM, $([ -n "$one" ] && echo "whose card has one address in the tenant's subnet" || echo "which is on another network. Add there what a program still needs")"
+    for a in $lost; do WN_LEFT="$WN_LEFT $a="; done
+    lost=""; WN_ADDR[$k]="$cip/$(ca_mask "$bits")$stay"; WN_DHCP[$k]=""
+    if ca_ip4 "$gw"; then WN_GW[$k]=$gw; WN_GWM[$k]=0; elif [ -z "$same" ]; then WN_GW[$k]=""; WN_GWM[$k]=""; fi
+    [ "$set" != true ] || {
+      WN_NEWADDRS="$WN_NEWADDRS $a0=$cip"
+      for a in $stay; do WN_STAY="$WN_STAY ${a%/*}"; done
+      for a in $had $(ca_get "$i" was); do WN_GONE="$WN_GONE ${a%/*}"; done
+    }
+    [ -z "$same" ] || { wn_give "$k"; return 0; }
+  elif [ -z "$asked" ]; then
+    ca_in "$a0" "$cidr" && return 0
+    if [ -z "$cip" ] && [ "$(ca_get "$i" dhcp)" = true ]; then
+      log "network: \"${WN_NAME[$k]}\" had the fixed address $a0 on the source, which is not in the new network $cidr: the new card $((i+1)) keeps DHCP and gets its address from there"
+      fact network left_dhcp "${WN_NAME[$k]}: $a0 is not in $cidr"
+      for a in $had; do WN_LEFT="$WN_LEFT ${a%/*}="; done
+      warn "network: not set on the new VM, because its card gets an address from its network: $(wn_desc "$k")${WN_GIVE[$k]:+; also: ${WN_GIVE[$k]}}. Set by hand what it still needs (DNS servers of its domain, for example)"
+      return 1
+    fi
+    warn "network: \"${WN_NAME[$k]}\" gets its address $a0 back, which is not in the new network $cidr: the new VM is not reachable until it has one of that network"
+    return 0
+  elif [ "$a0" != - ] && ca_in "$a0" "$cidr"; then return 0; fi
+  for r in ${WN_ROUTE4[$G]:-}; do
+    g=${r#*,}; g=${g%,*}
+    if [ "$g" != - ] && ca_in "$g" "$cidr"; then keep="$keep $r"; else lost="$lost $r"; fi
+  done
+  for r in $WN_ANYROUTE; do # those of no card: their gateway was in a network of this one
+    g=${r#*,}; g=${g%,*}
+    for a in $had; do [ "$a" != - ] && ca_in "$g" "${a%/*}/$(wn_prefix "${a#*/}")" && ! ca_in "$g" "$cidr" && { lost="$lost $r"; break; }; done
+  done
+  WN_ROUTE4[$G]=${keep# }; lost="$lost${WN_ROUTE6[$G]:+ ${WN_ROUTE6[$G]}}"
+  [ -z "$lost${WN_IP6[$G]:-}" ] || warn "network: the new card $((i+1)) is on another network ($cidr) than \"${WN_NAME[$k]}\" was. Not in force on it:${lost:+ the routes $(wn_routes_said "$lost")}${WN_IP6[$G]:+${lost:+;} the IPv6 address(es) ${WN_IP6[$G]}}. If the machine needs them, set them on the new VM by hand, with a gateway of the new network (netsh interface ipv4 add route)"
+  WN_ROUTE6[$G]=""; WN_IP6[$G]=""
+  wn_give "$k"
+}
+
 # win_network ROOT HIVE CS: reads, decides, and places hcimig-net.cmd.
+# win_dhcp_was HIVE CS: how the Windows service DHCP Client starts on the source (DHCP_OLD: 2 by
+# itself, 3 on demand, 4 never), and whether these disks have another value now (DHCP_BACK: which).
+# At a start on another VM the platform's own guest tools switch it off, and on again when they are
+# through. A VM that was powered off in between and started from its last copy once more had it off
+# for good: that was taken for the source's (Server 2025, 2026-12-27), and the card that asks DHCP
+# had no address any more. The first start's service keeps the source's value (win_was), and
+# firstboot_windows gives it back.
+DHCP_OLD=""; DHCP_BACK=""
+win_dhcp_was() {
+  local now
+  DHCP_BACK=""; DHCP_OLD=$(win_was "$1" "$2" WasDhcpStart 'Services\Dhcp' Start)
+  now=$(hivexget "$1" "\\$2\\Services\\Dhcp" Start 2>/dev/null | tr -dc '0-9')
+  [ -z "$DHCP_OLD" ] || [ -z "$now" ] || [ "$now" = "$DHCP_OLD" ] || DHCP_BACK=$now
+}
+win_start_name() { case "$1" in 2) echo automatic ;; 3) echo "on demand" ;; 4) echo disabled ;; *) echo "start type $1" ;; esac; }
 win_network() {
-  local root=$1 hive=$2 cs=$3 win fb k j i ip hits nnew nsrc agent desc why="" placed=0 n=0 short=""
-  local -a NEW=() DISTINCT=() TARGET=()
-  local -A SEEN=() USED=()
-  NET_SCHEDULED=""; NET_RESULT=""
+  local root=$1 hive=$2 cs=$3 win fb k i n nsrc agent WHY="" short="" NAMES="" SHUT="" BOOT virt=0 ps1 fixed="fixed " back=1 dhcp all=""
+  local -a NEW=() TARGET=() LOST=() KEEP=()
+  NET_SCHEDULED=""; NET_RESULT=""; WN_FREE=""; WN_MACOF=(); WN_NEWADDRS=""; WN_GONE=""; WN_STAY=""; WN_LEFT=""; WN_ALL=1
+  win_dhcp_was "$hive" "$cs"
+  # The cards a person gave another address for the new VM. (Where its network gives it
+  # by DHCP, a card that asks needs nothing.)
+  WN_NEW=$(ca_chosen '.value.dhcp != true')
   mark network start
   if [ "$(opt restore_ip 1)" != 1 ]; then
-    why="switched off in Settings"
+    WHY="switched off in Settings"
     case "$(opt restore_ip_why "")" in
-      test) why="a test VM is not given the source's addresses" ;;
-      job)  why="switched off for this machine" ;;
+      test) WHY="a test VM is not given the source's addresses" ;;
+      job)  WHY="switched off for this machine" ;;
     esac
-    log "network: fixed IP settings are not given back ($why)"
-    NET_RESULT="off ($why)"
-    mark network skip "$why"; return 0
+    log "network: fixed IP settings are not given back ($WHY)"
+    NET_RESULT="off ($WHY)"
+    [ -n "$WN_NEW" ] || { mark network skip "$WHY"; return 0; }
+    WHY=""; back=0   # the address that was chosen is set all the same, and nothing else
   fi
-  win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || { NET_RESULT="not-restored (no Windows folder)"; mark network skip "no Windows folder"; return 0; }
+  win=$(ci "$root" Windows) || win=$(ci "$root" WINNT) || { NET_RESULT="not-restored (no Windows folder)"; [ -z "$WN_NEW" ] || ca_not_set "no Windows folder" $WN_NEW; mark network skip "no Windows folder"; return 0; }
   # A network part of an earlier adaptation of these disks is not kept.
-  fb=$(ci "$win" Temp hcimig-firstboot 2>/dev/null) && [ ! -L "$fb" ] && rm -f "$fb/hcimig-net.cmd" 2>/dev/null
+  fb=$(ci "$win" Temp hcimig-firstboot 2>/dev/null) && [ ! -L "$fb" ] && rm -f "$fb/hcimig-net.cmd" "$fb/hcimig-net.ps1" 2>/dev/null
   fb=""
-  WN_OLD=$(wn_old "$hive")
-  wn_ip6_static "$hive" "$cs"
+  WN_BUILD=$(wn_build "$hive"); WN_OLD=$(wn_old "$hive")
+  wn_store_read "$hive" "$cs"
   wn_read "$hive" "$cs"
   # Addresses per card are known only from an agent inside the running
   # Windows. A machine read from the boot image reports the image's own
   # addresses, a VM read through its platform none.
+  BOOT=$(jq -r 'if (.machine.boot_image // false) then 1 else 0 end' "$JOB" 2>/dev/null)
   agent=$(jq -r 'if (.machine.platform == "windows") and ((.machine.boot_image // false) | not) and ([(.machine.nics // [])[] | (.addrs // [])[]] | length > 0) then 1 else 0 end' "$JOB" 2>/dev/null)
   wn_teams "$agent"
-  # Fixed IPv6 addresses of no interface with fixed IPv4 settings: named.
-  local g6 v6=$WN_IP6_LOOSE
-  for g6 in "${!WN_IP6[@]}"; do
-    hivexget "$hive" "\\$cs\\Services\\Tcpip\\Parameters\\Interfaces\\$g6" EnableDHCP 2>/dev/null | tr -d '\r' | grep -qx 0 && \
-      [ -n "$(wn_vals "$hive" "\\$cs\\Services\\Tcpip\\Parameters\\Interfaces\\$g6" IPAddress | grep -vx 0.0.0.0)" ] && continue
-    v6="${v6:+$v6 }${WN_IP6[$g6]}"
-  done
-  [ -n "$v6" ] && warn "network: this Windows has fixed IPv6 address(es) in its settings that are not given back: $v6 (the prefix length and an IPv6 gateway are not read): type them on the new VM's card if it still needs them (netsh interface ipv6 add address)"
-  if [ "$WN_N" = 0 ]; then
-    log "network: no interface of this Windows has fixed IPv4 settings (DHCP): nothing to give back"
-    fact network state "dhcp only"
-    NET_RESULT="dhcp (nothing to restore)"
-    mark network ok "DHCP only: nothing to restore"; return 0
-  fi
-  for k in $(seq 0 $((WN_N-1))); do
-    log "network: fixed settings found: $(wn_desc "$k")"
+  [ -z "$WN_LOOSE" ] || log "network: settings of a card that this Windows no longer knows are left alone: $WN_LOOSE"
+  for ((k=0; k<WN_N; k++)); do
+    [ -n "${WN_PLAIN[$k]}" ] || { [ -n "${WN_DHCP[$k]}" ] && [ -n "${WN_VIRT[$k]}" ]; } && continue
+    log "network: $([ -n "${WN_DHCP[$k]}" ] && echo "settings found on a card with DHCP" || echo "fixed settings found"): $(wn_desc "$k")"
     fact network interface "$(wn_desc "$k")"
-    [ -n "${WN_GIVE[$k]}" ] && fact network also "${WN_NAME[$k]}: ${WN_GIVE[$k]}"
+    [ -z "${WN_DHCP[$k]}" ] && [ -n "${WN_GIVE[$k]}" ] && fact network also "${WN_NAME[$k]}: ${WN_GIVE[$k]}"
     if [ -n "${WN_PROG[$k]:-}" ]; then fact network program_adapter "${WN_NAME[$k]}"
     elif [ -n "${WN_NOTE[$k]}" ]; then fact network not_restored "${WN_NAME[$k]}: ${WN_NOTE[$k]}"; fi
-  done
-  # The same settings on several interfaces (an old adapter and the one
-  # that replaced it) are one configuration.
-  for k in $(seq 0 $((WN_N-1))); do
-    [ -n "${WN_VIRT[$k]}" ] && continue
-    [ -n "${SEEN[${WN_SIG[$k]}]:-}" ] && { log "network: \"${WN_NAME[$k]}\" has the same settings as \"${WN_NAME[${SEEN[${WN_SIG[$k]}]}]}\" (an adapter of earlier hardware): counted once"; continue; }
-    SEEN[${WN_SIG[$k]}]=$k; DISTINCT+=("$k")
+    [ -n "${WN_VIRT[$k]}" ] && [ -z "${WN_PROG[$k]:-}" ] && virt=1
   done
   # The new VM's cards, in the order the source's cards were paired with
   # them (see fix_nics): the cards of this VM, or the list in the option.
@@ -7726,104 +10274,41 @@ win_network() {
       [ "$kn" = 0 ] || { log "network: the new VM keeps the source's MAC addresses: the settings are tied to those ($kn card(s) get theirs at the switch to the VM's own disk)"; fact network keep_mac "$kn card(s)"; }
     fi
   fi
-  nnew=${#NEW[@]}
-  nsrc=$(jq '(.machine.nics // []) | length' "$JOB" 2>/dev/null); nsrc=${nsrc:-0}
-  fact network cards "new VM: $nnew, source: $nsrc, addresses per card from an agent: $([ "$agent" = 1 ] && echo yes || echo no)"
-  if [ "${#DISTINCT[@]}" = 0 ] && wn_programs_only; then
-    wn_virtual_said
-    log "network: the source's cards have no fixed IPv4 settings (DHCP): nothing to give back"
-    fact network state "dhcp only"
-    NET_RESULT="dhcp (nothing to restore)"
-    mark network ok "DHCP only: nothing to restore"; return 0
-  fi
-  if [ "${#DISTINCT[@]}" = 0 ]; then
-    why="the fixed settings are on virtual adapters only (teams, virtual switches), which the new VM does not have"
-  elif [ "$nnew" = 0 ]; then
-    why="this VM has no network card"
+  nsrc=$(jq '(.machine.nics // []) | length' "$JOB" 2>/dev/null)
+  fact network cards "new VM: ${#NEW[@]}, source: ${nsrc:-0}, addresses per card from an agent: $([ "$agent" = 1 ] && echo yes || echo no)"
+  if [ "${#NEW[@]}" = 0 ]; then
+    WHY="this VM has no network card"
   elif [ "$WN_OLD" = 1 ] && ! ci "$win" System32 getmac.exe >/dev/null; then # Windows 2000, XP Home
-    why="this Windows has no getmac.exe, with which its first start finds the new card"
-  elif [ "$agent" = 1 ]; then
-    for k in "${DISTINCT[@]}"; do
-      ip=${WN_ADDR[$k]%%/*}
-      hits=$(jq -r --arg ip "$ip" '[(.machine.nics // []) | to_entries[] | select([(.value.addrs // [])[] | split("/")[0]] | index($ip)) | .key] | map(tostring) | join(" ")' "$JOB" 2>/dev/null)
-      set -- $hits
-      if [ $# = 0 ]; then
-        log "network: \"${WN_NAME[$k]}\" ($ip) was on none of the source's cards when its agent last reported (an adapter of earlier hardware, or a card without a link): not given back"
-        fact network unmatched "${WN_NAME[$k]}: no card of the source had $ip"
-      elif [ $# -gt 1 ]; then
-        why="$ip was on more than one card of the source"; TARGET=(); break
-      elif [ "$1" -ge "$nnew" ]; then
-        warn "network: the source's card $(( $1 + 1 )) had $ip, and the new VM has only $nnew card(s): its settings are not given back"
-      elif [ -n "${USED[$1]:-}" ]; then
-        why="two different fixed configurations belong to the source's card $(( $1 + 1 ))"; TARGET=(); break
-      else
-        USED[$1]=1; TARGET+=("$k:${NEW[$1]}")
-        log "network: \"${WN_NAME[$k]}\" was the source's card $(( $1 + 1 )) (its agent saw $ip there): its settings go to the new card $(( $1 + 1 )) (${NEW[$1]})"
-        # IPv6 addresses the agent saw on that card: a fixed one is named
-        # by wn_ip6_static; the others came from the network (router
-        # advertisement, DHCPv6), which gives them to the new card too.
-        v6=$(jq -r --argjson i "$1" '[((.machine.nics // [])[$i].addrs // [])[] | split("/")[0] | select(test(":")) | select(test("^(fe80|::1$)"; "i") | not)] | join(" ")' "$JOB" 2>/dev/null)
-        [ -n "$v6" ] && [ -z "${WN_IP6[$(printf '%s' "${WN_GUID[$k]:-}" | tr a-z A-Z)]:-}" ] && log "network: the source's card $(( $1 + 1 )) also had the IPv6 address(es) $v6; no fixed IPv6 address of that card was found in the system's settings, so they are taken to come from the network (router advertisement, DHCPv6), which gives them to the new card the same way"
-      fi
-    done
-    [ -z "$why" ] && [ "${#TARGET[@]}" = 0 ] && why="none of the fixed addresses was on a card of the source when its agent last reported"
-  elif [ "$nnew" = 1 ] && [ "${#DISTINCT[@]}" = 1 ]; then
-    k=${DISTINCT[0]}; TARGET=("$k:${NEW[0]}")
-    log "network: one network card on this VM and one fixed configuration in the system: \"${WN_NAME[$k]}\" goes to the card ${NEW[0]}"
-  elif [ "$nnew" = 1 ]; then
-    why="this VM has one network card and the system has ${#DISTINCT[@]} different fixed configurations; which one belongs to it is not known (an agent inside the source would have told)"
-  elif wn_places "$hive" "$cs" "${DISTINCT[@]}"; then
-    for k in "${DISTINCT[@]}"; do
-      i=${PLACED[$k]}
-      if [ "$i" -ge "$nnew" ]; then
-        warn "network: the settings of \"${WN_NAME[$k]}\" belong to the source's card $((i + 1)), and the new VM has only $nnew card(s): not given back: $(wn_desc "$k")"
-      else
-        TARGET+=("$k:${NEW[$i]}")
-        log "network: \"${WN_NAME[$k]}\" was the source's card $((i + 1)) (the card at the same place of its PCI bus: $(jq -r --argjson i "$i" '.machine.nics[$i].pci' "$JOB")): its settings go to the new card $((i + 1)) (${NEW[$i]})"
-      fi
-    done
-  else
-    why="this VM has $nnew network cards and nothing says which fixed configuration belongs to which card ($WN_WHY)"
+    WHY="this Windows has no getmac.exe, with which its first start finds the new card"
   fi
-  if [ -n "$why" ] || [ "${#TARGET[@]}" = 0 ]; then
-    why=${why:-nothing could be matched to a card}
-    for k in "${DISTINCT[@]}"; do
-      warn "network: not given back, set it on the console after the first start: $(wn_desc "$k")${WN_GIVE[$k]:+; also: ${WN_GIVE[$k]}}${WN_NOTE[$k]:+; and: ${WN_NOTE[$k]}}"
-    done
-    wn_virtual_said
-    log "network: fixed IP settings not given back: $why"
-    NET_RESULT="not-restored ($why)"
-    mark network skip "fixed IP settings not given back: $why"
+  n=$WHY   # with this one no card can be given anything
+  wn_decide "$hive" "$cs" "$agent"
+  [ -z "$WN_NEW" ] || if [ -n "$n" ]; then ca_not_set "$n" $WN_NEW; else wn_chosen "$back"; fi
+  for i in "${!NEW[@]}"; do case " $(ca_chosen true) " in *" $i "*) ;; *) WN_ALL="" ;; esac; done
+  if [ -n "$WN_ALL" ] && [ -z "$n" ]; then
+    for k in "${LOST[@]}"; do log "network: not set on the new VM, whose cards get the addresses that were chosen for them: $(wn_desc "$k")${WN_GIVE[$k]:+; also: ${WN_GIVE[$k]}}"; done
+    LOST=()
+  fi
+  if [ "${#TARGET[@]}" = 0 ] && [ "$virt" = 1 ] && [ "${#LOST[@]}" = 0 ]; then
+    WHY="the fixed settings are on virtual adapters only: a team, a virtual switch or a VPN"
+  elif [ "${#LOST[@]}" = 0 ] && [ "$WHY" != "the new VM has fewer cards than the source" ]; then WHY=""; fi
+  for k in "${LOST[@]}"; do
+    warn "network: not given back, set it on the console after the first start: $(wn_desc "$k")${WN_GIVE[$k]:+; also: ${WN_GIVE[$k]}}${WN_NOTE[$k]:+; and: ${WN_NOTE[$k]}}"
+  done
+  wn_virtual_said
+  if [ "${#TARGET[@]}" = 0 ] && [ -n "$WHY" ]; then
+    log "network: fixed IP settings not given back: $WHY"
+    NET_RESULT="not-restored ($WHY)"
+    mark network skip "fixed IP settings not given back: $WHY"
     return 0
   fi
-  # A card whose new network has an address of its own for it: that one is
-  # set, with the source's other settings; or, when the network gives it by
-  # DHCP and the source's does not fit there, the card keeps DHCP.
-  if [ -n "$(opt card_addrs "")" ]; then
-    local ci cip ccidr cgw a0 bits rest a
-    local -a KEEP=()
-    for i in "${!TARGET[@]}"; do
-      k=${TARGET[$i]%%:*}; ci=""
-      for j in "${!NEW[@]}"; do [ "${NEW[$j]}" = "${TARGET[$i]#*:}" ] && { ci=$j; break; }; done
-      cip=$(ca_get "${ci:-0}" ip); ccidr=$(ca_get "${ci:-0}" cidr); cgw=$(ca_get "${ci:-0}" gw); bits=$(ca_bits "$ccidr")
-      a0=${WN_ADDR[$k]%% *}; a0=${a0%/*}
-      if [ -n "$cip" ] && ca_ip4 "$cip" && [ -n "$bits" ]; then
-        [ "$a0" = "$cip" ] && { KEEP+=("${TARGET[$i]}"); continue; }
-        log "network: \"${WN_NAME[$k]}\" had $a0 on the source; the new VM's card $((ci+1)) was given the address $cip/$bits${cgw:+, gateway $cgw} on its network: that one is set, with the DNS servers and other settings of the source"
-        fact network new_address "${WN_NAME[$k]}: $a0 -> $cip/$bits${cgw:+ gw $cgw}"
-        rest=${WN_ADDR[$k]#"${WN_ADDR[$k]%% *}"}
-        [ -n "$rest" ] && warn "network: \"${WN_NAME[$k]}\" also had the address(es)$(for a in $rest; do printf ' %s' "${a%/*}"; done) on the source: not set on the new VM, whose network gives this card one address"
-        WN_ADDR[$k]="$cip/$(ca_mask "$bits")"; WN_GW[$k]=""; WN_GWM[$k]=""
-        ca_ip4 "$cgw" && { WN_GW[$k]=$cgw; WN_GWM[$k]=0; }
-        KEEP+=("${TARGET[$i]}")
-      elif [ -z "$cip" ] && [ -n "$bits" ] && [ "$(ca_get "${ci:-0}" dhcp)" = true ] && ! ca_in "$a0" "$ccidr"; then
-        log "network: \"${WN_NAME[$k]}\" had the fixed address $a0 on the source, which is not in the new network $ccidr: the new card $((ci+1)) keeps DHCP and gets its address from there"
-        fact network left_dhcp "${WN_NAME[$k]}: $a0 is not in $ccidr"
-        warn "network: not set on the new VM, because its card gets an address from its network: $(wn_desc "$k")${WN_GIVE[$k]:+; also: ${WN_GIVE[$k]}}. Set by hand what it still needs (DNS servers of its domain, for example)"
-      else
-        [ -n "$bits" ] && ! ca_in "$a0" "$ccidr" && warn "network: \"${WN_NAME[$k]}\" gets its address $a0 back, which is not in the new network $ccidr: the new VM is not reachable until it has one of that network"
-        KEEP+=("${TARGET[$i]}")
-      fi
+  if [ -n "$(opt card_addrs "")" ] && [ "${#TARGET[@]}" -gt 0 ]; then
+    # First the cards with a default gateway, then those that asked DHCP, then the rest (wn_way).
+    for n in $(for i in "${!TARGET[@]}"; do
+      n=${TARGET[$i]%%:*}; k=0; while [ "$k" -lt "${#NEW[@]}" ] && [ "${NEW[$k]}" != "${TARGET[$i]#*:}" ]; do k=$((k+1)); done
+      if [ -n "${WN_GW[$n]}" ]; then n=1; elif [ -n "${WN_DHCP[$n]}" ]; then n=2; else n=3; fi; echo "$n:$k:$i"
+    done | sort -t: -n -k1,1 -k2,2); do
+      k=${n#*:}; i=${k#*:}; wn_refit "${TARGET[$i]%%:*}" "${k%:*}" && KEEP[$i]=${TARGET[$i]}
     done
     TARGET=("${KEEP[@]}")
     if [ "${#TARGET[@]}" = 0 ]; then
@@ -7832,28 +10317,64 @@ win_network() {
       return 0
     fi
   fi
+  if [ "${#TARGET[@]}" = 0 ]; then
+    log "network: the source's cards have no fixed IPv4 settings (DHCP): nothing to give back"
+    fact network state "dhcp only"
+    NET_RESULT="dhcp (nothing to restore)"
+    mark network ok "DHCP only: nothing to restore"
+    [ -n "$NAMES$SHUT" ] || return 0
+  fi
   # The script for the first start.
-  win_fresh_dir "$win" hcimig-firstboot && fb=$WIN_DIR || { for ((k=0; k<WN_N; k++)); do warn "network: not given back, set it on the console after the first start: $(wn_desc "$k")"; done; NET_RESULT="not-restored (could not write into the system)"; mark network fail "could not write into the system"; return 0; }
-  WN_SUBS=$(mktemp)
+  win_fresh_dir "$win" hcimig-firstboot && fb=$WIN_DIR || {
+    [ "${#TARGET[@]}" = 0 ] && return 0
+    for i in "${TARGET[@]}"; do warn "network: not given back, set it on the console after the first start: $(wn_desc "${i%%:*}")"; done
+    [ -z "$WN_NEWADDRS" ] || log "RESULT new-addrs=not-set could not write into the system"; WN_NEWADDRS=""
+    NET_RESULT="not-restored (could not write into the system)"; mark network fail "could not write into the system"; return 0
+  }
+  WN_SUBS=$(mktemp); ps1=$(wn_ps1)
+  [ -z "$ps1" ] || printf '%s\n' "$ps1" | sed 's/$/\r/' > "$fb/hcimig-net.ps1"
+  for i in "${TARGET[@]}"; do [ -z "${WN_DHCP[${i%%:*}]}" ] || fixed=""; done
+  n=${#TARGET[@]}
+  # netsh sets IPv4 addresses and DNS servers through the service DHCP Client, and has only "The
+  # interface is unknown." or "The RPC server is unavailable." where that does not run (a Server
+  # 2008 R2 at two starts, 2026-12-26: without its addresses). Many switch it off for good on a
+  # server with fixed addresses: there it runs while the cards get their settings, no longer.
+  dhcp=$DHCP_OLD
+  [ "$n" -gt 0 ] || dhcp=""
+  [ "$dhcp" != 4 ] || log "network: the Windows service DHCP Client is switched off on this machine. netsh needs it for the settings: it runs at the first start while the cards get them, and is then switched off again"
+  # While Windows installs a card it has read what the others are set to, and writes that back at
+  # the end (about a second a card on the lab, a Server 2008 R2, 2026-12-26). One that gets its
+  # settings in between has no DNS servers then and asks for another address at the next start, and
+  # netsh reported no error: nothing is set before Windows lists every card. (One that is switched
+  # off again is listed without its address; :shut has waited for it.)
+  if [ "$n" -gt 0 ]; then
+    for i in "${NEW[@]}"; do i=$(printf '%s' "$i" | tr a-z: A-Z-); case "$SHUT " in *"=$i "*) ;; *) all="$all${all:+ }$i" ;; esac; done
+    case "$all" in *" "*) ;; *) all="" ;; esac
+  fi
   {
     printf '%s\r\n' \
       '@echo off' \
-      'rem Placed by hcimig at migration: gives the new network card(s) the fixed IPv4 settings' \
+      'rem Placed by hcimig at migration: gives the new network card(s) the settings' \
       'rem this Windows had before. Called once by hcimig-run.cmd; result in %SystemRoot%\Temp\hcimig-net.log.' \
       'set NLOG=%SystemRoot%\Temp\hcimig-net.log' \
       'set NOK=0' \
       'set NBAD=0' \
       'set NXBAD=0' \
       'set NGUID=' \
-      'if not defined FB set FB=%SystemRoot%\Temp\hcimig-firstboot' \
-      "echo %DATE% %TIME% hcimig: network: ${#TARGET[@]} card(s) to give fixed settings >> \"%NLOG%\""
+      'if not defined FB set FB=%SystemRoot%\Temp\hcimig-firstboot' ${all:+"set MACS=$all" "set NALL="}
+    [ "$n" = 0 ] || printf '%s\r\n' "echo %DATE% %TIME% hcimig: network: $n card(s) to give ${fixed}settings >> \"%NLOG%\""
+    for i in $SHUT; do printf '%s\r\n' "set MAC=${i#*=}" "set NN=${i%%=*}" 'call :shut'; done
     for i in "${!TARGET[@]}"; do
       wn_card_cmd "${TARGET[$i]%%:*}" "${TARGET[$i]#*:}" "$((i+1))"
     done
+    [ -z "$ps1" ] || printf '%s\r\n' 'call :ps1'
+    [ "$dhcp" != 4 ] || printf '%s\r\n' 'call :dhcpoff'
+    [ "$n" = 0 ] || printf '%s\r\n' \
+      "if %NBAD% GTR 0 echo %DATE% %TIME% hcimig: network: RESULT not all set: %NOK% of $n card(s) have their settings, see above >> \"%NLOG%\"" \
+      "if %NBAD% EQU 0 if %NXBAD% GTR 0 echo %DATE% %TIME% hcimig: network: RESULT not all set: %NOK% of $n card(s) have their ${fixed}addresses, %NXBAD% other setting(s) FAILED, see above >> \"%NLOG%\"" \
+      "if %NBAD% EQU 0 if %NXBAD% EQU 0 echo %DATE% %TIME% hcimig: network: RESULT set: %NOK% of $n card(s) have their ${fixed}settings >> \"%NLOG%\""
+    wn_names_cmd "$NAMES" | sed 's/$/\r/'
     printf '%s\r\n' \
-      "if %NBAD% GTR 0 echo %DATE% %TIME% hcimig: network: RESULT not all set: %NOK% of ${#TARGET[@]} card(s) have their settings, see above >> \"%NLOG%\"" \
-      "if %NBAD% EQU 0 if %NXBAD% GTR 0 echo %DATE% %TIME% hcimig: network: RESULT not all set: %NOK% of ${#TARGET[@]} card(s) have their fixed addresses, %NXBAD% other setting(s) FAILED, see above >> \"%NLOG%\"" \
-      "if %NBAD% EQU 0 if %NXBAD% EQU 0 echo %DATE% %TIME% hcimig: network: RESULT set: %NOK% of ${#TARGET[@]} card(s) have their fixed settings >> \"%NLOG%\"" \
       'exit /b 0' \
       '' \
       'rem call :card setN  - finds the card with MAC %MAC% (up to 10 minutes), leaves it alone when an' \
@@ -7868,6 +10389,8 @@ win_network() {
       ':card' \
       'call :find' \
       'if not defined NIC goto card_none' \
+      ${all:+'call :all'} \
+      'call :dhcpon' \
       'call :has %IP1%' \
       'if not errorlevel 1 if exist "%FB%\hcimig-net-%1.ok" goto card_have' \
       'echo %DATE% %TIME% hcimig: network: adapter "%NIC%" (%MAC%) gets the fixed settings of "%OLD%" >> "%NLOG%"' \
@@ -7880,6 +10403,7 @@ win_network() {
       'if %WBAD% EQU 0 echo %DATE% %TIME% hcimig: network: "%NIC%" has %IP1% but %SBAD% netsh call(s) for its other settings were refused, see the answers above (a restart of Windows that has begun does that; the next start then sets them); set once more in a minute >> "%NLOG%"' \
       'if %WBAD% EQU 0 ping -n 61 127.0.0.1 >nul' \
       'set SBAD=0' \
+      'call :dhcpon' \
       'call :%1' \
       'call :waithas %IP1% 40' \
       'set WBAD=%ERRORLEVEL%' \
@@ -7898,9 +10422,31 @@ win_network() {
       'set /a NOK+=1' \
       'exit /b 0' \
       ':card_none' \
+      ${all:+'set NALL=1'} \
       'if not defined NAGAIN echo %DATE% %TIME% hcimig: network: FAILED: no adapter with MAC %MAC% appeared within 10 minutes; nothing changed >> "%NLOG%"' \
       'if defined NAGAIN echo %DATE% %TIME% hcimig: network: FAILED: no adapter with MAC %MAC% either after the platform guest tools; nothing changed >> "%NLOG%"' \
       'set /a NBAD+=1' \
+      'exit /b 0' \
+      '' \
+      'rem call :dcard  - a card that takes its address from DHCP: only found here.' \
+      ':dcard' \
+      'call :find' \
+      'if not defined NIC goto card_none' \
+      ${all:+'call :all'} \
+      'call :dhcpon' \
+      'echo %DATE% %TIME% hcimig: network: adapter "%NIC%" (%MAC%) keeps DHCP and gets what else was set on "%OLD%" >> "%NLOG%"' \
+      'set /a NOK+=1' \
+      'exit /b 0' \
+      '' \
+      'rem call :dhcpon  - netsh sets IPv4 addresses and DNS servers through the Windows service DHCP' \
+      'rem Client. Where that does not run (switched off on this machine, or by a program at this' \
+      'rem start) it is started here.' \
+      ':dhcpon' \
+      'if not exist "%SystemRoot%\System32\sc.exe" exit /b 0' \
+      'sc query Dhcp 2>nul | find ": 4 " >nul && exit /b 0' \
+      'echo %DATE% %TIME% hcimig: network: the Windows service DHCP Client does not run. netsh needs it for these settings: it is started >> "%NLOG%"' \
+      "sc config Dhcp start= $(case "$dhcp" in 3|4) echo demand ;; *) echo auto ;; esac) >> \"%NLOG%\" 2>&1" \
+      'net start Dhcp >> "%NLOG%" 2>&1' \
       'exit /b 0' \
       '' \
       ':find' \
@@ -7947,22 +10493,102 @@ win_network() {
       'ping -n 4 127.0.0.1 >nul' \
       'goto waithas_again' \
       ''
+    [ -z "$all" ] || printf '%s\r\n' \
+      'rem call :all  - once the first card is there: waits until Windows lists every card of this VM,' \
+      'rem three minutes at most. While it installs one it writes back what the others were set to' \
+      'rem before: a card set in between loses its DNS servers, and its address at the next start.' \
+      ':all' \
+      'if defined NALL exit /b 0' \
+      'set NALL=1' \
+      'if defined NAGAIN exit /b 0' \
+      'set NTRY=0' \
+      ':all_look' \
+      'set LATE=' \
+      'getmac /v /fo csv /nh > "%FB%\hcimig-net-cards.txt" 2>nul' \
+      'for %%m in (%MACS%) do find /i "%%m" "%FB%\hcimig-net-cards.txt" >nul || set LATE=%%m' \
+      'if not defined LATE exit /b 0' \
+      'if %NTRY% EQU 0 echo %DATE% %TIME% hcimig: network: Windows does not list every card of this VM yet (%LATE%): nothing is set before, for three minutes at most >> "%NLOG%"' \
+      'set /a NTRY+=1' \
+      'if %NTRY% LSS 36 ping -n 6 127.0.0.1 >nul' \
+      'if %NTRY% LSS 36 goto all_look' \
+      'echo %DATE% %TIME% hcimig: network: %LATE% is still not listed: the other cards get their settings now >> "%NLOG%"' \
+      'exit /b 0' \
+      ''
+    [ "$dhcp" != 4 ] || printf '%s\r\n' \
+      'rem call :dhcpoff  - DHCP Client is switched off again, as it was on this machine before.' \
+      ':dhcpoff' \
+      'if not exist "%SystemRoot%\System32\sc.exe" exit /b 0' \
+      'sc config Dhcp start= disabled >> "%NLOG%" 2>&1 && echo %DATE% %TIME% hcimig: network: the Windows service DHCP Client is switched off again, as it was before >> "%NLOG%" || echo %DATE% %TIME% hcimig: network: the Windows service DHCP Client was switched off before and could not be switched off again: do it by hand >> "%NLOG%"' \
+      'sc stop Dhcp >> "%NLOG%" 2>&1' \
+      'exit /b 0' \
+      ''
+    ! grep -q 'call :noskip' "$WN_SUBS" || printf '%s\r\n' \
+      ':noskip' \
+      'echo %DATE% %TIME% hcimig: network: %1 was not used for outgoing traffic on the source (skip as source). The netsh of this Windows does not know that: it is set without it >> "%NLOG%"' \
+      'exit /b 0' \
+      ''
+    ! grep -q '^call :idx' "$WN_SUBS" || printf '%s\r\n' \
+      'rem call :idx  - NIX: the number of the card %NIC% in the lists of netsh.' \
+      ':idx' \
+      'set NIX=' \
+      'for /f "tokens=1" %%i in ('"'"'netsh interface ipv4 show interfaces 2^>nul ^| findstr /e /l /c:"  %NIC%"'"'"') do set NIX=%%i' \
+      'exit /b 0' \
+      ''
+    [ -z "$SHUT" ] || printf '%s\r\n' \
+      'rem call :shut  - a card that was switched off is switched off again. Windows then lists it' \
+      'rem without its MAC address, so a second run of this script goes by the mark.' \
+      ':shut' \
+      'if exist "%FB%\hcimig-net-shut%NN%.ok" exit /b 0' \
+      'call :find' \
+      'if not defined NIC exit /b 0' \
+      'netsh interface set interface name="%NIC%" admin=disabled >> "%NLOG%" 2>&1 && echo done > "%FB%\hcimig-net-shut%NN%.ok"' \
+      'if exist "%FB%\hcimig-net-shut%NN%.ok" echo %DATE% %TIME% hcimig: network: done: "%NIC%" (%MAC%) is switched off, as the card was before >> "%NLOG%"' \
+      'if not exist "%FB%\hcimig-net-shut%NN%.ok" echo %DATE% %TIME% hcimig: network: "%NIC%" (%MAC%) could not be switched off, as the card was before: do it by hand >> "%NLOG%"' \
+      'exit /b 0' \
+      ''
+    [ -z "$ps1" ] || printf '%s\r\n' \
+      'rem call :ps1  - what only PowerShell can set (hcimig-net.ps1). It is slow at a first start and' \
+      'rem has been seen to hang there: nothing here waits for it longer than 5 minutes.' \
+      ':ps1' \
+      'set PTRY=0' \
+      'del /f /q "%FB%\hcimig-net-ps1.*" >nul 2>&1' \
+      'start "" /b "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%FB%\hcimig-net.ps1" <nul > "%FB%\hcimig-net-ps1.log" 2>&1' \
+      ':ps1_wait' \
+      'if exist "%FB%\hcimig-net-ps1.end" goto ps1_end' \
+      'set /a PTRY+=1' \
+      'if %PTRY% GTR 100 goto ps1_late' \
+      'ping -n 4 127.0.0.1 >nul' \
+      'goto ps1_wait' \
+      ':ps1_late' \
+      'for /f %%p in ('"'"'type "%FB%\hcimig-net-ps1.pid"'"'"') do taskkill /f /pid %%p >nul 2>&1' \
+      'if exist "%FB%\hcimig-net-ps1.log" type "%FB%\hcimig-net-ps1.log" >> "%NLOG%"' \
+      'echo %DATE% %TIME% hcimig: network: FAILED: PowerShell did not finish within 5 minutes: look at the ticks of the cards and at the firewall rules for single cards >> "%NLOG%"' \
+      'set /a NXBAD+=1' \
+      'exit /b 0' \
+      ':ps1_end' \
+      'ping -n 2 127.0.0.1 >nul' \
+      'type "%FB%\hcimig-net-ps1.log" >> "%NLOG%"' \
+      'for /f %%n in ('"'"'type "%FB%\hcimig-net-ps1.end"'"'"') do set /a NXBAD+=%%n' \
+      'exit /b 0' \
+      ''
     sed 's/$/\r/' "$WN_SUBS"
   } > "$fb/hcimig-net.cmd"
   rm -f "$WN_SUBS"
   NET_SCHEDULED=1
+  wn_names_free "$hive" "$cs" "$NAMES"
+  [ -z "$NAMES" ] || log "network: the new card(s) get the names their connections had, at the first start: $(while read -r k i; do [ -z "$k" ] || printf '"%s" ' "${WN_RAWNAME[$k]}"; done <<<"$NAMES")"
+  [ "$n" -gt 0 ] || return 0
   for i in "${!TARGET[@]}"; do
     k=${TARGET[$i]%%:*}
     short="$short; $(wn_short "$k")"
     [ -n "${WN_GIVE[$k]}" ] && log "network: also given back on \"${WN_NAME[$k]}\" at the first start, each checked there afterwards: ${WN_GIVE[$k]}"
     [ -n "${WN_NOTE[$k]}" ] && warn "network: given back on \"${WN_NAME[$k]}\" except: ${WN_NOTE[$k]}"
   done
-  wn_virtual_said
   short=${short#; }
-  log "network: the fixed settings will be given back by themselves at the first start of this Windows (result in %SystemRoot%\\Temp\\hcimig-net.log)"
+  log "network: the ${fixed}settings will be given back by themselves at the first start of this Windows (result in %SystemRoot%\\Temp\\hcimig-net.log)"
   fact network state "scheduled for the first start: $short"
   NET_RESULT="scheduled ($short)"
-  mark network ok "fixed IP settings scheduled for the first start: $short"
+  mark network ok "${fixed:-IP }${fixed:+IP }settings scheduled for the first start: $short"
 }
 # wn_teams AGENT: a team stands for the cards under it. Those have no address
 # of their own, so the agent of a server with a team lists the team as a card
@@ -7982,7 +10608,7 @@ wn_teams() {
   WN_PROG=()
   vm=$(jq -r 'if (.machine.boot_image // false) then 0 elif (.machine.platform // "") | IN("vmware", "hyperv", "nutanix", "scp") then 1 else 0 end' "$JOB" 2>/dev/null)
   if [ "$1" = 1 ]; then
-    for k in $(seq 0 $((WN_N-1))); do [ -z "${WN_VIRT[$k]}" ] || for a in ${WN_ADDR[$k]}; do vips="$vips ${a%%/*} "; done; done
+    for k in $(seq 0 $((WN_N-1))); do case "${WN_VIRT[$k]^^}" in ''|USB\\*) ;; *) for a in ${WN_ADDR[$k]}; do vips="$vips ${a%%/*} "; done ;; esac; done
     while read -r -a A; do
       for a in "${A[@]}"; do case "$vips" in *" $a "*) continue 2 ;; esac; done
       real=1
@@ -7994,6 +10620,7 @@ wn_teams() {
     if [ "$1" = 1 ]; then
       hits=$(jq --arg ip "$a" '[(.machine.nics // [])[] | select([(.addrs // [])[] | split("/")[0]] | index($ip))] | length' "$JOB" 2>/dev/null)
       listed=$hits
+      case "${WN_VIRT[$k]^^}" in USB\\*) [ "$hits" != 1 ] || { WN_VIRT[$k]=""; continue; } ;; esac # a card that the machine works with
       case "${WN_VIRT[$k]}" in 'COMPOSITEBUS\MS_IMPLAT_MP'*) ;; *) { [ "$real" = 0 ] && [ -n "${WN_GW[$k]}" ]; } || hits=0 ;; esac
       if [ "$hits" = 1 ]; then
         log "network: \"${WN_NAME[$k]}\" ($a) is a team or a virtual switch, and the source's agent listed it in the place of the cards under it: its settings are treated like a card's (the team itself is not built again)"
@@ -8006,20 +10633,16 @@ wn_teams() {
         'ROOT\'*|'SWD\'*|'SW\'*|'BTH\'*|'COMPOSITEBUS\'*|'{'*) WN_PROG[$k]=1; continue ;;
       esac
     fi
-    WN_NOTE[$k]="${WN_NOTE[$k]}${WN_NOTE[$k]:+; }not a network card but a virtual adapter (${WN_VIRT[$k]%%\\*}: a team, a virtual switch or a VPN)"
+    case "${WN_VIRT[$k]^^}" in USB\\*) a="a USB network card, which is not known to be one of the source's cards today" ;; *) a="not a network card but a virtual adapter (${WN_VIRT[$k]%%\\*}: a team, a virtual switch or a VPN)" ;; esac
+    WN_NOTE[$k]="${WN_NOTE[$k]}${WN_NOTE[$k]:+; }$a"
   done
-}
-# wn_programs_only: every fixed setting of this Windows is on an adapter of a program.
-wn_programs_only() {
-  local k
-  for k in $(seq 0 $((WN_N-1))); do [ -n "${WN_PROG[$k]:-}" ] || return 1; done
 }
 # wn_virtual_said: the virtual adapters whose settings no card gets.
 wn_virtual_said() {
   local k
   for k in $(seq 0 $((WN_N-1))); do
     [ -n "${WN_VIRT[$k]}" ] || continue
-    if [ -n "${WN_PROG[$k]:-}" ]; then log "network: not a card but an adapter of a program (a VPN, virtual machines), nothing to give back: $(wn_desc "$k")"
+    if [ -n "${WN_PROG[$k]:-}${WN_DHCP[$k]}" ]; then log "network: not a card but an adapter of a program (a VPN, virtual machines), nothing to give back: $(wn_desc "$k")"
     else warn "network: not given back (${WN_NOTE[$k]}): $(wn_desc "$k")"; fi
   done
 }
@@ -8049,6 +10672,7 @@ win_sds_gaps() {
 # system.
 umount_windows() {
   local dev=$1 i=0
+  hive_session_end
   sync
   umount "$P" 2>/dev/null
   while pgrep -f "ntfs.*$dev( |\$)" >/dev/null 2>&1; do
@@ -8058,32 +10682,111 @@ umount_windows() {
   blockdev --flushbufs "$dev" 2>/dev/null
   sync
   win_sds_gaps "$dev"
-  if [ "$WIN_JOURNAL" = "$dev" ]; then
-    # Sets the mark that makes Windows check the volume at its next start.
-    ntfsfix "$dev" >/tmp/ntfsfix.log 2>&1 || warn "Windows volume $dev could not be marked for a check at the first start ($(tail -1 /tmp/ntfsfix.log)); run chkdsk on it after the first start"
-    WIN_JOURNAL=""
+  win_count_on "$dev"
+}
+
+# win_count_on DEV: ntfs3 always leaves the volume's journal empty, ntfs-3g does when
+# Windows had not closed the volume. In an empty one Windows counts its changes from
+# the start again. What is on the volume has higher numbers from before, and after a power
+# cut Windows leaves out the first change of all that: wrong names in folders (lab,
+# 2026-12-26, a Server 2008 R2 and a Server 2025). So the journal gets the mark that chkdsk
+# has for this case, as the last thing that is written (internal/source/ntfsmark.go).
+# Without it the volume is as sound as before; nobody has to do anything.
+win_count_on() {
+  local out
+  if out=$("$HCIMIG_BIN" ntfs-journal --mark "$1" 2>&1); then
+    case "$out" in
+      marked*) blockdev --flushbufs "$1" 2>/dev/null
+               fact unmount journal "$out" ;;
+    esac
+  else
+    fact unmount journal "not marked: $(printf '%s' "${out:-no answer}" | tr '\n' ' ' | cut -c1-300)"
   fi
 }
 
-# WIN_JOURNAL: the volume whose NTFS journal was thrown away. NTFS writes a
-# change of its own structures into a journal first; after a copy of a running
-# machine the journal has to be applied. ntfs3 does that at the mount and does
-# not write when it cannot. ntfs-3g, taken then, empties the journal and
-# writes on (its option "recover", the default).
-WIN_JOURNAL=""
+# win_journal DEV: NTFS writes what it is about to change in its own structures into a
+# journal first. A volume that Windows has not closed is whole only together with it: a
+# copy of a running machine without a shadow copy, a machine whose power was cut. Windows
+# applies it when it opens the volume; the adaptation opens it before that. ntfs3 applies
+# it too, but loses its way in what Windows 8 and later write there: it changed half of
+# the volume and refused it then, and dozens of names could not be read any more (lab,
+# 2026-12-26). So `hcimig ntfs-journal` (internal/source/ntfsjournal.go) does it before a
+# driver sees the volume. It writes nothing when there is something it does not know. Then
+# ntfs3 may do it, if it gets through to the end (win_journal_try). Returns 1 when neither
+# can: nobody writes to the volume then. ntfs-3g would, it empties such a journal and goes on.
+WIN_JOURNAL="" # the volume whose journal is left to ntfs3
+win_journal() {
+  local out
+  WIN_JOURNAL=""
+  if out=$("$HCIMIG_BIN" ntfs-journal "$1" 2>&1); then
+    case "$out" in
+      applied*) blockdev --flushbufs "$1" 2>/dev/null
+                fact mount journal "$out" ;;
+    esac
+    return 0
+  fi
+  fact mount journal "not applied by hcimig: $(printf '%s' "${out:-no answer}" | tr '\n' ' ' | cut -c1-300)"
+  win_journal_try "$1" || return 1
+  WIN_JOURNAL=$1
+}
+
+# win_journal_try DEV: does ntfs3 get through the journal? It writes as it goes and can give
+# up halfway. So it is asked on a layer over the volume (a snapshot of the device mapper):
+# what it writes there stays in memory and is thrown away.
+win_journal_try() {
+  local dev=$1 f m loop="" lay why="no layer over the volume could be made to try it on" rc=1
+  f=$(mktemp) && m=$(mktemp -d) || return 1
+  # The file takes room only for what is written: the journal itself, 64 MB as a rule, and some more.
+  if truncate -s 4G "$f" && loop=$(losetup -f --show "$f" 2>/dev/null) &&
+     dmsetup create --noudevsync hcimig-try --table "0 $(blockdev --getsz "$dev") snapshot $dev $loop N 8" >/dev/null 2>&1; then
+    lay=/dev/dm-$(dmsetup info -c --noheadings -o minor hcimig-try | tr -d ' ')
+    if why=$(mount -t ntfs3 -o rw,noatime "$lay" "$m" 2>&1) && ! grep -q " $m ntfs3 ro" /proc/mounts; then rc=0
+    else why=$(ntfs3_said "${why:-mounted read-only}" "$lay"); fi
+    umount "$m" 2>/dev/null
+    dmsetup remove --noudevsync --retry hcimig-try >/dev/null 2>&1
+  fi
+  [ -z "$loop" ] || losetup -d "$loop" 2>/dev/null
+  rm -f "$f"; rmdir "$m" 2>/dev/null
+  if [ "$rc" = 0 ]; then fact mount journal_ntfs3 "the kernel's driver gets through it, tried on a layer over the volume"
+  else fact mount journal_ntfs3 "not applied by the kernel's driver: $why"; fi
+  return $rc
+}
+
+# ntfs3_said WHY DEVICE: why mount failed, for the record: its own words, which are the same for
+# everything, and the last ones of the kernel's driver about that device.
+ntfs3_said() {
+  printf '%s; %s' "$(printf '%s' "$1" | tr '\n' ' ' | sed 's/^mount: [^ ]*: //; s/ *dmesg(1) may have .*//')" \
+    "$(dmesg 2>/dev/null | grep -F "${2##*/}" | grep -i ntfs | tail -n 2 | sed 's/^\[[^]]*\] *//' | tr '\r\n' '  ')" | cut -c1-400
+}
+
+# win_left_open DEV: its journal is open and stays so; the volume is as it was copied. For
+# starts_result: the new VM waits for a person before anything is done to the source.
+WIN_OPEN=""
+win_left_open() {
+  local why="Windows had not closed its system volume when this copy was made: it was running, or had lost its power. Its unfinished changes cannot be applied here, so nothing was changed in the copy. Shut Windows down on the source (shutdown /s /t 0) and copy it once more while it is off. A machine that is copied by the agent is started from the boot image for that"
+  if [ "$ADAPT" = 1 ]; then
+    WIN_OPEN=$why
+    warn "Windows volume $1: $why"
+  else
+    warn "Windows volume $1: Windows had not closed it when this copy was made, and its unfinished changes cannot be applied here, so nothing was changed in it. hcimig's agent is still in the copy: uninstall it on the new machine"
+  fi
+  mark mount fail "Windows volume $1: its journal cannot be applied here, nothing was written to it"
+}
 
 fix_windows() { # device
-  local dev=$1 cfg hive cs reg svc n=0 why=""
+  local dev=$1 cfg hive cs reg svc n=0 why="" enabled=""
   win_volume_begin
   mark mount start
   umount "$P" 2>/dev/null
   if [ "$(fstype_of "$dev")" = vfat ]; then
     mount -t vfat -o rw,noatime "$dev" "$P" 2>/dev/null || { warn "Windows volume $dev (FAT32) cannot be mounted read-write; its boot-start drivers were not enabled"; mark mount fail "Windows volume $dev cannot be mounted read-write"; return; }
+  elif ! win_journal "$dev"; then
+    win_left_open "$dev"; return
   elif ! why=$(mount -t ntfs3 -o rw,noatime "$dev" "$P" 2>&1) || grep -q " $P ntfs3 ro" /proc/mounts; then
     grep -q " $P ntfs3 ro" /proc/mounts && why="mounted read-only (the volume was not closed cleanly)"
     umount "$P" 2>/dev/null
-    fact mount ntfs3 "not used: $(printf '%s' "${why:-no reason given}" | tr '\n' ' ' | cut -c1-160)"
-    ntfs-3g.probe --readwrite "$dev" >/dev/null 2>&1; [ $? = 15 ] && WIN_JOURNAL=$dev
+    fact mount ntfs3 "not used: $(ntfs3_said "${why:-no reason given}" "$dev")"
+    [ "$WIN_JOURNAL" != "$dev" ] || { win_left_open "$dev"; return; }
     mount -t ntfs-3g -o rw,remove_hiberfile "$dev" "$P" 2>/dev/null || { warn "Windows volume $dev cannot be mounted read-write; its boot-start drivers were not enabled"; mark mount fail "Windows volume $dev cannot be mounted read-write"; return; }
   fi
   fact mount os windows
@@ -8092,13 +10795,14 @@ fix_windows() { # device
   hive=$(ci "$cfg" SYSTEM) || { umount "$P"; warn "Windows on $dev: SYSTEM hive not found"; mark mount fail "SYSTEM hive not found on $dev"; return; }
   log "Windows system volume on $dev"
   if [ "$WIN_JOURNAL" = "$dev" ]; then
-    warn "Windows volume $dev: the copy was made while Windows was writing, and the journal in which NTFS keeps its unfinished changes could not be applied. Files written in the last seconds before the copy may be missing or damaged; Windows is told to check this volume at its first start. For a whole copy shut the source down and copy once more"
-    fact mount journal "not applied; Windows checks the volume at its first start"
+    warn "Windows volume $dev: hcimig does not know everything in the journal of its unfinished changes, so the kernel's driver applied it. Look at the volume once on the new VM: chkdsk C: /scan (before Windows 8 and Server 2012: chkdsk C:) changes nothing and says whether something is wrong"
   fi
   win_hibernated "$P"   # before anything is written
+  hive_session   # until umount_windows
   local swv; swv=$(ci "$cfg" SOFTWARE 2>/dev/null) && log "RESULT os=windows|$(win_os_line "$swv")"
-  ga_windows "$hive"   # read only: the addresses in its settings (guestaddrs)
+  [ "$ADAPT" = 1 ] || ga_windows "$hive"
   mark mount ok "Windows system volume $dev mounted read-write"
+  new_needed "$P"
   if [ "$ADAPT" != 1 ]; then
     # Left as it is: opened only to take hcimig's own agent out of the copy.
     log "Windows on $dev: left as it is (adapt=0); only the copy of the hcimig agent is removed"
@@ -8110,12 +10814,23 @@ fix_windows() { # device
   mark registry start
   hive_settle "$hive" SYSTEM
   [ -n "$swv" ] && hive_settle "$swv" SOFTWARE
-  # The way back for hcimig's own changes; without room for it there is none.
-  if ! { win_room "$cfg" "$hive" && win_put "$hive" "$hive.hcimig-bak"; }; then
+  ga_windows "$hive"   # read only: the addresses in its settings (guestaddrs)
+  if [ "$WIN_TORN" = SYSTEM ]; then # nothing in it can be read: what is said below would not be true
+    mark registry fail "the registry file SYSTEM in this copy is damaged: nothing was changed in it"
+    mark unmount start; umount_windows "$dev"; mark unmount ok "Windows volume unmounted and written to disk"
+    return
+  fi
+  cs=$(hivexget "$hive" '\Select' Current 2>/dev/null | grep -o '[0-9]*' | head -1); cs=$(printf 'ControlSet%03d' "${cs:-1}")
+  # The way back for hcimig's own changes; without room for it there is none. These disks may have been
+  # adapted before, with no first start that has ended since: the file has those changes then, and the
+  # copy that was made before them stays.
+  if [ -f "$hive.hcimig-bak" ] && hivexsh "$hive" <<<"cd \\$cs\\Services\\hcimig-vmtools" >/dev/null 2>&1 &&
+     ! ci "$P" Windows Temp hcimig-firstboot hcimig-late.flag >/dev/null 2>&1; then
+    log "Windows: these disks were adapted before, and that first start has not ended: the copy of the SYSTEM registry file made then stays, without hcimig's changes"
+  elif ! { win_room "$cfg" "$hive" && win_put "$hive" "$hive.hcimig-bak"; }; then
     log "Windows: no room on $dev for a copy of the SYSTEM registry file as it was; it is changed without one"
     fact registry backup "none: no room on the volume"
   fi
-  cs=$(hivexget "$hive" '\Select' Current 2>/dev/null | grep -o '[0-9]*' | head -1); cs=$(printf 'ControlSet%03d' "${cs:-1}")
   reg=$(mktemp)
   echo 'Windows Registry Editor Version 5.00' > "$reg"; echo >> "$reg"
   for svc in atapi intelide pciide msahci storahci viostor vioscsi; do
@@ -8124,7 +10839,7 @@ fix_windows() { # device
     if hivexsh "$hive" <<<"cd \\$cs\\Services\\$svc\\StartOverride" >/dev/null 2>&1; then
       printf '[-HKEY_LOCAL_MACHINE\\SYSTEM\\%s\\Services\\%s\\StartOverride]\r\n\r\n' "$cs" "$svc" >> "$reg"
     fi
-    n=$((n+1)); enabled="${enabled:-} $svc"
+    n=$((n+1)); enabled="$enabled $svc"
   done
   # Windows XP / 2003 also need the controller in the critical device database.
   if hivexsh "$hive" <<<"cd \\$cs\\Control\\CriticalDeviceDatabase" >/dev/null 2>&1; then
@@ -8158,11 +10873,17 @@ EOF
   # Nor a blue screen from the drivers of a real processor.
   win_cpu_drivers "$P" "$hive" "$cs" "$reg"
   [ -n "$HW_CPU" ] && n=$((n+1))
+  # Nor a stop because Windows' own hypervisor cannot start.
+  win_vbs_must "$hive" "$cs" "$reg"
+  [ -n "$VBS_OUT" ] && n=$((n+1))
   # The stores of the source's shadow copies that were not read.
   win_dead_stores "$P"
   # The new VM's data disks online at the first start (the new-disk policy).
   win_disks_online "$P" "$hive" "$cs" "$reg"
   [ -n "$DISKS_SCHEDULED" ] && n=$((n+1))
+  # And not the originals of disks that came from iSCSI storage.
+  win_iscsi "$hive" "$cs" "$reg"
+  [ -n "$ISCSI_OUT" ] && n=$((n+1))
   # Should it stop at its first start, the reason stays on the screen.
   win_crash_screen "$hive" "$cs"
   # The old platform's tools: found, their services disabled, the
@@ -8174,14 +10895,14 @@ EOF
   [ -n "$XEN_OUT" ] && n=$((n+1))
   # One one-time service runs them all (network first).
   firstboot_windows "$P" "$cs" "$reg"
-  [ "$FIRSTBOOT_PLACED" = 1 ] && n=$((n+1))
+  [ -n "$FIRSTBOOT_PLACED$FIRSTBOOT_GONE" ] && n=$((n+1))
   if [ "$n" -gt 0 ] && hive_merge "$hive" SYSTEM "$reg"; then
-    log "Windows: boot-start enabled for inbox storage drivers:${enabled:-} ($cs)"
-    fact registry boot_start "${enabled:-}"
-    mark registry ok "boot-start enabled for inbox storage drivers:${enabled:-} ($cs)"
+    log "Windows: boot-start enabled for inbox storage drivers:$enabled ($cs)"
+    fact registry boot_start "$enabled"
+    mark registry ok "boot-start enabled for inbox storage drivers:$enabled ($cs)"
     WINDOWS_DONE=1
     if [ "$WIN_VIRTIO" = injected ] || [ "$WIN_NETKVM" = staged ]; then
-      local swh; swh=$(ci "$cfg" SOFTWARE) && { win_device_path "$swh" || warn "Windows: could not tell Windows where the other VirtIO drivers are ($HIVE_WHY); the disk driver itself is in place"; }
+      local swh; swh=$(ci "$cfg" SOFTWARE) && win_device_path "$swh"
       # A Windows before 10: so that it can install them by itself.
       [ -n "$swh" ] && win_trust_drivers "$swh"
     fi
@@ -8203,6 +10924,8 @@ EOF
     esac
     [ "$WIN_CARD" = rtl8139 ] && log "$WIN_CARD_RESULT"
     [ -n "$NET_RESULT" ] && log "RESULT network=$NET_RESULT"
+    wn_new_said "$hive" "$P"
+    [ "$FIRSTBOOT_PLACED" != 1 ] || look_result
     ot_flush
   else
     # The one-time service is not registered: nothing installs a driver
@@ -8211,9 +10934,10 @@ EOF
     if [ "$WIN_NETKVM" = present ]; then log "RESULT virtio_net=yes (Windows carries the VirtIO network driver: present)"
     else WIN_CARD=$(win_own_card "$P"); log "RESULT virtio_net=no (the registry could not be changed; the network cards become $WIN_CARD)"; fi
     [ "$WIN_CARD" = rtl8139 ] && log "$WIN_CARD_RESULT"
-    if [ -n "$NET_SCHEDULED" ]; then
+    if [ -n "$NET_SCHEDULED" ] && [[ $NET_RESULT == scheduled* ]]; then
       warn "network: the fixed settings are not given back: the one-time service could not be registered"
       log "RESULT network=not-restored (the registry could not be changed)"
+      [ -z "$WN_NEWADDRS" ] || log "RESULT new-addrs=not-set the registry could not be changed"
     elif [ -n "$NET_RESULT" ]; then
       log "RESULT network=$NET_RESULT"
     fi
@@ -8221,8 +10945,9 @@ EOF
     warn "Windows: the registry could not be changed: $HIVE_WHY"
     mark registry fail "the registry could not be changed: $HIVE_WHY"
   fi
-  rm -f "$reg"; sync
+  rm -f "$reg"
   agent_cleanup "$P" windows
+  [ -z "$swv" ] || soft_write "$swv"
   mark unmount start; umount_windows "$dev"; mark unmount ok "Windows volume unmounted and written to disk"
 }
 
@@ -8432,51 +11157,53 @@ ga_add() {
     case " $GUEST_ADDRS " in *" $ip "*) ;; *) GUEST_ADDRS="${GUEST_ADDRS:+$GUEST_ADDRS }$ip" ;; esac
   done
 }
-# ga_linux ROOT: the fixed addresses in a Linux system's network settings.
-ga_linux() {
-  local r=$1 f
-  for f in "$r"/etc/sysconfig/network-scripts/ifcfg-* "$r"/etc/sysconfig/network/ifcfg-*; do
-    [ -f "$f" ] || continue
-    case "$f" in *ifcfg-lo|*.bak|*.orig|*.rpmsave|*.rpmnew|*~) continue ;; esac
+# ga_of FILE: the fixed addresses in one of a Linux system's network files.
+ga_of() {
+  case "$1" in
+    *.bak|*.orig|*.rpmsave|*.rpmnew|*~|*/ifcfg-lo) ;;
     # IPADDR=192.0.2.10, IPADDR0=..., IPADDR_1='192.0.2.10/24' (SUSE)
-    ga_add $(sed -n -E "s/^[[:space:]]*IPADDR[_0-9A-Za-z]*=[\"']?([0-9.]+(\/[0-9]+)?).*/\1/p" "$f" 2>/dev/null)
-  done
-  for f in "$r"/etc/network/interfaces "$r"/etc/network/interfaces.d/*; do
-    [ -f "$f" ] || continue
-    ga_add $(sed -n -E 's/^[[:space:]]*address[[:space:]]+([0-9.]+(\/[0-9]+)?).*/\1/p' "$f" 2>/dev/null)
-  done
-  for f in "$r"/etc/netplan/*.yaml; do
-    [ -f "$f" ] || continue
+    */etc/sysconfig/network*/ifcfg-*) sed -n -E "s/^[[:space:]]*IPADDR[_0-9A-Za-z]*=[\"']?([0-9.]+(\/[0-9]+)?).*/\1/p" "$1" ;;
+    */etc/network/interfaces*) sed -n -E 's/^[[:space:]]*address[[:space:]]+([0-9.]+(\/[0-9]+)?).*/\1/p' "$1" ;;
     # A card's addresses are written with their prefix ("192.0.2.10/24"),
     # in one line after "addresses:" or as list items; name servers have
     # no prefix, routes ("- to: 10.0.0.0/8") do not start with an address.
-    ga_add $(grep -E "^[[:space:]]*(addresses:|-[[:space:]]*[\"']?[0-9])" "$f" 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}')
-  done
-  for f in "$r"/etc/NetworkManager/system-connections/*; do
-    [ -f "$f" ] || continue
+    */etc/netplan/*.yaml) grep -E "^[[:space:]]*(addresses:|-[[:space:]]*[\"']?[0-9])" "$1" | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}' ;;
     # address1=192.0.2.10/24,192.0.2.1 (the old form: addresses1=192.0.2.10;24;192.0.2.1;)
-    ga_add $(sed -n -E 's/^address(es)?[0-9]*=([0-9.]+).*/\2/p' "$f" 2>/dev/null)
-  done
-  for f in "$r"/etc/systemd/network/*.network; do
-    [ -f "$f" ] || continue
-    ga_add $(sed -n -E 's/^[[:space:]]*Address=([0-9.]+).*/\1/p' "$f" 2>/dev/null)
+    */etc/NetworkManager/system-connections/*) sed -n -E 's/^address(es)?[0-9]*=([0-9.]+).*/\2/p' "$1" ;;
+    */etc/systemd/network/*) sed -n -E 's/^[[:space:]]*Address=([0-9.]+).*/\1/p' "$1" ;;
+  esac 2>/dev/null
+}
+# ga_up FILE: those that a line of /etc/network/interfaces adds ("up ip addr add 192.0.2.11/24 dev eth0").
+ga_up() {
+  case "$1" in */etc/network/interfaces*) sed -n -E 's/^[[:space:]]*(pre-|post-)?up[[:space:]].*(addr(ess)?[[:space:]]+add|ifconfig[[:space:]]+[^[:space:]]+)[[:space:]]+([0-9.]+).*/\4/p' "$1" 2>/dev/null ;; esac
+}
+# ga_linux ROOT: the fixed addresses in a Linux system's network settings.
+ga_linux() {
+  local f
+  for f in "$1"/etc/sysconfig/network-scripts/ifcfg-* "$1"/etc/sysconfig/network/ifcfg-* "$1"/etc/network/interfaces "$1"/etc/network/interfaces.d/* \
+           "$1"/etc/netplan/*.yaml "$1"/etc/NetworkManager/system-connections/* "$1"/etc/systemd/network/*.network; do
+    [ -f "$f" ] && ga_add $(ga_of "$f"; ga_up "$f")
   done
   return 0
 }
-# ga_windows HIVE: the addresses in a Windows system's SYSTEM hive.
+# ga_windows HIVE: the addresses in a Windows system's SYSTEM hive, as Windows will have it at
+# its next start: what was set in the last hour can be only in the log beside it (winwrite).
 ga_windows() {
-  local hive=$1 cs key g lt now
+  local hive=$1 w="" cs key g v lt now
+  hive_known "$1" || { w=$(hive_work "$1" 2>/dev/null) && "$HCIMIG_BIN" hive settle "$1" "$w" >/dev/null 2>&1 && hive=$w; }
   cs=$(hivexget "$hive" '\Select' Current 2>/dev/null | grep -o '[0-9]*' | head -1); cs=$(printf 'ControlSet%03d' "${cs:-1}")
   key="\\$cs\\Services\\Tcpip\\Parameters\\Interfaces"
   now=$(date +%s)
   for g in $(printf 'cd %s\nls\n' "$key" | hivexsh "$hive" 2>/dev/null | tr -d '\r' | grep -E '^\{[0-9A-Fa-f-]+\}$'); do
-    if [ "$(hivexget "$hive" "$key\\$g" EnableDHCP 2>/dev/null | tr -d '\r' | head -1)" = 0 ]; then
-      ga_add $(hivexget "$hive" "$key\\$g" IPAddress 2>/dev/null | tr -d '\r' | tr ', ' '\n\n')
+    hive_get v "$hive" "$key\\$g" EnableDHCP
+    if [ "$v" = 0 ]; then
+      hive_get v "$hive" "$key\\$g" IPAddress all; ga_add ${v//,/ }
     else
-      lt=$(hivexget "$hive" "$key\\$g" LeaseTerminatesTime 2>/dev/null | tr -cd '0-9' | cut -c1-12)
-      [ -n "$lt" ] && [ "$lt" -gt "$now" ] && ga_add $(hivexget "$hive" "$key\\$g" DhcpIPAddress 2>/dev/null | tr -d '\r' | tr ', ' '\n\n')
+      hive_get lt "$hive" "$key\\$g" LeaseTerminatesTime digits; lt=${lt:0:12}
+      [ -n "$lt" ] && [ "$lt" -gt "$now" ] && { hive_get v "$hive" "$key\\$g" DhcpIPAddress all; ga_add ${v//,/ }; }
     fi
   done
+  [ -z "$w" ] || { hive_ask close "" || true; rm -f "$w"; }
   return 0
 }
 # ga_result: the lines the receiver and the manager read, when something was
@@ -8529,7 +11256,7 @@ for dev in $(all_blockdevs); do
       umount "$P"
       [ "$iswin" = 1 ] && { FOUND_OS=1; fact detect windows_system "$dev"; if as_is_skip windows; then AS_IS_LEFT=$((AS_IS_LEFT+1)); log "Windows on $dev: left as it is (adapt=0), not opened"; else
         wdone=$WINDOWS_DONE; WINDOWS_DONE=0; fix_windows "$dev"
-        if [ "$WINDOWS_DONE" != 0 ]; then starts_is yes; else starts_is unknown "the Windows on $dev could not be given the drivers for the new VM's disk (see the WARN lines)"; WINDOWS_DONE=$wdone; fi
+        starts_windows "$dev"; [ "$WINDOWS_DONE" != 0 ] || WINDOWS_DONE=$wdone
       fi; } ;;
   esac
 done
@@ -8590,6 +11317,7 @@ if [ "$FOUND_OS" != 1 ]; then
   fi
 fi
 starts_result
+own_left
 [ "$FIRMWARE" = uefi ] && log "reminder: this guest boots with UEFI; the VM firmware must be UEFI"
 ga_result
 fact cleanup warnings "$WARNINGS"

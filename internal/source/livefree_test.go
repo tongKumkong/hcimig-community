@@ -16,11 +16,20 @@ type modelVolume struct {
 	data  []byte
 	used  []bool
 	wrote map[int]bool // the record of writes since the last cut
+	// With these two set: what is not on the disk yet, and the page file.
+	cached map[int]byte
+	page   map[int]bool
 }
 
 func (m *modelVolume) work(n int) {
 	for ; n > 0; n-- {
 		c := m.r.Intn(len(m.data))
+		if m.page != nil && m.r.Intn(6) == 0 {
+			m.pageOrCache(c)
+			continue
+		}
+		delete(m.cached, c)
+		delete(m.page, c)
 		switch {
 		case m.used[c] && m.r.Intn(3) == 0:
 			m.used[c] = false // deleted: nothing is written there
@@ -28,6 +37,30 @@ func (m *modelVolume) work(n int) {
 			m.used[c] = true // taken without a write
 		default:
 			m.used[c], m.data[c], m.wrote[c] = true, byte(1+m.r.Intn(255)), true
+		}
+	}
+}
+
+// pageOrCache: cluster c is written to later, or gets to the page file, or
+// what is in memory gets to the disk.
+func (m *modelVolume) pageOrCache(c int) {
+	switch m.r.Intn(3) {
+	case 0:
+		if !m.page[c] {
+			m.used[c], m.cached[c] = true, byte(1+m.r.Intn(255))
+		}
+	case 1:
+		if !m.used[c] {
+			m.used[c], m.page[c] = true, true
+		}
+	default:
+		for k := range m.data {
+			at := (c + k) % len(m.data)
+			if b, ok := m.cached[at]; ok {
+				m.data[at], m.wrote[at] = b, true
+				delete(m.cached, at)
+				return
+			}
 		}
 	}
 }

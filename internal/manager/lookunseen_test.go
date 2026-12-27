@@ -22,6 +22,12 @@ func TestAddressLookOfASourceOffAlready(t *testing.T) {
 		t.Errorf("off already: %q", got)
 		return
 	}
+	// Its settings name VLANs, and not which address is in which.
+	src.SeenWithin = &inventory.Within{Tagged: "10,20-22"}
+	if got := m.lookUnseen(j, src, false); !strings.HasPrefix(got, ". It was asked without a VLAN number, so not in the tagged VLANs of this system (10, 20-22). The source was off for this look") {
+		t.Errorf("addresses in VLANs: %q", got)
+	}
+	src.SeenWithin = nil
 	// Started outside hcimig since: it is not said to be off.
 	j.SrcStarted = &SrcStarted{Seen: time.Now()}
 	if got := m.lookUnseen(j, src, false); strings.Contains(got, "off already") {

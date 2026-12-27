@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/platform"
 	"hcimig/internal/proto"
 	"hcimig/internal/transfer"
 )
@@ -55,7 +56,9 @@ type fakeSnap struct {
 
 type fakeVM struct {
 	id, name, power, guest, firmware, tools string
-	hwv                                     string // config.version; "" = vmx-13
+	hwv                                     string            // config.version; "" = vmx-13
+	alloc                                   map[string]string // config.cpuAllocation, config.memoryAllocation, as set by a person
+	diskMore                                string            // of each disk device
 	guestID                                 string
 	cpus                                    int
 	mem                                     int64
@@ -67,6 +70,7 @@ type fakeVM struct {
 	ctrls            string // controller <device> XML (already rendered, element name placeholder %s)
 	disks            []fakeDisk
 	nics             string
+	guestNet         string   // what VMware Tools say of its cards (<GuestNicInfo> ...); "": nothing
 	nicEdits, nicRaw []string // what ReconfigVM_Task was asked to do to devices
 	networks         string
 	bootKey          int
@@ -114,6 +118,9 @@ type fakeVM struct {
 	uuid, instUUID string
 	custom         map[string]string
 	more           map[string]string // property path -> <val> XML (hostclock_test.go)
+	// stops: what its log says, in microseconds, each time a snapshot was made
+	// (0) and removed (1) (stood_test.go).
+	stops [2][]int
 }
 
 type fakeTask struct {
@@ -130,9 +137,13 @@ type fakeVC struct {
 	softExpiry bool   // an ended session is answered inside RetrievePropertiesEx, not as a SOAP fault
 	version    string // about.version; "": 6.5.0
 	folderSays int    // the status /folder answers everything with, 0: it serves
+	logSays    int    // the same for the log of a VM; 200: all of it, whatever is asked for
 	// perf: how long the VM's writes and reads take, in ms (QueryPerf; nil:
 	// this server has no performance counters), by the samples asked for.
-	perf     func(samples int) (write, read int)
+	perf func(samples int) (write, read int)
+	// day: what its disks moved and its processors did in an hour of the last day,
+	// by the hour in UTC (stood_test.go).
+	day      func(hour int) (disk, cpu int)
 	srv      *httptest.Server
 	mu       sync.Mutex
 	apiType  string
@@ -182,6 +193,8 @@ type fakeVC struct {
 	deny      map[string]bool // privilege ids the account lacks
 	noPrivAPI bool            // HasPrivilegeOnEntity is unknown (old server)
 	licence   [2]string       // editionKey, name ("" = an evaluation licence)
+	licProps  string          // <properties> of it
+	assigned  string          // <returnval> of QueryAssignedLicenses ("": this server has no such manager)
 	privAsked []string        // entities HasPrivilegeOnEntity was asked about
 	restrict  bool            // write calls fail with RestrictedVersion (free licence)
 
@@ -206,6 +219,10 @@ type fakeVC struct {
 	// hostAhead: the clock of the ESXi host against the right time
 	// (hostclock_test.go).
 	hostAhead time.Duration
+
+	// starts, startsOn: the start list of host-9 (autostart_test.go).
+	starts   []fakeStart
+	startsOn bool
 
 	// onCall (power_test.go): what becomes of the nth call of a method: "" as
 	// usual, "503" vCenter is not there, "lost" it is carried out and the line
@@ -412,12 +429,19 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		}
 		f.clock++
 		return `<returnval>` + f.now() + `</returnval>`, false
+	case "QueryAssignedLicenses":
+		return f.assigned, false
 	case "QueryDateTime":
 		return f.hostTime(w, req)
+	case "ReconfigureAutostart":
+		return f.setStart(w, req)
 	case "QueryEvents":
 		return f.events(w, req)
 	case "QueryPerf":
 		// One disk with 100 operations a second, one that nobody uses.
+		if req.str("querySpec", "intervalId") == "300" {
+			return f.lastDay(req.child("querySpec")), false
+		}
 		n := int(req.child("querySpec").int64("maxSample"))
 		wr, rd := f.perf(n)
 		var b strings.Builder
@@ -425,6 +449,10 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 			b.WriteString("<sampleInfo><timestamp>2026-01-01T00:00:00Z</timestamp><interval>20</interval></sampleInfo>")
 		}
 		for _, m := range req.child("querySpec").children("metricId") {
+			if id := m.str("counterId"); id == "170" { // its processors, 22.5% busy: one series
+				b.WriteString("<value><id>" + tag("counterId", id) + tag("instance", "") + "</id>" + strings.Repeat(tag("value", "2250"), n) + "</value>")
+				continue
+			}
 			for disk, v := range map[string]map[string]int{"scsi0:0": {"171": rd, "172": wr, "173": 100, "174": 100}, "scsi0:1": {"171": -1, "172": 0, "173": -1, "174": 0}} {
 				b.WriteString("<value><id>" + tag("counterId", m.str("counterId")) + tag("instance", disk) + "</id>" + strings.Repeat(tag("value", strconv.Itoa(v[m.str("counterId")])), n) + "</value>")
 			}
@@ -510,6 +538,7 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		sn := fakeSnap{id: fmt.Sprintf("snapshot-%d", f.nextID), name: req.str("name"), desc: req.str("description"), changeID: fmt.Sprintf("%s/%d", vm.ctkID(), vm.changeGen)}
 		vm.snaps = append(vm.snaps, sn)
 		f.created = append(f.created, sn.name)
+		f.stoodStill(vm, 0)
 		return f.newTask(true, `<result type="VirtualMachineSnapshot" xsi:type="ManagedObjectReference">`+sn.id+`</result>`), false
 	case "RemoveSnapshot_Task":
 		id := req.str("_this")
@@ -521,6 +550,7 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 					}
 					vm.snaps = append(vm.snaps[:i], vm.snaps[i+1:]...)
 					f.removed = append(f.removed, sn.name)
+					f.stoodStill(vm, 1)
 					vm.unmerged = vm.unmerged || vm.leavesDelta || vm.failsAtMerge
 					if vm.failsAtMerge {
 						return f.newTask(false, taskFault("FileLocked", "Unable to access file since it is locked", "")), false
@@ -533,6 +563,9 @@ func (f *fakeVC) dispatch(w http.ResponseWriter, req *node) (string, bool) {
 		return "", true
 	case "ReconfigVM_Task":
 		vm := f.vms[req.str("_this")]
+		if a := req.child("spec").child("annotation"); a != nil {
+			vm.annotation = a.str()
+		}
 		if req.str("spec", "changeTrackingEnabled") == "true" {
 			vm.cbtAsked++
 			if !vm.cbt && vm.cbtOff > 0 {
@@ -761,6 +794,7 @@ func (vm *fakeVM) deviceXML(elem string, snap *fakeSnap) string {
 		for _, id := range d.filters {
 			capx += "<iofilter>" + id + "</iofilter>"
 		}
+		capx += vm.diskMore
 		fmt.Fprintf(&b, `<%s xsi:type="VirtualDisk"><key>%d</key><deviceInfo><label>%s</label><summary>x</summary></deviceInfo><backing xsi:type="%s"><fileName>%s</fileName><datastore type="Datastore">%s</datastore><diskMode>%s</diskMode><thinProvisioned>true</thinProvisioned>%s%s</backing><controllerKey>%d</controllerKey><unitNumber>%d</unitNumber>%s</%s>`,
 			elem, d.key, esc(d.label), bt, esc(d.file), ds, mode, d.extra, chg, d.ctrl, d.unit, capx, elem)
 	}
@@ -807,6 +841,9 @@ func (f *fakeVC) vmProp(vm *fakeVM, p string) (string, bool) {
 	case "runtime.powerState":
 		return val("VirtualMachinePowerState", vm.power), true
 	case "runtime.host":
+		if v, ok := vm.more[p]; ok {
+			return v, true
+		}
 		return `<val xsi:type="ManagedObjectReference" type="HostSystem">host-9</val>`, true
 	case "parent":
 		return `<val xsi:type="ManagedObjectReference" type="Folder">group-v31</val>`, true
@@ -833,6 +870,12 @@ func (f *fakeVC) vmProp(vm *fakeVM, p string) (string, bool) {
 			return "", false
 		}
 		return val("xsd:string", esc(vm.guestID)), true
+	case "config.cpuAllocation", "config.memoryAllocation":
+		a := vm.alloc[p]
+		if a == "" {
+			a = "<reservation>0</reservation><expandableReservation>false</expandableReservation><limit>-1</limit><shares><shares>2000</shares><level>normal</level></shares>"
+		}
+		return val("ResourceAllocationInfo", a), true
 	case "config.hardware.numCPU":
 		return val("xsd:int", strconv.Itoa(vm.cpus)), true
 	case "config.hardware.memoryMB":
@@ -897,6 +940,8 @@ func (f *fakeVC) vmProp(vm *fakeVM, p string) (string, bool) {
 			return "", false
 		}
 		return val("VirtualMachineSnapshotInfo", vm.snapTree()), true
+	case "guest.net":
+		return val("ArrayOfGuestNicInfo", vm.guestNet), vm.guestNet != ""
 	case "guest.toolsRunningStatus":
 		st := vm.tools
 		if st == "" {
@@ -995,7 +1040,10 @@ func (f *fakeVC) object(w http.ResponseWriter, ref moRef, paths []string) (strin
 		if ed == "" {
 			ed, name = "eval", "Evaluation Mode"
 		}
-		add("licenses", val("ArrayOfLicenseManagerLicenseInfo", `<LicenseManagerLicenseInfo xsi:type="LicenseManagerLicenseInfo"><licenseKey>00000-00000-00000-00000-00000</licenseKey><editionKey>`+ed+`</editionKey><name>`+esc(name)+`</name><total>0</total></LicenseManagerLicenseInfo>`))
+		add("licenses", val("ArrayOfLicenseManagerLicenseInfo", `<LicenseManagerLicenseInfo xsi:type="LicenseManagerLicenseInfo"><licenseKey>00000-00000-00000-00000-00000</licenseKey><editionKey>`+ed+`</editionKey><name>`+esc(name)+`</name><total>0</total>`+f.licProps+`</LicenseManagerLicenseInfo>`))
+		if f.assigned != "" {
+			add("licenseAssignmentManager", `<val xsi:type="ManagedObjectReference" type="LicenseAssignmentManager">LicenseAssignmentManager</val>`)
+		}
 	case "Task":
 		t := f.tasks[ref.Value]
 		if t.name != "" {
@@ -1076,6 +1124,10 @@ func (f *fakeVC) folder(w http.ResponseWriter, r *http.Request) {
 		fail503 = true
 	}
 	ignore, failReads := f.ignoreRange, f.failReads
+	logSays := 0
+	if strings.HasSuffix(rel, ".log") {
+		logSays = f.logSays
+	}
 	lat, rate := f.latency, f.perReqRate
 	f.mu.Unlock()
 	time.Sleep(lat)
@@ -1091,7 +1143,11 @@ func (f *fakeVC) folder(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "busy", 503)
 		return
 	}
-	if rng == "" || ignore {
+	if logSays > 200 {
+		http.Error(w, "the file is in use", logSays)
+		return
+	}
+	if rng == "" || ignore || logSays == 200 {
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(200)
 		w.Write(data)
@@ -1194,7 +1250,7 @@ func (f *fakeVC) webVM(id, power string) (*fakeVM, [][]byte) {
 			{key: 2001, ctrl: 1000, unit: 1, label: "Hard disk 2", file: "[datastore 1] web01/web01_1.vmdk", capacity: size2},
 			{key: 2000, ctrl: 1000, unit: 0, label: "Hard disk 1", file: "[datastore 1] web01/web01.vmdk", capacity: size1},
 		},
-		nics: `<%s xsi:type="VirtualVmxnet3"><key>4001</key><deviceInfo><label>Network adapter 2</label></deviceInfo><backing xsi:type="VirtualEthernetCardDistributedVirtualPortBackingInfo"><port><switchUuid>50 1</switchUuid><portgroupKey>dvportgroup-7</portgroupKey></port></backing><addressType>assigned</addressType><macAddress>00:50:56:AA:00:02</macAddress></%s>` +
+		nics: `<%s xsi:type="VirtualVmxnet3"><key>4001</key><deviceInfo><label>Network adapter 2</label></deviceInfo><backing xsi:type="VirtualEthernetCardDistributedVirtualPortBackingInfo"><port><switchUuid>50 1</switchUuid><portgroupKey>dvportgroup-7</portgroupKey></port></backing><slotInfo xsi:type="VirtualDevicePciBusSlotInfo"><pciSlotNumber>1184</pciSlotNumber></slotInfo><addressType>assigned</addressType><macAddress>00:50:56:AA:00:02</macAddress></%s>` +
 			`<%s xsi:type="VirtualE1000e"><key>4000</key><deviceInfo><label>Network adapter 1</label></deviceInfo><backing xsi:type="VirtualEthernetCardNetworkBackingInfo"><deviceName>VM Network</deviceName><network type="Network">network-5</network></backing><addressType>assigned</addressType><macAddress>00:50:56:aa:00:01</macAddress></%s>`,
 		networks: `<ManagedObjectReference type="Network" xsi:type="ManagedObjectReference">network-5</ManagedObjectReference><ManagedObjectReference type="DistributedVirtualPortgroup" xsi:type="ManagedObjectReference">dvportgroup-7</ManagedObjectReference>`,
 	}
@@ -1306,7 +1362,14 @@ func TestAVMIsFoundWithoutListingTheInventory(t *testing.T) {
 	if _, err := c.FindVM("vm-2", "tpl2"); err == nil || !strings.Contains(err.Error(), "is a template") {
 		t.Fatal(err)
 	}
-	if _, err := c.FindVM("vm-9", "web09"); err == nil || !strings.Contains(err.Error(), "0 matches") {
+	// One that was deleted: said so by its id, and not looked for in the list,
+	// each time its reader is started again.
+	var gone platform.NoVM
+	n := f.count("CreateContainerView")
+	if _, err := c.FindVM("vm-9", "web09"); !errors.As(err, &gone) || f.count("CreateContainerView") != n {
+		t.Fatalf("%v, %d listings", err, f.count("CreateContainerView")-n)
+	}
+	if _, err := c.FindVM("web09", "web09"); !errors.As(err, &gone) || !strings.Contains(err.Error(), "0 matches") {
 		t.Fatal(err)
 	}
 }
@@ -1430,6 +1493,39 @@ func TestInventoryMapping(t *testing.T) {
 		m.NICs[1].MAC != "00:50:56:aa:00:02" || m.NICs[1].Network != "DPG-dvportgroup-7" {
 		t.Fatalf("nics: %+v", m.NICs)
 	}
+	// What Linux calls them by their slot; a host that does not say it: nothing.
+	if m.NICs[0].Slot != "" || m.NICs[1].Slot != "ens161" || slotName(192) != "ens192" || slotName(33) != "ens33" || slotName(-1) != "" || slotName(1<<13) != "" {
+		t.Fatalf("names by the slot: %+v", m.NICs)
+	}
+	// Where Windows finds them, and what VMware Tools saw on them.
+	if m.NICs[0].Seat != "" || m.NICs[1].Seat != "slot:161 15ad:07b0" || m.NICs[1].Seen != nil {
+		t.Fatalf("seats: %+v", m.NICs)
+	}
+	f.vms["vm-1"].guestNet = `<GuestNicInfo><network>VM Network</network><ipAddress>192.0.2.12</ipAddress><ipAddress>fe80::250:56ff:feaa:2</ipAddress><ipAddress>2001:db8::12</ipAddress><connected>true</connected><deviceConfigId>4001</deviceConfigId></GuestNicInfo>` +
+		`<GuestNicInfo><ipAddress>172.17.0.1</ipAddress><connected>true</connected><deviceConfigId>-1</deviceConfigId></GuestNicInfo>`
+	if m, _ = c.Inventory("vm-1"); m.NICs[0].Seen != nil || strings.Join(m.NICs[1].Seen, " ") != "192.0.2.12 2001:db8::12" || m.NICs[1].DHCP != "" {
+		t.Fatalf("addresses seen by the platform: %+v", m.NICs)
+	}
+	given := func(origin string) string {
+		return `<GuestNicInfo><ipAddress>192.0.2.12</ipAddress><deviceConfigId>4001</deviceConfigId><ipConfig><ipAddress><ipAddress>192.0.2.12</ipAddress><prefixLength>24</prefixLength><origin>` + origin +
+			`</origin><state>preferred</state></ipAddress><ipAddress><ipAddress>fe80::250:56ff:feaa:2</ipAddress><prefixLength>64</prefixLength><origin>linklayer</origin></ipAddress></ipConfig></GuestNicInfo>`
+	}
+	for origin, dhcp := range map[string]string{"dhcp": "192.0.2.12", "manual": ""} {
+		f.vms["vm-1"].guestNet = given(origin)
+		if m, _ = c.Inventory("vm-1"); m.NICs[1].DHCP != dhcp {
+			t.Fatalf("an address whose origin is %q: %+v", origin, m.NICs[1])
+		}
+	}
+	f.vms["vm-1"].guestNet = ""
+	// Its system can be asked to shut down only while VMware Tools run in it.
+	if m.ShutdownNeeds != "" {
+		t.Fatalf("with VMware Tools: %q", m.ShutdownNeeds)
+	}
+	f.vms["vm-1"].tools = "guestToolsNotRunning"
+	if m, _ = c.Inventory("vm-1"); m.ShutdownNeeds != "VMware Tools" {
+		t.Fatalf("without VMware Tools: %q", m.ShutdownNeeds)
+	}
+	f.vms["vm-1"].tools = ""
 	// A virtual TPM is a device of its own.
 	if m.TPM != "none" {
 		t.Fatalf("a VM without a VirtualTPM device: TPM %q", m.TPM)

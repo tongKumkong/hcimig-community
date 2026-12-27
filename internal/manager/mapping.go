@@ -413,7 +413,7 @@ func (m *Manager) scpRuleTargets(mp *Mappings) error {
 		if t == nil || t.Pool == "" {
 			return nil
 		}
-		if t.SCP == "" {
+		if t.SCP = m.scpNamed(t); t.SCP == "" {
 			switch len(scps) {
 			case 0:
 				return fmt.Errorf("%s: an SCP pool needs an SCP connection: add one first (Connections, kind scp)", what)
@@ -509,7 +509,8 @@ func orDash(s string) string {
 // m.mu held; SCP figures come from the cache (a *needSCP error asks the
 // caller to read them first). a: the account asking (nil: an admin); an
 // SCP target must name a tenant in its scope before anything SCP says
-// about the target is looked at (scpTargetInScope).
+// about the target is looked at (scpTargetInScope). With an error of SCP's
+// about the rest of the target, dst is the pool's destination all the same.
 func (m *Manager) resolveTarget(mp *Mappings, given *Target, destination string, o *Origin, name string, nics []dest.NICSpec, waveT *Target, a *Account) (t *Target, dst string, err error) {
 	if given != nil && given.Pool == "" && (given.Tenant != "" || given.Group != "" || given.CreateGroup) {
 		return nil, "", errNeedsPool
@@ -557,7 +558,7 @@ func (m *Manager) resolveTarget(mp *Mappings, given *Target, destination string,
 			return nil, "", err
 		}
 		if err := m.scpComplete(t, nics); err != nil {
-			return nil, "", err
+			return nil, t.Destination, err
 		}
 	} else {
 		// A tenant or a VM group is a place in SCP, reached through a
@@ -752,14 +753,16 @@ type resolveNeed struct {
 }
 
 type resolveItem struct {
-	Ref      string      `json:"ref,omitempty"`
-	Name     string      `json:"name"`
-	Node     string      `json:"node,omitempty"`
-	Origin   *Origin     `json:"origin,omitempty"`
-	Rule     string      `json:"rule"`
-	Target   *Target     `json:"target"`
-	Need     resolveNeed `json:"need"`
-	Problems []string    `json:"problems"`
+	Ref    string      `json:"ref,omitempty"`
+	Name   string      `json:"name"`
+	Node   string      `json:"node,omitempty"`
+	Origin *Origin     `json:"origin,omitempty"`
+	Rule   string      `json:"rule"`
+	Target *Target     `json:"target"`
+	Need   resolveNeed `json:"need"`
+	// Off: it is switched off, and its new VM is left off too with off_stays_off.
+	Off      bool     `json:"off,omitempty"`
+	Problems []string `json:"problems"`
 	// Networks: each card's source network and where it goes, also when
 	// the target as a whole could not be resolved (round 5).
 	Networks []resolveCard `json:"networks"`
@@ -886,7 +889,8 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		add := func(v *vmRow) {
-			it := &resolveItem{Ref: v.Ref, Name: v.Name, Origin: v.Origin.lean(), Need: resolveNeed{CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskMB: v.DiskBytes >> 20}}
+			it := &resolveItem{Ref: v.Ref, Name: v.Name, Origin: v.Origin.lean(), Need: resolveNeed{CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskMB: v.DiskBytes >> 20},
+				Off: c.Kind != "hci" && powerSays(v.Power) == "off"} // (a VM of an HCI has to be off to be read)
 			if it.Origin == nil {
 				it.Origin = &Origin{Connection: c.Name}
 			}
@@ -922,8 +926,7 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 				fail(w, 400, errors.New("a scope in selects is empty: name a datacenter, cluster, host, folder, q or power, or say all"))
 				return
 			}
-			fs = append(fs, vmFilter{q: strings.ToLower(strings.TrimSpace(s.Q)), datacenter: s.Datacenter, cluster: s.Cluster, host: s.Host,
-				folder: strings.Trim(s.Folder, "/"), power: s.Power})
+			fs = append(fs, s.filter())
 		}
 		for i := range l.Rows {
 			if seen[l.Rows[i].Ref] {
@@ -952,7 +955,7 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 		// What the default gives: software RAID as plain disks.
 		spec := dest.SpecFor(jobMachine(&Job{Plain: n.Machine.Plain.HasChanges(), CardsLeft: cardsLeftOf(n.Machine)}, n.Machine), n.Name, false)
 		it := &resolveItem{Node: id, Name: n.Name, Origin: n.Origin.lean(), nics: spec.NICs, diskMB: spec.DiskMB,
-			Need: resolveNeed{CPUs: spec.CPUs, MemoryMB: spec.MemoryMB}}
+			Need: resolveNeed{CPUs: spec.CPUs, MemoryMB: spec.MemoryMB}, Off: canBeFoundOff(n) && m.srcKnownOff(&Job{SourceNode: id})}
 		for _, d := range spec.DiskMB {
 			it.Need.DiskMB += d
 		}
@@ -1049,15 +1052,21 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 			keys = append(keys, k)
 		}
 		tt.Machines++
-		tt.CPUs += it.Need.CPUs
+		cores := m.takesCores(t.Destination, it.Need.CPUs)
+		tt.CPUs += cores
 		tt.MemoryMB += it.Need.MemoryMB
 		tt.DiskMB += it.Need.DiskMB
 		if t.Pool != "" {
-			tt.need = append(tt.need, scpNeedItem{cores: it.Need.CPUs, memMB: it.Need.MemoryMB, diskMB: it.Need.DiskMB})
+			tt.need = append(tt.need, scpNeedItem{cores: cores, memMB: it.Need.MemoryMB, diskMB: it.Need.DiskMB})
 		}
 	}
 	sort.Strings(keys)
-	out := []*resolveTotal{}
+	out, off := []*resolveTotal{}, 0
+	for _, it := range items {
+		if it.Off && it.Target != nil && len(it.Problems) == 0 {
+			off++
+		}
+	}
 	for _, k := range keys {
 		tt := totals[k]
 		tt.Capacity = m.capacityFor(tt.Destination, tt.MemoryMB, tt.DiskMB)
@@ -1075,7 +1084,7 @@ func (m *Manager) hResolve(w http.ResponseWriter, r *http.Request) {
 		out = append(out, tt)
 	}
 	m.mu.Unlock()
-	writeJSON(w, 200, map[string]interface{}{"items": items, "totals": out, "unmatched": unmatched})
+	writeJSON(w, 200, map[string]interface{}{"items": items, "totals": out, "unmatched": unmatched, "off": off})
 }
 
 // capacityFor: the destination's last known room against a total. m.mu held.

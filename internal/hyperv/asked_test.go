@@ -218,7 +218,7 @@ func TestCheckpointHyperVDoesNotNameIsNotGuessed(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "did not say which of 2 new ones it is") || len(r.fakeHV.removed) != 0 || !strings.Contains(said.String(), "-Name 'two' | Remove-VMSnapshot") {
 		t.Fatalf("%v; removed %v\n%s", err, r.fakeHV.removed, said.String())
 	}
-	sc := scriptRCTCheckpoint(vmID, "hcimig-x")
+	sc := scriptRCTCheckpoint(vmID, "hcimig-x", true)
 	if strings.Contains(sc, "Sort-Object") || strings.Count(sc, "\n  Say-Job $r")+strings.Count(sc, "\nSay-Job $r") != 3 || !strings.Contains(sc, "$had -notcontains") {
 		t.Fatalf("the script:\n%s", sc)
 	}

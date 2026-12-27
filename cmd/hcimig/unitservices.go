@@ -77,15 +77,17 @@ func (l linuxServices) show(u string) (map[string]string, error) {
 	for _, p := range []string{"Id", "LoadState", "ActiveState", "Result", "CanStart", "CanStop", "Transient", "RequiredBy", "RequisiteOf", "BoundBy", "ConsistsOf", "PropagatesStopTo", "TriggeredBy"} {
 		args = append(args, "-p", p)
 	}
-	out, _, err := l.run(time.Minute, "systemctl", append(args, u)...)
-	if err != nil {
-		return nil, fmt.Errorf("systemctl show: %v: %s", err, clipOut(out))
-	}
+	// Some systemctl end with 1 when they do not know one of these, and have said the
+	// others (RHEL 7, for PropagatesStopTo). So it goes by what is said.
+	out, code, err := l.run(time.Minute, "systemctl", append(args, u)...)
 	m := map[string]string{}
 	for _, line := range strings.Split(out, "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			m[k] = strings.TrimSpace(v)
 		}
+	}
+	if err != nil && (code != 1 || m["ActiveState"] == "") {
+		return nil, fmt.Errorf("systemctl show: %v: %s", err, clipOut(out))
 	}
 	if m["ActiveState"] == "" {
 		return nil, fmt.Errorf("systemctl's answer was not understood: %s", clipOut(out))

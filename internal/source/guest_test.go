@@ -17,6 +17,22 @@ func TestGuestIdentity(t *testing.T) {
 		t.Fatalf("unchanged machine expected, got %+v", m)
 	}
 
+	// The VLANs of the system on the disks, not those of the image that runs. On which of two
+	// cards they are is not known.
+	card := func(tagged string) inventory.NIC {
+		return inventory.NIC{Name: "eth0", Within: &inventory.Within{Tagged: tagged}}
+	}
+	for look, want := range map[string]string{`{}`: "", `{"within":{"tagged":"10,20"}}`: "10,20"} {
+		one := &inventory.Machine{NICs: []inventory.NIC{card("7")}}
+		two := &inventory.Machine{NICs: []inventory.NIC{card("7"), card("8")}}
+		for _, m := range []*inventory.Machine{one, two} {
+			guestIdentity(m, env(map[string]string{"HCIMIG_BOOT_IMAGE": "1", "HCIMIG_GUEST_LOOK": look}))
+		}
+		if w := one.NICs[0].Within; want == "" && w != nil || want != "" && (w == nil || w.Tagged != want) || two.NICs[0].Within != nil || two.NICs[1].Within != nil {
+			t.Fatalf("%s: %+v %+v", look, w, two.NICs)
+		}
+	}
+
 	// A Windows system found by the boot image.
 	m = &inventory.Machine{Hostname: "hcimig", OS: "Ubuntu 24.04 LTS", Kernel: "6.8.0", Platform: "linux"}
 	guestIdentity(m, env(map[string]string{

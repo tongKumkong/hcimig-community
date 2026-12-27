@@ -2,7 +2,7 @@ package source
 
 import (
 	"encoding/binary"
-	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -132,7 +132,7 @@ type fakeRecords struct {
 func (f fakeRecords) Record(num int64) ([]byte, error) {
 	r, ok := f.recs[num]
 	if !ok {
-		return nil, errors.New("not in use")
+		return nil, fmt.Errorf("file record %d is %w", num, errRecordFree)
 	}
 	rec := append([]byte(nil), r...)
 	return rec, fixupRecord(rec, 512)

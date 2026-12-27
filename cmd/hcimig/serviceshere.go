@@ -13,6 +13,7 @@ import (
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
+	"hcimig/internal/source"
 	"hcimig/internal/trace"
 )
 
@@ -96,24 +97,66 @@ func canStopServices(src *passSource) bool {
 	return servicesKnown() && shutsDownThisMachine(src) && os.Getenv("HCIMIG_BOOT_IMAGE") != "1" && !bootImage()
 }
 
+// startOnNewVM tells the adaptation which services the first start of the new VM
+// starts. A boot image from before 2026-12-26 parts the names at blanks: it gets
+// those without one, and the others by an option that it does not know.
+func startOnNewVM(opts map[string]string, stopped []string) {
+	all := startOrder(stopped)
+	var plain []string
+	for _, n := range all {
+		if !strings.Contains(n, " ") {
+			plain = append(plain, n)
+		}
+	}
+	if len(plain) > 0 {
+		opts["start_services"] = strings.Join(plain, " ")
+	}
+	if len(plain) < len(all) {
+		opts["start_services_named"] = strings.Join(all, ";")
+	}
+}
+
+// ownServices: internal/source, ran.go.
+var ownServices = source.OwnServices
+
+// ranBefore tells the adaptation which services of this machine's own programs run now,
+// as the final copy begins: its new system says which of them do not run there, and
+// starts those that are set to start by hand, where the manager wants it (cmd/hcimig-report,
+// services.go). Those that hcimig has stopped for this cutover already count as running.
+func ranBefore(lt *trace.Logger, cmd manager.Command, opts map[string]string) {
+	auto, hand := ownServices(servicesStopped(cmd.Job).Stopped)
+	if cmd.OwnServices != manager.OwnServicesStart {
+		hand = nil
+	}
+	if len(auto) > 0 {
+		opts["ran_auto"] = strings.Join(auto, ";")
+	}
+	if len(hand) > 0 {
+		opts["ran_by_hand"] = strings.Join(hand, ";")
+	}
+	if len(auto)+len(hand) == 0 {
+		return
+	}
+	msg := fmt.Sprintf("%d services of its own programs run on this machine now: the new system says which of them do not run there", len(auto)+len(hand))
+	if len(hand) > 0 {
+		msg += ". It also starts those that are set to start by hand: " + strings.Join(hand, ", ")
+	}
+	lt.Event(trace.Info, "source.services-run", msg, trace.F{"start_with_it": auto, "by_hand": hand})
+}
+
 // stopForFinal stops the services the manager's order names, and tells the
 // manager what was stopped. A Windows' adaptation gets the list too (opts):
 // the new VM's first start starts them. An error ends the final copy.
-func stopForFinal(c *mgrClient, lt *trace.Logger, src *passSource, cmd manager.Command, opts map[string]string, halt func() bool) error {
+func stopForFinal(c *mgrClient, lt *trace.Logger, src *passSource, cmd manager.Command, opts map[string]string, halt func() bool, back bool) error {
 	if !canStopServices(src) {
 		lt.Event(trace.Warn, "source.services", "the manager asked for services to be stopped before the final copy ("+strings.Join(cmd.StopServices, ", ")+"), and this machine is not read by an agent on its own system: nothing is stopped", nil)
 		return nil
 	}
-	svcStartFor.Store("")
-	svcMu.Lock()
-	servicesTimer()
-	_, err := stopServicesFor(lt, servicesHere(lt), svcStoreHere(), cmd.Job, cmd.StopServices, svcStopBudget, halt)
-	svcMu.Unlock()
-	if err != nil {
+	if err := stopHere(lt, cmd, halt, back); err != nil {
 		return err
 	}
 	if l := servicesStopped(cmd.Job).Stopped; len(l) > 0 && runtime.GOOS == "windows" {
-		opts["start_services"] = strings.Join(startOrder(l), " ")
+		startOnNewVM(opts, l)
 	}
 	// Said now; the copy does not wait for an answer, and the report of its
 	// end says it once more.
@@ -127,6 +170,15 @@ func stopForFinal(c *mgrClient, lt *trace.Logger, src *passSource, cmd manager.C
 	case <-time.After(3 * time.Second):
 	}
 	return nil
+}
+
+func stopHere(lt *trace.Logger, cmd manager.Command, halt func() bool, back bool) error {
+	svcStartFor.Store("")
+	svcMu.Lock()
+	defer svcMu.Unlock()
+	servicesTimer()
+	_, err := stopServices(lt, servicesHere(lt), svcStoreHere(), cmd.Job, cmd.StopServices, svcStopBudget, halt, back)
+	return err
 }
 
 // servicesStopped is this program's word on what is stopped for job now.
@@ -178,11 +230,15 @@ func directoryRanAgain(ctl svcControl, stopped []string) error {
 	s, err := ctl.Look(inventory.DirectoryService)
 	switch {
 	case err != nil:
-		return fmt.Errorf("whether this domain controller's directory service (%s) stayed stopped during the final copy is not known (%v), so there is no cutover from this copy", inventory.DirectoryService, err)
+		return fmt.Errorf("whether this domain controller's directory service (%s) stayed stopped during the final copy is not known (%v), so there is no cutover from this copy. Cut over again", inventory.DirectoryService, err)
 	case s.Running || s.State != "Stopped":
-		return fmt.Errorf("this domain controller's directory service (%s) ran again before the final copy was over: something on this machine started it. The other domain controllers may have changes from it that the copy does not hold, so there is no cutover from this copy", inventory.DirectoryService)
+		return directoryUp()
 	}
 	return nil
+}
+
+func directoryUp() error {
+	return fmt.Errorf("this domain controller's directory service (%s) ran again before the final copy was over: something on this machine started it. The other domain controllers may have changes from it that the copy does not hold, so there is no cutover from this copy. Keep it from being started (a monitoring program may do that), then cut over again", inventory.DirectoryService)
 }
 
 // servicesAfterFinal: the final copy the services were stopped for is over.

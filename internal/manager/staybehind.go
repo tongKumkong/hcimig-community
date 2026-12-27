@@ -147,10 +147,10 @@ func (m *Manager) stayHoldOf(j *Job) *stayHoldView {
 }
 
 // stayLeft: those disks for the lists of what a migration left out.
-func stayLeft(mc *inventory.Machine) []transfer.DiskRef {
-	var out []transfer.DiskRef
+func stayLeft(mc *inventory.Machine) []DiskLeft {
+	var out []DiskLeft
 	for _, d := range mc.StayBehind {
-		out = append(out, transfer.DiskRef{Name: fmt.Sprintf("%s (%s)", d.Name, d.On), Size: d.Size})
+		out = append(out, DiskLeft{DiskRef: transfer.DiskRef{Name: fmt.Sprintf("%s (%s)", d.Name, d.On), Size: d.Size}})
 	}
 	return out
 }

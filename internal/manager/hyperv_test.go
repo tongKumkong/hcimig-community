@@ -16,7 +16,8 @@ import (
 
 func hostStatus(listed time.Time, running ...string) json.RawMessage {
 	st := collector.Status{Collector: true, Host: &collector.HostInfo{Name: "HV01", OS: "Windows Server 2019 Datacenter", ListedAt: listed, VMs: []collector.HostVM{
-		{ID: "6f1c2a1e-0d6b-4d1e-9a51-1f2e3d4c5b6a", Name: "erp-hv", State: "Running", Generation: 2, System: "Windows Server 2022 Standard", CPUs: 4, MemoryMB: 8192, Disks: 2, DiskBytes: 100 << 30},
+		{ID: "6f1c2a1e-0d6b-4d1e-9a51-1f2e3d4c5b6a", Name: "erp-hv", State: "Running", Generation: 2, System: "Windows Server 2022 Standard", CPUs: 4, MemoryMB: 8192, Disks: 2, DiskBytes: 100 << 30,
+			Networks: []string{"LAN (VLAN 20)"}, Carries: []*inventory.Carries{{VLAN: 20}}},
 		{ID: "11111111-2222-3333-4444-555555555555", Name: "old-app", State: "Off", Generation: 1, Checkpoints: 1, Notes: []string{"has 1 checkpoint(s)"}},
 	}}}
 	for _, r := range running {
@@ -61,6 +62,11 @@ func TestHypervHostListAttachRestart(t *testing.T) {
 	if code != 200 || len(rows) != 2 || rows[0].(map[string]interface{})["name"] != "erp-hv" || rows[0].(map[string]interface{})["power"] != "poweredOn" ||
 		rows[1].(map[string]interface{})["snapshots"] != true {
 		t.Fatalf("%d %v", code, vms)
+	}
+	// Its networks are in the list, to be chosen for before it is added (mapping.go).
+	_, nets := api(t, m, srv, "POST", "/api/mappings/networks", map[string]interface{}{"match": map[string]string{"connection": "HV01"}})
+	if b, _ := json.Marshal(nets["networks"]); string(b) != `[{"carries":{"vlan":20},"name":"LAN (VLAN 20)","vms":1}]` {
+		t.Fatalf("the networks: %v", nets)
 	}
 	// Named by its guest; one whose guest says nothing by its generation, which
 	// the list for a plan does not take for a system's name.
@@ -365,6 +371,41 @@ func TestOneCommandForTheNodesOfACluster(t *testing.T) {
 	for _, bad := range []string{"0", "65", "all"} {
 		if st, _ := api(t, m, srv, "GET", "/api/enroll?hyperv_hosts="+bad, nil); st != 400 {
 			t.Errorf("hyperv_hosts=%s: %d", bad, st)
+		}
+	}
+}
+
+// The lab, 2026-12-26: after cutovers onto new VMs that a person had made,
+// hcimig's reference points were still on the source VMs. There is no next
+// copy, whoever operates the destination: what was kept on the source's
+// platform for one is given back.
+func TestWhatWasKeptForTheNextCopyIsGivenBackOnEveryDestination(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	host, err := m.register(&RegisterReq{Kind: "hyperv-host", Name: "HV01", Version: "test"}, "192.0.2.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollCmds(t, m, host, hostStatus(time.Now()))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Conns["pe"] = &Connection{Name: "pe", Kind: "nutanix", URL: "https://192.0.2.6:9440"}
+	for _, to := range []string{"d", "hand"} {
+		for conn, platform := range map[string]string{"HV01": "hyperv", "pe": "nutanix"} {
+			id := to + "-" + platform
+			src := r.source("src-"+id, "", true, "")
+			src.Conn, src.Machine.Platform = conn, platform
+			host.queue, m.Conns["pe"].Kept = nil, nil
+			j := r.cut(t, id, "", func(j *Job) { j.Destination = to })
+			told, kept := ordersOf(host, "release"), m.Conns["pe"].Kept
+			switch {
+			case platform == "hyperv" && (len(told) != 1 || told[0].Job != j.ID || told[0].VM != src.VMRef || told[0].Connection != "HV01" || len(kept) != 0):
+				t.Errorf("%s: the host was told %+v (Nutanix: %d)", id, told, len(kept))
+			case platform == "nutanix" && (len(kept) != 1 || kept[0].VM != src.VMRef || len(told) != 0):
+				t.Errorf("%s: to be taken from the cluster: %d (Hyper-V: %+v)", id, len(kept), told)
+			case platform == "hyperv" && !loggedIn(j, "is told to remove the change tracking reference points"):
+				t.Errorf("%s: the record does not say it: %v", id, j.Log)
+			}
 		}
 	}
 }

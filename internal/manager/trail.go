@@ -208,6 +208,9 @@ func (m *Manager) ingest(id, secret string, b *trace.Batch, size int) (uint64, e
 		if m.sourceOffEvent(j, e) {
 			changed = true
 		}
+		if m.startsWithHost(j, e) {
+			changed = true
+		}
 		m.groupSourceBack(j, e)
 		if m.sourceMoment(j, e) {
 			changed = true
@@ -244,7 +247,14 @@ func (m *Manager) ingest(id, secret string, b *trace.Batch, size int) (uint64, e
 			changed = true
 		}
 		if e.Ph == trace.PhFail && e.Pass == j.PassNo {
-			j.failStep(e.Step)
+			step := e.Step
+			if step == "power.source-off" && fieldTrue(e.F, "before_final") {
+				step = stepOffWait // no cutover that waits for a person (heldWhy)
+			}
+			if cutShort(step, e.Err) {
+				step = "pass.done"
+			}
+			j.failStep(step)
 			changed = true
 		}
 	}
@@ -257,6 +267,17 @@ func (m *Manager) ingest(id, secret string, b *trace.Batch, size int) (uint64, e
 
 // ---------------------------------------------------------------------------
 // GET /api/jobs/<id>/trail?level=&since=&limit=&step=
+
+// cutShort: a disk was being read or written when the connection between the two machines
+// ended, and that is what stopped it, not the disk. Named as the step that failed, it sent
+// people to look at the new VM's disk for a source that had been switched off (the lab, 27
+// December). What a disk itself answers names the disk, also where it says "timed out".
+func cutShort(step, err string) bool {
+	if !strings.HasPrefix(step, "disk.") || strings.Contains(err, "/dev/") || strings.Contains(err, "PhysicalDrive") {
+		return false
+	}
+	return networkFailure(err)
+}
 
 func (m *Manager) hTrail(w http.ResponseWriter, r *http.Request, id string) {
 	m.mu.Lock()

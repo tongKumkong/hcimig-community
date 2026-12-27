@@ -90,6 +90,9 @@ func TestAdaptCheckDecides(t *testing.T) {
 			if !strings.Contains(j.Detail, "Nothing was done to the source") || !strings.Contains(j.Detail, "cut over again") {
 				t.Errorf("%s: the state does not say what to do: %s", name, j.Detail)
 			}
+			if strings.Contains(j.Detail, "copy is good") { // the reason can be that it has to be made again
+				t.Errorf("%s: the copy is praised: %s", name, j.Detail)
+			}
 		} else if h != nil {
 			t.Errorf("%s: held for %s", name, h.Why)
 		} else if n := logCount(j, "would not start from this copy: "); n != 0 && name != "nobody starts it, source kept" || n != 1 && name == "nobody starts it, source kept" {
@@ -166,8 +169,13 @@ func TestAdaptHoldGoesOn(t *testing.T) {
 	if r := j.Check.row(rowUp); r == nil || r.State != rowLook || !strings.Contains(r.Text, "although the copied system does not start on the new VM (kernel 5.14.0-1") {
 		t.Errorf("the check after the cutover: %+v", r)
 	}
+	// (Its source was left on, on another network: the tools' word alone is not enough, unseen.go.)
 	c.m.mu.Lock()
 	c.m.checkUp(j, "its tools answer")
+	if j.Check.State != checkPending || j.Check.Why != unseenWait {
+		t.Errorf("up, and not heard yet: %+v", j.Check)
+	}
+	c.m.toolsReportIn(j, &toolsReportIn{Event: "start"}, time.Now())
 	c.m.mu.Unlock()
 	if j.Check.State != checkOK {
 		t.Errorf("it came up all the same: %+v", j.Check)

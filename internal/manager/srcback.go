@@ -55,6 +55,8 @@ type SrcOffOrder struct {
 	// RanOn: its reader said that the shutdown failed and the source ran on. It
 	// may go off later all the same.
 	RanOn bool `json:"ran_on,omitempty"`
+	// Still: its reader says that the source is still at it (offwait.go).
+	Still bool `json:"still,omitempty"`
 }
 
 // What the machine's line says while the reader of a source that is to be put
@@ -62,15 +64,20 @@ type SrcOffOrder struct {
 const (
 	stillOff       = "The source is still off"
 	stillOffNet    = "The source is still off the network"
-	srcBackOffWait = stillOff + ": it was shut down for the cutover, and hcimig cannot start it now, because its reader is not reporting in. It does so as soon as the reader reports; if you need the source sooner, start it on its own platform"
+	srcBackOffWait = stillOff + ": it was shut down, and hcimig cannot start it now, because its reader is not reporting in. It does so as soon as the reader reports; if you need the source sooner, start it on its own platform"
+	srcBackCutWait = stillOff + ": its power was cut, and hcimig cannot start it now, because its reader is not reporting in. It does so as soon as the reader reports; if you need the source sooner, start it on its own platform"
+	srcBackMayWait = "The source may be off: it was told to shut down, and hcimig cannot start it now, because its reader is not reporting in. It does so as soon as the reader reports; if you need the source sooner, start it on its own platform"
 	srcBackNetWait = stillOffNet + ": its network cards were disconnected for the cutover, and hcimig cannot connect them now, because its reader is not reporting in. It does so as soon as the reader reports; if you need the source sooner, connect them on its own platform (the log line of the disconnect names each card and where it was)"
 )
 
 // srcUnheardSaid: the source was told to go off and nobody knows whether it
-// did.
+// did, or it is still at it.
 func srcUnheardSaid(o *SrcOffOrder) string {
 	if o.Net {
 		return "the source was told to go off the network before the final copy, and it is not known whether it did: look on its platform whether its network cards are connected"
+	}
+	if o.Still {
+		return srcBackStillSaid
 	}
 	if o.Ran {
 		return "the source was told to shut down before the final copy, and it is not known whether it did: hcimig starts it again if it is off (the log says whether that worked)"
@@ -166,6 +173,7 @@ func (m *Manager) sourceOffSaid(j *Job, r *Report) {
 		m.notePower(m.Nodes[j.SourceNode], true, time.Now())
 	}
 	if r.SourceOff {
+		m.srcWentOff(j, r.SourceCut)
 		if final && j.SrcOffFinal == "" {
 			j.SrcOffFinal = "off"
 		}
@@ -246,6 +254,17 @@ func (j *Job) readAtWork(r *Report) bool {
 func wentBackNow(j *Job) bool {
 	return j.Back != nil && j.State == "failed" && j.FailedStep == stepGoBack
 }
+
+// wentBack: wentBackNow, by the machine's id.
+func (m *Manager) wentBack(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j := m.Jobs[id]
+	return j != nil && wentBackNow(j)
+}
+
+// onlyThere: why the new VM of a machine is not deleted together with those of others.
+const onlyThere = "a person went back after its cutover, and what was written on its new VM in between is only there: delete that VM with this machine alone, on its own page"
 
 // saySource puts now where j's line says old of its source, as a sentence of
 // its own or within one; a line that does not speak of the source gets it as
@@ -347,25 +366,37 @@ func (j *Job) srcSays(old, now string, byHand bool) {
 // (srcHeldText). m.mu held.
 func (m *Manager) srcBackOnTick() {
 	for _, j := range m.Jobs {
+		m.srcShutTick(j)
 		m.srcBackAgainTick(j)
-		if !j.SrcOffFirst && !j.SrcNetOffFirst && j.SrcOffOrder == nil || j.State == "cutover" || j.State == "syncing" || j.RetryAt != nil || j.busy != "" || j.Stopping != nil {
-			continue
-		}
-		if cutoverHeld(j) || handOverOpen(j) || startUnknown(j) {
-			continue // a person decides; what is known of the source is kept for that
-		}
-		if m.endComes(j) {
-			continue // the cutover may still go through
-		}
-		if m.groupKeepsSourceOff(j) {
-			// Its application group's cutover is not decided yet: the
-			// sources of a group come back together, in start order, when
-			// a person gives the cutover up (appgroupcut.go).
-			continue
-		}
-		m.srcBack(j)
+		m.srcBackDue(j)
 	}
 }
+
+// srcBackDue puts back the source of j when its cutover is over. The restart of a new VM
+// from the image after a cutover that was given up takes a minute or two and is not waited
+// for: nothing of its own system runs in it. m.mu held.
+func (m *Manager) srcBackDue(j *Job) {
+	if !j.srcAway() || j.State == "cutover" || j.State == "syncing" || j.RetryAt != nil || j.busy != "" && !j.GivenUpSwitched || j.Stopping != nil {
+		return
+	}
+	if cutoverHeld(j) || handOverOpen(j) || startUnknown(j) {
+		return // a person decides; what is known of the source is kept for that
+	}
+	if m.endComes(j) {
+		return // the cutover may still go through
+	}
+	if m.groupKeepsSourceOff(j) {
+		// Its application group's cutover is not decided yet: the
+		// sources of a group come back together, in start order, when
+		// a person gives the cutover up (appgroupcut.go).
+		return
+	}
+	m.srcBack(j)
+}
+
+// srcAway: j's source is off, or off the network, for its cutover, or may be, and hcimig
+// is to put it back when that does not happen.
+func (j *Job) srcAway() bool { return j.SrcOffFirst || j.SrcNetOffFirst || j.SrcOffOrder != nil }
 
 // srcBack: j's cutover is over and its source is, or may be, off. m.mu held.
 func (m *Manager) srcBack(j *Job) {
@@ -379,19 +410,30 @@ func (m *Manager) srcBack(j *Job) {
 	if wentBackNow(j) {
 		lead = leadGoingBack
 	}
+	asked, wait, how := srcBackOffSaid, srcBackOffWait, trace.F(nil)
+	if j.SrcCut != nil {
+		wait = srcBackCutWait
+	}
+	var unheard *SrcOffOrder
 	if o := j.SrcOffOrder; o != nil {
-		j.SrcOffOrder = nil
-		if o.Net || !o.Ran {
-			said := srcUnheardSaid(o)
+		if said := srcUnheardSaid(o); o.Net || !o.Ran {
+			j.SrcOffOrder = nil
 			m.srcDown(j, SrcDown{Net: o.Net, Unsure: true, Said: said})
 			j.logStep(trace.Warn, "power.source-on", "", lead+": "+said, trace.F{"ordered": o.At, "how": map[bool]string{true: "disconnect", false: "shutdown"}[o.Net]})
 			j.saySource(said, said, true)
 			m.save()
 		} else {
 			// It ran when it was told to shut down. Its reader looks first,
-			// and starts nothing that runs.
-			j.SrcOffFirst = true
-			j.saySource(srcUnheardSaid(o), srcBackOffSaid, false)
+			// and starts nothing that runs. (The order stays until then: its
+			// reader's word may still come.)
+			unheard, wait = o, srcBackMayWait
+			if o.Still {
+				asked = srcBackStillSaid
+			}
+			if !j.SrcOffFirst {
+				j.SrcOffFirst = true
+				j.saySource(said, asked, false) // from here on its reader's answer replaces that
+			}
 		}
 		if !j.SrcOffFirst && !j.SrcNetOffFirst {
 			return
@@ -404,7 +446,6 @@ func (m *Manager) srcBack(j *Job) {
 	if a := j.SrcBackAsk; a != nil && a.Net != net {
 		return
 	}
-	asked, wait, how := srcBackOffSaid, srcBackOffWait, trace.F(nil)
 	if net {
 		asked, wait, how = srcBackNetSaid, srcBackNetWait, trace.F{"how": "reconnect"}
 	}
@@ -429,7 +470,7 @@ func (m *Manager) srcBack(j *Job) {
 		if j.SrcDown != nil && j.SrcDown.Wait || m.now().Sub(m.upSince) < srcBackGrace {
 			return
 		}
-		m.srcDown(j, SrcDown{Net: net, Wait: true, Said: wait})
+		m.srcDown(j, SrcDown{Net: net, Wait: true, Unsure: !net && unheard != nil, Said: wait})
 		j.logStep(trace.Warn, "power.source-on", "", lead+": "+wait, how)
 		j.saySource(asked, wait, true)
 		m.save()
@@ -452,12 +493,17 @@ func (m *Manager) srcBack(j *Job) {
 	if net {
 		cards := j.SrcNetCards
 		m.enqueue(src, Command{Cmd: "reconnect-source", Job: j.ID, Pass: j.PassNo, Cards: cards})
-		j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+": the source, which was taken off the network before the final copy, is asked to have its network cards connected again by its reader"+back, trace.F{"source": src.Name, "how": "reconnect", "cards": len(cards)})
+		j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+": the source, which was taken off the network for this cutover, is asked to have its network cards connected again by its reader"+back, trace.F{"source": src.Name, "how": "reconnect", "cards": len(cards)})
 		m.srcBackAsked(j, lead, asked, true, cards)
 	} else {
-		m.enqueue(src, Command{Cmd: "start-source", Job: j.ID, Pass: j.PassNo})
-		j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+": the source, which was shut down before the final copy, is asked to start again by its reader"+back, trace.F{"source": src.Name})
+		was := ": the source, which was " + j.switchedOff() + " for this cutover, is asked to start again by its reader"
+		if unheard != nil {
+			was = ": the source, which was told to shut down for this cutover, is started again by its reader if it is off or goes off"
+		}
+		m.enqueue(src, startSource(j, j.PassNo, unheard))
+		j.logStep(trace.Info, "power.source-on", trace.PhStart, lead+was+back, trace.F{"source": src.Name})
 		m.srcBackAsked(j, lead, asked, false, nil)
+		j.SrcBackAsk.Unheard = unheard
 	}
 	j.putBack(net)
 	m.save()
@@ -469,8 +515,19 @@ func (j *Job) putBack(net bool) {
 	if net {
 		j.SrcNetOffFirst, j.SrcNetCards = false, nil
 	} else {
-		j.SrcOffFirst = false
+		j.SrcOffFirst, j.SrcOffOrder = false, nil
 	}
+}
+
+// startSource is the order to start the source of j again. unheard: the order to
+// shut it down before, of whose end nobody heard: one that runs is watched for that
+// first, for as long as its system works. m.mu held.
+func startSource(j *Job, pass int, unheard *SrcOffOrder) Command {
+	c := Command{Cmd: "start-source", Job: j.ID, Pass: pass}
+	if unheard != nil {
+		c.OffWait = offWaitAny
+	}
+	return c
 }
 
 // srcBackAgainTick gives an order to put a source back again when nobody
@@ -486,7 +543,7 @@ func (m *Manager) srcBackAgainTick(j *Job) {
 	if a == nil || j.State == "cutover" || j.State == "syncing" || m.now().Sub(a.At) < srcBackAgain {
 		return
 	}
-	what, cmd := "start it again", Command{Cmd: "start-source", Job: j.ID, Pass: a.Pass}
+	what, cmd := "start it again", startSource(j, a.Pass, a.Unheard)
 	if a.Net {
 		what, cmd = "connect its network cards again", Command{Cmd: "reconnect-source", Job: j.ID, Pass: a.Pass, Cards: a.Cards}
 	}
@@ -546,6 +603,8 @@ func (m *Manager) srcDownLooked(j *Job, l *SourceLook) {
 		kind = "net-off"
 	}
 	switch v, _ := lookSays(kind, l); {
+	case v == "ran" && j.SrcBackAsk != nil && j.SrcBackAsk.Unheard != nil:
+		// It may be at its shutdown yet: its reader watches it for that.
 	case v == "ran":
 		said := "The source runs (its platform says so"
 		if l.Since != nil {

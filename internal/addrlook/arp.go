@@ -49,6 +49,15 @@ func Probe(src net.HardwareAddr, target net.IP) []byte {
 	return f
 }
 
+// inVLAN is the frame f with the number of a VLAN, or as it is for 0.
+func inVLAN(f []byte, vlan int) []byte {
+	if len(f) < 12 || vlan == 0 {
+		return f
+	}
+	tag := []byte{etherVLAN >> 8, etherVLAN & 0xff, byte(vlan >> 8), byte(vlan)}
+	return append(append(append([]byte(nil), f[:12]...), tag...), f[12:]...)
+}
+
 // Answer reads one received frame: when it is ARP said by a machine that
 // holds one of the addresses in targets (its sender address is that
 // address), the address and that machine's MAC address are returned. A
@@ -56,30 +65,53 @@ func Probe(src net.HardwareAddr, target net.IP) []byte {
 // Both an answer and a request count: a machine that defends or announces
 // its address says it in a request.
 func Answer(frame []byte, self net.HardwareAddr, targets []net.IP) (ip net.IP, mac net.HardwareAddr, ok bool) {
-	if len(frame) < 14 {
+	_, sha, spa, _, ok := arp(frame, self)
+	if !ok {
 		return nil, nil, false
+	}
+	return among(spa, sha, targets)
+}
+
+// wantedBy reads one received frame: when it is a machine's question who holds one of the
+// addresses in targets, asked as Probe asks it (the sender has no address), that machine is
+// about to take the address.
+func wantedBy(frame []byte, self net.HardwareAddr, targets []net.IP) (ip net.IP, mac net.HardwareAddr, ok bool) {
+	op, sha, spa, tpa, ok := arp(frame, self)
+	if !ok || op != 1 || !spa.IsUnspecified() {
+		return nil, nil, false
+	}
+	return among(tpa, sha, targets)
+}
+
+// arp reads the ARP message in a frame: question (1) or answer (2), the sender's two
+// addresses and the address it is about. ok false: none, or one of this card itself.
+func arp(frame []byte, self net.HardwareAddr) (op int, sha net.HardwareAddr, spa, tpa net.IP, ok bool) {
+	if len(frame) < 14 {
+		return
 	}
 	off, et := 14, int(frame[12])<<8|int(frame[13])
 	if et == etherVLAN && len(frame) >= 18 {
 		off, et = 18, int(frame[16])<<8|int(frame[17])
 	}
 	if et != etherARP || len(frame) < off+arpLen {
-		return nil, nil, false
+		return
 	}
 	a := frame[off:]
 	if a[0] != 0 || a[1] != 1 || a[2] != 0x08 || a[3] != 0x00 || a[4] != 6 || a[5] != 4 {
-		return nil, nil, false
+		return
 	}
-	if op := int(a[6])<<8 | int(a[7]); op != 1 && op != 2 {
-		return nil, nil, false
+	if op = int(a[6])<<8 | int(a[7]); op != 1 && op != 2 {
+		return
 	}
-	sha, spa := net.HardwareAddr(a[8:14]), net.IP(a[14:18])
-	if bytes.Equal(sha, self) || bytes.Equal(sha, etherBroadcast) || bytes.Equal(sha, make([]byte, 6)) {
-		return nil, nil, false
-	}
+	sha, spa, tpa = net.HardwareAddr(a[8:14]), net.IP(a[14:18]), net.IP(a[24:28])
+	return op, sha, spa, tpa, !bytes.Equal(sha, self) && !bytes.Equal(sha, etherBroadcast) && !bytes.Equal(sha, make([]byte, 6))
+}
+
+// among: ip is one of targets (copies: the frame's buffer is used again).
+func among(ip net.IP, mac net.HardwareAddr, targets []net.IP) (net.IP, net.HardwareAddr, bool) {
 	for _, t := range targets {
-		if t4 := t.To4(); t4 != nil && t4.Equal(spa) {
-			return append(net.IP(nil), t4...), append(net.HardwareAddr(nil), sha...), true
+		if t4 := t.To4(); t4 != nil && t4.Equal(ip) {
+			return append(net.IP(nil), t4...), append(net.HardwareAddr(nil), mac...), true
 		}
 	}
 	return nil, nil, false

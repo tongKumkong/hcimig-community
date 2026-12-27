@@ -59,6 +59,10 @@ type Connection struct {
 	Collector *Collector `json:"collector,omitempty"`
 	// Check is the last compatibility check (check.go); never a secret.
 	Check *compat.Report `json:"check,omitempty"`
+	// Licences (vsphere): those of its hosts that end (licences.go). licenceAsk: when
+	// hcimig last asked for them by itself.
+	Licences   *Licences `json:"licences,omitempty"`
+	licenceAsk time.Time
 	// Local: the VMs of this connection that the manager reads itself (no
 	// collector): kept so that reading starts again after a restart of the
 	// manager, without anybody adding them a second time.
@@ -66,9 +70,14 @@ type Connection struct {
 	// Kept (nutanix): VMs that are no longer read, for which the cluster still
 	// holds something of hcimig's (keptthere.go).
 	Kept []*KeptThere `json:"kept_there,omitempty"`
+	// EncryptedOnly (nutanix, scp): the disks of its VMs are read over encrypted
+	// connections or not at all (readway.go).
+	EncryptedOnly bool `json:"encrypted_only,omitempty"`
 	// MemMost (Hyper-V): the most memory, in MB, that each VM of the host
 	// with dynamic memory was ever seen with, by its id (hypervmem.go).
-	MemMost  map[string]int64 `json:"mem_most,omitempty"`
+	MemMost map[string]int64 `json:"mem_most,omitempty"`
+	// Times: how fast the copies of its machines go, and when (timesfor.go).
+	Times    *Times `json:"times,omitempty"`
 	checking bool
 	// hostCheckWhen: the time (the host's clock) of the last check report
 	// taken from this connection's Hyper-V host (nodeChecks).
@@ -109,11 +118,13 @@ type child struct {
 	err     string
 	renew   bool // told to end for the connection's new sign-in: started again (renewReaders)
 	// A reader that ended by itself is started again (localreaders.go).
-	password string // the sign-in it was started with
-	tries    int    // starts again in a row
-	lastErr  string // why the one before it ended
-	quit     bool   // the manager ends: not started again
-	full     bool   // not started: no memory for it (readerWaits)
+	password string      // the sign-in it was started with
+	tries    int         // starts again in a row
+	lastErr  string      // why the one before it ended
+	quit     bool        // the manager ends: not started again
+	full     bool        // not started: no memory for it (readerWaits)
+	gone     bool        // its platform says that it does not have the VM
+	later    *time.Timer // its next start
 }
 
 type connState struct {
@@ -156,6 +167,9 @@ func (m *Manager) connViewOf(c *Connection) map[string]interface{} {
 		}
 		cv := map[string]interface{}{"name": c.Name, "kind": c.Kind, "url": c.URL, "user": c.shownUser(), "about": c.About,
 			"unlocked": c.password != "" || c.Kind == "hyperv", "sources": vms, "check": c.Check, "checking": c.checking}
+		if c.Times != nil {
+			cv["times"] = c.Times
+		}
 		if col != nil {
 			cv["collector"] = col
 		}
@@ -163,6 +177,9 @@ func (m *Manager) connViewOf(c *Connection) map[string]interface{} {
 			m.hypervView(c, cv)
 		}
 		certView(c, cv)
+		if mayBeClear(c.Kind) {
+			cv["encrypted_only"] = c.EncryptedOnly
+		}
 		return cv
 	}
 }
@@ -473,6 +490,7 @@ func (m *Manager) hConnection(w http.ResponseWriter, r *http.Request) {
 		delete(m.Conns, c.Name)
 		m.forgetListing(c.Name)
 		m.scpc.forget(c.Name)
+		delete(m.hciNets, c.Name)
 		m.save()
 		m.vaultSave() // its kept sign-in goes with it
 		m.mu.Unlock()
@@ -488,13 +506,16 @@ func (m *Manager) hConnection(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		o, err := cl.Options()
-		if err != nil {
+		if m.hsRefused(c, err); err != nil {
 			fail(w, 400, err)
 			return
 		}
+		m.hciNetsRead(c.Name, o.Carries)
 		writeJSON(w, 200, o)
 	case len(parts) == 2 && parts[1] == "certificate":
 		m.hCertificate(w, r, c) // admin only (allowed)
+	case len(parts) == 2 && parts[1] == "encrypted-only":
+		m.hEncryptedOnly(w, r, c) // admin only (allowed)
 	case len(parts) == 2 && (parts[1] == "scp" || strings.HasPrefix(parts[1], "scp/")):
 		m.hSCP(w, r, c, parts[1])
 	case len(parts) == 2 && parts[1] == "vms" && r.Method == http.MethodGet:
@@ -531,10 +552,13 @@ func (m *Manager) hConnection(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("disk_may_move") == "yes" {
 			word = whoOf(r)
 		}
-		err := m.attachOnWord(c, r.URL.Query().Get("vm"), r.URL.Query().Get("name"), word)
+		err := m.cannotRead(c, r.URL.Query().Get("vm"))
+		if err == nil {
+			err = m.attachOnWord(c, r.URL.Query().Get("vm"), r.URL.Query().Get("name"), word)
+		}
 		var ask *diskMayMove
 		if errors.As(err, &ask) {
-			writeJSON(w, 409, map[string]string{"error": err.Error(), "code": "disk_may_move", "vm": ask.vm})
+			writeJSON(w, 409, map[string]interface{}{"error": err.Error(), "code": "disk_may_move", "vm": ask.vm, "both": ask.both})
 			return
 		}
 		if err != nil {
@@ -559,6 +583,29 @@ func (m *Manager) hConnection(w http.ResponseWriter, r *http.Request) {
 	default:
 		noSuchCall(w, r, "a connection has vms, tree, places, options, check, collector, certificate, scp, attach and detach")
 	}
+}
+
+// cannotRead: the list says of this VM that it cannot be read, and why. An order for many
+// looks at the same (batch.go); an order for one VM that did not was taken, and its reader
+// failed again and again without a word (the lab, 2026-12-27: a VM of VMware that SCP only
+// manages). What was changed since an older list is seen by a new one.
+func (m *Manager) cannotRead(c *Connection, ref string) error {
+	if c.Kind == "hci" || c.Kind == "hyperv" {
+		return nil // hciSourceAdd and the host's agent say it themselves
+	}
+	var why error
+	for _, age := range []time.Duration{listMaxAge, 10 * time.Second} {
+		l, err := m.listConn(c, age)
+		if err != nil {
+			return nil // the reader says what is wrong
+		}
+		i, listed := l.byRef[ref]
+		if !listed || l.Rows[i].Blocked == "" {
+			return nil
+		}
+		why = errors.New(orText(l.Rows[i].Error, l.Rows[i].Blocked))
+	}
+	return why
 }
 
 // attachVM starts an agentless source for one VM: a child process of the
@@ -641,7 +688,8 @@ func (m *Manager) attachOnWord(c *Connection, ref, name, word string) error {
 		return err
 	}
 	cmd := exec.Command(self, args...)
-	cmd.Env = append(os.Environ(), "HCIMIG_ENROLL="+m.AgentKey, ReaderEnv+"=manager") // agents only (credentials.go)
+	cmd.Env = append(os.Environ(), "HCIMIG_ENROLL="+m.AgentKey, ReaderEnv+"=manager", // agents only (credentials.go)
+		ManagerHereEnv+"="+fmt.Sprintf("https://127.0.0.1:%d#sha256=%s", m.cfg.HTTPPort, m.fp))
 	cmd.Stdin = strings.NewReader(stdin)
 	logw := &lineLog{prefix: "[" + name + "] ", logf: m.logf}
 	m.tr.Event(trace.Info, "connection", fmt.Sprintf("starting an agentless source for VM %s on %s", ref, c.Name), trace.F{"vm": ref, "connection": c.Name})
@@ -844,6 +892,8 @@ func (m *Manager) addConnection(c *Connection) {
 			c.Local = old.Local // and the VMs the manager reads itself
 		}
 		c.Kept = old.Kept // and what is still to be taken off the cluster
+		c.EncryptedOnly = old.EncryptedOnly
+		c.Times = old.Times
 	}
 	c.fresh = false
 	old := m.Conns[c.Name]

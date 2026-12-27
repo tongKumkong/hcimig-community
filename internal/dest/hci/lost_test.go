@@ -402,3 +402,45 @@ func TestRefusedSignInEndsTheAsking(t *testing.T) {
 		t.Fatalf("%d sign-ins with a refused password", tries)
 	}
 }
+
+// HCI moves the VM to another node when the cutover powers it off: the order comes to nothing,
+// at once or later, and is given again when the VM has arrived. A refusal that stays is told in
+// HCI's words, and an order to start that is refused is not given again.
+func TestAPowerOffDuringAMoveIsGivenAgain(t *testing.T) {
+	quick(t)
+	was := stopAgain
+	stopAgain = 40 * time.Millisecond
+	defer func() { stopAgain = was }()
+	for name, c := range map[string]struct {
+		set   func(*fakeHCI, string)
+		do    string
+		n     int
+		wrong string
+	}{
+		"it is on its way":      {func(f *fakeHCI, id string) { f.busy = map[string]int{id: 5} }, "stop", 2, ""},
+		"the order is lost":     {func(f *fakeHCI, id string) { f.deaf = 2 }, "stop", 3, ""},
+		"refused for good":      {func(f *fakeHCI, id string) { f.failStop = "the VM is locked" }, "stop", orderTries, "the VM is locked"},
+		"never through with it": {func(f *fakeHCI, id string) { f.deaf = 1 << 20 }, "stop", 0, `VM is "running" after 300ms, expected "stopped"`},
+		"a start":               {func(f *fakeHCI, id string) { f.running, f.failStart = nil, "not enough memory" }, "start", 1, "not enough memory"},
+	} {
+		s := newLostSite(t, "Debian GNU/Linux 12")
+		c.set(s.f, s.vm.ID)
+		want, not, most := "stopped", "running", 5*time.Second
+		if c.do == "start" {
+			want, not = not, want
+		}
+		if c.n == 0 {
+			most = 300 * time.Millisecond
+		}
+		err := s.c.turn(s.vm.ID, c.do, want, not, most)
+		if c.wrong == "" && err != nil || c.wrong != "" && (err == nil || !strings.Contains(err.Error(), c.wrong)) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if n := s.count("/status/" + c.do); c.n > 0 && n != c.n || n == 0 {
+			t.Errorf("%s: %d orders, want %d", name, n, c.n)
+		}
+		if on := s.f.running[s.vm.ID]; c.wrong == "" && on {
+			t.Errorf("%s: it runs", name)
+		}
+	}
+}

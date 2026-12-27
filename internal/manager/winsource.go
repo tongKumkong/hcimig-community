@@ -77,22 +77,37 @@ func freezeInstead(j *Job, src *Node) string {
 	switch {
 	case m.BootImage || m.Platform == "image":
 		return "nothing runs on this source that could write (it is read from the hcimig image, or it is an image file)"
-	case m.Platform == "windows" && directoryDown(j):
+	case m.Platform == "windows" && m.NoShadows:
+		s := "the agent on this Windows machine makes no shadow copies (--no-snapshot): every copy reads it while it runs. The end of the final copy reads again what was written meanwhile, until everything is from one moment"
+		if netShutReady(j, src) {
+			s += ". When the cutover shuts it down or takes it off the network, its network is shut for everything but hcimig before that and until it is off"
+		}
+		return s + ". When it is left running, what it writes after that is not on the new VM"
+	case m.Platform == "windows" && directoryDown(j, src):
 		s := noSetWords(j) + ". " + besideDirectory(j)
 		if netShutReady(j, src) {
 			s += ". When the machine is to be shut down or taken off the network at the cutover, its network is shut for everything but hcimig before that and until it is off"
 		}
 		return s
 	case netShutReady(j, src):
-		return "a Windows machine is read from one shadow copy set of all its volumes, of one point in time, with the applications' writers. When the cutover shuts it down or takes it off the network, its network is shut for everything but hcimig before that and until it is off. When it is left running, what it writes after that is not on the new VM"
+		return "a Windows machine is read from one shadow copy set of all its volumes, of one point in time, with the applications' writers. When the cutover shuts it down or takes it off the network, its network is shut for everything but hcimig before that and until it is off. When it is left running, what it writes after that is not on the new VM" + directoryAlso(j, src)
 	case m.Platform == "windows":
 		return "a Windows machine is read from one shadow copy set of all its volumes, of one point in time, with the applications' writers. The machine keeps running, and what it writes after that is not on the new VM (see \"Services to stop for the final copy\")"
 	case m.Platform == "hyperv":
-		return "a Hyper-V VM is read from a checkpoint that its host makes. The VM keeps running unless it is shut down or taken off the network first"
+		return "a Hyper-V VM that runs is read from a checkpoint that its host makes, and keeps running unless it is shut down or taken off the network first"
 	case m.Platform == "nutanix" || m.Platform == "scp":
-		return "the VM is read from a snapshot that its platform makes. The VM keeps running unless it is shut down or taken off the network first"
+		return "a VM that runs is read from a snapshot that its platform makes, and keeps running unless it is shut down or taken off the network first"
 	}
 	return "this kind of source has nothing hcimig can pause"
+}
+
+// directoryAlso is what freezeInstead adds for a domain controller whose
+// directory service runs on behind the shut network.
+func directoryAlso(j *Job, src *Node) string {
+	if !directoryRunsOn(j, src) {
+		return ""
+	}
+	return ". Its directory service is stopped when the copy has ended. " + directoryElse(j)
 }
 
 // finalCopyHold says how the source is held while its final copy runs, as
@@ -117,6 +132,16 @@ func finalCopyHold(j *Job, src *Node) string {
 	return "while the source keeps running"
 }
 
+// finalHeld is finalCopyHold with what is known of the source now: one that is
+// off, and is not shut down for this cutover, does not keep running. m.mu held.
+func (m *Manager) finalHeld(j *Job) string {
+	src := m.Nodes[j.SourceNode]
+	if !shutdownFirst(j, src) && !disconnectFirst(j, src) && m.srcKnownOff(j) {
+		return "with the source off"
+	}
+	return finalCopyHold(j, src)
+}
+
 // freezeFix makes Job.Freeze false where it does nothing, and says so once
 // in the job's record. said: who asked ("" at a load or a copy: an older
 // record is put right). m.mu held. True when it changed the job.
@@ -131,11 +156,11 @@ func (m *Manager) freezeFix(j *Job, src *Node, said string) bool {
 
 // freezeSay is the line of freezeFix.
 func (m *Manager) freezeSay(j *Job, src *Node, said string) {
-	msg := "\"pause writes on the source for the final copy\" was set for this machine"
-	if said != "" {
-		msg = "\"pause writes on the source for the final copy\" came with this machine's set-up (the command line and a batch send it by default)"
+	msg := "\"pause writes on the source for the final copy\" was set for this machine and is not set any more"
+	if said != "" { // the command line and a batch ask for it by default
+		msg = "writes on this source are not paused for the final copy"
 	}
-	j.logStep(trace.Info, "job.option", trace.PhOK, msg+" and is not set: hcimig cannot pause the writes of this kind of source. Instead: "+freezeInstead(j, src), trace.F{"freeze": false, "platform": src.Machine.Platform})
+	j.logStep(trace.Info, "job.option", trace.PhOK, msg+": hcimig cannot pause the writes of this kind of source. Instead: "+freezeInstead(j, src), trace.F{"freeze": false, "platform": src.Machine.Platform})
 }
 
 // freezeFixAll puts right what older records hold, after a load (the start
@@ -168,13 +193,24 @@ type ShadowNote struct {
 	// Windows dropped their shadow copy during a long copy again and again.
 	// The final copy reads what was written since from a shadow copy.
 	Later []string `json:"later,omitempty"`
+	// Settles: the volumes among Live ("D:") that the end of a final copy brings
+	// to one moment. At a final copy: those it did that for, or tried to
+	// (transfer.Moment).
+	Settles []string `json:"settles,omitempty"`
+	// ByRecord: the volumes read while Windows ran because this copy was ordered
+	// so (Command.ReadLive). None of them is among Live.
+	ByRecord []string `json:"by_record,omitempty"`
 }
 
-// holding: the volumes read live that a cutover is held for: all but Later.
-func (n *ShadowNote) holding() []string {
+// liveBut: the volumes read live, without those of but ("D:").
+func (n *ShadowNote) liveBut(but []string) []string {
 	var out []string
 	for _, v := range n.Live {
-		if !contains(n.Later, liveLabels([]string{v})) {
+		in := false
+		for _, l := range but {
+			in = in || liveIs(v, l)
+		}
+		if !in {
 			out = append(out, v)
 		}
 	}
@@ -237,10 +273,8 @@ func shadowWeak(n *ShadowNote) bool {
 // agent has written its own lines into the record; the manager keeps the
 // note for the copy and says, for a final copy that is weaker than a set
 // with every writer, what a person may want to do. m.mu held.
-func (m *Manager) shadowSaid(j *Job, n *ShadowNote) {
-	if n == nil {
-		return
-	}
+func (m *Manager) shadowSaid(j *Job, r *Report) {
+	n := r.Shadow
 	clean := &ShadowNote{Mode: n.Mode, Why: clipWords(n.Why, 600)}
 	if clean.Mode != "writers" && clean.Mode != "set" && clean.Mode != "volumes" {
 		return // a word this manager does not know
@@ -259,23 +293,37 @@ func (m *Manager) shadowSaid(j *Job, n *ShadowNote) {
 	// A failed writer's words are longer since release 143 (a writer that
 	// failed at the first try and is not in the second set says what that
 	// means for its application).
-	clean.Volumes, clean.Apart, clean.Writers, clean.Failed, clean.Live = lim(n.Volumes, 64), lim(n.Apart, 64), lim(n.Writers, 64), limN(n.Failed, 64, 400), lim(n.Live, 64)
-	clean.Later, clean.LeftOut = lim(n.Later, 64), lim(n.LeftOut, 64)
+	clean.Volumes, clean.Apart, clean.Writers, clean.Failed, clean.Live = lim(n.Volumes, 64), lim(n.Apart, 64), lim(n.Writers, 64), limN(n.Failed, 64, 400), limN(n.Live, 64, 450)
+	clean.Later, clean.LeftOut, clean.Settles = lim(n.Later, 64), lim(n.LeftOut, 64), lim(n.Settles, 64)
+	if len(n.ByRecord) > 0 && !j.final {
+		m.liveCan(j, clean)
+		return // the copy says so since it was ordered (passLive); what the last one from shadow copies said of the volumes stands
+	}
 	j.Shadow = clean
 	if len(j.Passes) > 0 {
 		j.Passes[len(j.Passes)-1].Shadow = clean.Mode
 	}
-	m.liveSaid(j, clean)
-	// The volumes read live have a warning of their own (liveSaid); this
-	// one is about those read from shadow copies.
-	rest := *clean
-	rest.Live = nil
-	if !j.final || !shadowWeak(&rest) || len(rest.Volumes)+len(rest.Apart) == 0 {
+	if !j.final {
+		m.liveSaid(j, clean)
 		return
 	}
-	stopped := ""
-	if len(stopServices(j)) > 0 {
-		stopped = " The services chosen for this machine (" + strings.Join(stopServices(j), ", ") + ") were stopped before it, so what they keep was closed."
+	if r.Error != "" {
+		return // it is not used
+	}
+	m.finalLiveSaid(j, clean, r.Result)
+	// The volumes read live have a warning of their own; this one is about
+	// those read from shadow copies.
+	rest := *clean
+	rest.Live = nil
+	if !shadowWeak(&rest) || len(rest.Volumes)+len(rest.Apart) == 0 {
+		return
+	}
+	names, stopped := stopServices(j), ""
+	if clean.Mode != "volumes" {
+		names = withoutDirectory(names) // it ran: Windows makes no set while it is stopped
+	}
+	if len(names) > 0 {
+		stopped = " The services chosen for this machine (" + strings.Join(names, ", ") + ") were stopped before it, so what they keep was closed."
 	}
 	j.logStep(trace.Warn, "source.vss", "", "the final copy of this Windows machine was read from "+shadowWords(&rest)+"."+stopped+
 		" An application that was running and is not among the writers that took part finds its data on the new VM as after a power cut. With volumes of different times, data kept on several volumes may not fit together. "+
@@ -293,12 +341,13 @@ func clipWords(s string, n int) string {
 // ---------------------------------------------------------------------------
 // Services to stop for the final copy
 
-// A service's own name, as "sc query" shows it after SERVICE_NAME (not the
-// name the Services window displays): MSSQLSERVER, MSSQL$PAYROLL, W3SVC; or
-// a Linux unit's or init script's: postgresql@14-main, tomcat.service.
-// Nothing else is taken: the names go into a command on the source.
+// A service's own name, as "sc query" shows it after SERVICE_NAME: MSSQLSERVER,
+// MSSQL$PAYROLL, "Zabbix Agent"; or a Linux unit's or init script's:
+// postgresql@14-main, tomcat.service. Nothing else is taken: the names go into a
+// command on the source.
 var (
-	winSvcName  = regexp.MustCompile(`^[A-Za-z0-9_.$-]{1,80}$`)
+	winSvcName  = regexp.MustCompile(`^[A-Za-z0-9_.$#-]([A-Za-z0-9_.$#()+@ -]{0,198}[A-Za-z0-9_.$#()+@-])?$`)
+	winSvcPlain = regexp.MustCompile(`^[A-Za-z0-9_.$-]{1,80}$`) // all that an agent without KnowsServiceNames takes
 	unitSvcName = regexp.MustCompile(`^[A-Za-z0-9_.:@\\][A-Za-z0-9_.:@\\-]{0,199}$`)
 )
 
@@ -307,16 +356,19 @@ func svcName(n string) bool { return winSvcName.MatchString(n) || unitSvcName.Ma
 const svcMax = 20
 
 // parseStopServices reads a list of service names: separated by commas,
-// semicolons or blanks.
+// semicolons or lines (and blanks: namesApart).
 func parseStopServices(s string) ([]string, error) {
 	var out []string
-	seen := map[string]bool{}
-	for _, n := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r' }) {
-		if !svcName(n) {
-			return nil, errSvcName(n, "its own name, without blanks or quotes: on Windows what \"sc query\" shows after SERVICE_NAME, on Linux what systemctl shows")
+	for _, n := range strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ';' || r == '\t' || r == '\n' || r == '\r' }) {
+		if n = strings.TrimSpace(n); n == "" {
+			continue
 		}
-		if k := strings.ToLower(n); !seen[k] {
-			seen[k] = true
+		for _, w := range strings.Fields(n) {
+			if !svcName(n) && !svcName(w) {
+				return nil, errSvcName(n, "its own name, without quotes: on Windows what \"sc query\" shows after SERVICE_NAME, on Linux what systemctl shows")
+			}
+		}
+		if !containsFold(out, n) {
 			out = append(out, n)
 		}
 	}
@@ -324,6 +376,35 @@ func parseStopServices(s string) ([]string, error) {
 		return nil, fmt.Errorf("stop_services: at most %d services", svcMax)
 	}
 	return out, nil
+}
+
+// namesApart: a blank can be a part of a Windows service's name. It parts two names on
+// a Linux, for an agent that takes no such name, and where one of the words is a
+// service known on this source and the whole is not. (Of what is left the agent looks
+// whether it is one or two.)
+func namesApart(src *Node, names []string) []string {
+	known := StopServiceCandidates(src)
+	var out []string
+	for _, n := range names {
+		words, one := strings.Fields(n), takesNames(src)
+		for _, w := range words {
+			one = one && !containsFold(known, w)
+		}
+		if one || containsFold(known, n) {
+			words = []string{n}
+		}
+		for _, w := range words {
+			if !containsFold(out, w) {
+				out = append(out, w)
+			}
+		}
+	}
+	return out
+}
+
+// takesNames: the agent of this Windows takes every name of winSvcName.
+func takesNames(src *Node) bool {
+	return src != nil && src.Machine != nil && src.Machine.Platform == "windows" && contains(src.Knows, KnowsServiceNames)
 }
 
 // stopServices: the services a person chose to have stopped on the source
@@ -359,13 +440,16 @@ func stopServicesFit(src *Node, names []string) error {
 	if !stopServicesSource(src) {
 		return errStopServices(src)
 	}
-	rule, how := winSvcName, "the name \"sc query\" shows after SERVICE_NAME, such as MSSQLSERVER or MSSQL$PAYROLL, not the name the Services window displays"
+	rule, how := winSvcName, "the name \"sc query\" shows after SERVICE_NAME, such as MSSQLSERVER or MSSQL$PAYROLL"
 	if src.Machine.Platform == "linux" {
 		rule, how = unitSvcName, "the name systemctl shows, such as postgresql@14-main"
 	}
 	for _, n := range names {
 		if !rule.MatchString(n) {
 			return errSvcName(n, how)
+		}
+		if rule == winSvcName && !winSvcPlain.MatchString(n) && !takesNames(src) {
+			return fmt.Errorf("stop_services: the hcimig agent on this machine is too old for a service with the name %q: update it first (hcimig updates an installed agent by itself)", clipWords(n, 40))
 		}
 	}
 	return nil
@@ -400,7 +484,7 @@ func StopServiceCandidates(src *Node) []string {
 	}
 	var out []string
 	for _, n := range names {
-		if svcName(n) {
+		if stopServicesFit(src, []string{n}) == nil {
 			out = append(out, n)
 		}
 	}
@@ -424,6 +508,7 @@ func (m *Manager) setStopServices(j *Job, raw json.RawMessage) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	names = namesApart(m.Nodes[j.SourceNode], names)
 	if err := stopServicesFit(m.Nodes[j.SourceNode], names); err != nil {
 		return "", err
 	}
@@ -463,6 +548,9 @@ func (m *Manager) stopServicesOrder(j *Job, src *Node, c *Command) {
 	if stopsLate(j, src) {
 		when = "when little of the final copy is left to read"
 	}
+	if directoryRunsOn(j, src) {
+		when += " (" + inventory.DirectoryService + ": once that copy has ended, when the network could be shut for it)"
+	}
 	if !contains(src.Knows, KnowsLateStop) {
 		j.servicesStopping() // at once (one that stops them late says when it begins)
 	}
@@ -500,6 +588,9 @@ func (m *Manager) servicesSaid(j *Job, r *ServicesReport) {
 	j.srcShutUntil, j.progAt = time.Time{}, time.Now() // the copy's own silence counts from here
 	if j.State == "cutover" {
 		j.Detail = finalRunning + " (the chosen services are stopped on the source)"
+		if directoryNamed(j) && !containsFold(names, inventory.DirectoryService) {
+			j.Detail = finalRunning + " (stopped on the source so far: " + clipWords(strings.Join(firstList(names, []string{"none"}), ", "), 200) + ")"
+		}
 	}
 }
 
@@ -633,6 +724,7 @@ func (m *Manager) servicesBackAtRemoval(j *Job) {
 		names = j.SrcServices
 	}
 	if src := m.Nodes[j.SourceNode]; src != nil && src.online() {
+		src.svcOrder.due(j.ID, "start-services", m.now())
 		m.enqueue(src, Command{Cmd: "start-services", Job: j.ID, Pass: j.PassNo, Services: j.SrcServices})
 		m.logf("machine %s was removed from hcimig while services were stopped on its source for a cutover that did not happen: the source is told to start them again (%s)", j.Name, strings.Join(names, ", "))
 	} else {

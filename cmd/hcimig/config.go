@@ -14,13 +14,20 @@ type bootConfig struct {
 	// ManagerLocal keeps the manager's own address once the public one was
 	// chosen and written to Manager.
 	ManagerPublic string `json:"manager_public"`
-	ManagerLocal  string `json:"manager_local"`
-	Enroll        string `json:"enroll"`
-	Name          string `json:"name"`
-	Job           string `json:"job"`
-	Token         string `json:"token"`
-	Relay         string `json:"relay"`
-	AfterFinal    string `json:"after_final"`
+	// ManagerIP is the manager by its IP, where Manager is a name: a network
+	// without a DNS server knows no names.
+	ManagerIP    string `json:"manager_ip"`
+	ManagerLocal string `json:"manager_local"`
+	// NetRange and NetGW: the addresses that new VMs may take, and the router there, where
+	// the network they copy on has no DHCP (way.go).
+	NetRange   string `json:"net_range"`
+	NetGW      string `json:"net_gw"`
+	Enroll     string `json:"enroll"`
+	Name       string `json:"name"`
+	Job        string `json:"job"`
+	Token      string `json:"token"`
+	Relay      string `json:"relay"`
+	AfterFinal string `json:"after_final"`
 }
 
 // loadConfig fills flags that were not given on the command line from the

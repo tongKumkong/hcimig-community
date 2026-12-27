@@ -130,8 +130,8 @@ type HCIVMState struct {
 // imageMemoryGiven while the image runs in it, and its own size again with
 // everything else that is put back.
 const (
-	imageMemoryLeast = 1536
-	imageMemoryGiven = 2048
+	imageMemoryLeast = dest.ImageMemoryLeast
+	imageMemoryGiven = dest.ImageMemoryGiven
 )
 
 // HCIChange is one change to a source VM.
@@ -234,17 +234,39 @@ func (m *Manager) hciSourceByMAC(macs []string) *HCISource {
 	return best
 }
 
-func (m *Manager) hsClient(c *Connection) (*hci.Client, error) {
+// hsClient is a client on the session that everything shares that asks this HCI: a sign-in is
+// four calls. A caller tells hsRefused what came of its first question.
+func (m *Manager) hsClient(c *Connection) (*hci.Client, error) { return m.hsSignIn(c, false) }
+
+// hsSignIn is hsClient. anew: whether HCI takes the sign-in is what is asked, as it is for one
+// that a person has just entered and for one that was refused.
+func (m *Manager) hsSignIn(c *Connection, anew bool) (*hci.Client, error) {
 	if c.password == "" {
 		return nil, errors.New(noPasswordText)
 	}
 	if err := m.signInHeld(c); err != nil {
 		return nil, err
 	}
-	pw := c.password
-	cl, err := hci.LoginTraced(c.URL, c.User, pw, c.Thumbprint, m.tr)
-	m.signInResult(c.Name, pw, err)
+	m.mu.Lock()
+	cur := m.Conns[c.Name]
+	anew = anew || c.fresh || cur != nil && cur.Refused != nil
+	m.mu.Unlock()
+	pw, sign := c.password, hci.Shared
+	if anew {
+		sign = hci.SignIn
+	}
+	cl, signedIn, err := sign(c.URL, c.User, pw, c.Thumbprint, m.tr)
+	if signedIn {
+		m.signInResult(c.Name, pw, err)
+	}
 	return cl, err
+}
+
+// hsRefused notes that HCI, which had ended the session, does not take the sign-in any more.
+func (m *Manager) hsRefused(c *Connection, err error) {
+	if errors.As(err, new(*hci.SignInRefused)) {
+		m.signInResult(c.Name, c.password, err)
+	}
 }
 
 // hsConnFor is the connection a record uses: by name, else any HCI
@@ -364,7 +386,7 @@ func (m *Manager) hciSourceList(c *Connection) ([]vmRow, map[string]interface{},
 		return nil, nil, err
 	}
 	brief, err := cl.ListVMs()
-	if err != nil {
+	if m.hsRefused(c, err); err != nil {
 		return nil, nil, err
 	}
 	own := ownHardwareUUIDs()
@@ -458,7 +480,7 @@ func (m *Manager) hciSourceAdd(c *Connection, vmid, name, word string) error {
 		return err
 	}
 	v, err := cl.VMInfo(vmid)
-	if err != nil {
+	if m.hsRefused(c, err); err != nil {
 		return err
 	}
 	if v.Name == "" {
@@ -472,7 +494,7 @@ func (m *Manager) hciSourceAdd(c *Connection, vmid, name, word string) error {
 	}
 	if v.BusUnknown && word == "" {
 		m.mu.Unlock()
-		return &diskMayMove{v.Name}
+		return &diskMayMove{v.Name, v.BusBoth}
 	}
 	if m.HCISources == nil {
 		m.HCISources = map[string]*HCISource{}
@@ -484,7 +506,10 @@ func (m *Manager) hciSourceAdd(c *Connection, vmid, name, word string) error {
 	said := ""
 	if v.BusUnknown {
 		s.DiskWord = &DiskWord{By: word, At: now}
-		said = fmt.Sprintf(". HCI does not tell whether its disks are on VirtIO, and may move them to IDE: started all the same on the word of %s", word)
+		said = ". HCI does not tell whether its disks are on VirtIO, and may move them to IDE: started all the same on the word of " + word
+		if v.BusBoth {
+			said = ". Some of its disks are on VirtIO and some on IDE, and HCI may move all of them to IDE: started all the same on the word of " + word
+		}
 	}
 	m.HCISources[s.ID] = s
 	m.save()
@@ -501,10 +526,17 @@ func (m *Manager) hciSourceAdd(c *Connection, vmid, name, word string) error {
 // (hci.SourceVM.BusUnknown). Nothing was changed. The console asks it as a
 // question; POST .../attach?disk_may_move=yes and "hcimig ctl batch
 // --disk-may-move" are the word for it.
-type diskMayMove struct{ vm string }
+type diskMayMove struct {
+	vm   string
+	both bool // some of its disks are on VirtIO, some on IDE
+}
 
 func (e *diskMayMove) Error() string {
-	return fmt.Sprintf("VM %s is a Windows without the guest tools, and HCI does not say whether its disk is on VirtIO or on IDE. Nothing was changed. "+
+	why := "HCI does not say whether its disk is on VirtIO or on IDE"
+	if e.both {
+		why = "some of its disks are on VirtIO and some on IDE"
+	}
+	return fmt.Sprintf("VM %s is a Windows without the guest tools, and "+why+". Nothing was changed. "+
 		"To read the VM, hcimig puts the boot image in its CD drive. With that change HCI can move the disk from VirtIO to IDE, and it refuses to move it back until the guest tools are in the system: a Windows that ran on VirtIO may then not start. "+
 		"Safer: install the agent in the running Windows (Windows 7, Server 2008 R2 or newer), add the VM through Sangfor SCP, or install the guest tools in it first. "+
 		"To start it all the same, press Add on this VM in the console and confirm there, or give --disk-may-move to hcimig ctl batch; who said so is recorded", e.vm)
@@ -569,6 +601,7 @@ func isDigits(s string) bool {
 // hsPrepare puts the image on the datastore, changes the VM and starts it.
 // A failure puts back whatever was changed.
 func (m *Manager) hsPrepare(s *HCISource, cl *hci.Client) {
+	cl = cl.Remembering(s.VMID) // off until it is started here
 	dest.SetSiteImage(m.siteImage)
 	sp := m.tr.Step("hci-source.start", trace.F{"vmid": s.VMID, "vm": s.Name, "record": s.ID})
 	err := func() error {
@@ -639,7 +672,7 @@ func (m *Manager) hsPrepare(s *HCISource, cl *hci.Client) {
 // hsNotes compares the VM's settings with those before the first change and
 // keeps what is different now, other than what hcimig changed on purpose.
 func (m *Manager) hsNotes(s *HCISource, cl *hci.Client, when string) {
-	v, err := cl.VMInfo(s.VMID)
+	v, err := cl.VMSettings(s.VMID)
 	if err != nil {
 		return
 	}
@@ -648,10 +681,10 @@ func (m *Manager) hsNotes(s *HCISource, cl *hci.Client, when string) {
 		known = append(known, "memory")
 	}
 	// HCI tells of this VM what its disks are on, and they were on VirtIO.
-	if s.Settings["use_vblk"] == "yes" {
-		known = append(known, "use_vblk")
+	if hci.DisksOn(s.Settings) == "virtio" {
+		known = append(known, "use_vblk", "high_performance_disks")
 		ran, now := "", "" // on VirtIO as before: nothing to say
-		if v.Settings["use_vblk"] != "yes" {
+		if hci.DisksOn(v.Settings) != "virtio" {
 			ran, now = "virtio", "ide"
 		}
 		m.hsSave(s, func() { s.RanOn, s.DiskNow = ran, now })
@@ -720,6 +753,7 @@ func (m *Manager) hsRestore(s *HCISource, cl *hci.Client, why string) {
 	m.hsSave(s, func() {
 		s.busy, s.State, s.Why = true, hsRestoring, why
 		s.Detail = "putting the VM back as it was"
+		m.hsRest(s, true)
 	})
 	sp := m.tr.Step("hci-source.restore", trace.F{"vmid": s.VMID, "vm": s.Name, "record": s.ID, "why": why})
 	var back []string
@@ -764,6 +798,7 @@ func (m *Manager) hsRestore(s *HCISource, cl *hci.Client, why string) {
 			return fmt.Errorf("the VM is %s and hcimig did not start it: shut it down in HCI, then put it back again", v.Power)
 		}
 		m.hsMark(s, "power", "restored", nil)
+		cl = cl.Remembering(s.VMID) // it is off, and each change is looked at when it is made
 		// 2. CD drive and boot order, when they are not as they were.
 		changed := false
 		for _, c := range s.Changes {
@@ -792,7 +827,7 @@ func (m *Manager) hsRestore(s *HCISource, cl *hci.Client, why string) {
 					back = append(back, "memory back to "+memWords(s.Orig.MemoryMB))
 				}
 			}
-			v2, err := cl.VMInfo(s.VMID)
+			v2, err := cl.VMSettings(s.VMID)
 			if err != nil {
 				return err
 			}
@@ -819,12 +854,16 @@ func (m *Manager) hsRestore(s *HCISource, cl *hci.Client, why string) {
 		m.hsSave(s, func() {
 			s.busy, s.State = false, hsFailed
 			s.Detail = "putting the VM back did not work: " + trace.Redact(err.Error())
+			m.hsRest(s, false)
 		})
 		return
 	}
 	if own != "" {
 		sp.EndMsg(nil, fmt.Sprintf("HCI VM %s left as it is (%s): %s", s.Name, why, own))
-		m.hsSave(s, func() { s.busy, s.State, s.Detail = false, hsRestored, own })
+		m.hsSave(s, func() {
+			s.busy, s.State, s.Detail = false, hsRestored, own
+			m.hsLeaves(s)
+		})
 		return
 	}
 	msg := "nothing had to be changed back"
@@ -842,6 +881,7 @@ func (m *Manager) hsRestore(s *HCISource, cl *hci.Client, why string) {
 	m.hsSave(s, func() {
 		s.busy, s.State = false, hsRestored
 		s.Detail = how + ": " + msg
+		m.hsLeaves(s)
 	})
 }
 
@@ -890,8 +930,9 @@ func bootWords(b string) string {
 	return fmt.Sprintf("%q", b)
 }
 
-// hciSourceRemove is "Put back" (POST /api/connections/<hci>/detach?vm=):
-// refused while the VM is the source of a migration that is not finished.
+// hciSourceRemove is "Put back" (POST /api/connections/<hci>/detach?vm=).
+// Between two copies the VM of a migration that is not finished is put back
+// too: the migration stands until the VM is added again (hciSourceAgain).
 func (m *Manager) hciSourceRemove(c *Connection, vmid string) error {
 	m.mu.Lock()
 	s := m.hciSourceOf(c.URL, vmid)
@@ -908,13 +949,88 @@ func (m *Manager) hciSourceRemove(c *Connection, vmid string) error {
 		return errors.New("this VM is already put back as it was")
 	}
 	if j := m.hsJob(s); j != nil && j.State != "done" {
-		m.mu.Unlock()
-		return fmt.Errorf("this VM is the source of the migration %s, which is not finished: finish that migration or remove it (the VM is then put back by itself)", j.Name)
+		if why := m.hsInUse(j); why != "" {
+			m.mu.Unlock()
+			return errors.New(why)
+		}
+		m.hsStands(j, s)
 	}
 	s.busy = true
+	m.hsRest(s, true)
 	m.mu.Unlock()
 	go m.hsRestore(s, nil, "put back on request")
 	return nil
+}
+
+// hsInUse: what of the unfinished migration j needs its source VM as it is, and
+// what to do. "" for nothing. m.mu held.
+func (m *Manager) hsInUse(j *Job) string {
+	const then = ". Between two copies the VM can be put back, and added again later"
+	switch {
+	case svcWaits(j) || j.ThenCutover || j.RetryAt != nil && j.RetryFinal || m.planDue(j) || m.groupKeepsCopies(j):
+		return fmt.Sprintf("the cutover of %s is not over and needs this VM as it is: let it end, or stop it", j.Name) + then
+	case j.State == "syncing":
+		return fmt.Sprintf("a copy of %s runs and needs this VM as it is: let it end, or stop it", j.Name) + then
+	case j.busy != "":
+		return errBusy(j.busy).Error()
+	}
+	return ""
+}
+
+// hsStands: the VM that j is read from is put back between two copies. A copy
+// that waits for something does not begin now, and goes on by itself when the VM
+// is added again, as after a pause (Job.PausedCopy). m.mu held.
+func (m *Manager) hsStands(j *Job, s *HCISource) {
+	j.PausedCopy = j.PausedCopy || j.RetryAt != nil || copyStands(j)
+	m.cancelRetry(j, "to put its source VM back")
+	m.lostOver(j, "stop")
+	if j.noCopyStands() {
+		j.Detail = ""
+	}
+	j.logStep(trace.Info, "hci-source.restore", trace.PhStart, fmt.Sprintf("a person has the source VM %s put back as it was: this migration waits until the VM is added again (Add a machine, Sangfor HCI VM)", s.Name),
+		trace.F{"vmid": s.VMID, "record": s.ID})
+}
+
+// hsRest: from the moment its VM is put back nothing reads a source any more
+// (Node.Rest): no copy starts on a VM that is being switched off, and its
+// silence is no news. One that could not be put back is a source still. m.mu
+// held.
+func (m *Manager) hsRest(s *HCISource, on bool) {
+	n := m.Nodes[s.NodeID]
+	if n == nil || m.Jobs[n.JobID] == nil {
+		return
+	}
+	n.Rest = nil
+	if on {
+		at := m.now().UTC()
+		n.Rest = &at
+	}
+}
+
+// hsLeaves: the VM of s was put back. Where no migration knows it, it leaves the
+// list of sources too: nothing reports under it any more. A migration that was
+// made of it meanwhile says so (hsRest). m.mu held.
+func (m *Manager) hsLeaves(s *HCISource) {
+	if n := m.Nodes[s.NodeID]; n != nil && m.Jobs[n.JobID] == nil {
+		delete(m.Nodes, n.ID)
+	}
+	m.hsRest(s, true)
+}
+
+// putBack: n is a VM of an HCI that was started from the boot image to be read,
+// and was put back since.
+func (n *Node) putBack() bool { return n.Rest != nil && n.Machine != nil && n.Machine.BootImage }
+
+// srcPutBack: the VM that j is read from was put back and has not been added
+// again: nothing of j starts by itself. m.mu held.
+func (m *Manager) srcPutBack(j *Job) bool {
+	n := m.Nodes[j.SourceNode]
+	return n != nil && n.putBack()
+}
+
+// putBackSaid: why nothing is read from the put-back VM n, and what goes on with it.
+func putBackSaid(n *Node) string {
+	return fmt.Sprintf("the source VM %s was put back and is not read any more: shut it down in HCI if it runs, and add it again (Add a machine, Sangfor HCI VM)", n.Name)
 }
 
 // hsJob is the migration that reads this VM. m.mu held.
@@ -936,11 +1052,15 @@ func (m *Manager) hsJob(s *HCISource) *Job {
 // RoleReq is what the boot image sends before it touches any disk.
 type RoleReq struct {
 	MACs []string `json:"macs"`
+	// Knows: the answers this image understands beside those that every one does
+	// (KnowsLook).
+	Knows []string `json:"knows,omitempty"`
 }
 
 // RoleAnswer: role is "receiver" (a new VM: it may receive a copy),
 // "source" (a VM the manager started from the image to read it: its disks
-// are only read) or "hold" (do nothing; Reason says why, for the screen).
+// are only read), "look" (a new VM that does not start: its disks are only looked at,
+// nostart.go) or "hold" (do nothing; Reason says why, for the screen).
 type RoleAnswer struct {
 	Role   string `json:"role"`
 	Reason string `json:"reason,omitempty"`
@@ -948,6 +1068,10 @@ type RoleAnswer struct {
 	// Enroll: for role source, the one-use agent code this machine enrols
 	// with (the image's own credential admits new VMs only; round 11).
 	Enroll string `json:"enroll,omitempty"`
+	// Look: for role look.
+	Look *LookTask `json:"look,omitempty"`
+	// CopyMAC: the network card that this new VM has for the copy alone.
+	CopyMAC string `json:"copy_mac,omitempty"`
 }
 
 // roleFor decides. Unknown MAC addresses are a new VM, as before this
@@ -957,7 +1081,7 @@ type RoleAnswer struct {
 func (m *Manager) roleFor(macs []string) RoleAnswer {
 	var dst *Job
 	for _, j := range m.Jobs {
-		if j.VM != nil && overlap(j.VM.MACs, macs) {
+		if j.VM != nil && overlap(j.VM.MACs, macs) && (dst == nil || dst.State == "done") {
 			dst = j
 		}
 	}
@@ -975,6 +1099,8 @@ func (m *Manager) roleFor(macs []string) RoleAnswer {
 		}
 	}
 	switch {
+	case s == nil && dst != nil && dst.State == "done" && !dst.KeepMAC && !m.vmByHand(dst):
+		return finishedHere(dst) // (an address that is the old machine's too, or that a person set, says nothing)
 	case s == nil:
 		return RoleAnswer{Role: "receiver"}
 	case dst != nil:
@@ -987,6 +1113,13 @@ func (m *Manager) roleFor(macs []string) RoleAnswer {
 		return RoleAnswer{Role: "hold", Name: s.Name, Reason: "the manager is still preparing this VM; it asks again in a moment"}
 	}
 	return RoleAnswer{Role: "source", Name: s.Name}
+}
+
+// finishedHere answers the new VM of a finished migration that came up from the boot image
+// again: it is in use, and no place for another copy.
+func finishedHere(j *Job) RoleAnswer {
+	return RoleAnswer{Role: "hold", Name: j.Name, Reason: fmt.Sprintf("the migration of %s is finished, and this VM was started from its boot image again. "+
+		"Nothing is done here. Take the image out of the CD drive and start the VM from its own disk", j.Name)}
 }
 
 // hRoleOn is POST /api/node/role on the admin listener (the new VMs' key or
@@ -1028,7 +1161,7 @@ func (m *Manager) hRoleOn(public bool) http.HandlerFunc {
 			// A true key at the wrong door: not a guess, so it does not
 			// count toward the address's lockout, and the machine's screen
 			// and the manager's record say what to switch on.
-			m.refuse(r.RemoteAddr, "new-vm-on-public", "a new VM asked through the public address, which is not switched on for new VMs (Settings > Other sites)", nil)
+			m.refuse(r.RemoteAddr, "new-vm-on-public", "a new VM asked through the public address, which is not switched on for new VMs (Settings > Other sites and closed networks)", nil)
 			fail(w, http.StatusForbidden, errors.New(errNewVMsOff))
 			return
 		}
@@ -1059,15 +1192,21 @@ func (m *Manager) hRoleOn(public bool) http.HandlerFunc {
 			}
 		}
 		m.mu.Lock()
-		a := m.roleFor(macs)
+		a, looked := m.nsRole(macs, req.Knows, own)
+		if !looked {
+			a = m.roleFor(macs)
+		}
 		switch {
+		case looked:
 		case own != nil && own.State == "done":
-			a = RoleAnswer{Role: "hold", Name: own.Name, Reason: fmt.Sprintf("the migration of %s is finished, and this VM was started from its boot image again. Nothing is done here. Take the image out of the CD drive and start the VM from its own disk", own.Name)}
+			a = finishedHere(own)
 		case a.Role == "source" && !live:
 			a = RoleAnswer{Role: "hold", Name: a.Name, Reason: fmt.Sprintf("this is the source VM %s, started from a boot image that was made for the new VM of a migration and was used there. Nothing is done here. Take the image out of the CD drive", a.Name)}
 		}
 		if a.Role == "source" {
 			a = m.sourceCode(m.hciSourceByMAC(macs), a, ip, macs)
+		} else if a.Role != "hold" {
+			a.CopyMAC = m.copyCardOf(macs)
 		}
 		m.mu.Unlock()
 		lvl := trace.Debug
@@ -1330,7 +1469,21 @@ func (m *Manager) hciSourceJobCheck(j *Job, n *Node) error {
 	case !s.active() && n.ID == s.NodeID:
 		return fmt.Errorf("the HCI VM %s was put back as it was: add it again (Add a machine, Sangfor HCI VM), then set up its migration", s.Name)
 	case j.KeepMAC:
-		return fmt.Errorf("the new VM cannot keep the MAC addresses of %s: hcimig started that VM from the boot image to read it, and tells the two apart by them. Switch \"Keep the same MAC addresses\" off, and set the addresses in HCI after the cutover", s.Name)
+		return hciKeepsMAC(s)
+	}
+	return nil
+}
+
+// hciKeepsMAC: why the new VM of an HCI source cannot get its MAC addresses.
+func hciKeepsMAC(s *HCISource) error {
+	return fmt.Errorf("the new VM cannot keep the MAC addresses of %s: hcimig started that VM from the boot image to read it, and tells the two apart by them. Switch \"Keep the same MAC addresses\" off, and set the addresses in HCI after the cutover", s.Name)
+}
+
+// hciReadBy: the VM on HCI that j copies, nil for any other source. hcimig tells it from
+// the new VM by the MAC addresses. m.mu held.
+func (m *Manager) hciReadBy(j *Job) *HCISource {
+	if n := m.Nodes[j.SourceNode]; n != nil {
+		return m.hciSourceByMAC(nodeMACs(n))
 	}
 	return nil
 }

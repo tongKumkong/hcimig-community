@@ -60,7 +60,9 @@ func bootable(p []byte) {
 
 func (r *disksRig) open(o scp.SourceOptions) (*scp.SourceSession, error) {
 	o.EnableTracking = true
-	o.PortEvery = time.Millisecond
+	if o.PortEvery == 0 {
+		o.PortEvery = time.Millisecond
+	}
 	if o.PortWait == 0 {
 		o.PortWait = 40 * time.Millisecond
 	}
@@ -505,5 +507,335 @@ func TestSourceNewPortWhenTheOldOneIsGone(t *testing.T) {
 	}
 	if st := r.f.Backup(r.vm); len(st.Asked) != 2 || st.Ports != 1 {
 		t.Errorf("asked for %v, %d ports", st.Asked, st.Ports)
+	}
+}
+
+// beside is a copy that reads several disks at once.
+type beside struct {
+	t *testing.T
+	s *scp.SourceSession
+}
+
+func (b beside) ready(d int, ask bool) (now, soon bool) {
+	return b.s.Disks[d].(transfer.OpenAhead).Ready(ask)
+}
+
+// until asks for a disk again and again, as a copy does.
+func (b beside) until(d int, what string, ok func(now, soon bool) bool) {
+	b.t.Helper()
+	for end := time.Now().Add(5 * time.Second); !ok(b.ready(d, true)); time.Sleep(200 * time.Microsecond) {
+		if time.Now().After(end) {
+			b.t.Fatalf("disk %d: %s does not come", d, what)
+		}
+	}
+}
+
+func (b beside) get(d int) {
+	b.t.Helper()
+	b.until(d, "its port", func(now, _ bool) bool { return now })
+	b.s.Disks[d].(transfer.OpenAhead).Rests(false)
+}
+
+func (b beside) read(d int) {
+	b.t.Helper()
+	p := make([]byte, 8)
+	if _, err := b.s.Disks[d].ReadAt(p, 4096); err != nil || strings.TrimRight(string(p), "\x00") != b.s.Disks[d].Info().Name {
+		b.t.Fatalf("disk %d: %q %v", d, p, err)
+	}
+}
+
+func times(l []string, what string) (n int) {
+	for _, o := range l {
+		if o == what {
+			n++
+		}
+	}
+	return n
+}
+
+// A copy that reads several disks at once asks for one port more while it reads, and never
+// has more than four. The port of a disk that is read is not given to another one.
+func TestSourceReadsSeveralDisksAtOnce(t *testing.T) {
+	r := newDisks(t, 7)
+	s, err := r.open(scp.SourceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b := beside{t, s}
+	if now, soon := b.ready(1, false); now || soon || len(r.f.Backup(r.vm).Asked) != 1 {
+		t.Errorf("a disk that nobody asked for: %v %v", now, soon)
+	}
+	b.read(0)
+	for d := 1; d < 4; d++ {
+		if now, soon := b.ready(d, true); now || !soon {
+			t.Errorf("disk %d, asked for the first time: now %v, soon %v", d, now, soon)
+		}
+		b.get(d)
+		b.read(d)
+	}
+	time.Sleep(10 * time.Millisecond) // longer than it took to open one
+	for i := 0; i < 50; i++ {
+		if now, soon := b.ready(4, true); now || soon {
+			t.Fatalf("a fifth disk while four are read: %v %v", now, soon)
+		}
+	}
+	// One stands still: its port goes to the next, and comes back for it when another ends.
+	s.Disks[2].(transfer.OpenAhead).Rests(true)
+	time.Sleep(10 * time.Millisecond)
+	b.get(4)
+	b.read(4)
+	for _, d := range []int{0, 1, 3} {
+		b.read(d)
+	}
+	s.Disks[0].(transfer.ReadEnder).EndRead()
+	b.get(2)
+	b.read(2)
+	st := r.f.Backup(r.vm)
+	if st.PortsMost != 4 || strings.Join(st.Asked, " ") != "ide0 ide1 ide2 ide3 ide4 ide2" {
+		t.Errorf("%d ports at one time, asked for %v", st.PortsMost, st.Asked)
+	}
+}
+
+// The last blocks of a disk that has just come to a stop are still read: its port is not
+// taken from under them.
+func TestSourceLeavesThePortOfADiskThatJustStopped(t *testing.T) {
+	r := newDisks(t, 5)
+	slow := int32(0)
+	r.f.Lose = func(method, path string) string { // opening takes a while
+		if method == "POST" && strings.HasSuffix(path, "/disk-resources") && atomic.LoadInt32(&slow) == 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+		return ""
+	}
+	s, err := r.open(scp.SourceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b := beside{t, s}
+	for d := 0; d < 4; d++ {
+		b.get(d)
+		b.read(d)
+	}
+	s.Disks[3].(transfer.OpenAhead).Rests(true)
+	began := time.Now()
+	b.until(4, "a port", func(_, soon bool) bool { return soon })
+	if took := time.Since(began); took < 45*time.Millisecond {
+		t.Errorf("the port of a disk went to another one %v after its last read", took)
+	}
+	b.get(4)
+}
+
+// A platform that has no port to give is not asked for one at every look: each refusal is
+// a failed task in its list. When this pass gives one back, there is one to have.
+func TestSourceAsksARefusingPlatformSeldom(t *testing.T) {
+	r := newDisks(t, 4)
+	r.f.PortLimit(2)
+	s, err := r.open(scp.SourceOptions{PortEvery: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b := beside{t, s}
+	b.read(0)
+	b.get(1)
+	b.read(1)
+	b.until(2, "a refusal", func(now, soon bool) bool { return !now && !soon })
+	for i := 0; i < 100; i++ {
+		for d := 2; d < 4; d++ {
+			if now, soon := b.ready(d, true); now || soon {
+				t.Fatalf("disk %d: %v %v", d, now, soon)
+			}
+		}
+		b.read(0)
+	}
+	if n := len(r.f.Backup(r.vm).Asked); n != 3 {
+		t.Errorf("the platform was asked %d times: %v", n, r.f.Backup(r.vm).Asked)
+	}
+	s.Disks[0].(transfer.ReadEnder).EndRead()
+	b.get(2)
+	b.read(2)
+	b.read(1)
+	if n := r.said("gave no port for disk"); n != 1 || r.said("disk ide2 has its port now") != 1 {
+		t.Errorf("the record: %q", r.lines)
+	}
+}
+
+// A disk that the platform never hands out does not keep the others from being read
+// beside the first.
+func TestSourceReadsOthersBesideARefusedDisk(t *testing.T) {
+	r := newDisks(t, 4)
+	r.f.RefusePort(r.vm, "ide1", -1)
+	s, err := r.open(scp.SourceOptions{PortEvery: 5 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b := beside{t, s}
+	b.read(0)
+	// As sideRun.next asks: for one after the other, until one comes.
+	got := map[int]bool{}
+	for end := time.Now().Add(5 * time.Second); len(got) < 2 && time.Now().Before(end); time.Sleep(200 * time.Microsecond) {
+		ask := true
+		for d := 1; d < 4; d++ {
+			if got[d] {
+				continue
+			}
+			now, soon := b.ready(d, ask)
+			if got[d] = now; !now {
+				delete(got, d)
+			}
+			ask = ask && !soon
+		}
+	}
+	if !got[2] || !got[3] {
+		t.Errorf("beside a disk that is refused: %v", got)
+	}
+	if n := times(r.f.Backup(r.vm).Asked, "ide1"); n > 10 { // and not at every look
+		t.Errorf("the refused disk was asked for %d times", n)
+	}
+	if n := r.said("gave no port for disk ide1"); n != 1 {
+		t.Errorf("told %d times", n)
+	}
+}
+
+// A port that takes no connection and that no read waits for is given back.
+func TestSourceGivesBackAPortNobodyCanUse(t *testing.T) {
+	r := newDisks(t, 2)
+	s, err := r.open(scp.SourceOptions{PortEvery: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b := beside{t, s}
+	b.read(0)
+	r.mu.Lock()
+	r.dialNo = 1
+	r.mu.Unlock()
+	b.until(1, "the end of the try", func(now, soon bool) bool { return !now && !soon })
+	if st := r.f.Backup(r.vm); st.Ports != 1 || len(st.Asked) != 2 {
+		t.Errorf("%d ports, asked for %v", st.Ports, st.Asked)
+	}
+}
+
+// A disk that stands still for long gives its port back while another is read, and so does
+// one that was asked for and is not read. What comes next is the disk whose turn it is.
+func TestSourceGivesBackThePortOfADiskThatStandsStill(t *testing.T) {
+	t.Parallel()
+	r := newDisks(t, 4)
+	r.size["ide0"] = 64 << 20
+	s, err := r.open(scp.SourceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close() // this pass learned the size
+	if s, err = r.open(scp.SourceOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b := beside{t, s}
+	for i, d := range []int{0, 3, 1, 2} {
+		s.Disks[d].(transfer.OpenAhead).ComesAs(i)
+	}
+	b.get(1)
+	b.read(1)
+	s.Disks[1].(transfer.OpenAhead).Rests(true)
+	b.until(2, "its port", func(now, _ bool) bool { return now })
+	if n := r.f.Backup(r.vm).Ports; n != 3 {
+		t.Fatalf("%d ports", n)
+	}
+	for end := time.Now().Add(5 * time.Second); r.f.Backup(r.vm).Ports > 1 && time.Now().Before(end); time.Sleep(time.Millisecond) {
+		b.read(0)
+	}
+	if n := r.f.Backup(r.vm).Ports; n != 1 {
+		t.Errorf("%d ports while one disk is read for long", n)
+	}
+	if now, _ := b.ready(1, false); now {
+		t.Error("a disk is said to be ready that has no port")
+	}
+	s.Disks[0].(transfer.ReadEnder).EndRead()
+	for end := time.Now().Add(5 * time.Second); len(r.f.Backup(r.vm).Asked) < 5 && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	if a := r.f.Backup(r.vm).Asked; len(a) < 5 || a[4] != "ide3" {
+		t.Errorf("after the first disk: asked for %v", a)
+	}
+}
+
+// The limit was used up, and it is free again just when it is to be found out whether it
+// is this disk: another disk gets a port then, and so does this one. "Leave it out" would
+// be wrong.
+func TestSourceDoesNotBlameADiskForTheLimit(t *testing.T) {
+	// Asked for when the disk before it ends, when the read waits, and once more after
+	// that other disk got a port.
+	for refusals, want := range map[int]string{2: "", 3: "it is this disk"} {
+		r := newDisks(t, 2)
+		r.f.RefusePort(r.vm, "ide1", refusals)
+		s, err := r.open(scp.SourceOptions{PortWait: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := readDisk(s.Disks[0]); err != nil {
+			t.Fatal(err)
+		}
+		err = readDisk(s.Disks[1])
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("refused %d times: %v", refusals, err)
+		}
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// A disk that is read and has lost its port gets that of one that stands still.
+func TestSourceTakesThePortOfAnIdleDiskForAReadThatWaits(t *testing.T) {
+	r := newDisks(t, 3)
+	r.f.PortLimit(2)
+	s, err := r.open(scp.SourceOptions{PortWait: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b := beside{t, s}
+	b.read(0)
+	b.get(1)
+	b.read(1)
+	s.Disks[1].(transfer.OpenAhead).Rests(true)
+	b.read(2)
+	b.read(0)
+	if st := r.f.Backup(r.vm); st.Ports != 2 || times(st.Asked, "ide0") != 1 {
+		t.Errorf("%d ports, asked for %v", st.Ports, st.Asked)
+	}
+}
+
+// As long as other disks are read, a disk without a port does not end the copy.
+func TestSourceReadsTheOthersFirst(t *testing.T) {
+	r := newDisks(t, 2)
+	r.f.RefusePort(r.vm, "ide1", -1)
+	s, err := r.open(scp.SourceOptions{PortWait: 40 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	b := beside{t, s}
+	got := make(chan error, 1)
+	go func() { got <- readDisk(s.Disks[1]) }()
+	for end := time.Now().Add(250 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		b.read(0)
+		select {
+		case err := <-got:
+			t.Fatalf("the copy ended while a disk was read: %v", err)
+		default:
+		}
+	}
+	select {
+	case err := <-got:
+		if err == nil || !strings.Contains(err.Error(), "it is this disk") {
+			t.Errorf("a disk that is refused: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read still waits")
 	}
 }

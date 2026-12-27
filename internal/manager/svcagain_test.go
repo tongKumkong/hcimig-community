@@ -320,7 +320,7 @@ func TestAGroupDoesNotTryACopyThatTheServicesWentPast(t *testing.T) {
 		}
 	}
 	f.with(func(m *Manager) {
-		if h := m.AppGroups["shop"].Cut.Hold; strings.Join(h.Choices, ",") != "start-good" || !strings.Contains(h.Text, "run again on its source (the manager was not heard for 15m0s)") || !strings.Contains(h.Text, "on the machine's page") {
+		if h := m.AppGroups["shop"].Cut.Hold; strings.Join(h.Choices, ",") != "start-good,give-up" || !strings.Contains(h.Text, "run again on its source (the manager was not heard for 15m0s)") || !strings.Contains(h.Text, "on the machine's page") {
 			t.Fatalf("the hold: %+v", h)
 		}
 	})

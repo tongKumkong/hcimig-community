@@ -416,6 +416,7 @@ func TestPDSnapshotCannotBeMade(t *testing.T) {
 		st.raise("an old one about {vm_name}", "web01")
 		st.never, st.alert = true, "{vm_name} has a virtual TPM"
 	})
+	c.alertGrace = 50 * time.Millisecond
 	t0 := time.Now()
 	s := open(false)
 	if n := strings.Join(s.Machine.Notes, "\n"); s.pdRoute || !strings.Contains(n, "raised an alert: Snapshot failed: web01 has a virtual TPM") || strings.Contains(n, "an old one") {
@@ -438,6 +439,18 @@ func TestPDSnapshotCannotBeMade(t *testing.T) {
 	if s = open(true); !s.pdRoute {
 		t.Fatalf("the final copy still skips it: %v", s.Machine.Notes)
 	}
+}
+
+// An alert about something else, in the moment in which the snapshot is made (that
+// the domain has no schedule, for one), does not end the wait for it.
+func TestPDSnapshotComesInSpiteOfAnAlert(t *testing.T) {
+	f, c, dial := pdFake(t)
+	f.set(func() { f.pdst().alert, f.pdst().hidden = "{vm_name} is in a domain without a schedule", 6 })
+	s := pdPass(t, c, dial, false)
+	if !s.pdRoute {
+		t.Fatalf("notes: %v", s.Machine.Notes)
+	}
+	s.Close()
 }
 
 // A changed-regions failure: that disk is compared whole, the pass goes on.

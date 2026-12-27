@@ -418,6 +418,52 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+// The addresses of the new VM: one value for each network card, read back as they were
+// written, and nothing of a row that is only half right.
+func TestNewAddressColumns(t *testing.T) {
+	head := "name;new_address;new_gateway;new_dns\n"
+	for _, c := range []struct {
+		row, want string // want: what NewAddrs reads
+		problem   string
+	}{
+		{"web-01;;;", "[]", ""},
+		{"web-01;198.51.100.20/24;198.51.100.1;198.51.100.53 198.51.100.54", "[{1 198.51.100.20/24 198.51.100.1 [198.51.100.53 198.51.100.54]}]", ""},
+		{"web-01;198.51.100.20/255.255.255.0;;", "[{1 198.51.100.20/255.255.255.0  []}]", ""},
+		{`web-01;"198.51.100.20/24; 203.0.113.9/28";198.51.100.1;`, "[{1 198.51.100.20/24 198.51.100.1 []} {2 203.0.113.9/28  []}]", ""},
+		{`web-01;";203.0.113.9/28";";203.0.113.1";`, "[{2 203.0.113.9/28 203.0.113.1 []}]", ""},
+		{"web-01;Source;;", "[{1   []}]", ""},
+		{"web-01;198.51.100.20;;", "[]", "with the length of its network"},
+		{"web-01;head office;;", "[]", "with the length of its network"},
+		{"web-01;;198.51.100.1;", "[]", "need an address in new_address"},
+		{"web-01;source;198.51.100.1;", "[]", "need an address in new_address"},
+		{`web-01;198.51.100.20/24;"198.51.100.1;203.0.113.1";`, "[]", "need an address in new_address"},
+	} {
+		l, err := Parse([]byte(head+c.row+"\n"), "plan.csv", nil, Limits{})
+		if err != nil || len(l.Rows) != 1 || len(l.Unknown) != 0 {
+			t.Fatalf("%s: %v %+v", c.row, err, l)
+		}
+		r := &l.Rows[0]
+		got, err := r.NewAddrs()
+		if fmt.Sprint(got) != c.want || err != nil {
+			t.Errorf("%s: %v %v, want %s", c.row, got, err, c.want)
+		}
+		if p := strings.Join(r.Problems, "|"); (p == "") != (c.problem == "") || !strings.Contains(p, c.problem) {
+			t.Errorf("%s: the problem is %q, want %q", c.row, p, c.problem)
+		}
+		if r.HasPlan() != (c.want != "[]") {
+			t.Errorf("%s: something is planned: %v", c.row, r.HasPlan())
+		}
+		var b bytes.Buffer
+		if err := WriteCSV(&b, l.Rows, nil); err != nil {
+			t.Fatal(err)
+		}
+		again, err := Parse(b.Bytes(), "plan.csv", nil, Limits{})
+		if err != nil || again.Rows[0].NewAddress != r.NewAddress || again.Rows[0].NewGateway != r.NewGateway || again.Rows[0].NewDNS != r.NewDNS {
+			t.Errorf("%s: changed on the way: %v %+v", c.row, err, again)
+		}
+	}
+}
+
 func TestDuplicatesAndNotes(t *testing.T) {
 	csv := "name,uuid\nA,5001aaaa-0000-0000-0000-000000000101\nA again,5001AAAA-0000-0000-0000-000000000101\nB,\nB,\n,\n,x\n"
 	l, err := Parse([]byte(csv), "a.csv", nil, Limits{})

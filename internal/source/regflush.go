@@ -29,6 +29,12 @@ import (
 	"time"
 )
 
+// What the registry is written to the disk ahead of.
+const (
+	hivesBeforeSet = "the shadow copies"
+	hivesBeforeEnd = "the end of this copy" // of the system volume, read while Windows runs (livesettle.go)
+)
+
 const (
 	hiveFlushMost   = 5 * time.Second
 	hiveFlushAtOnce = 8 // a session host has two hives for each person signed in
@@ -66,8 +72,9 @@ func hivesFirst(names []string) []string {
 }
 
 // flushHives has every hive written to the disk (flush), and says how that
-// went: one line for the record, and whether it is a warning.
-func flushHives(names []string, flush func(name string) error, most time.Duration) (line string, warn bool) {
+// went: one line for the record, and whether it is a warning. before: what it is
+// done ahead of.
+func flushHives(names []string, flush func(name string) error, most time.Duration, before string) (line string, warn bool) {
 	var hives []string
 	for _, n := range hivesFirst(names) {
 		if _, _, ok := hiveRoot(n); ok {
@@ -75,7 +82,7 @@ func flushHives(names []string, flush func(name string) error, most time.Duratio
 		}
 	}
 	if len(hives) == 0 {
-		return "the registry could not be written to the disk before the shadow copies (Windows does not name its parts): a setting changed in the last minute may be missing on the new VM", true
+		return "the registry could not be written to the disk before " + before + " (Windows does not name its parts): a setting changed in the last minute may be missing on the new VM", true
 	}
 	t0 := time.Now()
 	var mu sync.Mutex
@@ -132,14 +139,14 @@ func flushHives(names []string, flush func(name string) error, most time.Duratio
 	}
 	took := time.Since(t0).Round(time.Millisecond)
 	if len(not) == 0 {
-		return fmt.Sprintf("registry written to the disk before the shadow copies: %d part(s) in %s", n, took), false
+		return fmt.Sprintf("registry written to the disk before %s: %d part(s) in %s", before, n, took), false
 	}
 	more := ""
 	if len(not) > 6 {
 		more = fmt.Sprintf(" and %d more", len(not)-6)
 		not = not[:6]
 	}
-	return fmt.Sprintf("registry written to the disk before the shadow copies: %d of %d part(s) in %s, not %s%s: a setting changed there in the last minute may be missing on the new VM", n, len(hives), took, strings.Join(not, ", "), more), true
+	return fmt.Sprintf("registry written to the disk before %s: %d of %d part(s) in %s, not %s%s: a setting changed there in the last minute may be missing on the new VM", before, n, len(hives), took, strings.Join(not, ", "), more), true
 }
 
 // flushingSession is a session whose set is made right after flush: nothing

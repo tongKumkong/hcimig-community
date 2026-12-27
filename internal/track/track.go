@@ -5,7 +5,8 @@
 // runs inside the machine (transfer.ChangeTracker).
 //
 // It uses only what the kernel ships with: the block layer's trace events,
-// read from a private tracing instance in tracefs. No kernel module is
+// read from a private tracing instance in tracefs, or on a kernel without
+// instances as perf events (perf_linux.go). No kernel module is
 // loaded and no program is started.
 //
 // What the tracker says is only believed while it can show that it saw
@@ -57,6 +58,9 @@ type Config struct {
 	// these disks: what they discard is no write (discard.go). nil: every
 	// discard is one.
 	Mounted func(disks []string) []Mounted
+	// PerfEvents: a kernel before 3.10 may be asked too. It has no tracing instances,
+	// but perf events (perf_linux.go).
+	PerfEvents bool
 	// MaxPages bounds the memory of a set of areas (bitmap), in pages of 512
 	// bytes, 0 = maxPages. It is less when many disks are on record (share).
 	MaxPages int
@@ -119,14 +123,19 @@ type cpuStat struct {
 // kernel is the tracing instance as the tracker uses it. The real one is in
 // tracefs_linux.go; the tests use a stand-in.
 type kernel interface {
-	pipe() io.Reader       // the instance's trace_pipe
-	mark(msg string) error // write to the instance's trace_marker
+	pipe() io.Reader          // the instance's trace_pipe
+	mark(msg ...string) error // write to the instance's trace_marker
 	// cpuStats is per_cpu/cpu*/stats, of the CPUs named in only; nil: all.
 	cpuStats(only []bool) ([]cpuStat, error)
 	grow() (kb int, tried bool) // a larger buffer, where there is room for it (its size per CPU, 0: none)
 	remaps(from []devNum) error // show also what these devices hand on to the disks below them
-	close() error               // disable the events, remove the instance
-	describe() string           // for the log: where, which filter
+	// old: these are the perf events of a kernel without instances (perf_linux.go).
+	// Its lines come in batches: when there are many, or when a mark asks for them.
+	// And two marks that are given together stand for one moment: before the first
+	// is what was recorded until then, after the second what was recorded since.
+	old() bool
+	close() error     // disable the events, remove the instance
+	describe() string // for the log: where, which filter
 }
 
 type devNum struct{ major, minor uint32 }
@@ -159,6 +168,7 @@ type disk struct {
 	size        int64
 	cur         *gen // receiving events
 	pending     *gen // during a cut: the generation that follows, also receiving events
+	opening     *gen // the same before the first of the cut's two marks (kernel.old)
 	pendingMark uint64
 	closedAt    *gen // set by the reader when it switches at the marker
 	hist        []*gen
@@ -268,6 +278,7 @@ type Tracker struct {
 	boot string
 	sess string
 	tag  string // marker text: "hcimig-drain <sess> "
+	open string // that of the first of two (kernel.old)
 
 	cutMu sync.Mutex // one cut at a time
 	// lostSeen: the events the kernel had lost when the buffer was last
@@ -293,7 +304,7 @@ func newTracker(cfg Config, k kernel, boot string) *Tracker {
 	rand.Read(b[:])
 	t := &Tracker{cfg: cfg, k: k, boot: boot, sess: hex.EncodeToString(b[:]),
 		disks: map[string]*disk{}, devs: map[devNum]devRef{}, readerDone: make(chan struct{})}
-	t.tag = "hcimig-drain " + t.sess + " "
+	t.tag, t.open = "hcimig-drain "+t.sess+" ", "hcimig-cut "+t.sess+" "
 	t.cond = sync.NewCond(&t.mu)
 	// On a thread that is not lowered with the rest of the agent: below the
 	// applications, on a machine whose CPUs are all busy, it came too late, the
@@ -352,6 +363,9 @@ func (t *Tracker) read() {
 			if seen > t.markSeen {
 				t.markSeen = seen
 				for _, d := range t.disks {
+					if d.opening != nil && d.pendingMark <= seen {
+						d.pending, d.opening = d.opening, nil
+					}
 					if d.pending != nil && d.pendingMark <= seen {
 						d.closedAt, d.cur, d.pending = d.cur, d.pending, nil
 					}
@@ -380,11 +394,13 @@ func (t *Tracker) read() {
 // line handles one line of the pipe (t.mu held). It returns the number of
 // the drain marker the line carries, 0 for any other line.
 func (t *Tracker) line(s string) uint64 {
-	if i := strings.Index(s, t.tag); i >= 0 {
-		f := strings.Fields(s[i+len(t.tag):])
-		if len(f) > 0 {
-			if m, err := strconv.ParseUint(f[0], 10, 64); err == nil {
-				return m
+	if m, ok := numberAfter(s, t.tag); ok {
+		return m
+	}
+	if m, ok := numberAfter(s, t.open); ok {
+		for _, d := range t.disks {
+			if d.opening != nil && d.pendingMark == m {
+				d.pending, d.opening = d.opening, nil
 			}
 		}
 		return 0
@@ -453,6 +469,18 @@ func (t *Tracker) line(s string) uint64 {
 		}
 	}
 	return 0
+}
+
+// numberAfter: ok when the line has this text; n is the number behind it, 0 for none.
+func numberAfter(s, text string) (n uint64, ok bool) {
+	i := strings.Index(s, text)
+	if i < 0 {
+		return 0, false
+	}
+	if f := strings.Fields(s[i+len(text):]); len(f) > 0 {
+		n, _ = strconv.ParseUint(f[0], 10, 64)
+	}
+	return n, true
 }
 
 func (g *gen) mark(k kind, off, n uint64) {
@@ -535,7 +563,7 @@ func haveRecorded(st []cpuStat) (l []bool) {
 // joined: the buffer of a CPU that is not in only has an event after all.
 func joined(st []cpuStat, only []bool) bool {
 	for c := range st {
-		if only != nil && !only[c] && st[c].read+st[c].entries > 0 {
+		if only != nil && (c >= len(only) || !only[c]) && st[c].read+st[c].entries > 0 {
 			return true
 		}
 	}
@@ -626,7 +654,7 @@ func (t *Tracker) ping(timeout time.Duration) error {
 		if err := t.readerErr; err != nil {
 			return err
 		}
-		return errors.New("the tracing instance's pipe delivered nothing within " + timeout.String())
+		return errors.New("the kernel's trace delivered nothing within " + timeout.String())
 	}
 	return nil
 }
@@ -872,7 +900,7 @@ func (t *Tracker) probe(name string) (*disk, map[devNum]uint64, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: size unknown", name)
 	}
-	if readTrim(filepath.Join(sys, "queue", "iostats")) == "0" {
+	if readTrim(filepath.Join(sys, "queue", "iostats")) == "0" && !(t.k.old() && countsItself(sys)) {
 		return nil, nil, fmt.Errorf("%s: the kernel keeps no I/O counters for it (queue/iostats is 0), so the trace cannot be checked", name)
 	}
 	parts := map[devNum]uint64{}
@@ -910,6 +938,18 @@ func identity(sys string) string {
 		}
 	}
 	return ""
+}
+
+// countsItself: on kernels without tracing instances (run on 2.6.32) queue/iostats
+// is 0 for volumes and RAID sets, and yet they count what is written to them. One
+// that does not is found out by its counters, which then never move (crossCheck).
+func countsItself(sys string) bool {
+	for _, kind := range []string{"dm", "md"} {
+		if _, err := os.Stat(filepath.Join(sys, kind)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // holder is a device that is built on a disk, or on the partition whose
@@ -1121,8 +1161,9 @@ func (t *Tracker) Cut(name string) (string, error) {
 // written before is either in what it reads or in the areas it reads, and
 // whatever is written while it reads is in the next pass's answer.
 //
-// How: the next generation is opened first and receives events from then
-// on, while the current one keeps receiving them too. Then the cut waits
+// How (of a kernel with instances; one without tells the moment itself, by two
+// marks: kernel.old): the next generation is opened first and receives events from
+// then on, while the current one keeps receiving them too. Then the cut waits
 // until every per-CPU buffer has given up what it held at the start (each
 // buffer was empty once, or its count of read events passed what it held),
 // and writes a marker into the trace. The reader closes the current
@@ -1143,8 +1184,22 @@ func (t *Tracker) Cut(name string) (string, error) {
 func (t *Tracker) CutDisks(names []string) ([]string, []error) {
 	t.cutMu.Lock()
 	defer t.cutMu.Unlock()
+	if t.k.old() {
+		// What is lost by now belongs to what was before: found in the cut itself, it
+		// would count for both sides, and two copies would compare whole disks.
+		t.readUp(t.cfg.DrainTimeout)
+	}
 	toks, errs, _, _ := t.cut(names, false, true)
 	return toks, errs
+}
+
+// readUp has the trace read empty before a cut, so that hardly a write from
+// before the cut's moment is taken for one after it as well.
+func (t *Tracker) readUp(most time.Duration) {
+	m := t.nextMark()
+	if t.k.mark(t.markMsg(m)) == nil {
+		t.waitMark(m, time.Now().Add(most))
+	}
 }
 
 // Stepped is what Step says of one disk.
@@ -1164,7 +1219,11 @@ type Stepped struct {
 	Begun []transfer.Extent
 	// Unseen: why writes can have begun that are not in Begun ("": none).
 	Unseen string
-	Err    error // what was written is not known
+	// Late and Soon: what was written while places were read right before and right after
+	// At (wintrack.Stepped). Only steps on Windows take so long that this is done
+	// (transfer.Looker).
+	Late, Soon [][]transfer.Extent
+	Err        error // what was written is not known
 }
 
 // Step is a cut that says at once what was written since an earlier one:
@@ -1172,7 +1231,8 @@ type Stepped struct {
 // that reads again what was written while it read, until nothing is
 // (transfer.Settler), so steps follow each other within milliseconds:
 //   - the trace is read empty before the cut's moment, so that hardly a
-//     write from before it is taken for one that began after it;
+//     write from before it is taken for one that began after it (a kernel
+//     without instances tells the moment itself, however much lies before it);
 //   - nor is one that comes during the cut, which is why only the CPUs that
 //     have recorded anything are looked at then. A kernel knows many more: a
 //     virtual machine of 12 was offered 192, and the looks at them took 2.6 ms
@@ -1184,9 +1244,8 @@ type Stepped struct {
 func (t *Tracker) Step(names, since []string) []Stepped {
 	t.cutMu.Lock()
 	defer t.cutMu.Unlock()
-	m := t.nextMark()
-	if t.k.mark(t.markMsg(m)) == nil {
-		t.waitMark(m, time.Now().Add(100*time.Millisecond))
+	if !t.k.old() {
+		t.readUp(100 * time.Millisecond)
 	}
 	toks, errs, at, again := t.cut(names, true, false)
 	for _, err := range errs {
@@ -1288,9 +1347,12 @@ func (t *Tracker) cut(names []string, step, all bool) (toks []string, errs []err
 			errs[i] = fmt.Errorf("%s: %s", n, d.broken)
 		default:
 			ds[i] = d
-			d.pending = &gen{own: newBitmap(t.most), gone: newDiscards(), owners: mounted, lostStart: lpre}
+			g := &gen{own: newBitmap(t.most), gone: newDiscards(), owners: mounted, lostStart: lpre}
 			if step {
-				d.pending.begun, d.pending.owners = newBitmap(t.most), d.cur.owners
+				g.begun, g.owners = newBitmap(t.most), d.cur.owners
+			}
+			if d.pending, d.opening = g, nil; t.k.old() {
+				d.pending, d.opening = nil, g
 			}
 			d.pendingMark = m
 			d.closedAt = nil
@@ -1371,6 +1433,9 @@ func (t *Tracker) cut(names []string, step, all bool) (toks []string, errs []err
 		if d == nil {
 			continue
 		}
+		if d.opening != nil {
+			d.pending, d.opening = d.opening, nil
+		}
 		if d.pending != nil {
 			// The marker did not come through: switch here.
 			d.closedAt, d.cur, d.pending = d.cur, d.pending, nil
@@ -1385,6 +1450,8 @@ func (t *Tracker) cut(names []string, step, all bool) (toks []string, errs []err
 			g.bad = why
 		case lerrPost != nil:
 			g.bad = "the trace buffer's statistics could not be read: " + lerrPost.Error()
+		case lpost != g.lostStart && t.k.old():
+			g.bad = "the kernel did not show every write during it: more was written than the agent got to read while the CPUs were busy, or a CPU was switched on"
 		case lpost != g.lostStart:
 			g.bad = fmt.Sprintf("the kernel lost %d trace event(s) during it: more was written than the agent got to read while the CPUs were busy", lpost-g.lostStart)
 		case g.holes:
@@ -1679,7 +1746,11 @@ func (t *Tracker) drain(m uint64, only []bool) string {
 			return "the trace buffer's statistics could not be read: " + err.Error()
 		}
 	}
-	if err := t.k.mark(t.markMsg(m)); err != nil {
+	marks := []string{t.markMsg(m)}
+	if t.k.old() {
+		marks = []string{t.open + strconv.FormatUint(m, 10), t.markMsg(m)}
+	}
+	if err := t.k.mark(marks...); err != nil {
 		return "the drain marker could not be written: " + err.Error()
 	}
 	for moved = time.Now(); !t.waitMark(m, time.Now().Add(t.cfg.DrainTimeout/10)); {

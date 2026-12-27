@@ -28,12 +28,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -42,6 +39,7 @@ import (
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/nbd"
+	"hcimig/internal/platform"
 	"hcimig/internal/spaceguard"
 	"hcimig/internal/transfer"
 )
@@ -130,6 +128,8 @@ type SourceOptions struct {
 	IgnoreAllocated bool
 	// Plain reads the disks without TLS even when the platform offers it.
 	Plain bool
+	// EncryptedOnly: never without TLS (manager.Command.EncryptedOnly).
+	EncryptedOnly bool
 	// Disks: the disks this pass reads, by name (none: all). Only they get a
 	// port on the platform; the others are named in the machine's record.
 	Disks []string
@@ -205,6 +205,13 @@ type DiskConn interface {
 	Close() error
 }
 
+// Way: how the disks were read, once some were.
+func (s *SourceSession) Way() platform.Way {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return platform.Way{How: platform.WayNBD, Clear: !s.Encrypted, From: strings.Join(s.nodes, ", ")}
+}
+
 // SourceSession is an opened VM. Close must always be called.
 type SourceSession struct {
 	Machine *inventory.Machine
@@ -221,6 +228,7 @@ type SourceSession struct {
 	vm       string
 	kit      string // the version of the reader's interface
 	tls      *tls.Config
+	nodes    []string // under mu: the cluster nodes whose disk ports were opened
 	snap     string
 	snapName string
 	lock     string // under mu while keepLocked runs
@@ -260,7 +268,13 @@ type SourceSession struct {
 	unclosed []openPort    // ports the platform did not take back yet
 	slowest  time.Duration // the longest opening of a port so far
 	rate     float64       // bytes per second, of the disk read last
+	read     time.Time     // the last read of any disk
 	arranged time.Time     // when arrange last looked
+	// The platform refused a port that no read waited for: when it is asked for
+	// one again, the last pause before that, and for which disk it was.
+	askAt    time.Time
+	askPause time.Duration
+	no       *SourceDisk
 
 	toldLimit bool // the platform's limit for one disk was named in the record
 }
@@ -281,6 +295,19 @@ func (s *SourceSession) remove(ctx context.Context, name, id string) error {
 
 // SnapshotName is the name of the pass's snapshot.
 func (s *SourceSession) SnapshotName() string { return s.snapName }
+
+// Takes names what Close removes from the VM: the snapshot, and those that SCP may
+// have made without saying so.
+func (s *SourceSession) Takes() []inventory.Left {
+	var l []inventory.Left
+	if s.snap != "" {
+		l = append(l, inventory.Left{Kind: "snapshot", Name: s.snapName, ID: s.snap})
+	}
+	for _, n := range s.unsure {
+		l = append(l, inventory.Left{Kind: "snapshot", Name: n})
+	}
+	return l
+}
 
 func snapName(owner string, now time.Time) string {
 	n := SnapshotPrefix
@@ -318,6 +345,13 @@ func (s Server) ProtectionNote() string {
 		return ""
 	}
 	return strings.Join(parts, "; ") + ". hcimig changes nothing of that, and waits while the platform backs the VM up"
+}
+
+// OfABackup: SCP refused an order because the VM is locked for a backup, its own or a copy
+// of hcimig's. It is the only sign of that for a VM that is off: the record of such a VM says
+// "stopped" all the while, and only the list says "backup" (SCP 6.12, 2026-12-27).
+func OfABackup(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "(backing up)")
 }
 
 // WouldRefuse says that the platform is backing the VM up right now, so that a
@@ -378,6 +412,33 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 	ctx = Patient(Telling(ctx, func(m string) { logf("%s", m) }), 9*o.BusyEvery)
 	wanted, cancel := o.wanted(ctx)
 	defer cancel()
+	// ahead: at a final copy the source may be off, and SCP takes 1 to 3 s for each answer
+	// (longer right after the order that switched the VM off): what does not wait for
+	// another answer is asked at once, three questions at a time. Any other copy asks in turn.
+	ahead := func(ask func()) (answer func()) {
+		if !o.Final {
+			return ask
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); ask() }()
+		return func() { <-done }
+	}
+	var sup BackupSupport
+	var snaps []SnapshotInfo
+	var tr Tracking
+	var supErr, snapErr, trErr error
+	support := ahead(func() { sup, supErr = c.BackupSupport(wanted, serverID) })
+	askTaken := func() { snaps, snapErr = c.Snapshots(wanted, serverID) }
+	askTracking := func() { tr, trErr = c.Tracking(wanted, serverID) }
+	taken, tracking := askTaken, askTracking
+	if o.Final {
+		taken = ahead(func() {
+			if askTaken(); !o.NoTracking {
+				askTracking()
+			}
+		})
+		tracking = taken
+	}
 	srv, err := c.Server(wanted, serverID)
 	if err != nil {
 		return nil, err
@@ -394,12 +455,11 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 			return nil, transfer.Final(fmt.Errorf("VM %s: disk %s is %s: leave it out (\"Disks to copy\") and copy again. Nothing was done to the VM", srv.Name, id, what))
 		}
 	}
-	sup, err := c.BackupSupport(wanted, serverID)
-	if err != nil {
-		if IsNotFound(err) {
+	if support(); supErr != nil {
+		if IsNotFound(supErr) {
 			return nil, fmt.Errorf("%w: SCP answered that it does not know the call", ErrNoLiveRead)
 		}
-		return nil, err
+		return nil, supErr
 	}
 	if !sup.Plain() && !sup.Encrypted() {
 		return nil, fmt.Errorf("%w: SCP offers no way to read VM %s", ErrNoLiveRead, srv.Name)
@@ -408,7 +468,10 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 	if len(sup.Versions) > 0 {
 		kit = sup.Versions[len(sup.Versions)-1]
 	}
-	useTLS := sup.Encrypted() && !o.Plain
+	useTLS := sup.Encrypted() && (!o.Plain || o.EncryptedOnly)
+	if !useTLS && o.EncryptedOnly {
+		return nil, transfer.Final(ErrClearOnly)
+	}
 	if !useTLS && !sup.Plain() {
 		return nil, fmt.Errorf("SCP reads VM %s only encrypted and this reader was told to read in the clear", srv.Name)
 	}
@@ -422,7 +485,8 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 
 	// Leftovers of this manager's earlier passes go; another manager's
 	// snapshot stops the pass.
-	if snaps, err := c.Snapshots(wanted, serverID); err == nil {
+	var brokenOff time.Time // until when a lock of an earlier pass can last
+	if taken(); snapErr == nil {
 		for _, sn := range snaps {
 			m := ownSnapRe.FindStringSubmatch(sn.Name)
 			if m == nil {
@@ -439,7 +503,21 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 			}
 			logf("removing snapshot %s left by an earlier pass", sn.Name)
 			o.Waits("SCP to remove the snapshot of an earlier copy")
-			if err := c.DeleteSnapshot(Optional(wanted, 15*o.BusyEvery), serverID, sn.ID); err != nil {
+			err := c.DeleteSnapshot(Optional(wanted, 15*o.BusyEvery), serverID, sn.ID)
+			if OfABackup(err) && brokenOff.IsZero() {
+				// The reader of that copy died (the manager was restarted), and its lock
+				// lasts until its time is over. Nothing can begin before that.
+				brokenOff = now().Add(time.Duration(o.LockSeconds)*time.Second + o.BusyEvery)
+				logf("VM %s is still locked for the copy that was broken off. SCP ends that by itself within %d s, and this copy goes on then", srv.Name, o.LockSeconds)
+				o.Waits("SCP to end the copy that was broken off")
+			}
+			for OfABackup(err) && now().Before(brokenOff) {
+				if sleep(wanted, o.BusyEvery) != nil {
+					return nil, o.halted(ctx)
+				}
+				err = c.DeleteSnapshot(Optional(wanted, 15*o.BusyEvery), serverID, sn.ID)
+			}
+			if err != nil {
 				logf("snapshot %s could not be removed now (%v); the next pass tries again", sn.Name, err)
 				if Unsure(err) {
 					break // it may be under way: no second one beside it
@@ -451,7 +529,7 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 	// Room for what the VM writes while the snapshot is held. (After the
 	// leftovers: one of them may be what takes it.)
 	if o.Space != nil && !srv.Off() {
-		if s.spaceBefore, err = c.stores(wanted, srv); err != nil {
+		if s.spaceBefore, err = c.stores(wanted, srv, 0); err != nil {
 			logf("the free space of the datastores of VM %s could not be read (%v): this copy would not notice when one of them runs short", srv.Name, err)
 		} else if low := spaceguard.CheckBefore(*o.Space, srv.Name, s.spaceBefore); low != nil {
 			low.Final = o.Final
@@ -463,13 +541,13 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 	// before this copy had to switch that on.
 	tracked, recorded := false, map[string]bool{}
 	if !o.NoTracking {
-		tr, err := c.Tracking(wanted, serverID)
+		tracking()
 		if err := o.halted(ctx); err != nil {
 			return nil, err
 		}
 		switch {
-		case err != nil:
-			logf("changed-block tracking: its state could not be read (%v); this pass compares everything", err)
+		case trErr != nil:
+			logf("changed-block tracking: its state could not be read (%v); this pass compares everything", trErr)
 		case tr.Enabled:
 			tracked = true
 		case o.EnableTracking:
@@ -501,13 +579,19 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 			err = withLeft(saidSilent(err), s.Close())
 		}
 	}()
-	deadline := now().Add(o.BusyWait)
+	began := now()
+	deadline := began.Add(o.BusyWait)
+	// What SCP puts off gets as long, also in a final copy: at least the time a lock can last.
+	until := began.Add(time.Duration(o.LockSeconds)*time.Second + o.BusyEvery)
+	if until.Before(deadline) {
+		until = deadline
+	}
 	said, again, lost := false, false, 0
 	for {
 		if err := o.halted(ctx); err != nil {
 			return nil, err
 		}
-		err := s.snapshotAndLock(ctx, snapName(o.Owner, now()), tracked)
+		err := s.snapshotAndLock(ctx, snapName(o.Owner, now()), tracked, func() bool { return now().Before(until) })
 		if err == nil {
 			mark("snapshot_lock")
 			break
@@ -544,7 +628,18 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 		switch {
 		case serr != nil:
 			return nil, err
-		case !cur.BackingUp():
+		case Later(err) && !cur.BackingUp():
+			// SCP has other work on this VM, or too much of it altogether.
+			if !now().Before(until) {
+				return nil, fmt.Errorf("scp: %s: SCP has put off what the copy of VM %s needs for longer than %s. Nothing was read: %v", transfer.HeldText, srv.Name, until.Sub(began).Round(time.Minute), err)
+			}
+			logf("%v. It is asked for again in %s", err, o.BusyEvery)
+			o.Waits("SCP to be done with something else on this VM")
+			if sleep(wanted, o.BusyEvery) != nil {
+				return nil, o.halted(ctx)
+			}
+			continue
+		case !cur.BackingUp() && !OfABackup(err):
 			// Not (or no longer) being backed up: the backup may have
 			// ended between the refusal and this look. One more try.
 			if again {
@@ -575,6 +670,12 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 	s.stopKeep, s.keepDone = make(chan struct{}), make(chan struct{})
 	go s.keepLocked()
 
+	var lk BackupLock
+	var lkErr error
+	lock := func() {}
+	if useTLS {
+		lock = ahead(func() { lk, lkErr = c.BackupLock(wanted, s.lockID()) })
+	}
 	info, err := c.Snapshot(wanted, serverID, s.snap)
 	if err != nil {
 		return nil, err
@@ -589,10 +690,9 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 		checkpoint = info.Checkpoint
 	}
 
-	if useTLS {
-		lk, err := c.BackupLock(wanted, s.lockID())
-		if err != nil {
-			return nil, err
+	if lock(); useTLS {
+		if lkErr != nil {
+			return nil, lkErr
 		}
 		s.tls, err = clusterTLS(lk.CACert)
 		if err != nil {
@@ -600,18 +700,25 @@ func (c *Client) OpenSource(ctx context.Context, serverID string, o SourceOption
 		}
 	}
 
-	m := &inventory.Machine{Hostname: orText(sm.Name, srv.Name), Platform: "scp", Host: srv.HostName, Arch: "x86_64",
+	m := &inventory.Machine{Hostname: orText(sm.Name, srv.Name), Platform: "scp", Host: srv.Node(), Arch: "x86_64",
 		CPUs: sm.Cores * maxInt(sm.Sockets, 1), MemoryMB: sm.MemoryMB, Firmware: "bios"}
 	if sm.UEFI {
 		m.Firmware = "uefi"
 	}
 	m.TPM = srv.TPM // from the VM's record (recordTPM); "" not known
+	m.HardwareID = inventory.NewHardwareID(srv.UUID, false)
 	if m.CPUs == 0 {
 		m.CPUs, m.MemoryMB = srv.Cores, srv.MemoryMB
 	}
 	m.OS = strings.TrimSpace(orText(srv.OSName, strings.TrimSpace(sm.OSName+" "+sm.OSKernel)))
 	for i, cd := range sm.Cards {
-		m.NICs = append(m.NICs, inventory.NIC{Name: fmt.Sprintf("net%d", i), MAC: strings.ToLower(cd.MAC)})
+		n := inventory.NIC{Name: fmt.Sprintf("net%d", i), MAC: strings.ToLower(cd.MAC)}
+		for _, c := range srv.Cards { // the snapshot does not say the card's number
+			if strings.EqualFold(c.MAC, cd.MAC) {
+				n.Seat = c.seat()
+			}
+		}
+		m.NICs = append(m.NICs, n)
 	}
 
 	for i, d := range sm.Disks {
@@ -752,7 +859,7 @@ func saidSilent(err error) error {
 	return err
 }
 
-func (s *SourceSession) snapshotAndLock(ctx context.Context, name string, tracked bool) error {
+func (s *SourceSession) snapshotAndLock(ctx context.Context, name string, tracked bool, more func() bool) error {
 	s.snapName, s.snap = name, ""
 	if len(s.late) > 0 {
 		// One that SCP gave no word on may have come. As long as SCP does not
@@ -787,13 +894,32 @@ func (s *SourceSession) snapshotAndLock(ctx context.Context, name string, tracke
 		return err
 	}
 	s.o.Waits("SCP to lock the VM for reading")
-	lock, err := s.c.LockForBackup(ctx, s.vm, s.lockSecs)
-	s.lock = lock
-	if err != nil {
+	for pause := s.o.BusyEvery / 4; ; pause *= 2 {
+		lock, err := s.c.LockForBackup(ctx, s.vm, s.lockSecs)
+		s.lock = lock
+		if err == nil {
+			return nil
+		}
 		s.mayLock = lock == "" && Unsure(err)
-		return fmt.Errorf("locking the VM for reading: %w", err)
+		err = fmt.Errorf("locking the VM for reading: %w", err)
+		if lock != "" || !Later(err) || !more() {
+			return err
+		}
+		// "Virtual machine (...) is creating snapshot. Please try again later.": the snapshot
+		// that was waited for for minutes stays, and only the lock is asked for again. (The
+		// lab, 2026-12-27, with nine copies at once: the copy failed for good.)
+		if pause > s.o.BusyEvery {
+			pause = s.o.BusyEvery
+		}
+		s.logf("%v. The snapshot stays, and the lock is asked for again in %s", err, pause)
+		s.o.Waits("SCP to be done with something else on this VM")
+		if sleep(ctx, pause) != nil {
+			return err
+		}
+		if err := s.o.halted(ctx); err != nil {
+			return err
+		}
 	}
-	return nil
 }
 
 func without(l []string, name string) (out []string) {
@@ -1147,23 +1273,45 @@ func (d *SourceDisk) AskChangedSince(token string) ([]transfer.Extent, error) {
 // it. Nothing is created on the platform. The partition tables and which
 // disk boots are known only once a pass has opened the VM.
 func (c *Client) SourceInventory(ctx context.Context, serverID string) (*inventory.Machine, error) {
-	var raw map[string]json.RawMessage
-	if err := c.call(ctx, http.MethodGet, "/janus/20220725/servers/"+url.PathEscape(serverID), nil, nil, &raw); err != nil {
-		return nil, err
-	}
-	srv, err := c.Server(ctx, serverID)
-	if err != nil {
-		return nil, err
+	return c.describe(ctx, serverID, 0, 0)
+}
+
+// FirstLook is SourceInventory for a VM that this client has just found (FindVM):
+// what it read of the VM then serves.
+func (c *Client) FirstLook(ctx context.Context, serverID string) (*inventory.Machine, error) {
+	return c.describe(ctx, serverID, time.Minute, 0)
+}
+
+// SourceLook is SourceInventory for a reader that waits: one request. Every VM
+// has a reader of its own, and SCP takes a second or more for each answer. A
+// note about the free space says what was read of the datastores within a day.
+func (c *Client) SourceLook(ctx context.Context, serverID string) (*inventory.Machine, error) {
+	return c.describe(ctx, serverID, 0, lookStores)
+}
+
+// lookStores: how long SourceLook takes the datastores as they were.
+const lookStores = 24 * time.Hour
+
+// describe: known and stores are how old what is known of the VM and of the
+// datastores may be.
+func (c *Client) describe(ctx context.Context, serverID string, known, stores time.Duration) (*inventory.Machine, error) {
+	srv, ok := c.Known(serverID, known)
+	if !ok {
+		var err error
+		if srv, err = c.Server(ctx, serverID); err != nil {
+			return nil, err
+		}
 	}
 	if srv.OnVMware() {
 		return nil, ErrOnVMware
 	}
-	m := &inventory.Machine{Hostname: srv.Name, Platform: "scp", Host: srv.HostName, Arch: "x86_64", OS: orText(srv.OSName, srv.OSType),
+	m := &inventory.Machine{Hostname: srv.Name, Platform: "scp", Host: srv.Node(), Arch: "x86_64", OS: orText(srv.OSName, srv.OSType),
 		CPUs: srv.Cores, MemoryMB: srv.MemoryMB, Firmware: "bios"}
-	if strings.Contains(strings.ToUpper(biosType(raw)), "UEFI") {
+	if srv.UEFI {
 		m.Firmware = "uefi"
 	}
 	m.TPM = srv.TPM // from the VM's record (recordTPM); "" not known
+	m.HardwareID = inventory.NewHardwareID(srv.UUID, false)
 	kept := srv.keptDisks()
 	for _, d := range srv.Disks {
 		if kept.what(d.ID) == "" {
@@ -1172,9 +1320,9 @@ func (c *Client) SourceInventory(ctx context.Context, serverID string) (*invento
 		}
 	}
 	m.Notes = append(m.Notes, kept.notes()...)
-	m.Notes = append(m.Notes, c.spaceNotes(ctx, srv)...)
+	m.Notes = append(m.Notes, c.spaceNotes(ctx, srv, stores)...)
 	for i, cd := range srv.Cards {
-		m.NICs = append(m.NICs, inventory.NIC{Name: fmt.Sprintf("net%d", i), MAC: strings.ToLower(cd.MAC), Network: cd.SwitchName})
+		m.NICs = append(m.NICs, inventory.NIC{Name: fmt.Sprintf("net%d", i), MAC: strings.ToLower(cd.MAC), Network: cd.SwitchName, Seat: cd.seat()})
 	}
 	if n := srv.ProtectionNote(); n != "" {
 		m.Notes = append(m.Notes, n)

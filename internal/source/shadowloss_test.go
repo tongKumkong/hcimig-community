@@ -30,9 +30,8 @@ func TestAVolumeWhoseShadowCopiesDoNotLast(t *testing.T) {
 		t.Fatalf("after two losses: D %v, E %v, D in the final copy %v", why, l.live(e, false), l.live(d, true))
 	}
 	n := ShadowNote{Mode: ShadowWriters, Volumes: []string{"C:", "D:"}}
-	if !n.later("D:", why) || n.later("E:", errors.New("Win32_ShadowCopy.Create returned 9")) {
-		t.Fatal("only a volume whose shadow copies do not last is one the final copy reads from a shadow copy")
-	}
+	n.later("D:", why)
+	n.later("E:", errors.New("Win32_ShadowCopy.Create returned 9")) // not one that the final copy reads from a shadow copy
 	n.readLive("D:", "no shadow copy: "+why.Error())
 	if len(n.Later) != 1 || n.Later[0] != "D:" || len(n.Live) != 1 || len(n.Volumes) != 1 {
 		t.Fatalf("%+v", n)

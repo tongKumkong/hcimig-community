@@ -267,3 +267,63 @@ func TestAReaderThatDidNotEndIsUsed(t *testing.T) {
 		t.Fatalf("orders %v, online %v", got, src.online())
 	}
 }
+
+// A VM that was added once more under another name while its first reader rested: a
+// migration of the first source waited for a reader that is never started, for ever.
+func TestAMigrationGoesOnWithTheReaderThatRuns(t *testing.T) {
+	rig := func(t *testing.T) (m *Manager, c *Connection, col, src, again *Node, next *Job) {
+		m, c, col, src, _ = restRig(t)
+		again, err := m.register(&RegisterReq{Kind: "agent", Name: "web01-old", Via: col.Name, Machine: src.Machine}, "192.0.2.9")
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		rests, waits := time.Now().Add(-time.Hour), time.Now()
+		src.Rest, src.LastSeen = &rests, rests
+		again.Conn, again.VMRef = src.Conn, src.VMRef
+		next = &Job{ID: "j2", Name: "web01-again", State: "ready", SourceNode: src.ID, ReaderWait: &waits}
+		m.Jobs["j2"], src.JobID = next, "j2"
+		return m, c, col, src, again, next
+	}
+	m, _, col, src, again, next := rig(t)
+	if got := restTick(m, col); len(got) != 0 {
+		t.Errorf("a second reader for one VM is asked for: %v", got)
+	}
+	m.mu.Lock()
+	if next.SourceNode != again.ID || again.JobID != "j2" || src.JobID != "j1" || logCount(next, "read already as \"web01-old\"") != 1 {
+		t.Errorf("source %s of %s, jobs %q %q, the record: %q", next.SourceNode, again.ID, again.JobID, src.JobID, next.Log)
+	}
+	m.mu.Unlock()
+	if got := restTick(m, col); len(got) != 0 || logCount(next, "read already as") != 1 {
+		t.Errorf("again: %v, said %d times", got, logCount(next, "read already as"))
+	}
+	// The one that is read has a migration of its own: that is what to look at.
+	m, c, col, src, again, next := rig(t)
+	m.mu.Lock()
+	m.Jobs["j3"] = &Job{ID: "j3", Name: "web01-move", State: "synced", SourceNode: again.ID}
+	again.JobID = "j3"
+	m.mu.Unlock()
+	restTick(m, col)
+	m.mu.Lock()
+	want := `the reader of this VM could not be started again: this VM is read as "web01-old" for another migration, "web01-move". Finish or delete that one first`
+	if _, off := m.readerBack(src); off != want || next.SourceNode != src.ID {
+		t.Errorf("%q, source %s", off, next.SourceNode)
+	}
+	// That one is gone, and its reader too: the first one's is started as before.
+	delete(m.Jobs, "j3")
+	delete(m.Nodes, again.ID)
+	c.Collector.VMs = c.Collector.VMs[1:]
+	m.mu.Unlock()
+	restTick(m, col)
+	started := func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(col.queue) == 1 && col.queue[0].Attach != nil && col.queue[0].Attach.VM == "vm-1"
+	}
+	for end := time.Now().Add(5 * time.Second); !started() && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	}
+	if !started() {
+		t.Error("its own reader is not started")
+	}
+}

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"hcimig/internal/trace"
+	"hcimig/internal/vmware/nfc"
 )
 
 // Config says how to reach vCenter or an ESXi host.
@@ -127,9 +128,15 @@ type Client struct {
 	nfcSvc atomic.Value
 	// space: the floor notes of an inventory are held against (SetSpace).
 	space atomic.Value
-	// waitIDsOf: the server's numbers of the counters in vmwait.go (a
-	// [2][2]string).
-	waitIDsOf atomic.Value
+	// asked: when the last question went to the server, in Unix seconds; looked: the
+	// last whole inventory (look.go).
+	asked  atomic.Int64
+	looked atomic.Pointer[looked]
+	// countersOf: the server's numbers of its counters (a map[string]string,
+	// vmwait.go).
+	countersOf atomic.Value
+	// noLog: by VM, when its log was of no use (a time.Time, stood.go).
+	noLog sync.Map
 }
 
 // readStats aggregates ranged disk reads into one event per 30 s.
@@ -317,8 +324,8 @@ func (c *Client) traceSOAP(method string, start time.Time, err error) {
 // recorded on its own (offset and file path, no query values).
 func (c *Client) noteRead(u string, off int64, n int, d time.Duration, err error) {
 	tl := c.cfg.Trace
-	if tl == nil || errors.Is(err, ErrClosed) {
-		return // a read ended because its session was closed: a planned end, not a read
+	if tl == nil || errors.Is(err, ErrClosed) || errors.Is(err, nfc.ErrOldHost) {
+		return // a read ended because its session was closed: a planned end, not a read; or this host has no such way of reading (oldhost.go says so)
 	}
 	c.rmu.Lock()
 	st := &c.rstat
@@ -373,12 +380,12 @@ func (c *Client) flushReads(force bool) {
 		avg = st.busy.Milliseconds() / st.count
 	}
 	if st.busy > 0 {
-		stream = float64(int64(float64(st.bytes)/st.busy.Seconds()/1e4)) / 100
+		stream = trace.Round(float64(st.bytes)/st.busy.Seconds()/1e6, 2)
 	}
 	tl.Event(trace.Debug, "vsphere.read", fmt.Sprintf("disk reads: %d requests, %d bytes, %d failed, %d ms each on average (slowest %dms) in %.0fs",
 		st.count, st.bytes, st.failures, avg, st.slowest.Milliseconds(), secs),
 		trace.F{"requests": st.count, "bytes": st.bytes, "failures": st.failures, "slowest_ms": st.slowest.Milliseconds(),
-			"slowest_offset": st.slowOff, "seconds": int64(secs), "mb_per_s": float64(int64(float64(st.bytes)/secs/1e4)) / 100,
+			"slowest_offset": st.slowOff, "seconds": int64(secs), "mb_per_s": trace.Round(float64(st.bytes)/secs/1e6, 2),
 			"avg_ms": avg, "stream_mb_per_s": stream, "busy_pct": int64(st.busy.Seconds() * 100 / (secs + 0.001))})
 }
 
@@ -692,6 +699,7 @@ func (c *Client) soap(ctx context.Context, method, body string) (*node, error) {
 	if ck := c.getCookie(); ck != "" {
 		req.Header.Set("Cookie", "vmware_soap_session="+ck)
 	}
+	c.asked.Store(time.Now().Unix())
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		var tp *ErrThumbprint

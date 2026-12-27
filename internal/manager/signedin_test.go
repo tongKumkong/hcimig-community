@@ -26,3 +26,24 @@ func TestSignedInOnASource(t *testing.T) {
 		t.Fatalf("everybody signed out: %+v", n.SignedIn)
 	}
 }
+
+// What others have open in its shared folders goes with the source, as long as the agent
+// says it; nobody else can say it for it.
+func TestOpenFilesOnASource(t *testing.T) {
+	m, _ := testManager(t)
+	n := agentOf(t, m, "files01", "00:11:22:33:44:22", "windows", false)
+	m.noteOpenFiles(n.ID, "wrong", &OpenFiles{Files: 1})
+	if n.OpenFiles != nil {
+		t.Fatal("taken without its secret")
+	}
+	m.noteOpenFiles(n.ID, n.Secret, &OpenFiles{Files: 12, Computers: 3})
+	if o := n.OpenFiles; o == nil || *o != (OpenFiles{12, 3}) {
+		t.Fatalf("%+v", o)
+	}
+	for _, none := range []*OpenFiles{{Computers: 3}, {Files: -1}, {Files: 1, Computers: -1}, nil} {
+		m.noteOpenFiles(n.ID, n.Secret, &OpenFiles{Files: 1})
+		if m.noteOpenFiles(n.ID, n.Secret, none); n.OpenFiles != nil {
+			t.Fatalf("after %+v: %+v", none, n.OpenFiles)
+		}
+	}
+}

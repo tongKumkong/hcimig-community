@@ -131,3 +131,62 @@ func TestSaveAndStart(t *testing.T) {
 		t.Fatal("a failed creation must not be tried again by itself")
 	}
 }
+
+// Set up while its source is away: the new VM is made, and the first copy begins by itself
+// when the source reports in, hours later too. Nobody has to come back for it.
+func TestSaveAndStartOfASourceThatIsAway(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := &Node{ID: "s1", Kind: "agent", Name: "scanner", LastSeen: time.Now().Add(-time.Hour), JobID: "j", wake: make(chan struct{}, 1),
+		Machine: &inventory.Machine{Hostname: "scanner", Platform: "windows", OS: "Windows 10 Pro", Firmware: "bios", CPUs: 1, MemoryMB: 1024,
+			Disks: []inventory.Disk{{Name: "PhysicalDrive0", Size: 1 << 30, Boot: true}}}}
+	rcv := &Node{ID: "r1", Kind: "receiver", Name: "vm", LastSeen: time.Now(), IPs: []string{"192.0.2.9"}, MACs: []string{"fe:fc:fe:00:00:01"},
+		DiskMB: []int64{1024}, DiskData: []bool{false}, wake: make(chan struct{}, 1)}
+	j := &Job{ID: "j", Name: "scanner", SourceNode: "s1", Destination: "a", State: "provisioned", AutoStart: true, Path: "auto",
+		VM: &dest.VM{ID: "9", Name: "scanner", MACs: rcv.MACs}, Spec: dest.SpecFor(src.Machine, "scanner", false)}
+	m.Dests["a"] = &Destination{Name: "a", Driver: "auto-test"}
+	m.Nodes["s1"], m.Nodes["r1"], m.Jobs["j"] = src, rcv, j
+	const waits = "waits: the PC may be asleep or switched off; this copy starts by itself when it is back"
+	m.matchReceiver(rcv)
+	if j.State != "ready" || j.SourceWait == nil || j.Detail != waits {
+		t.Fatalf("the source is away: %q, %q", j.State, j.Detail)
+	}
+	*j.SourceWait = time.Now().Add(-30 * time.Hour)
+	m.sourceWaitTick()
+	if j.State != "ready" || j.SourceWait == nil || j.Detail != waits {
+		t.Fatalf("a day later: %q, %q", j.State, j.Detail)
+	}
+	src.LastSeen = time.Now()
+	m.sourceWaitTick()
+	if j.State != "syncing" || j.PassNo != 1 || j.SourceWait != nil {
+		t.Fatalf("it is back: %q, pass %d, %q", j.State, j.PassNo, j.Detail)
+	}
+	// Without "start by itself" a person starts it: as before.
+	j.State, j.PassNo, j.Passes, j.AutoStart, j.Receiver, rcv.JobID, src.LastSeen = "provisioned", 0, nil, false, "", "", time.Now().Add(-time.Hour)
+	m.matchReceiver(rcv)
+	if j.State != "ready" || j.SourceWait != nil || j.Detail != "" {
+		t.Fatalf("saved only: %q, %q", j.State, j.Detail)
+	}
+}
+
+// A new VM that hcimig made and that has never reported in is there: an order to copy
+// says to look at it, not that this machine has none.
+func TestACopyToANewVMThatNeverReported(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := &Node{ID: "s1", Kind: "agent", Name: "web01", LastSeen: time.Now(), JobID: "j", wake: make(chan struct{}, 1),
+		Machine: &inventory.Machine{Hostname: "web01", Platform: "linux", Disks: []inventory.Disk{{Name: "sda", Size: 1 << 30, Boot: true}}}}
+	j := &Job{ID: "j", Name: "web01", SourceNode: "s1", Destination: "a", State: "failed", Path: "auto", Spec: dest.SpecFor(src.Machine, "web01", false)}
+	m.Nodes["s1"], m.Jobs["j"] = src, j
+	for _, c := range []struct {
+		vm   *dest.VM
+		want string
+	}{{&dest.VM{ID: "9", Name: "web01"}, "the new VM is not reporting in: check that it is on"}, {nil, "this machine has no new VM yet"}} {
+		j.VM = c.vm
+		if err := m.startPass(j, false); err == nil || !strings.HasPrefix(err.Error(), c.want) {
+			t.Errorf("made: %v, the answer: %v", c.vm != nil, err)
+		}
+	}
+}

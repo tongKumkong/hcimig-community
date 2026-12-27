@@ -12,6 +12,7 @@ import (
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
+	"hcimig/internal/platform"
 	"hcimig/internal/scp"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
@@ -106,35 +107,22 @@ func scpSource(a *agentFlags) *passSource {
 	c := scpClientFromFlags(a)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	vm, err := c.Server(ctx, a.vm)
+	vm, err := c.FindVM(ctx, a.vm)
 	if err != nil {
-		if !scp.IsNotFound(err) {
-			fatal("%sSCP %s: %v", refusedMark(err), a.scp, err)
-		}
-		// not an id: an exact name, which must be unique
-		vms, lerr := c.Servers(ctx, "", "")
-		if lerr != nil {
-			fatal("%sSCP %s: %v", refusedMark(lerr), a.scp, lerr)
-		}
-		n := 0
-		for _, v := range vms {
-			if v.Name == a.vm {
-				vm = v
-				n++
-			}
-		}
-		switch {
-		case n == 0:
-			fatal("SCP: no VM with the id or exact name %q (--list-vms shows them)", a.vm)
-		case n > 1:
-			fatal("SCP: %d VMs are named %q; use the id", n, a.vm)
-		}
+		fatal("%sSCP %s: %v", endMark(err), a.scp, err)
 	}
 	logf("SCP %s: VM %q (%s) is %s", a.scp, vm.Name, vm.ID, vm.Status)
 	if n := vm.ProtectionNote(); n != "" {
 		logf("%s", n)
 	}
+	isOff := func() (bool, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		s, err := c.Server(ctx, vm.ID)
+		return err == nil && s.Off(), err
+	}
 	var ps *passSource
+	var looked atomic.Bool
 	ps = &passSource{
 		checkFirst: true,
 		name:       vm.Name,
@@ -145,7 +133,15 @@ func scpSource(a *agentFlags) *passSource {
 			c.SetSpace(&cfg)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
+			if !looked.Swap(true) {
+				return c.FirstLook(ctx, vm.ID)
+			}
 			return c.SourceInventory(ctx, vm.ID)
+		},
+		lightLook: func() (*inventory.Machine, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			return c.SourceLook(ctx, vm.ID)
 		},
 		// The free space of the datastores of the VM's disks, before anything is
 		// done to the source for a final copy (space.go).
@@ -161,16 +157,6 @@ func scpSource(a *agentFlags) *passSource {
 			owner, _, _ := getReaderOwner()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Hour)
 			defer cancel()
-			if quiesce {
-				// A VM that is off (shut down before the final copy, or by its
-				// owner) has nothing to quiesce: the advice below would be
-				// wrong for it (seen on the lab, 2026-12-10).
-				if now, err := c.Server(ctx, vm.ID); err == nil && now.Off() {
-					sp.Infof("the VM is off: its disks are read as its shutdown left them")
-				} else {
-					sp.Infof("the platform's snapshot of a running VM holds what is on its disks at that moment (crash-consistent): the guest is not quiesced through this route. For an application-consistent final copy, shut the VM down before the cutover.")
-				}
-			}
 			cfg := ps.spaceCfg
 			var busy time.Duration // as long as the package has it
 			if ps.final {
@@ -179,7 +165,7 @@ func scpSource(a *agentFlags) *passSource {
 				busy = time.Minute
 			}
 			s, err := c.OpenSource(ctx, vm.ID, scp.SourceOptions{EnableTracking: a.vsEnableCBT, NoTracking: a.vsNoCBT,
-				IgnoreAllocated: atomic.LoadInt32(&allocDistrust) == 1, Plain: a.scpPlain, Owner: owner, Logf: sp.Logf,
+				IgnoreAllocated: atomic.LoadInt32(&allocDistrust) == 1, Plain: a.scpPlain, EncryptedOnly: ps.encryptedOnly, Owner: owner, Logf: sp.Logf,
 				Disks: disks, Short: ps.short, Space: &cfg, Final: ps.final, BusyWait: busy, Stopped: ps.stopped,
 				Waits: func(what string) { ps.opening.Store(what) },
 				Found: func(d inventory.Disk) { ps.sawDisks(&inventory.Machine{Disks: []inventory.Disk{d}}) }})
@@ -189,6 +175,14 @@ func scpSource(a *agentFlags) *passSource {
 			}
 			if err != nil {
 				return nil, nil, nil, sp.End(err)
+			}
+			ps.way, ps.wasOff = s.Way, s.Server.Off()
+			// A VM that is off (shut down before the final copy, or by its owner) has
+			// nothing to quiesce: the advice would be wrong for it (seen on the lab, 2026-12-10).
+			if quiesce && s.Server.Off() {
+				sp.Infof("the VM is off: its disks are read as its shutdown left them")
+			} else if quiesce {
+				sp.Infof("the platform's snapshot of a running VM holds what is on its disks at that moment (crash-consistent): the guest is not quiesced through this route. For an application-consistent final copy, shut the VM down before the cutover.")
 			}
 			if before := s.SpaceBefore(); len(before) > 0 {
 				ps.space, ps.spaceBefore = s.Space, before
@@ -210,8 +204,10 @@ func scpSource(a *agentFlags) *passSource {
 			sp.Set("tracking_enabled_now", s.Enabled)
 			sp.Set("ms", s.Timings())
 			sp.End(nil)
+			looked := ps.looked
 			cleanup := func() error {
 				rs := lt.Step("source.snapshot-remove", trace.F{"snapshot": s.SnapshotName()})
+				looked.tell(nil, s.Takes())
 				err := s.Close()
 				ps.again = s.LookAgain()
 				rs.Set("ms", s.Timings())
@@ -230,20 +226,27 @@ func scpSource(a *agentFlags) *passSource {
 		},
 		// Only when the operator chose it: the guest is asked to shut down
 		// through the platform.
-		shutdown: func() error {
+		shutdown: func(still stillFunc) (string, error) {
 			logf("shutting down source VM %q through SCP", vm.Name)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*offUsual)
 			defer cancel()
-			return c.ShutDown(ctx, vm.ID, 10*time.Minute)
+			_, err := askedLate(c.ShutDown(ctx, vm.ID, offUsual), still)
+			return "", err
 		},
-		isOff: func() (bool, error) {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		isOff: isOff,
+		load: func() (platform.Load, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
-			s, err := c.Server(ctx, vm.ID)
-			if err != nil {
+			return c.Load(ctx, vm.ID)
+		},
+		cut: func() (bool, error) {
+			if off, err := isOff(); err != nil || off {
 				return false, err
 			}
-			return s.Off(), nil
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			defer cancel()
+			err := c.Stop(ctx, vm.ID, true)
+			return err == nil, err
 		},
 		// SCP gives no start time: the power state and the cards' Connect.
 		look: func() (*manager.SourceLook, error) {

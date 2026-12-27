@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/inventory"
 	"hcimig/internal/spaceguard"
 	"hcimig/internal/trace"
@@ -35,6 +36,17 @@ type Options struct {
 	// final one of a cutover (the refusal says so).
 	Space *spaceguard.Config
 	Final bool
+	// Waits is told what the opening waits for, each time that changes
+	// ("Hyper-V to merge ..."); "": nothing any more. Stopped: a person
+	// stopped the copy; asked while a merge is waited for.
+	Waits   func(what string)
+	Stopped func() bool
+}
+
+func (o *Options) waits(what string) {
+	if o.Waits != nil {
+		o.Waits(what)
+	}
 }
 
 // Session is one opened VM: disks ready to read and, for a running VM, the
@@ -55,7 +67,7 @@ type Session struct {
 	CrashConsistent bool
 	// Consistency: what the pass checkpoint is, in Hyper-V's words:
 	// "application" (taken with the guest's help: it flushed its disks) or
-	// "crash" (without). "" when no checkpoint was taken.
+	// "crash" (without). "" when no checkpoint was taken, or no guest ran.
 	Consistency string
 	// Notes about how the VM was read (also in Machine.Notes).
 	Notes []string
@@ -84,18 +96,24 @@ type Session struct {
 	goCP    string
 	goExt   map[string][]transfer.Extent
 	goErr   error
-	// What Hyper-V has of this VM's reference points, asked once per pass
-	// (refPointUsable), and the reason found for each point that cannot be
-	// used, by checkpoint.
+	// What was written to each disk since the good copy of checkpoint wroteCP, by
+	// slot (writtenSince).
+	wroteMu  sync.Mutex
+	wroteCP  string
+	wrote    map[string]psRCTWritten
+	wroteErr error
+	// The reason for each reference point that Hyper-V no longer has, by
+	// checkpoint (refPointLost).
 	rpMu     sync.Mutex
-	rpAsked  bool
-	rpHave   map[string]bool
-	rpErr    error
 	rpGone   map[string]error
 	disks    []*Disk
 	opened   time.Time
+	moveMu   sync.Mutex // one at a time asks where the files are (AskPart)
 	once     sync.Once
 	closeErr error
+	// What Sound found.
+	soundOnce sync.Once
+	unsound   error
 	// closed: Close has begun (space.go: nothing is watched any more).
 	closed      int32
 	spaceBefore []spaceguard.Store
@@ -103,6 +121,7 @@ type Session struct {
 	// asked about (matchIDs).
 	matchMu sync.Mutex
 	matched map[string]bool
+	baseMu  sync.Mutex // one disk at a time looks for its point (ChangedSince)
 	// backup: the answer of a checkpoint taken with the guest's help; what
 	// it means in the guest is said once its disks show which system it
 	// runs (guestBackupNote).
@@ -136,7 +155,9 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 	defer func() {
 		if err != nil {
 			// Whatever was taken or opened is given back, also after a
-			// cancellation (Close does not use ctx).
+			// cancellation (Close does not use ctx). Nothing was copied: its
+			// checkpoint is no good copy's, whose points would go for it.
+			s.NothingCopied()
 			if cerr := s.Close(); cerr != nil {
 				tl.Event(trace.Error, "source.snapshot-remove", cerr.Error(), trace.F{"vm_id": id})
 			}
@@ -162,6 +183,12 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 			tl.Event(trace.Info, "source.snapshot-remove", fmt.Sprintf("removing leftover checkpoint %q of VM %q from an interrupted run", cp.Name, v.Name),
 				trace.F{"checkpoint": cp.Name, "checkpoint_id": cp.ID, "vm": v.Name})
 			if err := c.removeCheckpoint(context.Background(), tl, id, cp.ID, nil, nil, false); err != nil {
+				if f := v.fileAway(); f != "" {
+					// The host was restarted in the middle of a copy and
+					// came back without this volume: Hyper-V's own words
+					// name neither the file nor what to do.
+					return nil, fmt.Errorf("this host cannot open %s, a disk of VM %q: nothing was copied, and the checkpoint of an earlier copy is still on the VM. Bring the volume of that file back on this host, then copy again (%w)", f, v.Name, err)
+				}
 				return nil, fmt.Errorf("hyperv: removing leftover checkpoint %q of %q: %w", cp.Name, v.Name, err)
 			}
 		case strings.HasPrefix(cp.Name, CheckpointPrefix):
@@ -175,6 +202,9 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 		if v, err = c.info(ctx, tl, id); err != nil {
 			return nil, err
 		}
+	}
+	if v, err = c.afterMerge(ctx, tl, v, o); err != nil {
+		return nil, err
 	}
 	for _, w := range c.askedLook(id, v.Checkpoints, prefix) {
 		tl.Event(trace.Warn, "source.snapshot", w, trace.F{"vm": v.Name})
@@ -203,10 +233,12 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 	}
 	if s.Running || s.RCT {
 		if strings.EqualFold(v.CheckpointType, "Disabled") {
-			return nil, fmt.Errorf("hyperv: checkpoints are turned off for VM %q (Hyper-V Manager > Settings > Checkpoints). Turn them on, or shut the VM down for the copy", v.Name)
+			// Some makers ask for that: it is not taken for a mistake.
+			return nil, fmt.Errorf("hyperv: checkpoints are turned off for VM %q, perhaps on purpose. Copy it while it is shut down, or turn them on (Hyper-V Manager, the VM's Settings, Checkpoints)", v.Name)
 		}
 		if !s.Running {
 			s.note(fmt.Sprintf("VM is %s: read through a recovery checkpoint all the same, so that Hyper-V can say what is written before the next copy", strings.ToLower(v.State)))
+			s.noteSaved(v.State)
 		}
 		if o.Space != nil && s.Running {
 			// A checkpoint of a running VM grows on the volumes of its
@@ -227,17 +259,17 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 			}
 		}
 		s.before = paths
+		o.waits("Hyper-V to take the checkpoint")
 		if paths, err = s.checkpoint(ctx, v, prefix, read); err != nil {
 			return nil, err
 		}
 	} else {
 		s.note(fmt.Sprintf("VM is %s: disks read directly without a checkpoint", strings.ToLower(v.State)))
-		if strings.HasPrefix(strings.ToLower(v.State), "saved") {
-			s.note("the VM is in saved state: the copy is like a machine that lost power; shut it down from inside the guest for the final copy")
-		}
+		s.noteSaved(v.State)
 	}
 
 	// Open every disk file, child first through its parent chain.
+	o.waits("")
 	sp := tl.Step("disk.open", trace.F{"vm": v.Name, "disks": len(read)})
 	byPath := map[string]*Disk{}
 	var opened []string
@@ -247,7 +279,7 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 		file := paths[slot]
 		vd, err := c.cfg.OpenDisk(file)
 		if err != nil {
-			return nil, sp.End(fmt.Errorf("hyperv: VM %q disk %s: opening %s: %w", v.Name, slot, file, err))
+			return nil, sp.End(s.whyUnreadable(ctx, file, fmt.Errorf("hyperv: VM %q disk %s: opening %s: %w", v.Name, slot, file, err)))
 		}
 		d := &Disk{vd: vd, file: file, s: s, slot: slot}
 		if s.RCT && IsGUID(s.CheckpointID) {
@@ -282,6 +314,14 @@ func (c *Client) Open(ctx context.Context, id string, o Options) (_ *Session, er
 
 func (s *Session) note(n string) { s.Notes = append(s.Notes, n) }
 
+// noteSaved: what the guest of a saved VM still held in memory is not on its
+// disks.
+func (s *Session) noteSaved(state string) {
+	if strings.HasPrefix(strings.ToLower(state), "saved") {
+		s.note("the VM is in saved state: what its guest still held in memory is not on its disks, so the copy is like a machine that lost power. Before the final copy, start the VM and shut it down from inside the guest")
+	}
+}
+
 // checkpoint takes the pass checkpoint and returns, per slot, the file to
 // read: the parent of the differencing file each disk got.
 func (s *Session) checkpoint(ctx context.Context, v *psVMInfo, prefix string, read []diskPlan) (map[string]string, error) {
@@ -301,10 +341,11 @@ func (s *Session) checkpoint(ctx context.Context, v *psVMInfo, prefix string, re
 	s.taken = true // from here on Close looks for it
 	var r psCheckpointResult
 	op, script, limit := "checkpoint", scriptCheckpoint(s.vm, s.CheckpointName), c.cfg.CallTimeout
+	ask := c.askGuest(v, s.final)
 	if s.RCT {
 		// Asked for up to three times in one call, each with a guest that
 		// may take minutes to flush.
-		op, script, limit = "rct-checkpoint", scriptRCTCheckpoint(s.vm, s.CheckpointName), 3*limit
+		op, script, limit = "rct-checkpoint", scriptRCTCheckpoint(s.vm, s.CheckpointName, ask), 3*limit
 	}
 	said, err := c.runFor(ctx, s.tl, op, script, &r, limit)
 	s.own.HvJob = lastHvJob(said)
@@ -343,10 +384,27 @@ func (s *Session) checkpoint(ctx context.Context, v *psVMInfo, prefix string, re
 	}
 	switch strings.ToLower(ct) {
 	case "recovery":
+		if !s.Running {
+			// No guest runs that could help, refuse or record a backup; Open
+			// has said what state the VM is in.
+			n := fmt.Sprintf("recovery checkpoint %q; after the copy it is kept as a reference point, so the next copy reads only what was written", s.CheckpointName)
+			if r.Refused != "" {
+				n += ". Hyper-V had refused an earlier try: " + psError(r.Refused)
+			}
+			s.note(n)
+			break
+		}
 		s.Consistency = r.Consistency
+		if ask {
+			c.guestHelped(s.vm, r.Consistency != "crash")
+		}
 		if r.Consistency == "crash" {
 			s.CrashConsistent = true
-			s.note(fmt.Sprintf("recovery checkpoint %q, crash-consistent: Hyper-V could not take it with the guest's help (%s), so it was taken without: the disks are as after a power loss, which a journaling file system and a database recover from at their next start. For a checkpoint the guest prepares, it needs Hyper-V's backup service running (Linux: the hyperv-daemons package, service hv_vss_daemon; Windows: the integration service \"Backup (volume shadow copy)\"). After the copy it is kept as a reference point, so the next copy reads only what was written", s.CheckpointName, psError(r.Refused)))
+			why := fmt.Sprintf("Hyper-V could not take it with the guest's help (%s), so it was taken without", psError(r.Refused))
+			if !ask {
+				why = "this Linux guest could not help with an earlier one and still runs none of Hyper-V's daemons, so it was not asked again (for the final copy it is)"
+			}
+			s.note(fmt.Sprintf("recovery checkpoint %q, crash-consistent: %s: the disks are as after a power loss, which a journaling file system and a database recover from at their next start. For a checkpoint the guest prepares, it needs Hyper-V's backup service running (Linux: the hyperv-daemons package, service hv_vss_daemon; Windows: the integration service \"Backup (volume shadow copy)\"). After the copy it is kept as a reference point, so the next copy reads only what was written", s.CheckpointName, why))
 			break
 		}
 		s.note(fmt.Sprintf("recovery checkpoint %q (the kind backup products take; the guest is asked to flush its disks where its integration services allow it); after the copy it is kept as a reference point, so the next copy reads only what was written", s.CheckpointName))
@@ -454,19 +512,17 @@ func (s *Session) checkpoint(ctx context.Context, v *psVMInfo, prefix string, re
 // disk files to agree again (see checkpoint).
 var chainWait = 2 * time.Minute
 
-// Close closes the files and removes the pass checkpoint (only that one, by
-// its id) waiting for Hyper-V to merge it; for a VM that was off it checks
-// that the VM is still off. It is idempotent.
-func (s *Session) Close() error {
-	atomic.StoreInt32(&s.closed, 1)
-	s.once.Do(func() {
-		if s.kept != nil {
-			defer s.kept()
-		}
+// Sound ends the reading and says what makes this copy worthless: somebody
+// started a VM that was off while it was read (ErrStartedDuringRead). nil: nothing
+// does. Another error: that is not known. Close, which sees to the checkpoint and
+// can take long over that, goes by the same look.
+func (s *Session) Sound() error {
+	s.soundOnce.Do(func() {
+		atomic.StoreInt32(&s.closed, 1)
 		var reads, bytes int64
 		for _, d := range s.disks {
 			atomic.StoreInt32(&d.closed, 1)
-			d.vd.Close()
+			d.close()
 			reads += atomic.LoadInt64(&d.reads)
 			bytes += atomic.LoadInt64(&d.bytes)
 		}
@@ -475,42 +531,47 @@ func (s *Session) Close() error {
 			s.tl.Event(trace.Info, "hyperv.read", fmt.Sprintf("disk reads: %d requests, %s in %.0fs", reads, transfer.Human(bytes), secs),
 				trace.F{"reads": reads, "bytes": bytes, "seconds": int64(secs), "disks": len(s.disks)})
 		}
-		ctx := context.Background()
+		// Read from a checkpoint, a copy is sound whatever the VM did; but the
+		// final copy of a VM that was off is what its new VM starts from, and one
+		// started meanwhile writes on.
+		if s.Machine == nil || s.Running || s.taken && (!s.final || s.nothing) {
+			return
+		}
+		if st, err := s.c.status(context.Background(), s.tl, s.vm); err != nil {
+			s.unsound = fmt.Errorf("hyperv: could not check that the VM stayed off: %w", err)
+		} else if isRunning(st.State) {
+			s.tl.Event(trace.Error, "source.snapshot", ErrStartedDuringRead.Error(), trace.F{"state": st.State})
+			s.unsound = ErrStartedDuringRead
+		}
+	})
+	return s.unsound
+}
+
+// Close closes the files and removes the pass checkpoint (only that one, by
+// its id) waiting for Hyper-V to merge it; for a VM that was off it checks
+// that the VM is still off (Sound). It is idempotent.
+func (s *Session) Close() error {
+	s.once.Do(func() {
+		if s.kept != nil {
+			defer s.kept()
+		}
+		ctx, bad := context.Background(), s.Sound()
 		switch {
 		case s.taken && s.RCT:
-			// Read from a checkpoint, so the copy is sound whatever the VM
-			// did; but the final copy of a VM that was off is what its new
-			// VM starts from, and one started meanwhile writes on.
-			var started error
-			if s.final && s.Machine != nil && !s.Running && !s.nothing {
-				if st, err := s.c.status(ctx, s.tl, s.vm); err != nil {
-					started = fmt.Errorf("hyperv: could not check that the VM stayed off: %w", err)
-				} else if isRunning(st.State) {
-					s.tl.Event(trace.Error, "source.snapshot", ErrStartedDuringRead.Error(), trace.F{"state": st.State})
-					started = ErrStartedDuringRead
-				}
-				if started != nil {
-					s.nothing = true // the last good copy's point stays the one to go on from
-				}
+			if bad != nil {
+				s.nothing = true // the last good copy's point stays the one to go on from
 			}
+			s.noteMerge()
 			if s.closeErr = s.convertOwn(ctx); s.closeErr == nil {
 				s.c.askedForget(s.own)
-			}
-			if started != nil {
-				s.closeErr = started
 			}
 		case s.taken:
 			if s.closeErr = s.removeOwn(ctx); s.closeErr == nil {
 				s.c.askedForget(s.own)
 			}
-		case s.Machine != nil && !s.Running:
-			st, err := s.c.status(ctx, s.tl, s.vm)
-			if err != nil {
-				s.closeErr = fmt.Errorf("hyperv: could not check that the VM stayed off: %w", err)
-			} else if isRunning(st.State) {
-				s.tl.Event(trace.Error, "source.snapshot", ErrStartedDuringRead.Error(), trace.F{"state": st.State})
-				s.closeErr = ErrStartedDuringRead
-			}
+		}
+		if bad != nil {
+			s.closeErr = bad
 		}
 	})
 	return s.closeErr
@@ -531,12 +592,15 @@ func (s *Session) removeOwn(ctx context.Context) error {
 			return nil
 		}
 	}
+	// A final copy does not wait for the merge: its cutover goes on, or, when it
+	// could not open the disks, its source is given back.
+	beside := s.final && (!s.nothing || len(s.Disks) == 0)
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			time.Sleep(s.c.cfg.PollEvery)
 		}
-		if last = s.c.removeCheckpoint(ctx, s.tl, s.vm, id, s.before, s.diffs, s.final && !s.nothing); last == nil {
+		if last = s.c.removeCheckpoint(ctx, s.tl, s.vm, id, s.before, s.diffs, beside); last == nil {
 			return nil
 		}
 	}
@@ -653,7 +717,9 @@ func (c *Client) waitMergedState(ctx context.Context, tl *trace.Logger, vm, cpID
 		}
 	}()
 	for {
+		asked := time.Now()
 		st, err := c.status(ctx, tl, vm)
+		took := time.Since(asked)
 		if ctx.Err() != nil {
 			return false, now, nil
 		}
@@ -720,13 +786,13 @@ func (c *Client) waitMergedState(ctx context.Context, tl *trace.Logger, vm, cpID
 			if err != nil {
 				return false, now, fmt.Errorf("hyperv: checkpoint %s removal sent, but its state cannot be read: %w", cpID, err)
 			}
-			tl.Event(trace.Warn, "source.snapshot-remove", fmt.Sprintf("checkpoint %s was removed but Hyper-V is still merging it after %s; it finishes by itself", cpID, c.cfg.MergeTimeout), nil)
+			tl.Event(trace.Info, "source.snapshot-remove", fmt.Sprintf("Hyper-V is still merging the files of checkpoint %s after %s. It goes on by itself and is not waited for any longer; the next copy begins when it is over", cpID, c.cfg.MergeTimeout), nil)
 			return false, now, nil
 		}
 		select {
 		case <-ctx.Done():
 			return false, now, nil
-		case <-time.After(c.cfg.PollEvery):
+		case <-time.After(askonce.Pause(c.cfg.PollEvery, 4*took)): // a look costs its host seconds of work, a merge can take an hour
 		}
 	}
 }
@@ -749,8 +815,10 @@ func (c *Client) filesGone(ctx context.Context, tl *trace.Logger, files []string
 // Disk is one virtual disk of a session.
 type Disk struct {
 	info   inventory.Disk
+	mu     sync.RWMutex // vd, file and left: the files can become others under a copy (AskPart)
 	vd     VirtualDisk
 	file   string
+	left   []VirtualDisk // what vd was before; a read can be under way in it
 	s      *Session
 	slot   string          // "SCSI 0:0"
 	change string          // ChangeToken; "" = not tracked
@@ -767,14 +835,24 @@ var ErrClosed = errors.New("hyperv: session closed")
 func (d *Disk) Info() inventory.Disk { return d.info }
 
 // File is the virtual disk file read (the checkpoint's parent for a running VM).
-func (d *Disk) File() string { return d.file }
+func (d *Disk) File() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.file
+}
+
+func (d *Disk) disk() VirtualDisk {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.vd
+}
 
 // ReadAt implements transfer.SourceDisk.
 func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 	if atomic.LoadInt32(&d.closed) != 0 {
 		return 0, ErrClosed
 	}
-	n, err := d.vd.ReadAt(p, off)
+	n, err := d.disk().ReadAt(p, off)
 	atomic.AddInt64(&d.reads, 1)
 	atomic.AddInt64(&d.bytes, int64(n))
 	return n, err
@@ -783,7 +861,7 @@ func (d *Disk) ReadAt(p []byte, off int64) (int, error) {
 // ProbeRead (transfer.SharedDisk): how long a VM on the storage of this disk
 // waits for one small read right now (vhdx.Disk.ProbeRead).
 func (d *Disk) ProbeRead(off int64) (time.Duration, error) {
-	p, ok := d.vd.(interface {
+	p, ok := d.disk().(interface {
 		ProbeRead(off int64) (time.Duration, error)
 	})
 	if !ok {
@@ -803,7 +881,7 @@ func (d *Disk) DiskLoad() (transfer.DiskLoad, bool) { return transfer.DiskLoad{}
 // Allocated passes the virtual disk's allocation map on: unallocated blocks
 // of a dynamic or differencing file are skipped without reading.
 func (d *Disk) Allocated() ([]transfer.Extent, bool) {
-	if h, ok := d.vd.(transfer.AllocHinter); ok {
+	if h, ok := d.disk().(transfer.AllocHinter); ok {
 		return h.Allocated()
 	}
 	return nil, false
@@ -812,12 +890,34 @@ func (d *Disk) Allocated() ([]transfer.Extent, bool) {
 var (
 	_ transfer.AllocHinter = (*Disk)(nil)
 	_ transfer.SharedDisk  = (*Disk)(nil)
+	_ transfer.PartAsker   = (*Disk)(nil)
 )
 
 // isDiffFile: a differencing file of a checkpoint by its name (.avhdx, .avhd).
 func isDiffFile(p string) bool {
 	l := strings.ToLower(p)
 	return strings.HasSuffix(l, ".avhdx") || strings.HasSuffix(l, ".avhd")
+}
+
+// askGuest: whether the guest of v is asked to help with the checkpoint. One that
+// could not when it was last asked is not asked again while it is a Linux in which
+// Hyper-V's daemons do not run: it cannot, and Hyper-V writes errors into its own log
+// each time (scriptRCTCheckpoint). For a final copy it is asked in any case.
+func (c *Client) askGuest(v *psVMInfo, final bool) bool {
+	c.helpMu.Lock()
+	defer c.helpMu.Unlock()
+	return final || !v.silent || !c.noHelp[strings.ToLower(v.ID)]
+}
+
+// guestHelped keeps whether the guest of a VM could help when it was asked. A
+// program that is started anew asks once more.
+func (c *Client) guestHelped(id string, could bool) {
+	c.helpMu.Lock()
+	defer c.helpMu.Unlock()
+	if c.noHelp == nil {
+		c.noHelp = map[string]bool{}
+	}
+	c.noHelp[strings.ToLower(id)] = !could
 }
 
 // guestSystem: "windows" or "linux" by the file systems on the VM's disks
@@ -829,7 +929,7 @@ func (s *Session) guestSystem() string {
 		if !ok {
 			continue
 		}
-		if sys := inventory.ProbeSystem(d.vd, d.info.SectorSize); sys != "" {
+		if sys := inventory.ProbeSystem(d.disk(), d.info.SectorSize); sys != "" {
 			return sys
 		}
 	}

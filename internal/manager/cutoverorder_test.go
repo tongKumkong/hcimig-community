@@ -344,3 +344,46 @@ func TestNewVMStartsWhenTheSourceIsOff(t *testing.T) {
 	}
 	m.mu.Unlock()
 }
+
+type lineDriver struct {
+	orderDriver
+	at func()
+}
+
+func (d lineDriver) BootDisk(v *dest.VM, o dest.BootOptions) error {
+	d.at()
+	return d.orderDriver.BootDisk(v, o)
+}
+
+// While the new VM is switched to its own disk the machine's line says so, and since when
+// the source's writes are paused. On SCP that is a minute, and the line went on saying that
+// the final copy was running (the lab, 2026-12-26).
+func TestTheLineNamesTheSwitchAfterTheFinalCopy(t *testing.T) {
+	oldWait, oldPoll, oldAgent := SourceOffWait, sourceOffPoll, AgentHeadStart
+	SourceOffWait, sourceOffPoll, AgentHeadStart = 60*time.Millisecond, 2*time.Millisecond, map[string]time.Duration{"linux": 20 * time.Millisecond}
+	defer func() { SourceOffWait, sourceOffPoll, AgentHeadStart = oldWait, oldPoll, oldAgent }()
+	var drv lineDriver
+	dest.Register("line-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Dests["l"] = &Destination{Name: "l", Driver: "line-test"}
+	paused := pausedSinceText(time.Now())
+	for detail, want := range map[string]string{finalRunning: toOwnDisk, finalRunning + "; " + paused: toOwnDisk + "; " + paused} {
+		src := &Node{ID: "src", Name: "app01", Kind: "agent", LastSeen: time.Now(), tookAt: takesOrders, Machine: &inventory.Machine{Platform: "linux"}, wake: make(chan struct{}, 1)}
+		j := &Job{ID: "app01", Name: "app01", Destination: "l", State: "cutover", Detail: detail, StartDest: true, ShutdownSrc: true, SourceNode: src.ID,
+			VM: &dest.VM{ID: "1", Name: "app01"}, Spec: &dest.VMSpec{Name: "app01"}, Passes: []Pass{{Final: true, Start: time.Now()}}}
+		m.Nodes[src.ID], m.Jobs[j.ID] = src, j
+		var calls []string
+		got := ""
+		drv = lineDriver{orderDriver{calls: &calls, src: src}, func() { m.mu.Lock(); got = j.Detail; m.mu.Unlock() }}
+		m.passDone(j, &transfer.SendResult{FinalizeOK: true, FinalizeLog: "[finalize] RESULT virtio=yes"}, "")
+		if got != want || j.State != "done" || strings.Contains(j.Detail, toOwnDisk) {
+			t.Errorf("line at the switch %q, want %q; at the end %s %q", got, want, j.State, j.Detail)
+		}
+		j.Detail = want
+		if j.finalAlone(); j.Detail != toOwnDisk {
+			t.Errorf("once the source goes on: %q", j.Detail)
+		}
+	}
+}

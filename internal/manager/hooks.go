@@ -247,6 +247,7 @@ type HookBody struct {
 		ID   string `json:"id"`
 		Name string `json:"name"`
 		OS   string `json:"os,omitempty"`
+		whose
 	} `json:"machine"`
 	Wave   string `json:"wave,omitempty"`
 	Source struct {
@@ -267,6 +268,8 @@ type HookBody struct {
 		Started *bool `json:"started,omitempty"`
 		// KeepsMAC: the new VM's cards have the source's MAC addresses.
 		KeepsMAC bool `json:"keeps_mac"`
+		// KeepsHardwareID: it has the source's hardware id (BIOS UUID).
+		KeepsHardwareID bool `json:"keeps_hardware_id"`
 	} `json:"new_vm"`
 	Destination struct {
 		Name string `json:"name,omitempty"`
@@ -279,7 +282,7 @@ type HookBody struct {
 func (m *Manager) hookBody(j *Job, point string, started *bool, test bool) []byte {
 	b := HookBody{Version: 1, Point: point, Time: time.Now().UTC(), Test: test, Wave: j.Wave}
 	b.Manager.ID, b.Manager.Name = m.ID, m.Name
-	b.Machine.ID, b.Machine.Name = j.ID, j.Name
+	b.Machine.ID, b.Machine.Name, b.Machine.whose = j.ID, j.Name, whoseJob(j)
 	b.Source.Addresses, b.Source.MACs, b.NewVM.MACs = []string{}, []string{}, []string{}
 	if src := m.Nodes[j.SourceNode]; src != nil {
 		b.Source.Name = src.Name
@@ -301,11 +304,11 @@ func (m *Manager) hookBody(j *Job, point string, started *bool, test bool) []byt
 	}
 	if j.VM != nil {
 		b.NewVM.ID, b.NewVM.Name = j.VM.ID, j.VM.Name
-		if j.VM.MACs != nil {
-			b.NewVM.MACs = j.VM.MACs
+		if macs := j.cardMACs(); len(macs) > 0 {
+			b.NewVM.MACs = macs
 		}
 	}
-	b.NewVM.Started, b.NewVM.KeepsMAC = started, j.KeepMAC
+	b.NewVM.Started, b.NewVM.KeepsMAC, b.NewVM.KeepsHardwareID = started, j.KeepMAC, j.VM != nil && j.VM.GivenUUID != ""
 	b.Destination.Name = j.Destination
 	if d := m.Dests[j.Destination]; d != nil {
 		b.Destination.Kind = d.Driver
@@ -426,6 +429,9 @@ func (m *Manager) hcimigStarts(j *Job) bool {
 	return err == nil && !drv.Manual()
 }
 
+// hookAfterDo ends the line of a hook that could not be told. The report has it as the title above that line.
+const hookAfterDo = ". The cutover is finished all the same: do yourself what that hook does"
+
 // hookAfterCutover tells the after-cutover hook, in the background: the
 // cutover is over and nothing waits for the answer. m.mu held.
 func (m *Manager) hookAfterCutover(j *Job, started bool) {
@@ -462,7 +468,7 @@ func (m *Manager) hookAfterCutover(j *Job, started bool) {
 		if res.ok() {
 			j.logStep(trace.Info, "hook."+c.point, trace.PhOK, who+" was told: "+res.words(), f)
 		} else {
-			j.logStep(trace.Warn, "hook."+c.point, trace.PhFail, fmt.Sprintf("%s could not be told (%d tries): %s. The cutover is finished all the same: do yourself what that hook does", who, tries, res.words()), f)
+			j.logStep(trace.Warn, "hook."+c.point, trace.PhFail, fmt.Sprintf("%s could not be told (%d tries): %s"+hookAfterDo, who, tries, res.words()), f)
 			m.notify("problem", "hook.after-failed", j, "the hook after its cutover could not be told ("+res.words()+"). Do yourself what that hook does")
 			if j.State == "done" && j.Check != nil {
 				j.Check.Told = checkLook // told just above, not twice
@@ -506,10 +512,11 @@ func (m *Manager) plannedAfterHook(id string, at time.Time) {
 		return // planned again, or cancelled, while the hook was asked
 	}
 	if err != nil {
+		words := j.planWords()
 		j.CutoverPlan, j.PlanWait = nil, ""
 		j.PlanMissed = &PlanMiss{At: at, Why: err.Error(), When: time.Now().UTC()}
-		j.logStep(trace.Warn, "cutover.plan", trace.PhFail, fmt.Sprintf("the cutover planned for %s was not started: %s. Nothing was changed. Plan it again, or cut over now",
-			at.Format("2006-01-02 15:04 MST"), err.Error()), trace.F{"at": at, "why": err.Error()})
+		j.logStep(trace.Warn, "cutover.plan", trace.PhFail, fmt.Sprintf("%s was not started: %s. Nothing was changed. Plan it again, or cut over now",
+			words, err.Error()), trace.F{"at": at, "why": err.Error()})
 		m.save()
 		return
 	}

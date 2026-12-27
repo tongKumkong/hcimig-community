@@ -61,7 +61,7 @@ func TestReportOfAWentBackSourceThatWasOffAlready(t *testing.T) {
 		t.Fatalf("went back: %+v", back)
 	}
 	for _, s := range []string{"Source was off already: hcimig did not shut it down", "Source left off: it was off before the cutover",
-		"At the cutover the source was: shut down", "hcimig had not started it", "The source was off before the cutover and was left off"} {
+		"At the cutover the source was: off already", "hcimig had not started it", "The source was off before the cutover and was left off"} {
 		if !strings.Contains(h, s) {
 			t.Errorf("the page lacks %q", s)
 		}

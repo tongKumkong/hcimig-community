@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"hcimig/internal/dest"
+	"hcimig/internal/dest/scpdest"
 	"hcimig/internal/trace"
 )
 
@@ -129,10 +130,14 @@ func (m *Manager) receiverOlder(j *Job) string {
 	return n.Version
 }
 
-// vmOlderText: the final copy of a new VM of the older build v begins.
-func vmOlderText(j *Job, v, mv string) string {
-	return fmt.Sprintf("the new VM still runs the boot image of build %s, this manager is build %s: the older one adapts the copied system. To use the current one, restart the new VM from the current image before a cutover "+
-		"(hcimig ctl reimage %s; the next copy then compares the disks once in full)", v, mv, j.Name)
+// vmOlderText: the final copy of a new VM of the older build v begins. byHand: a person starts
+// the VMs of its destination.
+func vmOlderText(j *Job, v, mv string, byHand bool) string {
+	how := fmt.Sprintf("restart the new VM from the current image before a cutover (hcimig ctl reimage %s; the next copy then compares the disks once in full)", j.Name)
+	if byHand {
+		how = "start the VM from a new download of its boot image before a cutover (the next copy then compares the disks once in full)"
+	}
+	return fmt.Sprintf("the new VM still runs the boot image of build %s, this manager is build %s: the older one adapts the copied system. To use the current one, %s", v, mv, how)
 }
 
 // reimage restarts the job's new VM from the current boot image. m.mu held;
@@ -157,11 +162,21 @@ func (m *Manager) reimage(j *Job, why string) error {
 	if !ok || drv.Manual() {
 		return errors.New("hcimig does not operate this destination: download its boot image again on the machine's page and start the VM from it on the platform. What was copied stays, and the next copy compares everything once")
 	}
+	if sd, ok := drv.(*scpdest.Driver); ok && j.Target != nil {
+		placed := make([]bool, len(j.Target.Cards))
+		for i, c := range j.Target.Cards {
+			placed[i] = c.Network != ""
+		}
+		sd.ForCopies(placed)
+	}
 	m.traceDriver(drv, j)
 	from := m.receiverOlder(j)
-	j.reimagedFor = m.cfg.Version
-	j.logStep(trace.Info, "provision.reimage", trace.PhStart, fmt.Sprintf("the new VM %q is restarted from the current boot image (%s): it runs build %s, this manager is build %s",
-		j.VM.Name, why, orUnknown(from), m.cfg.Version), trace.F{"vmid": j.VM.ID, "from": from, "to": m.cfg.Version})
+	j.reimagedFor, j.CopyNet = m.cfg.Version, copyNetOf(m.Dests[j.Destination])
+	text := fmt.Sprintf("the new VM %q is restarted from the current boot image (%s)", j.VM.Name, why)
+	if from != "" {
+		text += fmt.Sprintf(": it runs build %s, this manager is build %s", from, m.cfg.Version)
+	}
+	j.logStep(trace.Info, "provision.reimage", trace.PhStart, text, trace.F{"vmid": j.VM.ID, "from": from, "to": m.cfg.Version})
 	rcv := m.Nodes[j.Receiver]
 	j.VM.OwnDisk = false
 	// Whatever address it has afterwards, it is this VM (newvmback.go): on
@@ -169,17 +184,22 @@ func (m *Manager) reimage(j *Job, why string) error {
 	silent, back := m.newVMSilent(j), j.NewVMBack
 	j.NewVMBack = &NewVMBack{At: time.Now().UTC()}
 	m.durable(j)
-	if err := m.platform(j, "restarting the new VM from the current boot image", func() error {
+	vm, said := ownCopy(j.VM)
+	err = m.platform(j, "restarting the new VM from the current boot image", func() error {
 		if err := m.cardsBack(j, drv); err != nil {
 			return err
 		}
-		return ri.Reimage(j.VM)
-	}); err != nil {
+		return ri.Reimage(vm)
+	})
+	if said(); err != nil {
 		j.NewVMBack = back
 		j.logStep(trace.Warn, "provision.reimage", trace.PhFail, "the new VM could not be restarted from the current boot image: "+err.Error(), nil)
 		return fmt.Errorf("the new VM could not be restarted from the current boot image: %w", err)
 	}
 	j.VMCardsOff = nil
+	if m.uuidWay(j) == "switch" {
+		j.UUIDLeft = "" // the next cutover gives it the id, or says why not
+	}
 	if rcv != nil {
 		rcv.switchedOff() // what reported in until now no longer runs
 	}
@@ -189,7 +209,7 @@ func (m *Manager) reimage(j *Job, why string) error {
 	}
 	m.newJobToken(j, "its new VM was restarted from the current boot image")
 	if td, ok := drv.(dest.ToolsDropper); ok && td.ReimageDropsTools() && j.VM != nil {
-		j.VM.NoTools = true // said on the machine's page before the cutover
+		m.toolsLost(j)
 	}
 	j.logStep(trace.Info, "provision.reimage", trace.PhOK, "the new VM was restarted from the current boot image; it reports in by itself", nil)
 	j.GivenUpSwitched, j.ImageAgain, j.ImageTries = false, nil, 0

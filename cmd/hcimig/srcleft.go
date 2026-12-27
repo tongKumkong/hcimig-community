@@ -47,6 +47,9 @@ func (s *passSource) leftWord(err error) *manager.LeftWord {
 // copy. Not beside a copy, which does the same when it opens the source: the
 // manager asks again. Done twice, it finds nothing the second time.
 func (c *mgrClient) tidySource(st *agentBusy, src *passSource, cmd manager.Command) {
+	if r := src.removing(); r != nil {
+		<-r.over // it is at that now
+	}
 	st.mu.Lock()
 	if src.tidy == nil || st.running || st.uninstalling || st.updating || st.tidying {
 		st.mu.Unlock()

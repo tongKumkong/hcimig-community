@@ -113,12 +113,14 @@ func TestReportsOfAnEarlierNewVMAreNotThisOnes(t *testing.T) {
 		j.VMAddrs = parseGuestAddrs("fe:fc:fe:00:00:01=192.0.2.40/24", time.Now().Add(-time.Hour))
 		j.ToolsReport = &ToolsReport{Event: "ok", Reports: 3}
 		j.AnswerBefore = &AnswerLook{Addr: "192.0.2.40", Port: 22, How: "accepted", At: time.Now(), Open: []AnswerPort{{Port: 22}}}
+		j.Calls = &UsersBack{Of: 3}
 		asItWas := j.asItWas()
+		j.Calls = nil
 		m.cutoverBegins(j)
 		if len(j.VMAddrs) != 0 || j.ToolsReport != nil {
 			t.Fatalf("kept: %+v, %+v", j.VMAddrs, j.ToolsReport)
 		}
-		if asItWas(); len(j.VMAddrs) != 1 || j.ToolsReport == nil {
+		if asItWas(); len(j.VMAddrs) != 1 || j.ToolsReport == nil || j.Calls == nil {
 			t.Fatal("a cutover that is refused loses what the new VM had reported")
 		}
 		m.cutoverBegins(j)
@@ -149,6 +151,11 @@ func TestForecastCountsTheRoundsAndTheStart(t *testing.T) {
 	for _, s := range []time.Duration{50, 70, 300} {
 		m.upTookAdd(j.Destination, s*time.Second)
 	}
+	j.FoundOff = &FoundOff{}
+	if f = m.forecastFor(j); f.UpSeconds != 0 {
+		t.Errorf("a new VM that stays off: %+v", f)
+	}
+	j.FoundOff = nil
 	if f = m.forecastFor(j); f.UpSeconds != 70 {
 		t.Fatalf("the start of the new VM: %+v", f)
 	}

@@ -11,7 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/inventory"
+	"hcimig/internal/platform"
 	"hcimig/internal/spaceguard"
 	"hcimig/internal/transfer"
 	"hcimig/internal/vmware/nfc"
@@ -78,6 +80,9 @@ type Options struct {
 	// disks while the copy reads (vmwait.go); warn: a person may want to act.
 	// nil: it goes to Logf.
 	Felt func(warn bool, msg string, f map[string]interface{})
+	// Full, asked again and again: the copy gives way to nobody at this moment,
+	// so not to the VM's own reads and writes either. nil: it always gives way.
+	Full func() bool
 	// Consolidate: this reader's last session of the VM left its disks
 	// unmerged (LeftError.Disks): VMware is asked again first. Never for a
 	// VM that needs it for another reason: that is its owner's to do.
@@ -110,6 +115,9 @@ type Session struct {
 	// once, without retrying against the snapshot being removed.
 	done     chan struct{}
 	closeErr error
+	// unsound: what Sound found, once.
+	soundOnce sync.Once
+	unsound   error
 	// nfc: the disks read over NFC, closed before the snapshot goes.
 	nfc   *nfcPass
 	final bool // Options.Final
@@ -140,10 +148,15 @@ type Session struct {
 	// snapshot, waited: at each look since; eased: how much the copy holds
 	// back for them, readTook: what one of its reads takes, in ns (vmwait.go).
 	usualWait vmWait
+	full      func() bool // Options.Full
 	waitMu    sync.Mutex
 	waited    []vmWait
 	eased     atomic.Int32
 	readTook  atomic.Int64
+	// log: the VM's own log, nil for a copy that does not look at it; stood: how
+	// long the VM stood still for this copy by its word (stood.go).
+	log   *vmLog
+	stood platform.Stood
 }
 
 // TrackingReset: "done" when this session had VMware start changed-block
@@ -174,12 +187,12 @@ func (s *Session) prefix() string {
 	return SnapshotPrefix + "m" + s.owner + "-"
 }
 
-// Close removes the snapshot (consolidating the delta into the base disk)
-// and makes further reads fail. It is idempotent and always tries to remove
-// the snapshot, even after errors; it retries a few times because a leaked
-// snapshot on a production VM keeps growing.
-func (s *Session) Close() error {
-	s.closeOnce.Do(func() {
+// Sound ends the reading and says what makes this copy worthless: hcimig's
+// snapshot was deleted while the copy read it, or its files were merged
+// (ErrSnapshotDeleted). nil: nothing does. Close, which removes the snapshot and
+// can take long over that, goes by the same look.
+func (s *Session) Sound() error {
+	s.soundOnce.Do(func() {
 		atomic.StoreInt32(&s.closed, 1)
 		if s.done != nil {
 			close(s.done)
@@ -187,14 +200,33 @@ func (s *Session) Close() error {
 		if s.nfc != nil {
 			s.nfc.close()
 		}
+		if !s.taken || !s.read {
+			return
+		}
+		if s.deleted() {
+			s.unsound = ErrSnapshotDeleted
+		} else {
+			s.unsound = s.merged()
+		}
+	})
+	return s.unsound
+}
+
+// Close removes the snapshot (consolidating the delta into the base disk)
+// and makes further reads fail. It is idempotent and always tries to remove
+// the snapshot, even after errors; it retries a few times because a leaked
+// snapshot on a production VM keeps growing.
+func (s *Session) Close() error {
+	s.closeOnce.Do(func() {
+		gone := s.Sound()
 		if s.taken {
-			var gone error
-			if s.read && s.deleted() {
-				gone = ErrSnapshotDeleted
-			} else if s.read {
-				gone = s.merged()
+			if s.read {
+				s.log.mark()
 			}
 			s.closeErr = s.removeSnapshot()
+			if s.read {
+				s.noteGone()
+			}
 			if s.closeErr == nil {
 				s.closeErr = gone
 			}
@@ -641,7 +673,7 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 	if logf == nil {
 		logf = c.logf
 	}
-	s := &Session{c: c, vm: vmRef(vm), timeout: o.TaskTimeout, logf: logf, owner: o.Owner, ownerName: o.OwnerName, done: make(chan struct{})}
+	s := &Session{c: c, vm: vmRef(vm), timeout: o.TaskTimeout, logf: logf, owner: o.Owner, ownerName: o.OwnerName, full: o.Full, done: make(chan struct{})}
 	ok := false
 	defer func() {
 		if s.trackingReset != "" && o.ResetSaid != nil {
@@ -859,6 +891,8 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 				logf("vmware: how long the disks of %q take is not known: %v", v.Name, err)
 			}
 			wcancel()
+			s.log = c.logOf(ctx, v)
+			s.log.mark()
 		}
 		err := s.createSnapshot(quiesce)
 		if err != nil && quiesce && quiesceFailure(err) {
@@ -868,12 +902,13 @@ func (c *Client) Open(vm string, o Options) (*Session, error) {
 			if cerr := s.Close(); cerr != nil {
 				return nil, cerr
 			}
-			s.closeOnce, s.closed, s.taken, s.done = sync.Once{}, 0, false, make(chan struct{})
+			s.soundOnce, s.closeOnce, s.closed, s.taken, s.done = sync.Once{}, sync.Once{}, 0, false, make(chan struct{})
 			err = s.createSnapshot(false)
 		}
 		if err != nil {
 			return nil, busyFault(v.Name, "vSphere takes no snapshot of it", err)
 		}
+		s.stood.Made = s.log.stopped()
 		logf("vmware: took snapshot %q (%s) of %q", s.snapName, s.snap.Value, v.Name)
 	}
 
@@ -1265,46 +1300,69 @@ func unanswered(err error) bool {
 	return errors.As(err, &te) || IsFault(err, "HostCommunication", "HostNotReachable", "HostNotConnected", "Timedout")
 }
 
+// errGuestLate: a guest that was asked to shut down had its time, and its VM
+// still runs.
+var errGuestLate = errors.New("did not shut down")
+
 // Shutdown switches a VM off: its guest is asked and gets the time guest for
-// it; a VM that still runs then is powered off, and so is one at once whose
-// guest cannot be asked. While vSphere does not answer, the VM is left alone:
-// its guest may be in the middle of its shutdown, or never have been asked.
-func (c *Client) Shutdown(vm string, guest, off time.Duration) error {
-	err := c.ShutdownGuest(vm, guest)
+// it. A VM that still runs then is still's to judge (nil: it is powered off): it
+// went off meanwhile (true), it is powered off (false), or it is left as it is
+// (an error). One whose guest cannot be asked is powered off at once. cut says
+// that its power was cut, and why. While vSphere does not answer, the VM is left
+// alone: its guest may be in the middle of its shutdown, or never have been
+// asked.
+func (c *Client) Shutdown(vm string, guest, off time.Duration, still func() (bool, error)) (cut string, err error) {
+	err = c.ShutdownGuest(vm, guest)
 	if err == nil || unanswered(err) {
-		return err
+		return "", err
+	}
+	cut = platform.CutUnasked
+	if errors.Is(err, errGuestLate) {
+		if cut = platform.CutLate; still != nil {
+			if gone, err := still(); gone || err != nil {
+				return "", err
+			}
+		}
 	}
 	c.logf("vmware: %v; powering the VM off", err)
-	return c.PowerOff(vm, off)
+	done, err := c.CutPower(vm, off)
+	if !done {
+		cut = ""
+	}
+	return cut, err
 }
 
 // PowerOff turns the VM off hard and waits up to timeout.
 func (c *Client) PowerOff(vm string, timeout time.Duration) error {
+	_, err := c.CutPower(vm, timeout)
+	return err
+}
+
+// CutPower is PowerOff for a VM that is shutting down. cut: that is why it is
+// off; false: it had gone off by itself.
+func (c *Client) CutPower(vm string, timeout time.Duration) (cut bool, err error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Minute
 	}
 	ctx, cancel := ctxTimeout(timeout)
 	defer cancel()
 	st, err := c.powerState(ctx, vm)
-	if err != nil {
-		return err
-	}
-	if st == "poweredOff" {
-		return nil
+	if err != nil || st == "poweredOff" {
+		return false, err
 	}
 	for {
 		end, _ := ctx.Deadline()
 		if _, err = c.runTask("PowerOffVM_Task", vmRef(vm).xml("_this"), "powering off "+vm, time.Until(end)); err == nil {
-			return nil
+			return true, nil
 		}
 		// What the VM shows counts: an order without an answer may have been
 		// carried out, and one for a VM that went off by itself in that moment
 		// is refused.
 		if st, serr := c.PowerState(vm); serr == nil && st == "poweredOff" {
-			return nil
+			return unanswered(err), nil
 		}
 		if !unanswered(err) || !sleepCtx(ctx, c.pollMax) {
-			return fmt.Errorf("vmware: %w", err)
+			return false, fmt.Errorf("vmware: %w", err)
 		}
 	}
 }
@@ -1320,8 +1378,10 @@ func (c *Client) ShutdownGuest(vm string, timeout time.Duration) error {
 	ctx, cancel := ctxTimeout(timeout)
 	defer cancel()
 	asked, unheard := false, false
-	for delay := c.pollMin; ; {
+	for began := time.Now(); ; {
+		looked := time.Now()
 		st, err := c.powerState(ctx, vm)
+		took := time.Since(looked)
 		if err == nil && st == "poweredOff" {
 			return nil
 		}
@@ -1344,14 +1404,11 @@ func (c *Client) ShutdownGuest(vm string, timeout time.Duration) error {
 		if never && ctx.Err() == nil && !unanswered(err) && !IsFault(err, "TaskInProgress") {
 			return fmt.Errorf("vmware: guest shutdown of %s: %w", vm, err)
 		}
-		if !sleepCtx(ctx, delay) {
+		if !sleepCtx(ctx, askonce.Ending(time.Since(began), c.pollMax/4, c.pollMax, took)) {
 			if never {
 				return &transientErr{fmt.Errorf("vmware: the guest of %s could not be asked to shut down within %v: %w", vm, timeout, err)}
 			}
-			return fmt.Errorf("vmware: guest of %s did not shut down within %v", vm, timeout)
-		}
-		if delay *= 2; delay > c.pollMax {
-			delay = c.pollMax
+			return fmt.Errorf("vmware: guest of %s %w within %v", vm, errGuestLate, timeout)
 		}
 	}
 }

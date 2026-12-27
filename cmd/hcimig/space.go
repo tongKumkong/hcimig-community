@@ -130,6 +130,9 @@ func spaceFields(low *spaceguard.LowError) trace.F {
 	if low.Need > 0 {
 		f["expected_growth"] = low.Need
 	}
+	if low.When == spaceguard.Merge {
+		f["merge_can_need"], f["copy_needs_s"] = low.Store.Merge, int64(low.Left.Seconds())
+	}
 	if low.When == spaceguard.Forecast {
 		f["lost_per_min"], f["floor_in_s"], f["copy_needs_s"] = low.PerMin, int64(low.In.Seconds()), int64(low.Left.Seconds())
 	}

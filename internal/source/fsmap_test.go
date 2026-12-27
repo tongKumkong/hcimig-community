@@ -253,7 +253,7 @@ func TestAFileSystemThatCannotBeRelied(t *testing.T) {
 	// One that does not answer is waited for only so long, and not asked again.
 	go1, ended := make(chan bool), make(chan bool)
 	ask := func() (*fsFree, error) { <-go1; defer close(ended); return &fsFree{}, nil }
-	if a, err := inTime("a", 5*time.Millisecond, ask); a != nil || err == nil || !strings.Contains(err.Error(), "did not say") {
+	if a, err := inTime("a", 5*time.Millisecond, ask); a != nil || err == nil || !strings.Contains(err.Error(), "did not answer within 5ms") {
 		t.Errorf("one that hangs: %v %v", a, err)
 	}
 	quick := func() (*fsFree, error) { return &fsFree{name: "/b"}, nil }
@@ -424,10 +424,11 @@ func TestFlushOfTheDisks(t *testing.T) {
 		{"covered in the only one", "", "/data", "", "/ /data", 1},
 		{"Btrfs", "37 31 0:33 /@ /opt rw - btrfs /dev/sdb1 rw", "/opt", "", "/ /data /opt", 1},
 		{"one fails", "", "", "/", "/ /data", 0},
+		{"one on a disk that is not copied", "37 31 8:17 / /backup rw - ext4 /dev/sdb1 rw", "", "", "/ /data", 0},
 	} {
 		var asked []string
 		all := 0
-		err := flushDisks(disks+x.more, nil, func(l mountLine) (bool, error) {
+		err := flushDisks(disks+x.more, nil, func(dev string) bool { return dev == "8:17" }, func(l mountLine) (bool, error) {
 			if asked = append(asked, l.point); l.point == x.fails {
 				return true, errors.New("input/output error")
 			}

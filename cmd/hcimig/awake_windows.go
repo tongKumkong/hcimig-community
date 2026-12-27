@@ -35,7 +35,7 @@ func askAwake() (func(), error) {
 	if procPowerCreateRequest.Find() != nil || procPowerSetRequest.Find() != nil {
 		return nil, nil
 	}
-	reason, err := syscall.UTF16PtrFromString("hcimig is copying the disks of this machine")
+	reason, err := syscall.UTF16PtrFromString("a copy with hcimig runs on this machine, or is about to begin")
 	if err != nil {
 		return nil, err
 	}

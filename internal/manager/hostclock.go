@@ -65,7 +65,7 @@ func (m *Manager) acceptClock(j *Job) error {
 	}
 	h, now := j.HostClock, time.Now().UTC()
 	h.AcceptedAt = &now
-	if err := m.startPass(j, false); err != nil {
+	if err := m.orderCopy(j); err != nil {
 		h.AcceptedAt = nil
 		return err
 	}

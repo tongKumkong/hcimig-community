@@ -23,6 +23,7 @@ var (
 	dialMu    sync.Mutex
 	dialTable = map[string]string{}
 	dialCount = 0
+	dialPorts = map[int]int{} // how often each port was asked
 )
 
 func init() {
@@ -30,6 +31,7 @@ func init() {
 		dialMu.Lock()
 		defer dialMu.Unlock()
 		dialCount++
+		dialPorts[port]++
 		switch dialTable[fmt.Sprintf("%s:%d", addr, port)] {
 		case "accepted":
 			return nil
@@ -43,7 +45,7 @@ func init() {
 func setDial(t *testing.T, tab map[string]string) {
 	t.Helper()
 	dialMu.Lock()
-	dialTable, dialCount = tab, 0
+	dialTable, dialCount, dialPorts = tab, 0, map[int]int{}
 	dialMu.Unlock()
 	t.Cleanup(func() {
 		dialMu.Lock()
@@ -70,6 +72,11 @@ func (d checkDriver) Stop(*dest.VM) error {
 	return nil
 }
 
+// startDriver can start the VM as well.
+type startDriver struct{ checkDriver }
+
+func (d startDriver) Start(*dest.VM) error { *d.power = "running"; return nil }
+
 type manualDriver struct{ recDriver }
 
 func (manualDriver) Manual() bool { return true }
@@ -87,6 +94,9 @@ func newCheckRig(t *testing.T) *checkRig {
 	var got dest.BootOptions
 	dest.Register("check-test", func(map[string]string) (dest.Driver, error) {
 		return checkDriver{recDriver{&got}, &r.power, &r.stopErr, &r.stopped}, nil
+	})
+	dest.Register("check-test-start", func(map[string]string) (dest.Driver, error) {
+		return startDriver{checkDriver{recDriver{&got}, &r.power, &r.stopErr, &r.stopped}}, nil
 	})
 	dest.Register("check-test-manual", func(map[string]string) (dest.Driver, error) { return manualDriver{recDriver{&got}}, nil })
 	r.m, _ = collectorManager(t, t.TempDir())
@@ -148,6 +158,26 @@ func (r *checkRig) cut(t *testing.T, id, log string, mod func(j *Job)) *Job {
 	return j
 }
 
+// listen: as if somebody were to be told: told shows what is.
+func (r *checkRig) listen() {
+	r.m.ntf.mu.Lock()
+	r.m.ntf.running = true
+	r.m.ntf.mu.Unlock()
+}
+
+// told: what people were told of machine id, by its kind.
+func (r *checkRig) told(id string) string {
+	r.m.ntf.mu.Lock()
+	defer r.m.ntf.mu.Unlock()
+	var l []string
+	for _, ev := range r.m.ntf.queue {
+		if ev.ID == id {
+			l = append(l, ev.Kind)
+		}
+	}
+	return strings.Join(l, " ")
+}
+
 func rowIs(t *testing.T, j *Job, key, state, part string) {
 	t.Helper()
 	r := j.Check.row(key)
@@ -205,6 +235,12 @@ func TestCheckRowsAtCutover(t *testing.T) {
 	if j.Check.Closed {
 		t.Fatal("a hand-made VM can still report or answer")
 	}
+
+	// Left off because its source was off, and started by somebody on the platform: once its
+	// system is up, the row no longer says that there is nothing to check.
+	j = r.cut(t, "left", "", func(j *Job) { j.StartDest = false })
+	j.Check.set(rowUp, rowChecked, "the new system itself reported to the manager", time.Now())
+	rowIs(t, j, rowStarted, rowChecked, itRuns)
 
 	// The fixed IP settings.
 	j = r.cut(t, "sched", "[finalize] RESULT network=scheduled (Ethernet0: 192.0.2.10/24 gw 192.0.2.1)", nil)
@@ -324,6 +360,33 @@ func TestCheckUpEvidence(t *testing.T) {
 		t.Fatalf("a setting besides the addresses FAILED: %+v", j.Check)
 	}
 
+	// The lab, 2026-12-26: the settings of one card were given back, and those of the
+	// other were not. Its address is on no card of the new VM: not "checked".
+	two := func(j *Job) {
+		j.SrcAddrsCut = [][]string{{"fe80::2/64", "198.51.100.20/24"}, {"2001:db8::10/64", "192.0.2.25/24", "192.0.2.26/24"}}
+	}
+	j = r.cut(t, "two", "[finalize] RESULT network=scheduled (Bank line: 198.51.100.20/24 routes 2)", two)
+	in := map[string]string{"network": "set: 1 of 1 card(s) have their fixed settings", "addrs": "00:50:56:00:00:01=198.51.100.20/255.255.255.0;00:50:56:00:00:02=192.0.2.117/255.255.255.0"}
+	m.toolsReportIn(j, &toolsReportIn{Event: "up", Env: in}, time.Now())
+	rowIs(t, j, rowCards, rowUnknown, "it now has: 198.51.100.20, 192.0.2.117. It does not have 192.0.2.25, 192.0.2.26, which the source had. If this machine is reached by that one, set it on the new VM (one given by DHCP may change)")
+	j = r.cut(t, "two2", "[finalize] RESULT network=scheduled (Bank line: 198.51.100.20/24 routes 2)", two)
+	in["network"] = "not all set: 1 of 1 card(s) have their fixed addresses, 2 other setting(s) FAILED, see above"
+	m.toolsReportIn(j, &toolsReportIn{Event: "up", Env: in}, time.Now())
+	rowIs(t, j, rowCards, rowLook, "the new system has its fixed IP addresses (198.51.100.20), but another network setting is missing")
+	rowIs(t, j, rowCards, rowLook, "It does not have 192.0.2.25, 192.0.2.26, which the source had")
+
+	// A card with DHCP on which DNS servers were set by hand: they are given
+	// back, and the address is still told apart from the source's.
+	r.source("src-dns", "192.0.2.24", true, "Windows Server 2022")
+	j = r.cut(t, "dns", "[finalize] RESULT network=scheduled (Office: DHCP dns 192.0.2.53)", nil)
+	m.toolsReportIn(j, &toolsReportIn{Event: "up", Env: map[string]string{"network": "set: 1 of 1 card(s) have their settings",
+		"addrs": "00:50:56:00:00:01=192.0.2.124/255.255.255.0"}}, time.Now())
+	rowIs(t, j, rowCards, rowChecked, "the source had 192.0.2.24 from DHCP, and the new VM's card, which has a MAC address of its own, gets another one; its first start says of the other settings: set: 1 of 1 card(s) have their settings; to be set were: Office: DHCP dns 192.0.2.53")
+	j = r.cut(t, "dns2", "[finalize] RESULT network=scheduled (Office: DHCP dns 192.0.2.53)", func(j *Job) { j.SourceNode = "src-dns" })
+	m.toolsReportIn(j, &toolsReportIn{Event: "up", Env: map[string]string{"network": "not all set: 1 of 1 card(s) have their settings, 1 other setting(s) FAILED, see above",
+		"addrs": "00:50:56:00:00:01=192.0.2.124/255.255.255.0"}}, time.Now())
+	rowIs(t, j, rowCards, rowLook, "another network setting is missing")
+
 	// A Linux system that reports the source's addresses: checked. One
 	// missing: said, not judged (it may have been a DHCP address).
 	r.source("src-lin", "192.0.2.30", true, "Ubuntu 22.04")
@@ -374,6 +437,22 @@ func TestCheckAnswersDecisions(t *testing.T) {
 		t.Fatalf("refused: %+v", j.Check)
 	}
 
+	// The gateway of many VLANs: that it answers in one of them says nothing of the others.
+	for id, at := range map[string]map[string]int{"ownaddr": nil, "invlan": {"192.0.2.40": 10}} {
+		src := r.source("src-"+id, "192.0.2.40", true, "Debian GNU/Linux 12 (bookworm)")
+		src.Machine.NICs[0].Within = &inventory.Within{Tagged: "10,100-319", On: at}
+		j = r.cut(t, id, "", func(j *Job) { j.SourceAfter = "shutdown" })
+		m.answerSaid(j, res("refused", 3389), 1)
+		m.answerSaid(j, res("accepted", 22), 1)
+		want := " (10, 100-319). Try one of them from a machine there"
+		if at != nil {
+			want = " (100-319). Try one of them from a machine there"
+		}
+		if text := j.Check.row(rowAnswers).Text; !strings.HasSuffix(text, ". This says nothing of its tagged VLANs: "+src.Machine.NICs[0].Name+want) || j.Check.State != checkOK {
+			t.Errorf("%s: %s", id, text)
+		}
+	}
+
 	// No answer: looked at again, and no verdict before the last look.
 	j = mk("none", "shutdown")
 	j.AnswerBefore = &AnswerLook{Addr: "192.0.2.40", Port: 3389, How: "accepted", At: time.Now().Add(-10 * time.Minute).UTC()}
@@ -388,6 +467,24 @@ func TestCheckAnswersDecisions(t *testing.T) {
 	rowIs(t, j, rowAnswers, rowLook, "the new VM does not answer at 192.0.2.40, as the source did before the cutover")
 	if j.Check.State != checkLook || j.Check.Told != checkLook || j.State != "done" {
 		t.Fatalf("answered before, silent after: %+v", j.Check)
+	}
+	// A network that admits only registered cards is named as a cause where the new VM has
+	// another MAC address, with both addresses; not where it kept the source's.
+	for id, keep := range map[string]bool{"newmac": false, "samemac": true} {
+		src := r.source("src-"+id, "192.0.2.40", true, "Windows Server 2019")
+		src.Machine.NICs[0].MAC = "00:50:56:00:00:40"
+		j = r.cut(t, id, "", func(j *Job) {
+			j.SourceAfter, j.KeepMAC, j.VM.MACs = "shutdown", keep, []string{"FE:FC:FE:00:00:40"}
+			j.Spec = dest.SpecFor(src.Machine, id, keep)
+		})
+		j.AnswerBefore = &AnswerLook{Addr: "192.0.2.40", Port: 3389, How: "accepted", At: time.Now().Add(-10 * time.Minute).UTC()}
+		j.Check.Looks = last
+		m.answerSaid(j, res("none", 0), last)
+		rowIs(t, j, rowAnswers, rowLook, "or its firewall blocks.")
+		says := " If both are in order, ask whoever runs the network whether it admits only registered MAC addresses: the new VM has fe:fc:fe:00:00:40, the source had 00:50:56:00:00:40. hcimig looked"
+		if text := j.Check.row(rowAnswers).Text; strings.Contains(text, says) == keep || strings.Contains(text, "MAC") == keep {
+			t.Errorf("%s: %s", id, text)
+		}
 	}
 
 	// Accepted before, only refused after: the machine is there, the
@@ -617,7 +714,7 @@ func TestCheckPendingToldOnce(t *testing.T) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rowIs(t, j, rowStarted, rowLook, "the new VM is off, 21 min after hcimig started it")
-	if j.Check.State != checkLook || j.Check.Told != checkLook || logCount(j, "That is not a failure by itself") != 0 {
+	if j.Check.State != checkLook || j.Check.Told != toldOff || logCount(j, "That is not a failure by itself") != 0 {
 		t.Fatalf("a VM that is off: %+v", j.Check)
 	}
 }
@@ -633,6 +730,7 @@ func TestCheckInListsAndSummary(t *testing.T) {
 	pend := r.cut(t, "pend", "", nil)
 	okj := r.cut(t, "fine", "", nil)
 	m.checkUp(okj, "the new system itself reported to the manager")
+	okj.NotAdapted = "bitlocker"
 	cx := m.rowContext()
 	rl, rp, ro := m.jobRow(look, cx), m.jobRow(pend, cx), m.jobRow(okj, cx)
 	m.mu.Unlock()
@@ -647,6 +745,9 @@ func TestCheckInListsAndSummary(t *testing.T) {
 	}
 	if k, cat := notifyKind(rl); k != "" || cat != "" {
 		t.Fatalf("the watcher of rows must not tell it a second time: %q %q", k, cat)
+	}
+	if rl.NotAdapted != "" || ro.NotAdapted != "bitlocker" {
+		t.Fatalf("a row says that nothing was adapted, as the page does: %q %q", rl.NotAdapted, ro.NotAdapted)
 	}
 	if causeText("check-look") != "Migrated, needs a look" || causeParts("check-look").Key != "cause.check-look" {
 		t.Fatal("the cause's words")
@@ -754,6 +855,226 @@ func TestWaveHoldOnALook(t *testing.T) {
 	}
 }
 
+// Two machines of a wave need a look: the wave waits until both are put right, one after
+// the other, and people are told once that it waits. What a person let pass, and what is no
+// reason to wait, does not take the hold over.
+func TestAWaveWaitsForAllThatNeedALook(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r.listen()
+	w := &Wave{Name: "w"}
+	m.Waves = map[string]*Wave{"w": w}
+	at := time.Now().Add(time.Hour)
+	next := &Job{ID: "next", Name: "next", State: "synced", Wave: "w", CutoverPlan: &at}
+	m.Jobs["next"] = next
+	jobs := map[string]*Job{}
+	for _, id := range []string{"one", "two", "clock", "old"} {
+		jobs[id] = r.cut(t, id, "", func(j *Job) { j.Wave = "w" })
+		m.checkUp(jobs[id], "the platform says the guest tools run")
+	}
+	// No reason to wait: a clock, and an old machine that somebody started much later.
+	m.wayRow(jobs["clock"], rowClock, rowLook, "its clock is 4 min ahead", false, nil)
+	jobs["old"].SrcUnsure = &SrcUnsure{Found: foundOnAgain}
+	m.checkRow(jobs["old"], rowSource, rowLook, "the source is on again")
+	look := func(id string) { m.checkRow(jobs[id], rowDisks, rowLook, "a disk of "+id+" is offline") }
+	right := func(id string) { m.checkRow(jobs[id], rowDisks, rowChecked, "every disk is there") }
+	is := func(when, by string) {
+		t.Helper()
+		if got := m.waveHeld(next); (by == "") != (got == "") || !strings.Contains(got, by) || w.Hold != nil && w.Hold.Job != by {
+			t.Fatalf("%s: %q, hold %+v; want it held by %q", when, got, w.Hold, by)
+		}
+	}
+	is("nothing to wait for", "")
+	look("one")
+	look("two")
+	is("the first one holds", "one")
+	right("one")
+	is("the second one still needs a look", "two")
+	if w.Hold.Why != "a disk of two is offline" || logCount(jobs["two"], "the planned cutovers of wave w wait") != 1 ||
+		logCount(jobs["one"], "says: checked. Another machine of the wave needs a look, and its planned cutovers wait for that one") != 1 { // which one: only on the wave's page
+		t.Errorf("hold %+v, the records: %q; %q", w.Hold, jobs["one"].Log, jobs["two"].Log)
+	}
+	if got := r.told("one") + ", " + r.told("two"); got != "check.look check.wave-held, check.look" {
+		t.Errorf("told of the two: %q", got)
+	}
+	m.checkRow(jobs["two"], rowServices, rowLook, "a service of two is stopped")
+	right("two")
+	is("something else is left on the second one", "two")
+	if w.Hold.Why != "a service of two is stopped" {
+		t.Errorf("the wave names what is in order by now: %q", w.Hold.Why)
+	}
+	m.checkRow(jobs["two"], rowServices, rowChecked, "every service runs")
+	is("both are right", "")
+	if logCount(jobs["two"], "wave w is no longer held") != 1 {
+		t.Errorf("the record of the second: %q", jobs["two"].Log)
+	}
+
+	// The one that holds it leaves the wave.
+	look("one")
+	look("two")
+	jobs["one"].Wave = ""
+	is("the first one left the wave", "two")
+	jobs["one"].Wave = "w"
+
+	// A person lets the others go on: neither holds the wave again, whoever else does meanwhile.
+	if err := m.waveRelease(w, "ann"); err != nil {
+		t.Fatal(err)
+	}
+	is("released", "")
+	m.checkRow(jobs["old"], rowDisks, rowLook, "a disk of old is offline")
+	is("a new one", "old")
+	right("old")
+	is("it is right: the others were let pass", "")
+	m.checkRow(jobs["two"], rowServices, rowLook, "a service of two is stopped")
+	is("a second one on one that was let pass", "two")
+	m.checkRow(jobs["two"], rowServices, rowChecked, "every service runs")
+	is("only what was let pass is left on it", "")
+	m.checkRow(jobs["two"], rowDisks, rowLook, "another disk is offline")
+	is("something new on one that was let pass", "two")
+}
+
+// What no other machine waits for (wayRows) hides nothing that they do wait for: not from
+// the machine's line, a person, its wave or its group, whichever of the two was found first.
+func TestALesserFindingHidesNoOther(t *testing.T) {
+	for _, c := range []struct{ way, real string }{{rowActivation, rowServices}, {rowClock, rowAddr}, {rowUsers, rowHook}, {rowCalls, rowMoment}} {
+		for _, first := range []string{c.way, c.real} {
+			t.Run(c.way+" and "+c.real+", "+first+" first", func(t *testing.T) {
+				r := newCheckRig(t)
+				m := r.m
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				r.listen()
+				w := &Wave{Name: "w"}
+				m.Waves = map[string]*Wave{"w": w}
+				m.Jobs["next"] = &Job{ID: "next", Name: "next", State: "synced", Wave: "w"}
+				j := r.cut(t, "one", "", func(j *Job) { j.Wave = "w" })
+				m.checkUp(j, "the platform says the guest tools run")
+				const lesser, real = "nobody waits for this", "the others wait for this"
+				is := func(when, why string, told int) {
+					t.Helper()
+					up, _ := m.memberUp(&AppGroup{Name: "g"}, j, &GroupMember{}, time.Now())
+					if j.Check.State != checkLook || j.Check.Why != why || up != (why == lesser) || (w.Hold == nil) != (why == lesser) || strings.Count(r.told("one"), "check.look") != told {
+						t.Fatalf("%s: %s, line %q, up for its group: %v, its wave held: %v, told %q; want the line %q, told %d times", when, j.Check.State, j.Check.Why, up, w.Hold != nil, r.told("one"), why, told)
+					}
+				}
+				told := 1
+				if first == c.way {
+					m.wayRow(j, c.way, rowLook, lesser, false, nil)
+					is("the lesser one alone", lesser, told)
+					told++
+					m.checkRow(j, c.real, rowLook, real)
+				} else {
+					m.checkRow(j, c.real, rowLook, real)
+					is("the other one alone", real, told)
+					m.wayRow(j, c.way, rowLook, lesser, false, nil)
+				}
+				is("both", real, told)
+				m.checkRow(j, c.real, rowChecked, "it is right now")
+				is("the lesser one is left", lesser, told)
+				m.checkRow(j, c.real, rowLook, real)
+				is("both again", real, told+1)
+			})
+		}
+	}
+}
+
+// What is found after an earlier trouble is over is told again, whether the machine was
+// checked in between or not. Putting something right is followed by no message.
+func TestTheNextTroubleIsToldAgain(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r.listen()
+	is := func(j *Job, when, state string, told int) {
+		t.Helper()
+		m.checkTick()
+		if got := r.told(j.ID); j.Check.State != state || strings.Count(got, "check.look") != told || strings.Contains(got, "check.pending") {
+			t.Fatalf("%s, %s: %s, told %q; want %s, told %d times", j.ID, when, j.Check.State, got, state, told)
+		}
+	}
+	for _, up := range []bool{true, false} {
+		over := map[bool]string{true: checkOK, false: checkPending}[up]
+		j := r.cut(t, "up-"+over, "", nil)
+		if up {
+			m.checkUp(j, "the platform says the guest tools run")
+		}
+		m.checkRow(j, rowCards, rowLook, "a card has no settings")
+		is(j, "the first trouble", checkLook, 1)
+		j.Check.Since = time.Now().Add(-3 * time.Hour) // "not checked yet" would be due
+		m.checkRow(j, rowCards, rowChecked, "every card has its settings")
+		is(j, "it is over", over, 1)
+		m.checkRow(j, rowDisks, rowLook, "a disk is offline")
+		is(j, "the second trouble", checkLook, 2)
+	}
+	// The record of an earlier version: checked, and still at what was told.
+	j := r.cut(t, "before", "", nil)
+	m.checkUp(j, "the platform says the guest tools run")
+	j.Check.Told, j.Check.Closed, m.checkOpen = checkLook, true, nil
+	is(j, "after the start of this version", checkOK, 0)
+	m.checkRow(j, rowDisks, rowLook, "a disk is offline")
+	is(j, "its next trouble", checkLook, 1)
+}
+
+// The old machine that still runs is the reason for others of what is found: the new VM does not
+// get an address that the old one has (the lab, 2026-12-27: "set what is missing on its console"
+// was said, and to switch the old one off only after it). It is said first by the machine's line,
+// its wave and its group, whichever was found first.
+func TestTheOldMachineThatStillRunsIsSaidFirst(t *testing.T) {
+	const old, card = "the new VM was started while the source was not confirmed off", "not every fixed IP setting is in place"
+	for _, order := range [][2]string{{rowCards, rowSource}, {rowSource, rowCards}} {
+		t.Run(order[0]+" first", func(t *testing.T) {
+			r := newCheckRig(t)
+			m := r.m
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			w := &Wave{Name: "w"}
+			m.Waves = map[string]*Wave{"w": w}
+			m.Jobs["next"] = &Job{ID: "next", Name: "next", State: "synced", Wave: "w"}
+			j := r.cut(t, "one", "", func(j *Job) { j.Wave = "w" })
+			m.checkUp(j, "the platform says the guest tools run")
+			j.SrcUnsure = &SrcUnsure{At: time.Now(), On: true, Text: old}
+			say := map[string]string{rowSource: old, rowCards: card}
+			is := func(when, why string) {
+				t.Helper()
+				_, waits := m.memberUp(&AppGroup{Name: "g"}, j, &GroupMember{}, time.Now())
+				if j.Check.Why != why || w.Hold == nil || w.Hold.Why != why || !strings.Contains(waits, why) {
+					t.Fatalf("%s: line %q, wave %+v, group %q; want %q", when, j.Check.Why, w.Hold, waits, why)
+				}
+			}
+			m.checkRow(j, order[0], rowLook, say[order[0]])
+			is("one alone", say[order[0]])
+			m.checkRow(j, order[1], rowLook, say[order[1]])
+			is("both", old)
+			m.checkRow(j, rowSource, rowChecked, "the source is off")
+			is("the old machine is off", card)
+		})
+	}
+}
+
+// Of what no other machine waits for, the old machine that works on is said first, and told
+// also when something else was told before: what it takes is missing on the new VM.
+func TestTheOldMachineThatWorksOnIsSaidFirst(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r.listen()
+	j := r.cut(t, "one", "", nil)
+	m.checkUp(j, "the platform says the guest tools run")
+	m.wayRow(j, rowClock, rowLook, "its clock is 4 min ahead", false, nil)
+	m.wayRow(j, rowOldWorks, rowLook, "the old machine works on", false, nil)
+	if got := r.told("one"); j.Check.Why != "the old machine works on" || !j.Check.wayOnly() || got != "check.look check.look" {
+		t.Errorf("line %q, told %q", j.Check.Why, got)
+	}
+	m.wayRow(j, rowUsers, rowLook, "nobody of a network has come", false, nil)
+	if got := r.told("one"); j.Check.Why != "the old machine works on" || got != "check.look check.look" {
+		t.Errorf("and one more: line %q, told %q", j.Check.Why, got)
+	}
+}
+
 // The planned cutover of a machine in a held wave waits, with the reason,
 // and starts by itself once the hold is released.
 func TestPlannedCutoverWaitsForItsWave(t *testing.T) {
@@ -802,10 +1123,274 @@ func TestMemberUpUsesTheCheck(t *testing.T) {
 	if up, _ := m.memberUp(g, j, mem, now); !up || !strings.Contains(mem.UpHow, "the check after its cutover found: the new system itself reported") {
 		t.Fatalf("checked: %v %q", up, mem.UpHow)
 	}
+	// What no other machine waits for changes nothing of that, in either direction: the
+	// old machine that works on beside a new VM which never came up does not make it up.
+	m.wayRow(j, rowClock, rowLook, "its clock is 4 min ahead", false, nil)
+	if up, why := m.memberUp(g, j, &GroupMember{Started: &now}, now); !up {
+		t.Fatalf("up, and its clock is wrong: %q", why)
+	}
+	j = r.cut(t, "c", "", nil)
+	j.Tools = "waiting"
+	m.wayRow(j, rowOldWorks, rowLook, "the old machine works on", false, nil)
+	mem = &GroupMember{Started: &now}
+	if up, why := m.memberUp(g, j, mem, now); up || !strings.Contains(why, "its system has not said that it started") {
+		t.Fatalf("never up, and the old machine works on: %v %q %q", up, why, mem.UpHow)
+	}
+	if err := m.checkedByPerson(j, ""); err != nil {
+		t.Fatal(err)
+	}
+	m.wayRow(j, rowUsers, rowLook, "nobody of a network has come", false, nil)
+	if up, why := m.memberUp(g, j, mem, now); !up {
+		t.Fatalf("a person said that it is in order, and nobody has come: %q", why)
+	}
 	j = r.cut(t, "b", "[finalize] RESULT network=not-restored (no card found)", nil)
 	j.Tools = "running" // even with tools that answer
 	mem = &GroupMember{Started: &now}
 	if up, why := m.memberUp(g, j, mem, now); up || !strings.Contains(why, "needs a look: its fixed IP settings were not given back") {
 		t.Fatalf("needs a look: %v %q", up, why)
+	}
+}
+
+// A new VM that needs a look for something else already, and is off: its platform is asked for
+// that as well, once a new VM should have come up, and its people hear of it beside what they
+// were told before. One that runs is asked about once.
+func TestANewVMThatNeedsALookIsAskedAboutToo(t *testing.T) {
+	for _, c := range []struct{ power, told string }{{"stopped", toldOff}, {"running", checkLook}} {
+		t.Run(c.power, func(t *testing.T) {
+			r := newCheckRig(t)
+			m := r.m
+			r.listen()
+			m.mu.Lock()
+			r.power = c.power
+			r.source("src-vm", "192.0.2.50", true, "Ubuntu 22.04")
+			j := r.cut(t, "vm", "[finalize] RESULT network=not-restored (no card found)", func(j *Job) { j.SourceAfter = "keep" })
+			k := j.Check
+			if k.State != checkLook || k.Told != checkLook || r.told("vm") != "check.look" {
+				t.Fatalf("the case: it needs a look, and that was told: %s, told %q, %q", k.State, k.Told, r.told("vm"))
+			}
+			if m.checkTick(); !m.checkOpen["vm"] || j.checkAsking || !j.offNext.IsZero() {
+				t.Fatalf("just started: the check is open, and nobody is asked yet: %v, %v, %s", m.checkOpen["vm"], j.checkAsking, j.offNext)
+			}
+			k.Since = time.Now().Add(-checkTellFirst - time.Minute)
+			if m.checkTick(); j.offNext.IsZero() || time.Until(j.offNext) > checkOffAgain {
+				t.Fatalf("it is asked about in the next minutes: %s", j.offNext)
+			}
+			j.offNext = time.Now()
+			m.checkTick()
+			m.mu.Unlock()
+			waitSoon(t, "the platform's word", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return !j.checkAsking })
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if k.Told != c.told {
+				t.Errorf("told %q, want %q", k.Told, c.told)
+			}
+			if c.power == "running" {
+				rowIs(t, j, rowStarted, rowChecked, "the platform says the new VM runs")
+				if m.checkTick(); m.checkOpen["vm"] || r.told("vm") != "check.look" {
+					t.Errorf("nothing more is asked or told: open %v, %q", m.checkOpen["vm"], r.told("vm"))
+				}
+				return
+			}
+			rowIs(t, j, rowStarted, rowLook, "the new VM is off, 21 min after hcimig started it")
+			if !strings.HasPrefix(k.Why, "the new VM is off") || r.told("vm") != "check.look check.look" {
+				t.Errorf("it is what the machine needs first, and it is told: %q; %q", k.Why, r.told("vm"))
+			}
+			m.checkRow(j, rowCards, rowLook, "another text")
+			if r.told("vm") != "check.look check.look" || !m.checkOpen["vm"] {
+				t.Errorf("once: %q; open %v", r.told("vm"), m.checkOpen["vm"])
+			}
+		})
+	}
+}
+
+// The platform says that the new VM is off, and somebody starts it: in hcimig, or on the
+// platform, where its own system reports, or nothing but the platform says that it runs. The
+// finding goes by itself, the wave goes on, and the port that nobody could answer while the
+// VM was off is asked for again.
+func TestANewVMThatWasFoundOffIsStarted(t *testing.T) {
+	for _, how := range []string{"in hcimig", "its system reports", "the platform says so"} {
+		t.Run(how, func(t *testing.T) {
+			r := newCheckRig(t)
+			m := r.m
+			r.listen()
+			setDial(t, map[string]string{})
+			wait := func(what string, ok func() bool) {
+				t.Helper()
+				waitSoon(t, what, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return ok() })
+			}
+			m.mu.Lock()
+			w := &Wave{Name: "w"}
+			m.Waves = map[string]*Wave{"w": w}
+			m.Jobs["next"] = &Job{ID: "next", Name: "next", State: "synced", Wave: "w"}
+			r.source("src-vm", "192.0.2.50", true, "Ubuntu 22.04")
+			r.power = "stopped"
+			j := r.cut(t, "vm", "", func(j *Job) {
+				j.Wave, j.SourceAfter = "w", "shutdown"
+				j.AnswerBefore = &AnswerLook{Addr: "192.0.2.50", How: "accepted", Port: 22, Open: []AnswerPort{{Port: 22, By: "sshd"}}}
+			})
+			c := j.Check
+			c.Since = time.Now().Add(-checkTellFirst - time.Minute)
+			c.Looks, c.Waits = len(answerAt), ""
+			m.checkTick()
+			m.mu.Unlock()
+			wait("the platform's word", func() bool { return !j.checkAsking })
+			m.mu.Lock()
+			m.checkRow(j, rowAnswers, rowLook, "it does not answer on port 22")
+			rowIs(t, j, rowStarted, rowLook, "the new VM is off, 21 min after hcimig started it")
+			if w.Hold == nil {
+				t.Fatal("the case: its wave waits")
+			}
+			// Asked again while it is off: nothing new, and nothing is said again.
+			if m.checkTick(); j.checkAsking || time.Until(j.offNext) > checkOffAgain {
+				t.Fatalf("the platform was asked a moment ago: again at %s", j.offNext)
+			}
+			j.offNext = time.Now()
+			m.checkTick()
+			m.mu.Unlock()
+			wait("the second word", func() bool { return !j.checkAsking })
+			m.mu.Lock()
+			if !m.checkOpen["vm"] || c.State != checkLook || !strings.HasPrefix(c.Why, "the new VM is off") {
+				t.Fatalf("still off: open %v, %s, %q", m.checkOpen["vm"], c.State, c.Why)
+			}
+			if how != "in hcimig" {
+				r.power = "running"
+			}
+			setDial(t, map[string]string{"192.0.2.50:22": "accepted"})
+			started := itRuns
+			switch how {
+			case "in hcimig":
+				m.Dests["d"].Driver = "check-test-start"
+				j.ToolsKey = &ToolsKey{Expires: time.Now().Add(time.Hour)} // its first start reports with it
+				m.mu.Unlock()
+				err := m.Action("vm", "start-vm", "")
+				m.mu.Lock()
+				if err != nil || time.Since(c.Since) > time.Minute || c.Told != "" || time.Until(j.ToolsKey.Expires) < toolsReportTTL-time.Minute {
+					t.Fatalf("the check starts anew: %v %+v, reports until %s", err, c, j.ToolsKey.Expires)
+				}
+				started = "the platform took the order to start the new VM at"
+				m.checkUp(j, "the platform reports its guest tools from inside the VM")
+				rowIs(t, j, rowStarted, rowDone, started)
+			case "its system reports":
+				m.checkUp(j, "the new system itself reported to the manager at its first start")
+				rowIs(t, j, rowStarted, rowChecked, started)
+			default:
+				j.offNext = time.Now()
+				m.checkTick()
+				m.mu.Unlock()
+				wait("the third word", func() bool { return !j.checkAsking })
+				m.mu.Lock()
+				rowIs(t, j, rowStarted, rowChecked, "the platform says the new VM runs")
+				j.checkNext = time.Now()
+			}
+			if c.State != checkPending || w.Hold != nil || !strings.Contains(c.Waits, "22") {
+				t.Fatalf("it runs, and its port is asked for again: %s %q, waits %q, the wave: %+v, %+v", c.State, c.Why, c.Waits, w.Hold, c.row(rowAnswers))
+			}
+			m.checkTick()
+			m.mu.Unlock()
+			wait("its port", func() bool { return !j.checkLooking })
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			rowIs(t, j, rowAnswers, rowChecked, "192.0.2.50")
+			if got := r.told("vm"); c.State != checkOK || got != "check.look check.wave-held" {
+				t.Errorf("up: %s %q, told %q", c.State, c.Why, got)
+			}
+			if n := len(m.upTook["d"]); n != 0 && how != "in hcimig" {
+				t.Errorf("how long a new VM takes to come up: this one was off, and counts")
+			}
+			words := reportWords["th"]
+			for _, g := range (reportCtx{w: words, z: time.UTC, rec: true}).checks(m.reportOf(j)) {
+				for _, x := range g.Rows {
+					if x.Key == rowStarted && (x.K != rsOK || how != "the platform says so" && !strings.HasPrefix(x.Ev, words["p.up.started"])) {
+						t.Errorf("in the report: %+v", x)
+					}
+				}
+			}
+		})
+	}
+}
+
+// How long a platform is asked again whether a new VM runs that it said was off.
+func TestAPlatformIsAskedAgainForADay(t *testing.T) {
+	now := time.Now()
+	for name, c := range map[string]struct {
+		state, tools string
+		ago          time.Duration
+		person       bool
+		want         bool
+	}{
+		"found off":                {rowLook, "waiting", time.Hour, false, true},
+		"a day ago":                {rowLook, "waiting", 25 * time.Hour, false, false},
+		"it runs":                  {rowChecked, "waiting", time.Hour, false, false},
+		"no longer there":          {rowLook, "vm-gone", time.Hour, false, false},
+		"a person said it is fine": {rowLook, "waiting", time.Hour, true, false},
+	} {
+		j := &Job{State: "done", Tools: c.tools, Check: &AfterCheck{State: checkLook, Since: now.Add(-30 * time.Hour)}}
+		j.Check.set(rowStarted, c.state, "its start", now.Add(-c.ago))
+		if c.person {
+			j.Check.takeWord("", now)
+		}
+		if got := j.offOpen(now); got != c.want {
+			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+	// Many at once, as after a restart of the manager: each has its own moment.
+	r, at := newCheckRig(t), map[time.Time]bool{}
+	for i := 0; i < 50; i++ {
+		j := &Job{State: "done", Check: &AfterCheck{State: checkLook, Since: now.Add(-time.Hour)}}
+		j.Check.set(rowStarted, rowLook, "the new VM is off", now.Add(-time.Hour))
+		r.m.mu.Lock()
+		r.m.offTick(j, now)
+		r.m.mu.Unlock()
+		if at[j.offNext] = true; j.checkAsking || j.offNext.Before(now) || j.offNext.Sub(now) >= checkOffAgain {
+			t.Fatalf("asked %v, next at %s, now %s", j.checkAsking, j.offNext, now)
+		}
+	}
+	if len(at) < 40 {
+		t.Errorf("50 machines are asked about at %d moments", len(at))
+	}
+}
+
+// A new VM for which a person had to do something says nothing of how long new VMs of its
+// destination take to come up.
+func TestHowLongNewVMsTakeToComeUp(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i, c := range []struct {
+		id   string
+		mod  func(j *Job)
+		want int
+	}{
+		{"by itself", func(j *Job) {}, 1},
+		{"its cards were set by a person", func(j *Job) {
+			m.checkRow(j, rowCards, rowLook, "a card has no settings")
+			m.checkRow(j, rowCards, rowChecked, "every card has its settings")
+		}, 1},
+		{"its cards were connected later", func(j *Job) { m.looksAnew(j) }, 1},
+		{"by itself again", func(j *Job) {}, 2},
+	} {
+		j := r.cut(t, fmt.Sprint("vm", i), "", nil)
+		j.Check.Since = time.Now().Add(-time.Hour)
+		c.mod(j)
+		m.checkUp(j, "the platform says the guest tools run")
+		if n := len(m.upTook["d"]); j.Check.State != checkOK || n != c.want {
+			t.Errorf("%s: %s, %d times kept, want %d", c.id, j.Check.State, n, c.want)
+		}
+	}
+}
+
+// Once the new system has said that it is up, the row on the start no longer says that
+// nobody asked whether the VM runs.
+func TestTheStartedRowOnceItIsUp(t *testing.T) {
+	c, now := &AfterCheck{}, time.Now()
+	c.set(rowStarted, rowDone, "the platform took the order to start the new VM"+notAsked, now)
+	c.set(rowUp, rowUnknown, "nothing has said yet that its system is up", now)
+	if r := c.row(rowStarted); !strings.HasSuffix(r.Text, notAsked) {
+		t.Fatalf("before that: %s", r.Text)
+	}
+	c.set(rowUp, rowChecked, "the new system itself reported", now)
+	if r := c.row(rowStarted); r.State != rowDone || r.Text != "the platform took the order to start the new VM" {
+		t.Fatalf("after that: %s %s", r.State, r.Text)
 	}
 }

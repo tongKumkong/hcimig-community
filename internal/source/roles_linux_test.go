@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"hcimig/internal/inventory"
@@ -123,5 +124,86 @@ func TestLinuxFactsSeeReplication(t *testing.T) {
 	f := linuxFacts(root)
 	if len(f.Partners) != 2 || f.Partners[inventory.RolePostgres] == "" || f.Partners[inventory.RoleMongo] == "" {
 		t.Errorf("with partners: %+v", f.Partners)
+	}
+}
+
+// Virtual machines that a Linux runs itself are counted by their processes.
+func TestLinuxFactsCountVirtualMachines(t *testing.T) {
+	root := t.TempDir()
+	for pid, name := range map[string]string{"1": "systemd", "612": "kvm", "613": "kvm-pit/612", "700": "kvm", "801": "qemu-ga"} {
+		if err := os.MkdirAll(filepath.Join(root, "proc", pid), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "proc", pid, "comm"), []byte(name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f := linuxFacts(root); f.VMHost != "KVM" || f.VMs != 2 {
+		t.Errorf("%q, %d", f.VMHost, f.VMs)
+	}
+}
+
+// What a MySQL is to other servers shows in the files it has open, and a database's
+// own unit in its control group; one in a container stops with Docker's service, when
+// that is not set to leave its containers running.
+func TestLinuxFactsOfAMySQL(t *testing.T) {
+	facts := func(name string, own string, open map[string]string, cgroup, daemon string) inventory.GuestFacts {
+		t.Helper()
+		root := t.TempDir()
+		mk := func(p, content string) {
+			t.Helper()
+			full := filepath.Join(root, p)
+			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mk("proc/30/comm", name+"\n")
+		mk("proc/30/cgroup", cgroup+"\n")
+		mk("proc/30/cwd/his/patient.MYI", "0123")
+		mk("proc/30/cwd/his/patient.MYD", "012345")
+		mk("proc/30/root/var/lib/mysql/"+own+".index", "./"+own+".000004\n")
+		mk("etc/docker/daemon.json", daemon)
+		if err := os.MkdirAll(filepath.Join(root, "proc/30/fd"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for fd, f := range open {
+			path, flags, _ := strings.Cut(f, " ")
+			if err := os.Symlink(path, filepath.Join(root, "proc/30/fd", fd)); err != nil {
+				t.Fatal(err)
+			}
+			mk("proc/30/fdinfo/"+fd, "pos:\t0\nflags:\t"+flags+"\nmnt_id:\t99\n")
+		}
+		return linuxFacts(root)
+	}
+	const own, sent, relay = "/var/lib/mysql/binlog.000004 02100001", "/var/lib/mysql/binlog.000004 0100000", "/var/lib/mysql/db2-relay-bin.000002 02100001"
+	for what, c := range map[string]struct {
+		open      map[string]string
+		link, why string
+	}{
+		"alone":                        {map[string]string{"3": own, "9": "/var/lib/mysql/ibdata1 02100002", "10": "/var/log/app.000001 0100000"}, "", ""},
+		"a main server":                {map[string]string{"3": own, "40": sent}, "", "it sends its changes to another server"},
+		"a standby":                    {map[string]string{"3": own, "41": relay}, inventory.LinkFollows, "it takes the changes of another server"},
+		"a standby that sends on":      {map[string]string{"3": own, "40": sent, "41": relay}, inventory.LinkBoth, "it sends its changes to another server and takes those of one"},
+		"a node of a Galera cluster":   {map[string]string{"3": own, "40": sent, "17": "/var/lib/mysql/galera.cache 02100002"}, inventory.LinkNode, "it is a node of a Galera cluster"},
+		"a log it has not made itself": {map[string]string{"8": "/backup/other.000004 0100000"}, "", ""},
+	} {
+		f := facts("mysqld", "binlog", c.open, "0::/system.slice/his-db.service", "")
+		if f.Links["mysql"] != c.link || f.Partners["mysql"] != c.why {
+			t.Errorf("%s: link %q, partners %q", what, f.Links["mysql"], f.Partners["mysql"])
+		}
+		if !reflect.DeepEqual(f.Engines, []inventory.Engine{{Program: "mysqld", Service: "his-db.service"}}) || f.OldTables != 1 || f.OldTablesSize != 10 {
+			t.Errorf("%s: %+v, %d tables, %d bytes", what, f.Engines, f.OldTables, f.OldTablesSize)
+		}
+	}
+	const box = "0::/system.slice/docker-0123456789abcdef.scope"
+	r := facts("mariadbd", "binlog", nil, box, `{"log-driver": "json-file"}`).Roles()[0]
+	if !reflect.DeepEqual(r.Stop, []string{"docker.service"}) || r.Evidence != "running: mariadbd; in a container of docker.service" {
+		t.Errorf("in a container: %+v", r)
+	}
+	if r = facts("mariadbd", "binlog", nil, box, `{ "live-restore" : true }`).Roles()[0]; len(r.Stop) != 0 || r.Evidence != "running: mariadbd" {
+		t.Errorf("in a container that outlives Docker's service: %+v", r)
 	}
 }

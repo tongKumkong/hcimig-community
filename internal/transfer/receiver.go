@@ -32,6 +32,7 @@ type FinalizeFunc func(m *inventory.Machine, targets []TargetInfo, opts map[stri
 type Receiver struct {
 	dropped  sync.Map // *proto.Conn: closed by a person's stop (MarkDropped)
 	Disks    []TargetDisk
+	OnUSB    []DiskRef // disks on USB that nobody chose: not among Disks, not written to (receiver.ListAllDisks)
 	Workers  int
 	Finalize FinalizeFunc
 	// FinalizeT, when set, is used instead of Finalize and records its
@@ -49,6 +50,7 @@ type Receiver struct {
 	Look  func(tl *trace.Logger, targets []TargetInfo) (*inventory.GuestLook, error)
 	Logf  func(format string, args ...interface{})
 	older bool // for tests: a receiver from before Msg.Again, Msg.Asked, Msg.Parts and Msg.Open
+	whole bool // for tests: one from before Msg.Ahead
 
 	session sync.Mutex // one sender at a time
 	// lastFinal is the answer of the last final pass whose guest adaptation
@@ -97,6 +99,12 @@ type Status struct {
 	// memory its record of what is on the disks is gone, so whoever keeps
 	// a PassMemo for this receiver knows from a new Run that it is void.
 	Run string `json:"run,omitempty"`
+	// Kept: nothing was written to the disks since the last copy that ended
+	// well. Not true either after a start of this program: it does not know.
+	Kept *bool `json:"kept,omitempty"`
+	// Adapt: the number of the order to adapt the copied system without a copy
+	// that Phase, Finalized and Log are about; 0 when they are about a copy.
+	Adapt int `json:"adapt,omitempty"`
 	// Guest: what the last look at the copied disks found (Receiver.Look,
 	// asked for with LookOption), and when. Kept until the next look or
 	// the end of this run of the program.
@@ -411,12 +419,64 @@ func (r *Receiver) flushFailed(dev TargetDisk, t *table) (inDoubt int64) {
 	return n
 }
 
-// workers: how many blocks are read or written at a time.
+// workers: how many blocks of a disk are read or written at a time.
 func (r *Receiver) workers() int {
 	if r.Workers > 0 {
 		return r.Workers
 	}
 	return 4
+}
+
+// blocksAtOnce is how many blocks of all open disks together are read, or written, at a
+// time: each for every disk, up to 64 MiB. If the disks shared what one of them has when it
+// is alone, they would together come no faster than one where each block takes long.
+func blocksAtOnce(each, bs int) int {
+	most := sideMost * each
+	if n := 64 << 20 / bs; most > n {
+		most = n
+	}
+	if most < each {
+		most = each
+	}
+	return most
+}
+
+// writers bounds the writes under way: so many for each disk that is written to.
+type writers struct {
+	each, most int // for one disk, and in all
+
+	mu   sync.Mutex
+	free sync.Cond // on mu; only the reader of the connection waits
+	of   map[*recvDisk]int
+	all  int
+}
+
+func newWriters(each, bs int) *writers {
+	w := &writers{each: each, most: blocksAtOnce(each, bs), of: map[*recvDisk]int{}}
+	w.free.L = &w.mu
+	return w
+}
+
+// take waits until a block of d may be written.
+func (w *writers) take(d *recvDisk) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.of[d]++
+	for w.all >= w.most || w.all >= w.each*len(w.of) {
+		w.free.Wait()
+	}
+	w.all++
+}
+
+// done: it was written, or was not.
+func (w *writers) done(d *recvDisk) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.of[d]--; w.of[d] == 0 {
+		delete(w.of, d)
+	}
+	w.all--
+	w.free.Signal()
 }
 
 // Status returns the current state.
@@ -431,6 +491,8 @@ func (r *Receiver) Status() Status {
 		r.run = newSeal()
 	}
 	s.Run = r.run
+	kept := r.seal != ""
+	s.Kept = &kept
 	return s
 }
 
@@ -453,31 +515,83 @@ func mapDisks(src []inventory.Disk, targets []TargetDisk) ([]TargetDisk, bool, e
 	if len(targets) < len(src) {
 		return nil, false, fmt.Errorf("the source has %d disks but the destination only has %d", len(src), len(targets))
 	}
-	inOrder := true
+	need, have := make([]int64, len(src)), make([]int64, len(targets))
 	for i, d := range src {
-		if targets[i].Size() < d.Size {
-			inOrder = false
-		}
+		need[i] = d.Size
+	}
+	for i, t := range targets {
+		have[i] = t.Size()
+	}
+	to, bySize, none := PlaceDisks(need, have)
+	if none >= 0 {
+		return nil, false, fmt.Errorf("no destination disk is large enough for source disk %d (%s, %d bytes)", none, src[none].Name, src[none].Size)
 	}
 	out := make([]TargetDisk, len(src))
-	if inOrder {
-		copy(out, targets)
-		return out, false, nil
+	for i := range out {
+		out[i] = targets[to[i]]
 	}
-	si := make([]int, len(src))
-	for i := range si {
-		si[i] = i
+	return out, bySize, nil
+}
+
+// PlaceDisks is that rule by the disks' sizes: which of the new VM's disks (have, at
+// least as many) each of the source's (need) goes to. none: the one of the source's
+// that is larger than what is left for it; -1: each has its place.
+func PlaceDisks(need, have []int64) (to []int, bySize bool, none int) {
+	to = make([]int, len(need))
+	for i := range need {
+		to[i] = i
+		bySize = bySize || have[i] < need[i]
 	}
-	sort.SliceStable(si, func(a, b int) bool { return src[si[a]].Size > src[si[b]].Size })
-	ts := append([]TargetDisk(nil), targets...)
-	sort.SliceStable(ts, func(a, b int) bool { return ts[a].Size() > ts[b].Size() })
-	for k, i := range si {
-		if ts[k].Size() < src[i].Size {
-			return nil, false, fmt.Errorf("no destination disk is large enough for source disk %d (%s, %d bytes)", i, src[i].Name, src[i].Size)
+	if !bySize {
+		return to, false, -1
+	}
+	order := func(sizes []int64) []int {
+		l := make([]int, len(sizes))
+		for i := range l {
+			l[i] = i
 		}
-		out[i] = ts[k]
+		sort.SliceStable(l, func(a, b int) bool { return sizes[l[a]] > sizes[l[b]] })
+		return l
 	}
-	return out, true, nil
+	ts := order(have)
+	for k, i := range order(need) {
+		if have[ts[k]] < need[i] {
+			return nil, true, i
+		}
+		to[i] = ts[k]
+	}
+	return to, true, -1
+}
+
+// onlyCopied: the targets that a copy writes to, without those of the disks that the new
+// VM gets new and empty (inventory.Machine.EmptyDisks). all: one for each disk of whole.
+func onlyCopied(whole *inventory.Machine, all []TargetDisk) (copied []TargetDisk) {
+	for i, t := range all {
+		if whole.Disks[i].New == nil {
+			copied = append(copied, t)
+		}
+	}
+	return copied
+}
+
+func targetInfos(disks []TargetDisk) (l []TargetInfo) {
+	for i, t := range disks {
+		l = append(l, TargetInfo{Disk: i, Device: t.Name(), Size: t.Size()})
+	}
+	return l
+}
+
+// notOnUSB is how NotOnUSB begins (IsUSBAside).
+const notOnUSB = "Nothing is written to its disks on USB: "
+
+// NotOnUSB says of a new machine that lacks a disk which ones it has besides, and
+// what to do.
+func NotOnUSB(left []DiskRef) string {
+	var names []string
+	for _, d := range left {
+		names = append(names, d.Name+" ("+Human(d.Size)+")")
+	}
+	return notOnUSB + strings.Join(names, ", ") + ". To use one of them for the copy, press 7 on the screen of the new machine"
 }
 
 // OtherSectors is how a refusal for the size of the sectors starts (the
@@ -537,6 +651,7 @@ type recvDisk struct {
 	// (see DiskStats.RecvIdleMS and the two after it).
 	_                        [0]atomic.Int64 // the 64-bit counters below on an 8-byte boundary, also in a 32-bit program (align32)
 	idleNS, queueNS, writeNS int64
+	hashed                   int64 // blocks that were read for answers without a line in the record (Msg.Ahead)
 	lastProg                 time.Time
 	// diffs (Msg.Diffs): before a block is written, what it held is read
 	// and the 4 KiB pieces that differ are kept (diffAt, by the block's
@@ -764,17 +879,19 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 	if !validBlockSize(bs) {
 		return false, fmt.Errorf("unsupported block size %d", bs)
 	}
-	mapped, reordered, err := mapDisks(hello.Machine.Disks, r.Disks)
+	whole := hello.Machine.Whole()
+	all, reordered, err := mapDisks(whole.Disks, r.Disks)
+	if err != nil && len(r.OnUSB) > 0 {
+		err = fmt.Errorf("%v. %s", err, NotOnUSB(r.OnUSB))
+	}
 	if err != nil {
 		return false, err
 	}
-	if err := sameSectors(hello.Machine, mapped); err != nil {
+	if err := sameSectors(whole, all); err != nil {
 		return false, err
 	}
-	var targets []TargetInfo
-	for i, t := range mapped {
-		targets = append(targets, TargetInfo{Disk: i, Device: t.Name(), Size: t.Size()})
-	}
+	mapped := onlyCopied(whole, all)
+	targets := targetInfos(mapped)
 	if hello.Final && hello.ResumeFinal && r.lastFinal != nil && hello.FinalID != "" && hello.FinalID == r.lastFinalID {
 		lf := *r.lastFinal
 		tl.Event(trace.Info, "finalize", "this final pass was already finished and the guest adapted in an earlier try; the result is sent again, nothing is adapted twice",
@@ -804,7 +921,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 	step = "disk.write"
 	r.logf("session from %s: %s (%s, %s), %d disks", c.RemoteAddr(), hello.Machine.Hostname, hello.Machine.OS, hello.Machine.Firmware, len(mapped))
 	r.setStatus(func(s *Status) {
-		s.Phase, s.Machine, s.Disks, s.LastError = "syncing", hello.Machine, len(mapped), ""
+		s.Phase, s.Machine, s.Disks, s.LastError, s.Adapt = "syncing", hello.Machine, len(mapped), "", 0
 		s.Passes++
 	})
 	r.answerLost(hello.LastSeal)
@@ -817,7 +934,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 	most := 1
 	if !r.older {
 		most = sideMost
-		welcome.Open = most
+		welcome.Open, welcome.Ahead = most, !r.whole
 	}
 	if err = c.WriteJSON(welcome); err != nil {
 		return false, err
@@ -828,11 +945,8 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 
 	// Buffers: one frame can hold a full block plus the header.
 	pool := sync.Pool{New: func() interface{} { return AlignedBuf(bs + 64) }}
-	sem := make(chan struct{}, workers)
-	hashBufs := make(chan []byte, workers) // for all disks together
-	for i := 0; i < workers; i++ {
-		hashBufs <- nil
-	}
+	writing := newWriters(workers, bs)
+	reading := make(chan struct{}, blocksAtOnce(workers, bs)) // for the answers
 	zh := newZeroHashes(bs)
 	defer func() {
 		for _, d := range open {
@@ -847,13 +961,13 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 
 	wrote := false          // a block was written in this session
 	ended := map[int]bool{} // disks of this session that ended without an error
-	// answer tells the sender what disk d holds: the hashes of the blocks in
-	// want, nil: of all.
-	answer := func(d *recvDisk, want *[]Extent) {
+	// answer tells the sender what disk d holds: the hashes of the blocks that m
+	// wants, of all when it names none.
+	answer := func(d *recvDisk, m Msg) {
 		d.hashWG.Add(1)
 		go func() {
 			defer d.hashWG.Done()
-			if herr := r.streamHashes(c, d, bs, zh, hashBufs, want, tl); herr != nil {
+			if herr := r.streamHashes(c, d, bs, zh, m, reading, &pool, tl); herr != nil {
 				r.logf("hashing %s: %v", d.dev.Name(), herr)
 				c.WriteJSON(Msg{Op: "error", Error: "hashing destination disk: " + herr.Error()})
 			}
@@ -902,7 +1016,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 			}
 			t0 = time.Now()
 			atomic.AddInt32(&r.writing, 1)
-			sem <- struct{}{}
+			writing.take(d)
 			atomic.AddInt64(&d.queueNS, int64(time.Since(t0)))
 			d.writeProgress(false)
 			d.writeWG.Add(1)
@@ -917,7 +1031,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 					if cap(frame) == bs+64 {
 						pool.Put(frame[:cap(frame)])
 					}
-					<-sem
+					writing.done(d)
 					atomic.AddInt32(&r.writing, -1)
 					d.writeWG.Done()
 				}()
@@ -1029,13 +1143,13 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				if m.Again {
 					continue // the sender knows what the disk holds
 				}
-				answer(d, m.Want)
+				answer(d, m)
 			case "hashes":
 				d := open[m.Disk]
 				if d == nil || d.again {
 					return false, errors.New("a question about a disk that is not open")
 				}
-				answer(d, m.Want)
+				answer(d, m)
 			case "disk_end":
 				d := open[m.Disk]
 				if d == nil {
@@ -1063,6 +1177,9 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 				d.span.Set("queue_ms", st.WriteQueueMS)
 				d.span.Set("write_ms", st.WriteMS)
 				d.span.Set("sync_ms", time.Since(s0).Milliseconds())
+				if n := atomic.LoadInt64(&d.hashed); n > 0 {
+					d.span.Set("hashed_blocks", n)
+				}
 				ack := Msg{Op: "disk_ack", Disk: d.idx, Stats: &st}
 				if d.firstEr != nil {
 					ack.Error = d.firstEr.Error()
@@ -1114,6 +1231,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 					// again instead of trusting hashes of what the copy wrote.
 					r.dropTables()
 					step = "finalize"
+					c.Brisk()
 					r.setStatus(func(s *Status) { s.Phase = "finalizing" })
 					if r.Finalize != nil || r.FinalizeT != nil {
 						r.logf("final pass complete; adapting the guest to the new hardware")
@@ -1126,14 +1244,14 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 						if v := m.Options["firmware"]; v != "" {
 							fw = v // as set for the job (an image file's is only a guess)
 						}
-						fsp := tl.Step("finalize", trace.F{"options": opts, "os": hello.Machine.OS, "firmware": fw, "disks": len(targets)})
+						fsp := tl.Step("finalize", trace.F{"options": opts, "os": hello.Machine.OS, "firmware": fw, "disks": len(all)})
 						var log string
 						var ferr error
-						mc := withCards(hello.Machine, m.Options)
+						mc := withCards(whole, m.Options)
 						if r.FinalizeT != nil {
-							log, ferr = r.FinalizeT(tl, mc, targets, m.Options)
+							log, ferr = r.FinalizeT(tl, mc, targetInfos(all), m.Options)
 						} else {
-							log, ferr = r.Finalize(mc, targets, m.Options)
+							log, ferr = r.Finalize(mc, targetInfos(all), m.Options)
 						}
 						// The adaptation wrote through other devices: what
 						// this device caches may be stale.
@@ -1189,7 +1307,7 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 					// look delays nothing there. The session is still
 					// held, so no pass writes meanwhile (the next one
 					// waits for its hello to be answered).
-					r.look(tl, targets)
+					r.look(tl, whole, targets)
 				}
 				return m.Final && done.OK, nil
 			default:
@@ -1202,14 +1320,14 @@ func (r *Receiver) ServeLogged(c *proto.Conn, tl *trace.Logger) (finalized bool,
 }
 
 // Adapt runs the guest adaptation on the disks as they are, without a
-// copy: for a test start, on a platform's clone of the new VM. m is the
-// machine the disks were copied from (as the last pass's sender described
+// copy: for a test start, on a platform's clone of the new VM (order 0), and for
+// a new VM that is started from its last copy because its source is gone (order:
+// the number the manager gave it, which Status.Adapt then says). m is
+// the machine the disks were copied from (as the last pass's sender described
 // it) and opts the options a final pass would have carried. The disks are
 // matched to m's as a pass matches them. It holds the session, so no pass
-// writes meanwhile; a machine that takes passes is never told to (the
-// manager sends it only to a test clone). The result is in Status, as
-// after a final pass.
-func (r *Receiver) Adapt(tl *trace.Logger, m *inventory.Machine, opts map[string]string) (ok bool, log string, err error) {
+// writes meanwhile. The result is in Status, as after a final pass.
+func (r *Receiver) Adapt(tl *trace.Logger, m *inventory.Machine, opts map[string]string, order int) (ok bool, log string, err error) {
 	if m == nil || len(m.Disks) == 0 {
 		return false, "", errors.New("no machine to adapt for")
 	}
@@ -1218,24 +1336,41 @@ func (r *Receiver) Adapt(tl *trace.Logger, m *inventory.Machine, opts map[string
 	}
 	r.session.Lock()
 	defer r.session.Unlock()
-	mapped, _, err := mapDisks(m.Disks, r.Disks)
+	// Said from the beginning: what the status had from the copy before, which may
+	// have failed, is not the answer to this order.
+	r.setStatus(func(s *Status) {
+		s.Phase, s.Adapt, s.LastError, s.Finalized, s.Log = "finalizing", order, "", false, ""
+	})
+	whole := m.Whole()
+	all, _, err := mapDisks(whole.Disks, r.Disks)
 	if err != nil {
 		tl.Failed("finalize", "the disks of this machine do not match the copied machine's", err, nil)
 		r.setStatus(func(s *Status) { s.Phase, s.LastError, s.Finalized, s.Log = "failed", err.Error(), false, "" })
 		return false, "", err
 	}
-	var targets []TargetInfo
-	for i, t := range mapped {
-		targets = append(targets, TargetInfo{Disk: i, Device: t.Name(), Size: t.Size()})
+	mapped, targets := onlyCopied(whole, all), targetInfos(all)
+	if order > 0 {
+		// As a final copy does before it: what is not known yet of the copied
+		// disks is read first.
+		if err = r.blankRest(mapped, tl); err == nil {
+			err = r.sickRest(mapped)
+		}
+		if err != nil {
+			tl.Failed("finalize", "the copied disks could not be read through before the adaptation", err, nil)
+			r.setStatus(func(s *Status) { s.Phase, s.LastError, s.Finalized, s.Log = "failed", err.Error(), false, "" })
+			return false, "", err
+		}
 	}
 	r.setSeal("")
 	r.since = sinceGood{}
 	r.dropTables()
 	r.lastFinal, r.lastFinalID = nil, ""
-	r.setStatus(func(s *Status) {
-		s.Phase, s.Machine, s.Disks, s.LastError, s.Finalized, s.Log = "finalizing", m, len(mapped), "", false, ""
-	})
-	r.logf("adapting the system on this machine's disks to the new hardware (no copy: a test start)")
+	r.setStatus(func(s *Status) { s.Machine, s.Disks = m, len(mapped) })
+	why := "a test start"
+	if order > 0 {
+		why = "the source is gone, and the new VM is started from its last copy"
+	}
+	r.logf("adapting the system on this machine's disks to the new hardware (no copy: %s)", why)
 	names := []string{}
 	for k := range opts {
 		names = append(names, k)
@@ -1245,13 +1380,13 @@ func (r *Receiver) Adapt(tl *trace.Logger, m *inventory.Machine, opts map[string
 	if v := opts["firmware"]; v != "" {
 		fw = v
 	}
-	fsp := tl.Step("finalize", trace.F{"options": names, "os": m.OS, "firmware": fw, "disks": len(targets), "test": true})
+	fsp := tl.Step("finalize", trace.F{"options": names, "os": m.OS, "firmware": fw, "disks": len(targets), "test": order == 0, "no_copy": true})
 	var ferr error
-	m = withCards(m, opts)
+	whole = withCards(whole, opts)
 	if r.FinalizeT != nil {
-		log, ferr = r.FinalizeT(tl, m, targets, opts)
+		log, ferr = r.FinalizeT(tl, whole, targets, opts)
 	} else {
-		log, ferr = r.Finalize(m, targets, opts)
+		log, ferr = r.Finalize(whole, targets, opts)
 	}
 	if err := r.dropCaches(tl); err != nil && ferr == nil {
 		ferr = err
@@ -1302,8 +1437,9 @@ func newSeal() string {
 
 // look runs Look, records it and puts what it found into the status (the
 // manager reads it there). A look that fails is a line in the record,
-// never a pass's failure, and leaves the last look's result as it was.
-func (r *Receiver) look(tl *trace.Logger, targets []TargetInfo) {
+// never a pass's failure, and leaves the last look's result as it was. m: the machine
+// as the new VM has it.
+func (r *Receiver) look(tl *trace.Logger, m *inventory.Machine, targets []TargetInfo) {
 	sp := tl.Step("guest.look", trace.F{"disks": len(targets)})
 	// It sets the disks to read-only meanwhile.
 	r.blank.mu.Lock()
@@ -1318,6 +1454,9 @@ func (r *Receiver) look(tl *trace.Logger, targets []TargetInfo) {
 	}
 	if g == nil {
 		g = &inventory.GuestLook{}
+	}
+	if g.Needed = m.Needed(g.Needs); len(g.Needed) > 0 {
+		sp.Set("needed", g.Needed)
 	}
 	switch {
 	case g.Facts == nil && g.Encrypted != "":
@@ -1412,17 +1551,17 @@ func (r *Receiver) setTable(dev TargetDisk, t *table) {
 }
 
 // streamHashes sends the hash of every block of the target, in order, or of
-// the blocks in want. Blocks the receiver wrote itself are known; the others
-// are read from the disk.
-func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHashes, bufs chan []byte, want *[]Extent, tl *trace.Logger) (err error) {
+// the blocks that m wants. Blocks the receiver wrote itself are known; the others
+// are read from the disk, as many at a time as there is room for in reading.
+func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHashes, m Msg, reading chan struct{}, pool *sync.Pool, tl *trace.Logger) (err error) {
 	d.hashMu.Lock() // one answer after the other: no block is read for two of them at once
 	defer d.hashMu.Unlock()
 	t := d.tab
-	n, workers := int64(len(t.hashes)), cap(bufs)
+	n, workers := int64(len(t.hashes)), r.workers()
 	f := trace.F{"disk": d.idx, "disk_name": d.dev.Name(), "blocks": n, "workers": workers, "block_size": bs}
 	runs := []blockRun{{0, n}}
-	if want != nil {
-		runs = runsOf(normExtents(*want, d.size), int64(bs), n)
+	if m.Want != nil {
+		runs = runsOf(normExtents(*m.Want, d.size), int64(bs), n)
 	}
 	asked, known := int64(0), int64(0)
 	t.mu.Lock()
@@ -1436,9 +1575,19 @@ func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHash
 	}
 	t.mu.Unlock()
 	f["asked_blocks"], f["known_blocks"] = asked, known
-	sp := tl.Step("disk.hash", f)
+	line := tl
+	if m.Ahead {
+		line = nil // unless it fails
+	}
+	sp := line.Step("disk.hash", f)
 	var readBlocks, sick int64
 	defer func() {
+		if m.Ahead {
+			atomic.AddInt64(&d.hashed, readBlocks)
+			if err != nil && atomic.LoadInt32(&d.stop) == 0 {
+				sp = tl.Step("disk.hash", f)
+			}
+		}
 		sp.Set("read_blocks", readBlocks)
 		if sick > 0 {
 			sp.Set("unreadable_blocks", sick)
@@ -1503,20 +1652,19 @@ func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHash
 						if !t.beginHash(b) {
 							continue // a frame was written: its hash is in the table
 						}
-						buf := <-bufs
-						if buf == nil {
-							buf = AlignedBuf(bs)
-						}
+						reading <- struct{}{}
+						buf := pool.Get().([]byte)
 						p := buf[:ln]
-						m, err := d.dev.ReadAt(p, off)
+						got, err := d.dev.ReadAt(p, off)
 						var hb proto.Hash
 						if IsZero(p) {
 							hb = zh.of(int(ln))
 						} else {
 							hb = proto.HashBlock(p)
 						}
-						bufs <- buf
-						if int64(m) != ln {
+						pool.Put(buf)
+						<-reading
+						if int64(got) != ln {
 							if err == nil {
 								err = io.ErrUnexpectedEOF
 							}
@@ -1524,7 +1672,7 @@ func (r *Receiver) streamHashes(c *proto.Conn, d *recvDisk, bs int, zh *zeroHash
 							t.endHash(b, sent, proto.Hash{})
 							if sent {
 								if atomic.AddInt64(&sick, 1) == 1 {
-									sp.Event(trace.Warn, fmt.Sprintf("%s: the block at offset %d cannot be read (%v): the source sends it again, and writing it can put it right. Look at the storage the new VM is on", d.dev.Name(), off, err),
+									tl.Event(trace.Warn, "disk.hash", fmt.Sprintf("%s: the block at offset %d cannot be read (%v): the source sends it again, and writing it can put it right. Look at the storage the new VM is on", d.dev.Name(), off, err),
 										trace.F{"disk_name": d.dev.Name(), "offset": off})
 								}
 								continue

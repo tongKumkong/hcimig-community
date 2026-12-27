@@ -92,6 +92,20 @@ func TestReadHardware(t *testing.T) {
 	}
 }
 
+// How a machine was started is what a new VM of the other kind is known by.
+func TestHardwareSaysHowItWasStarted(t *testing.T) {
+	root := hwTree(t, "fpu sse2 hypervisor", "Sangfor", "HCI", "")
+	if h := ReadHardware(root); h == nil || h.Firmware != "bios" {
+		t.Fatalf("without /sys/firmware/efi: %+v", h)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "sys/firmware/efi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if h := ReadHardware(root); h == nil || h.Firmware != "uefi" {
+		t.Fatalf("with it: %+v", h)
+	}
+}
+
 // What a processor offers is read off its flags, not off its name.
 func TestCPULevelOfAProcessor(t *testing.T) {
 	v1 := "fpu lm sse sse2 nx cx16 ssse3 hypervisor" // core2duo
@@ -102,5 +116,56 @@ func TestCPULevelOfAProcessor(t *testing.T) {
 		if h == nil || h.CPULevel != want {
 			t.Errorf("%s: %+v, want level %d", flags, h, want)
 		}
+	}
+}
+
+// The list of old equipment names each machine by its maker, model and serial number, as
+// its label does; what a maker left in the firmware because nobody filled it in is none.
+func TestMakerModelAndSerialNumberOfAPhysicalMachine(t *testing.T) {
+	flags := "fpu lm sse2"
+	tables := func(serial, asset string) []byte {
+		one := append([]byte{1, 0x1b, 1, 0, 1, 2, 3, 4}, make([]byte, 0x1b-8)...)
+		one = append(one, "Dell Inc.\x00PowerEdge R740\x00 \x00"+serial+"\x00\x00"...)
+		three := append([]byte{3, 9, 2, 0, 1, 23, 0, 2, 3}, "Dell Inc.\x00CHASSIS7\x00"+asset+"\x00\x00"...)
+		t := append(append([]byte{221, 5, 0, 0, 0, 0, 0}, one...), append(three, 127, 4, 9, 0, 0, 0)...) // a structure without texts comes first
+		return append([]byte{0, 2, 8, 0, byte(len(t)), byte(len(t) >> 8), 0, 0}, t...)
+	}
+	for _, c := range []struct{ serial, asset, wantSerial, wantAsset string }{
+		{"7XK2M93", "7440-001-0042", "7XK2M93", "7440-001-0042"},
+		{" 7XK2M93  ", "ครุภัณฑ์ 12/2561", "7XK2M93", "ครุภัณฑ์ 12/2561"},
+		{"To be filled by O.E.M.", "Default string", "", ""},
+		{"System Serial Number", "Asset-1234567890", "", "Asset-1234567890"},
+		{"00000000", "xxxxxxxxxxx", "", ""},
+		{"0123456789", "No Asset Tag", "", ""},
+		{"123456789", "", "", ""},
+	} {
+		root := hwTree(t, flags, "Dell Inc.", "PowerEdge R740", "")
+		for f, v := range map[string]string{"product_serial": c.serial, "chassis_asset_tag": c.asset} {
+			if err := os.WriteFile(filepath.Join(root, "sys/class/dmi/id", f), []byte(v+"\n"), 0o400); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for system, h := range map[string]*Hardware{"Linux": ReadHardware(root), "Windows": WindowsHardware("Dell Inc.", "PowerEdge R740", tables(c.serial, c.asset))} {
+			if h == nil || !h.Physical || h.Vendor != "Dell Inc." || h.Model != "PowerEdge R740" || h.Serial != c.wantSerial || h.Asset != c.wantAsset {
+				t.Errorf("%s, %q and %q: %+v", system, c.serial, c.asset, h)
+			}
+		}
+	}
+
+	// A VM's serial number is one that the platform made up.
+	if h := WindowsHardware("VMware, Inc.", "VMware7,1", tables("VMware-56 4d 0a", "x")); h == nil || h.Physical || h.Hypervisor != "VMware" || h.Serial != "" || h.Asset != "" {
+		t.Errorf("a VM: %+v", h)
+	}
+	// A board without a name is a machine all the same; a Windows whose firmware says
+	// nothing (Server 2003) is not known to be one. Broken tables are none.
+	if h := WindowsHardware("System manufacturer", "System Product Name", nil); h == nil || !h.Physical || h.Vendor+h.Model+h.Serial != "" {
+		t.Errorf("a board without a name: %+v", h)
+	}
+	if h := WindowsHardware("", "", tables("7XK2M93", "")); h != nil {
+		t.Errorf("no name: %+v", h)
+	}
+	whole := tables("7XK2M93", "7440")
+	for n := range whole {
+		WindowsHardware("Dell Inc.", "PowerEdge R740", whole[:n])
 	}
 }

@@ -1,8 +1,11 @@
 package vmware
 
 import (
+	"errors"
 	"testing"
 	"time"
+
+	"hcimig/internal/platform"
 )
 
 // A guest in the middle of its shutdown is not powered off because vCenter did
@@ -95,7 +98,7 @@ func TestShutdownWhileVCenterIsAway(t *testing.T) {
 			f.mu.Lock()
 			f.calls, f.onCall, f.downAfter = map[string]int{}, tc.onCall, down
 			f.mu.Unlock()
-			err := c.Shutdown("vm-1", guest, time.Minute)
+			_, err := c.Shutdown("vm-1", guest, time.Minute, nil)
 			f.mu.Lock()
 			f.onCall = nil
 			f.mu.Unlock()
@@ -109,6 +112,70 @@ func TestShutdownWhileVCenterIsAway(t *testing.T) {
 				t.Fatalf("the VM is %s (%v)", st, err)
 			}
 		})
+	}
+}
+
+// A guest that had its time and still runs is not powered off before whoever waits
+// for it has judged it, and why a VM lost its power goes back.
+func TestAGuestThatHadItsTimeIsJudged(t *testing.T) {
+	over := errors.New("left as it is")
+	for _, tc := range []struct {
+		name  string
+		tools bool
+		gone  bool
+		err   error
+		cut   string
+	}{
+		{name: "it went off meanwhile", tools: true, gone: true},
+		{name: "it is left as it is", tools: true, err: over},
+		{name: "it hangs", tools: true, cut: platform.CutLate},
+		{name: "it cannot be asked", gone: true, cut: platform.CutUnasked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFake(t)
+			f.webVM("vm-1", "poweredOn")
+			c := connect(t, f)
+			f.mu.Lock()
+			f.calls, f.downAfter = map[string]int{}, time.Hour
+			f.onCall = func(m string, n int) string {
+				if m == "ShutdownGuest" && !tc.tools {
+					return "ToolsUnavailable"
+				}
+				return ""
+			}
+			f.mu.Unlock()
+			// The time the guest gets. Where it cannot be asked nobody waits for it, and a
+			// slow answer that says so must not be taken for none.
+			wait := 20 * time.Millisecond
+			if !tc.tools {
+				wait = 20 * time.Second
+			}
+			cut, err := c.Shutdown("vm-1", wait, time.Minute, func() (bool, error) { return tc.gone, tc.err })
+			cuts := f.count("PowerOffVM_Task")
+			if cut != tc.cut || !errors.Is(err, tc.err) || (cuts > 0) != (tc.cut != "") {
+				t.Fatalf("cut %q, %v; powered off %d times", cut, err, cuts)
+			}
+		})
+	}
+	// Off by itself in the moment a person had its power cut.
+	f := newFake(t)
+	f.webVM("vm-1", "poweredOff")
+	if cut, err := connect(t, f).CutPower("vm-1", time.Minute); cut || err != nil {
+		t.Fatalf("cut %v, %v", cut, err)
+	}
+}
+
+// What a VM does is read from vSphere's own figures; a server without them says
+// so, and not that the VM does nothing.
+func TestLoadOfAVM(t *testing.T) {
+	c := connect(t, waitingVM(t, func(int) (int, int) { return 2, 5 }))
+	if l, err := c.Load("vm-1"); err != nil || l.Of < 1 || l.CPUs != 0.225*float64(l.Of) || l.Writes != 100 {
+		t.Fatalf("%+v, %v", l, err)
+	}
+	f := newFake(t)
+	f.webVM("vm-1", "poweredOn")
+	if l, err := connect(t, f).Load("vm-1"); err == nil || l.Known() {
+		t.Fatalf("%+v, %v", l, err)
 	}
 }
 

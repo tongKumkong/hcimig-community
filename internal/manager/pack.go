@@ -86,7 +86,7 @@ var packedAssets = struct {
 func packedAsset(name string) webAsset {
 	packedAssets.once.Do(func() {
 		packedAssets.of = map[string]webAsset{}
-		for n, a := range webAssets {
+		for n, a := range webAssetsAll() {
 			var b bytes.Buffer
 			z, _ := gzip.NewWriterLevel(&b, gzip.BestCompression)
 			z.Write(a.body)

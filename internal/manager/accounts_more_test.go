@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"hcimig/internal/compat"
 )
@@ -24,6 +25,8 @@ func TestAccountsScopeMore(t *testing.T) {
 	}
 	mapNode(m, "n1", "app-1", &Origin{Site: "local", Connection: "vc-a"})
 	mapNode(m, "n2", "app-2", &Origin{Site: "local", Connection: "vc-b"})
+	m.clocks.notes = []Notice{{ID: "clock-destination", Text: "the clock of hci-a", dest: "hci-a"}, {ID: "clock-destination", Text: "the clock of hci-b", dest: "hci-b"}, {ID: "clock-manager", Text: "the manager's own clock"}}
+	m.clocks.at = time.Now()
 	m.mu.Unlock()
 	apiPost(t, m, srv.URL+"/api/waves", `{"name":"w-a"}`)
 	apiPost(t, m, srv.URL+"/api/waves", `{"name":"w-b"}`)
@@ -35,8 +38,11 @@ func TestAccountsScopeMore(t *testing.T) {
 		t.Fatalf("waves: %s", b)
 	}
 	_, b = asTok(t, "GET", srv.URL+"/api/summary", noi, "")
-	if !strings.Contains(b, "vc-a") || strings.Contains(b, "vc-b") {
+	if !strings.Contains(b, "vc-a") || strings.Contains(b, "vc-b") || !strings.Contains(b, "the clock of hci-a") || strings.Contains(b, "the clock of hci-b") || !strings.Contains(b, "own clock") {
 		t.Fatalf("summary: %s", b)
+	}
+	if _, b := apiGet(t, m, srv.URL+"/api/summary"); !strings.Contains(string(b), "the clock of hci-b") {
+		t.Fatalf("summary of an admin: %s", b)
 	}
 	code, b := asTok(t, "POST", srv.URL+"/api/mappings/resolve", noi, `{"nodes":["n1","n2"],"target":{"destination":"hci-b"}}`)
 	if code != 200 || !strings.Contains(b, "no such source") || !strings.Contains(b, "may not migrate to destination hci-b") {

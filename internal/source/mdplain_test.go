@@ -5,6 +5,7 @@ package source
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -173,6 +174,37 @@ func TestMdPlainLabLayout(t *testing.T) {
 	}
 	if _, err := (&inventory.Machine{Disks: plainDisks("vda")}).AsPlain(nil); err == nil {
 		t.Fatal("a machine without a plan was turned")
+	}
+}
+
+// A set that lies on disks on USB alone stays aside as they do, with what is shared
+// from it. One that has a member on a disk of the machine's own is the machine's.
+func TestAPlainSetOnUSBStaysAside(t *testing.T) {
+	sys := plainTree(t, nil)
+	for _, c := range []struct{ aside, disks, usb, dropped string }{
+		{"", "vda md1 md5 md9", "", "vdb vdc vdd"},
+		{"vdc", "vda md1 md5 md9", "", "vdb vdd"},
+		{"vdb vdc", "vda md5 md9", "md1:1[Data]", "vdd"},
+		{"vdb vdc vdd", "vda", "md1:1[Data] md5:1[Data] md9:1[Data]", ""},
+	} {
+		disks := plainDisks("vda", "vdb", "vdc", "vdd")
+		for i, d := range disks {
+			if strings.Contains(c.aside, d.Name) {
+				disks[i].Bus, disks[i].Aside, disks[i].Shares = "usb", true, []string{"Data"}
+			}
+		}
+		p := mdPlain(sys, mdSets(sys), disks, mdFacts{known: true, sysUse: map[string]string{}, uuid: func(s mdSet) string { return s.Name }})
+		var own, usb []string
+		p.Disks, p.USBDisks = apart(p.Disks, &Options{})
+		for _, d := range p.Disks {
+			own = append(own, d.Name)
+		}
+		for _, d := range p.USBDisks {
+			usb = append(usb, fmt.Sprintf("%s:%d%v", d.Name, d.Index, d.Shares))
+		}
+		if got := [3]string{strings.Join(own, " "), strings.Join(usb, " "), strings.Join(p.Dropped, " ")}; got != [3]string{c.disks, c.usb, c.dropped} {
+			t.Errorf("on USB %q: %q, want %q", c.aside, got, c)
+		}
 	}
 }
 

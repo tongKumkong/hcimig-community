@@ -89,16 +89,22 @@ type deadlineConn struct {
 	// tight: the shorter idle time while the link is watched tightly
 	// (Conn.Tighten; 0: not). heard: when a read last brought bytes
 	// (UnixNano), whatever the mode.
-	tight int64
-	heard int64
+	tight  int64
+	heard  int64
+	await  int64                   // the shorter idle time of a wait for the other end alone (Conn.Await; 0: none)
+	brisk  int64                   // pings every TightPingEvery (Conn.Brisk)
+	way    atomic.Pointer[lineWay] // how the writes share the line (giveway.go); nil: as TCP has it
+	shared bool                    // ShareLine was called
 }
 
 // limit: the idle time of a call now (0: none).
 func (d *deadlineConn) limit() time.Duration {
 	t := atomic.LoadInt64(&d.idle)
 	if t > 0 {
-		if s := atomic.LoadInt64(&d.tight); s > 0 && s < t {
-			t = s
+		for _, s := range []int64{atomic.LoadInt64(&d.tight), atomic.LoadInt64(&d.await)} {
+			if s > 0 && s < t {
+				t = s
+			}
 		}
 	}
 	return time.Duration(t)
@@ -116,6 +122,13 @@ func (d *deadlineConn) Read(p []byte) (int, error) {
 }
 
 func (d *deadlineConn) Write(p []byte) (int, error) {
+	if w := d.way.Load(); w != nil {
+		return w.write(d.put, p)
+	}
+	return d.put(p)
+}
+
+func (d *deadlineConn) put(p []byte) (int, error) {
 	if t := d.limit(); t > 0 {
 		d.Conn.SetWriteDeadline(time.Now().Add(t))
 	}
@@ -166,6 +179,29 @@ func (c *Conn) Loosen() {
 		now := time.Now()
 		c.dl.Conn.SetReadDeadline(now.Add(t))
 		c.dl.Conn.SetWriteDeadline(now.Add(t))
+	}
+}
+
+// Await: from now on this side only waits for a word of the other one, which works for minutes
+// and pings meanwhile (Brisk). Silence for d is a dead connection. (Not Tighten: that one ends
+// when the writes of the source go on, and that is where such a wait begins. The lab, 2026-12-27:
+// a connection that went silent at that moment was noticed after the full minute. The answer had
+// been there for 35 seconds.)
+func (c *Conn) Await(d time.Duration) {
+	if c.dl == nil {
+		return
+	}
+	atomic.StoreInt64(&c.dl.await, int64(d))
+	if t := c.dl.limit(); t > 0 {
+		c.dl.Conn.SetReadDeadline(time.Now().Add(t)) // also for the read that waits now
+	}
+}
+
+// Brisk: this side works for minutes while the other one waits, and says every TightPingEvery
+// that it is there.
+func (c *Conn) Brisk() {
+	if c.dl != nil {
+		atomic.StoreInt64(&c.dl.brisk, 1)
 	}
 }
 
@@ -233,7 +269,7 @@ func (c *Conn) StartKeepalive(every, idle time.Duration) {
 			last := time.Now()
 			for now := range t.C {
 				gap := every
-				if atomic.LoadInt64(&c.dl.tight) > 0 && tight > 0 {
+				if tight > 0 && (atomic.LoadInt64(&c.dl.tight) > 0 || atomic.LoadInt64(&c.dl.brisk) > 0) {
 					gap = tight
 				}
 				if now.Sub(last) < gap-tick/2 {

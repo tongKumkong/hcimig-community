@@ -35,6 +35,8 @@ func (d *openDisk) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
+func (d *openDisk) Sync() error { return nil }
+
 // same: this disk holds what the other one does.
 func (d *openDisk) same(o *madeDisk) bool {
 	for _, x := range []*madeDisk{d.madeDisk, o} {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -42,5 +43,20 @@ func TestConfirmNetworkRetriesAndEnds(t *testing.T) {
 	}
 	if _, err = confirmNetwork([]string{"one"}, 20*time.Millisecond, time.Millisecond, func(string, time.Duration) error { return errors.New("refused") }); err == nil || err.Error() != "refused" {
 		t.Fatalf("%v", err)
+	}
+}
+
+// Who knows the manager only at an address of before is named, with what brings it back.
+func TestCtlNamesWhoLostTheManager(t *testing.T) {
+	out := stdoutOf(t, func() {
+		printMoved(map[string]interface{}{})
+		printMoved(map[string]interface{}{"moved": map[string]interface{}{"was": "192.0.2.9", "not": []interface{}{
+			map[string]interface{}{"name": "app01", "kind": "agent", "do": "install", "last_seen": "2026-12-26T01:00:00Z"},
+			map[string]interface{}{"name": "db-iso", "kind": "agent", "do": "screen"}, map[string]interface{}{"name": "new-web", "kind": "receiver", "do": "itself"}}}})
+	})
+	for _, want := range []string{"(before: 192.0.2.9), and 3 machine(s)", "app01", "run the install command there once more", "press 3 on its screen", "hcimig restarts this new VM"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("not said: %s\n%s", want, out)
+		}
 	}
 }

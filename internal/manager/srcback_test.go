@@ -132,7 +132,7 @@ const adaptFailed = "write errors on the new VM's disk" // not tried again by it
 // 2026-12-24 that round ended it, and the source stayed off for good.
 func TestSourceIsPutBackWhenItsReaderReturns(t *testing.T) {
 	for _, c := range []struct{ after, cmd, wait, asked, done string }{
-		{"shutdown", "start-source", "The source is still off: it was shut down for the cutover, and hcimig cannot start it now", "is started again through its platform", "The source VM was started again at"},
+		{"shutdown", "start-source", "The source is still off: it was shut down, and hcimig cannot start it now", "is started again through its platform", "The source VM was started again at"},
 		{"disconnect", "reconnect-source", "The source is still off the network: its network cards were disconnected for the cutover, and hcimig cannot connect them now", "has its network cards connected again", "The source's network cards were connected again at"},
 	} {
 		r := newBackRig(t, c.after)

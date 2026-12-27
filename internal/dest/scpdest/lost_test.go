@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,7 +34,12 @@ func lostRig(t *testing.T, os string) (*Driver, *scptest.Fake, *dest.VM) {
 	if os == "" {
 		return d, f, nil
 	}
-	spec := lostSpec(os)
+	return d, f, made(t, d, lostSpec(os))
+}
+
+// made is a VM of this kind that runs the boot image.
+func made(t *testing.T, d *Driver, spec *dest.VMSpec) *dest.VM {
+	t.Helper()
 	vm, err := d.Create(spec)
 	if err == nil {
 		err = d.BootImage(vm, spec)
@@ -40,7 +47,7 @@ func lostRig(t *testing.T, os string) (*Driver, *scptest.Fake, *dest.VM) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return d, f, vm
+	return vm
 }
 
 // record and loseNth: the calls a step makes, and the same step with the
@@ -118,6 +125,44 @@ func TestSCPCreateWithOneAnswerLost(t *testing.T) {
 				t.Errorf("%s: looked for: %+v %v %v", at, again, whole, err)
 			}
 		}
+	}
+}
+
+// Many creations lost their answer at the same time, on an SCP that has too much to do.
+// Each looked for its VM by a list of all VMs of its own, every few seconds.
+func TestCreationsThatLostTheirAnswerLookTogether(t *testing.T) {
+	const many = 10
+	d, f, _ := lostRig(t, "")
+	var lists atomic.Int32
+	first, others := make(chan struct{}), make(chan struct{})
+	f.Under = func(method, path string) {
+		if method == "GET" && strings.HasSuffix(path, "/servers") && lists.Add(1) == 1 {
+			close(first)
+			<-others
+		}
+	}
+	var came, over sync.WaitGroup
+	look := func(i int) {
+		defer over.Done()
+		came.Done()
+		if _, there, _, err := d.vmMade(context.Background(), &dest.VM{Name: fmt.Sprintf("web%02d", i), Mark: "0a0b0c0d"}, 1); there || err != nil {
+			t.Errorf("VM %d: there %v, %v", i, there, err)
+		}
+	}
+	over.Add(many)
+	came.Add(many)
+	go look(0)
+	<-first
+	for i := 1; i < many; i++ {
+		go look(i)
+	}
+	came.Wait()
+	time.Sleep(20 * time.Millisecond) // until they wait
+	close(others)
+	over.Wait()
+	// The second serves all that came during the first; a third for one that was slow.
+	if n := lists.Load(); n > 3 {
+		t.Fatalf("%d lists of all VMs for %d creations", n, many)
 	}
 }
 
@@ -210,6 +255,24 @@ func TestSCPCreationLeftOpen(t *testing.T) {
 	}
 }
 
+// SCP says that it switched the VM to its own disk, and the boot image is still in the
+// drive: the second try leaves the disk on what the first one gave it. A system that was not
+// found to carry the VirtIO driver does not start from a VirtIO disk.
+func TestSCPSwitchAgainKeepsTheDiskType(t *testing.T) {
+	for _, virtio := range []bool{false, true} {
+		quickLost(t)
+		d, f, vm := lostRig(t, "Microsoft Windows Server 2008 R2")
+		f.KeepCDs = 1
+		if err := d.BootDisk(vm, dest.BootOptions{OS: "Microsoft Windows Server 2008 R2", Virtio: virtio}); err != nil || f.KeepCDs != 0 {
+			t.Fatalf("%v, %d left", err, f.KeepCDs)
+		}
+		rec := f.Record(vm.ID)
+		if onVirtIO(rec) != virtio || cdsOf(rec)["ide2"] != "" {
+			t.Errorf("VirtIO %v: the disks %v, drives %v", virtio, rec["disks"], cdsOf(rec))
+		}
+	}
+}
+
 // One answer lost in the switch to the VM's own disk changes nothing about
 // how it ends.
 func TestSCPSwitchWithOneAnswerLost(t *testing.T) {
@@ -237,7 +300,7 @@ func TestSCPSwitchWithOneAnswerLost(t *testing.T) {
 			if err != nil || st.Status != "running" || !strings.EqualFold(st.MAC, "00:50:56:aa:bb:01") || st.Model != "e1000" || vm.NICNote != "" {
 				t.Errorf("%s: %v, %+v, note %q", at, err, st, vm.NICNote)
 			}
-			if rec["_kernel"] != "windows" || ap["boot_order"] != "dc" || ap["use_vblk"] != 1.0 || fmt.Sprint(rec["cores"]) != "1" {
+			if rec["_kernel"] != "windows" || ap["boot_order"] != "dc" || !onVirtIO(rec) || fmt.Sprint(rec["cores"]) != "1" {
 				t.Errorf("%s: %v %v, %v cores", at, rec["_kernel"], ap, rec["cores"])
 			}
 			for id, loc := range cdsOf(rec) {
@@ -409,6 +472,9 @@ func TestTasksThatStayWaiting(t *testing.T) {
 		var rec bytes.Buffer
 		d.SetTrace(trace.New(trace.Options{Stderr: &rec}))
 		f.TasksStay = true
+		if strings.Contains(c.said, "the guest type") {
+			vm.GuestOS = "" // made by an older hcimig, which gave each VM the same
+		}
 		before := len(f.Calls(""))
 		start := time.Now()
 		err := d.BootDisk(vm, dest.BootOptions{Start: true, OS: c.os, Virtio: c.virtio, CPUs: 1, NICModel: c.nic, MACs: []string{"00:50:56:aa:bb:01"}})
@@ -418,8 +484,7 @@ func TestTasksThatStayWaiting(t *testing.T) {
 		}
 		r, st := f.Record(vm.ID), f.Server("web01")
 		ap := r["advance_param"].(map[string]interface{})
-		vblk := map[bool]float64{true: 1, false: 0}[c.virtio]
-		if st.Status != "running" || !strings.EqualFold(st.MAC, "00:50:56:aa:bb:01") || st.Model != c.nic || vm.NICNote != "" || ap["boot_order"] != "dc" || ap["use_vblk"] != vblk || fmt.Sprint(r["cores"]) != "1" {
+		if st.Status != "running" || !strings.EqualFold(st.MAC, "00:50:56:aa:bb:01") || st.Model != c.nic || vm.NICNote != "" || ap["boot_order"] != "dc" || onVirtIO(r) != c.virtio || fmt.Sprint(r["cores"]) != "1" {
 			t.Errorf("%s: %+v, %v, %v cores, note %q", c.os, st, ap, r["cores"], vm.NICNote)
 		}
 		seen := map[string]int{}

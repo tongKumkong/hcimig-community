@@ -482,17 +482,17 @@ func TestInstallCommandIsNewAfterACutover(t *testing.T) {
 	m, _ := testManager(t)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	first, c1, err := m.installCode("", "24h", 24*time.Hour)
+	first, c1, err := m.installCode(nil, "", "24h", 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again, _, _ := m.installCode("", "24h", 24*time.Hour); again != first {
+	if again, _, _ := m.installCode(nil, "", "24h", 24*time.Hour); again != first {
 		t.Fatal("no cutover in between: the same command is expected")
 	}
 	c1.Created = m.now().Add(-10 * time.Minute)
 	m.Jobs["jx"] = &Job{ID: "jx", Name: "moved", State: "done", VM: &dest.VM{ID: "vm-x"},
 		Passes: []Pass{{Start: m.now().Add(-3 * time.Minute), Seconds: 60}}}
-	second, c2, err := m.installCode("", "24h", 24*time.Hour)
+	second, c2, err := m.installCode(nil, "", "24h", 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +502,7 @@ func TestInstallCommandIsNewAfterACutover(t *testing.T) {
 	if c1.state(m.now()) != "active" {
 		t.Fatal("the older command was ended")
 	}
-	if again, _, _ := m.installCode("", "24h", 24*time.Hour); again != second {
+	if again, _, _ := m.installCode(nil, "", "24h", 24*time.Hour); again != second {
 		t.Fatal("no further cutover: the new command is expected again")
 	}
 }

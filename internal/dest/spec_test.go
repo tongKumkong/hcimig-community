@@ -93,10 +93,10 @@ func TestNICModels(t *testing.T) {
 		}
 	}
 	s := &VMSpec{Name: "x"}
-	if a := AfterCutover(s, true, "e1000"); !strings.Contains(a, "change the model of each card to e1000") {
+	if a := AfterCutover(s, true, "e1000", ""); !strings.Contains(a, "change the model of each card to e1000") {
 		t.Errorf("a person is not told to set e1000: %s", a)
 	}
-	if a := AfterCutover(s, true, "virtio"); strings.Contains(a, "network cards") {
+	if a := AfterCutover(s, true, "virtio", ""); strings.Contains(a, "network cards") {
 		t.Errorf("VirtIO cards stay as made, nothing to say: %s", a)
 	}
 }

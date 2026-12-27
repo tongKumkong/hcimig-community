@@ -9,3 +9,5 @@ import "errors"
 func volumeSpace(dir string) (Volume, error) {
 	return Volume{}, errors.New("not on a Windows host")
 }
+
+func volumeInFile(root string) bool { return false }

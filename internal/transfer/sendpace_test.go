@@ -126,7 +126,7 @@ func TestPaceIsKeptForTheNextCopy(t *testing.T) {
 		if c.kept > 0 {
 			paceKept.Store(key, c.kept)
 		}
-		s := &sender{o: SendOptions{Workers: 8, Yield: c.yield}}
+		s := &sender{o: SendOptions{Workers: 8}, now: speedNow{is: Speed{Yield: c.yield}}}
 		sd := &sendDisk{src: &sharedImage{FileDisk: f}, size: size}
 		end := s.startPace(sd)
 		if got := sd.paceStats().AtOnce; got != c.want {

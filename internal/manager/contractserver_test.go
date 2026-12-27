@@ -133,6 +133,12 @@ func contractFixtures(m *Manager) {
 			j.SCP = &Handover{Connection: "scp", State: "failed", Error: "SCP refused the allocation: the quota of tenant-one in Pool-A is used up", At: &at, Pending: true}
 		}
 	}
+	// Times and speed: something of each kind that the pages show. A wave gets its own through
+	// the API. No time without copies: every machine is to do what the walk asks of it.
+	set := time.Now().Add(-time.Hour)
+	m.Options.Times = &Times{Rest: doAuto, Rows: []TimeRow{{Days: []string{"mon", "tue", "wed", "thu", "fri"}, From: "08:00", To: "18:00", Do: doLimit, Mbps: 2000}}, Zone: "UTC", Set: set}
+	m.Conns["vc-000"].Times = &Times{Rest: doLimit, Mbps: 800, Set: set}
+	m.Dests["dest-hci-001"].Times = &Times{Rest: doFull, Set: set}
 	// Compare every block: one machine with such a copy due, one with its
 	// result (the second and third in sync, by id order).
 	var synced []*Job

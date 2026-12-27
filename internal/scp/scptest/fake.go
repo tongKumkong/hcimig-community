@@ -64,8 +64,12 @@ type Fake struct {
 	// "done-cut", "done-502" and "done-500" (SCP does it, the answer is
 	// lost), "late" and "done-late" (HTTP 403 "Request timed out", as 6.12 was
 	// seen giving it), "403" (SCP's own no), "later" (its no while something else
-	// is under way on the VM), "500:" and a text (its no, as HTTP 500).
+	// is under way on the VM), "500:" or "400:" and a text (its no, with that code), "not-begun" (a
+	// task's id, and nothing after it: LogLost for the task, and no change).
 	Lose func(method, path string) string
+	// Under, when set, is called with every call before it is answered, without the
+	// stand-in's lock: a test sees there what is under way at the same time.
+	Under func(method, path string)
 	// OtherImageFiles: the files of distributed images are not where
 	// scp.ImagePath says (a CD drive then takes an image only by id).
 	OtherImageFiles bool
@@ -84,18 +88,39 @@ type Fake struct {
 	// RefuseModel: an edit that sets a network card to this model is
 	// refused (the SCP route sets the model at the switch to disk).
 	RefuseModel string
+	// PlaceAlone: SCP takes no other group and no other network in the edit that switches a
+	// VM to its own disk (not seen of any version).
+	PlaceAlone bool
+	// ToolsFirst: SCP takes no VirtIO disks for a Windows VM without tools in an edit either,
+	// also when it has them (not seen of any version).
+	ToolsFirst bool
+	// RefuseGroups: an edit that puts a VM into a group is refused.
+	RefuseGroups bool
+	// RefuseIP: an edit that gives a network card this address is refused.
+	RefuseIP string
 	// OldDisks: an SCP that refuses the disks' allocation (format_type).
 	// KeepRefused: it keeps an empty VM of every creation it refused.
 	OldDisks, KeepRefused bool
+	// RefuseUUID: it makes no VM with a hardware id that somebody chose. DropUUID: a
+	// change of the VM takes that from it.
+	RefuseUUID, DropUUID bool
 	// Hosts: the nodes, as SCP lists them; none unless a test sets them.
 	Hosts []map[string]interface{}
-	// FailCores: an edit of a VM's cores is refused with this text.
+	// FailCores: an edit of a VM's cores is refused with this text. A number that is
+	// neither 1 nor even is always refused (OddCores).
 	FailCores string
 	// FailStops: the next N power-offs are refused the way SCP 6.12.0 did
 	// on the lab (HTTP 500, a Python exception as text, no task).
 	// StopsAnyway: such a refused power-off still powers the VM off.
 	FailStops   int
 	StopsAnyway bool
+	// Moves: SCP moves the VM to another node, and is through with it when its record has
+	// been read so many times. Until then the record says "migrate", and a power-off ends
+	// with a refusal (the lab, 2026-12-27).
+	Moves int
+	// GoneISO: an image that is gone from the storage. The start of a VM with it in a
+	// CD drive is refused, each time and without a word why (the lab, 2026-12-26).
+	GoneISO string
 	// SlowStart: the status a VM shows from the order to start it until Start
 	// ("": it runs at once). Another order is refused meanwhile. What a real
 	// SCP shows and says then has not been seen.
@@ -103,6 +128,8 @@ type Fake struct {
 	// Chokes: an order with this word in its body is not carried out, and is
 	// answered with an error of SCP's own as FailStops is.
 	Chokes string
+	// OpenTasks is SCP's list of tasks: status, begin_time.
+	OpenTasks []map[string]string
 	// TasksStay: SCP carries out its orders and leaves their tasks on "waiting"
 	// for good, as SCP 6.12 was seen doing (2026-12-25). A failed one fails.
 	TasksStay bool
@@ -114,6 +141,9 @@ type Fake struct {
 	// HideSnaps: the next N lists of a VM's snapshots are empty (both seen
 	// together on SCP 6.12, 2026-12-25; what TaskSays gives is said of the task).
 	KeepSnaps, HideSnaps int
+	// KeepCDs: the next N changes that empty a VM's CD drives leave the image in them
+	// and are carried out otherwise.
+	KeepCDs int
 	// NotTracked: a disk whose writes are not recorded, although the VM's are.
 	NotTracked string
 	// VM tags (the client's tags.go; the fake follows the document, no
@@ -284,6 +314,40 @@ func (f *Fake) AddServer(name, pool, mac string, cores int, memMB int64, diskMB 
 	return id
 }
 
+// RemoveGroup deletes a group, as a person in SCP does.
+func (f *Fake) RemoveGroup(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, g := range f.groups {
+		if g["id"] == id {
+			f.groups = append(f.groups[:i:i], f.groups[i+1:]...)
+			return
+		}
+	}
+}
+
+// PutISO puts the file of an image into a VM's CD drive; "" empties it.
+func (f *Fake) PutISO(id, file string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s := f.server(id); s != nil {
+		s["cdroms"] = []interface{}{map[string]interface{}{"id": "ide2", "image_id": "", "location": file, "image_name": ""}}
+	}
+}
+
+// SetLoad has a VM's record say what the VM does: the share of its processors
+// that is busy, and its disks' writes a second.
+func (f *Fake) SetLoad(name string, ratio, writes float64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.servers {
+		if s["name"] == name {
+			s["cpu_status"] = map[string]interface{}{"total_mhz": 9600.0, "used_mhz": 9600 * ratio, "ratio": ratio}
+			s["io_status"] = map[string]interface{}{"write_iops": writes, "read_iops": 3.0}
+		}
+	}
+}
+
 // HideFor keeps a VM out of the next n server lists that would show it.
 func (f *Fake) HideFor(name string, n int) {
 	f.mu.Lock()
@@ -393,6 +457,26 @@ func (f *Fake) newTask(status, desc string) map[string]string {
 	return map[string]string{"task_id": id}
 }
 
+// taskRow is what SCP says of a task that is looked at once more; nil: it cannot show it.
+func (f *Fake) taskRow(tk *task) map[string]interface{} {
+	st, prog, desc := tk.status, 100, tk.desc
+	switch {
+	case f.TaskSays != nil && st == "finish":
+		if st, desc = f.TaskSays(); st == "500" {
+			return nil
+		}
+		prog = 51
+	case f.TasksStay && st == "finish":
+		st, prog = "waiting", 0
+	case tk.left > 0:
+		tk.left--
+		st, prog = "doing", 50
+	case st == "failure":
+		prog = -1
+	}
+	return map[string]interface{}{"status": st, "progress": strconv.Itoa(prog), "description": desc}
+}
+
 func (f *Fake) server(id string) map[string]interface{} {
 	for _, s := range f.servers {
 		if s["id"] == id {
@@ -426,7 +510,13 @@ func (f *Fake) checkSignature(r *http.Request, body []byte) string {
 	return ""
 }
 
+// notBegunTask: the id of every task that SCP does not begin (Lose "not-begun").
+const notBegunTask = "055af420-013a-11f2-a4dc-000000000000"
+
 func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if f.Under != nil {
+		f.Under(r.Method, r.URL.Path)
+	}
 	f.mu.Lock()
 	how := ""
 	if f.Lose != nil {
@@ -441,12 +531,17 @@ func (f *Fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.reply(w, 403, 403, "The account is not allowed to do this.", nil)
 		return
 	}
+	if how == "not-begun" { // SCP takes the order, and knows nothing of it from then on
+		f.reply(w, 200, 0, "", map[string]string{"task_id": notBegunTask})
+		return
+	}
 	if how == "later" {
 		f.reply(w, 400, -1, "Updating this VM, please try again later.", nil)
 		return
 	}
-	if strings.HasPrefix(how, "500:") {
-		f.reply(w, 500, -1, how[len("500:"):], nil)
+	if strings.HasPrefix(how, "500:") || strings.HasPrefix(how, "400:") {
+		code, _ := strconv.Atoi(how[:3])
+		f.reply(w, code, -1, how[len("500:"):], nil)
 		return
 	}
 	if strings.HasPrefix(how, "done-") {
@@ -553,35 +648,48 @@ func (f *Fake) answer(w http.ResponseWriter, r *http.Request) {
 		for k, v := range s {
 			one[k] = v
 		}
+		if f.Moves > 0 {
+			f.Moves--
+			one["status"] = "migrate"
+		}
 		// The record of one VM did not say "on" in power_state on the SCP
 		// 6.12.0 it was read from: a reader must take it from the status.
 		delete(one, "power_state")
 		one["location"] = map[string]interface{}{"location": 0, "policy_type": "", "id": "cluster"}
 		f.reply(w, 200, 0, "", one)
+	case r.Method == "GET" && len(parts) == 3 && parts[2] == "tasks":
+		// The newest first; the id is that which the order was answered with (seen 2026-12-27).
+		rows := []interface{}{}
+		for i := f.nextID; i > 0 && len(rows) < 100-len(f.OpenTasks); i-- {
+			id := fmt.Sprintf("task-%04d", i)
+			if tk := f.tasks[id]; tk != nil {
+				if row := f.taskRow(tk); row != nil {
+					row["id"] = id
+					rows = append(rows, row)
+				}
+			}
+		}
+		for _, t := range f.OpenTasks {
+			rows = append(rows, t)
+		}
+		f.reply(w, 200, 0, "", map[string]interface{}{"total_size": len(rows), "page_num": 0, "data": rows})
 	case r.Method == "GET" && len(parts) == 4 && parts[2] == "tasks":
 		tk := f.tasks[parts[3]]
+		if parts[3] == notBegunTask {
+			f.reply(w, 500, -1, "任务日志未找到，请确认查询的任务ID是否正确！", nil)
+			return
+		}
 		if tk == nil {
 			f.reply(w, 404, 404, "task not found", nil)
 			return
 		}
-		st, prog := tk.status, 100
-		if f.TaskSays != nil && st == "finish" {
-			st, desc := f.TaskSays()
-			if st == "500" {
-				f.reply(w, 500, -1, "Failed to obtain the task.", nil)
-				return
-			}
-			f.reply(w, 200, 0, "", map[string]interface{}{"task_id": parts[3], "status": st, "progress": "51", "description": desc})
+		row := f.taskRow(tk)
+		if row == nil {
+			f.reply(w, 500, -1, "Failed to obtain the task.", nil)
 			return
-		} else if f.TasksStay && st == "finish" {
-			st, prog = "waiting", 0
-		} else if tk.left > 0 {
-			tk.left--
-			st, prog = "doing", 50
-		} else if st == "failure" {
-			prog = -1
 		}
-		f.reply(w, 200, 0, "", map[string]interface{}{"task_id": parts[3], "status": st, "progress": strconv.Itoa(prog), "description": tk.desc})
+		row["task_id"] = parts[3]
+		f.reply(w, 200, 0, "", row)
 	case r.Method == "POST" && p == "/janus/20180725/servers/groups":
 		f.nextID++
 		g := map[string]interface{}{"id": fmt.Sprintf("grp-%04d", f.nextID), "name": in["name"], "az_id": in["az_id"], "project_id": in["project_id"], "parent_id": nil}
@@ -597,6 +705,10 @@ func (f *Fake) answer(w http.ResponseWriter, r *http.Request) {
 			f.reply(w, 404, 404, "云主机不存在", nil)
 			return
 		}
+		if parts[4] == "stop" && f.Moves > 0 {
+			f.reply(w, 400, 400, "VM ("+fmt.Sprint(s["name"])+") is not running.", nil)
+			return
+		}
 		if parts[4] == "stop" && f.FailStops > 0 {
 			f.FailStops--
 			if f.StopsAnyway {
@@ -605,8 +717,16 @@ func (f *Fake) answer(w http.ResponseWriter, r *http.Request) {
 			f.reply(w, 500, -1, "<attribute 'message' of 'exceptions.BaseException' objects>", nil)
 			return
 		}
+		if cds, _ := json.Marshal(s["cdroms"]); parts[4] == "start" && f.GoneISO != "" && strings.Contains(string(cds), f.GoneISO) {
+			f.reply(w, 500, -1, "<attribute 'message' of 'exceptions.BaseException' objects>", nil)
+			return
+		}
 		if parts[4] == "start" && s["_starting"] == true {
 			f.reply(w, 400, 400, "The VM is being operated. Try again later.", nil)
+			return
+		}
+		if parts[4] == "start" && s["status"] == "running" {
+			f.reply(w, 400, 400, "The VM is running.", nil)
 			return
 		}
 		if parts[4] == "start" && f.SlowStart != "" {
@@ -629,6 +749,17 @@ func (f *Fake) Start(name string) {
 	f.StartNow(name)
 }
 
+// TurnOff switches a VM off, as a person would.
+func (f *Fake) TurnOff(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.servers {
+		if s["name"] == name {
+			s["status"], s["power_state"], s["host_name"] = "stopped", "off", "<自动选择>"
+		}
+	}
+}
+
 // StartNow is Start from within Lose, which is called with the stand-in locked.
 func (f *Fake) StartNow(name string) {
 	for _, s := range f.servers {
@@ -643,6 +774,9 @@ func filterRows(rows []map[string]interface{}, q map[string][]string, keys ...st
 	var out []map[string]interface{}
 	for _, r := range rows {
 		ok := true
+		if v := q["name"]; len(v) > 0 { // a part of it, in any case (seen of the VMs, 2026-12-27)
+			ok = strings.Contains(strings.ToLower(fmt.Sprint(r["name"])), strings.ToLower(v[0]))
+		}
 		for _, k := range keys {
 			if v := q[k]; len(v) > 0 && v[0] != "" && fmt.Sprint(r[k]) != v[0] {
 				ok = false
@@ -803,6 +937,29 @@ func (f *Fake) edit(w http.ResponseWriter, id string, in map[string]interface{})
 		f.reply(w, 404, 404, "云主机不存在", nil)
 		return
 	}
+	moved := in["group_id"] != nil
+	if nets, ok := in["networks"].([]interface{}); ok {
+		for i, n := range nets {
+			moved = moved || n.(map[string]interface{})["device_id"] != s["networks"].([]interface{})[i].(map[string]interface{})["device_id"]
+		}
+	}
+	if f.PlaceAlone && in["disks"] != nil && moved {
+		f.reply(w, 400, 400, "Extra argument (group_id) is not accepted", nil)
+		return
+	}
+	if ap, _ := in["advance_param"].(map[string]interface{}); f.ToolsFirst && noTools(s) && toF(ap["use_vblk"]) == 1 {
+		f.reply(w, 201, 0, "", f.newTask("failure", "VirtIO disks can be used on Windows VMs only after vmTools is installed."))
+		return
+	}
+	// As SCP 6.12 does, whatever bus the disks are on (seen 2026-12-27).
+	if in["disks"] != nil && noTools(s) {
+		ds, _ := s["disks"].([]interface{})
+		cds, _ := s["cdroms"].([]interface{})
+		if len(ds)+len(cds) > 4 {
+			f.reply(w, 201, 0, "", f.newTask("failure", "A Windows VM supports only up to 4 non-VirtIO disks (including CDs/DVDs). You can delete unused non-VirtIO disks or install vmTools. Please check and try again."))
+			return
+		}
+	}
 	var changes []string
 	if gid, ok := in["group_id"].(string); ok {
 		var g map[string]interface{}
@@ -811,7 +968,7 @@ func (f *Fake) edit(w http.ResponseWriter, id string, in map[string]interface{})
 				g = x
 			}
 		}
-		if g == nil || g["project_id"] != s["project_id"] || g["az_id"] != s["az_id"] {
+		if g == nil || f.RefuseGroups || g["project_id"] != s["project_id"] || g["az_id"] != s["az_id"] {
 			f.reply(w, 400, 400, "分组不存在或不属于该租户", nil)
 			return
 		}
@@ -831,7 +988,10 @@ func (f *Fake) edit(w http.ResponseWriter, id string, in map[string]interface{})
 				f.reply(w, 400, 400, fmt.Sprintf("网卡 %v 不存在", nm["vif_id"]), nil)
 				return
 			}
-			if m, _ := nm["mac_address"].(string); m != "" && !strings.EqualFold(m, fmt.Sprint(card["mac_address"])) {
+			if m, _ := nm["mac_address"].(string); m != strings.ToLower(m) {
+				f.reply(w, 400, -1, "Invalid mac_address: Value must be MAC address (lower-case letters and separated by colon)", nil)
+				return
+			} else if m != "" && !strings.EqualFold(m, fmt.Sprint(card["mac_address"])) {
 				if s["_made"] != "config" {
 					f.t.Errorf("the edit changed the MAC of %v: %v -> %v", nm["vif_id"], card["mac_address"], m)
 				}
@@ -856,6 +1016,10 @@ func (f *Fake) edit(w http.ResponseWriter, id string, in map[string]interface{})
 				card["vpc_id"], card["subnet_id"], card["network_type"], card["device_id"], card["name"] = v, nm["subnet_id"], "vpc", nil, ""
 				card["ip_address"] = ""
 				if ii, ok := nm["ip_info"].(map[string]interface{}); ok {
+					if f.RefuseIP != "" && ii["ip_address"] == f.RefuseIP {
+						f.reply(w, 400, 400, "The IP address "+f.RefuseIP+" is already in use.", nil)
+						return
+					}
 					card["ip_address"] = ii["ip_address"]
 				}
 			} else if d, _ := nm["device_id"].(string); d != "" {
@@ -898,7 +1062,9 @@ func (f *Fake) edit(w http.ResponseWriter, id string, in map[string]interface{})
 	if s["_made"] == "config" {
 		// What SwitchToDisk sends: each listed CD drive by id alone is
 		// emptied, the disks and the boot settings as given.
-		if cds, ok := in["cdroms"].([]interface{}); ok {
+		if cds, ok := in["cdroms"].([]interface{}); ok && f.KeepCDs > 0 {
+			f.KeepCDs--
+		} else if ok {
 			var keep []interface{}
 			for _, c := range cds {
 				keep = append(keep, map[string]interface{}{"id": c.(map[string]interface{})["id"], "image_id": "", "location": "", "image_name": ""})
@@ -911,7 +1077,14 @@ func (f *Fake) edit(w http.ResponseWriter, id string, in map[string]interface{})
 		if ap, ok := in["advance_param"].(map[string]interface{}); ok {
 			cur, _ := s["advance_param"].(map[string]interface{})
 			for k, v := range ap {
+				if k == "uuid" || k == "use_uuid" || k == "use_vblk" && noTools(s) {
+					continue // answered as changed, and stays as it was (seen 2026-12-26, use_vblk 2026-12-27)
+				}
 				cur[k] = v
+			}
+			if f.DropUUID {
+				cur["use_uuid"] = 0
+				delete(cur, "uuid")
 			}
 		}
 	}

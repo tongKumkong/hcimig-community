@@ -133,7 +133,14 @@ func NewConn(c net.Conn) *Conn {
 	return &Conn{c: dl, dl: dl, br: bufio.NewReaderSize(dl, 256<<10), bw: bufio.NewWriterSize(dl, 256<<10)}
 }
 
-func (c *Conn) Close() error { return c.c.Close() }
+func (c *Conn) Close() error {
+	if c.dl != nil {
+		if w := c.dl.way.Load(); w != nil {
+			w.remember()
+		}
+	}
+	return c.c.Close()
+}
 
 // DrainPeer reads and throws away what the peer still sends, until the peer
 // closes its side or wait has passed. The side that says the last word of a

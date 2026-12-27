@@ -66,6 +66,10 @@ type ntfsVol struct {
 // copies into.
 const firstUserRecord = 24
 
+// tornLooks: so many times a piece of a running volume's file table or of a
+// folder is read that Windows may be writing at that moment.
+const tornLooks = 4
+
 // touchedFiles names the content of every file of v that has an entry in
 // written (areas of the disk, sorted, merged), as areas of the disk, and says
 // how many files those are.
@@ -119,10 +123,14 @@ func touchedFiles(v ntfsVol, written []transfer.Extent) (out []transfer.Extent, 
 			return nil
 		}
 		if more {
-			done[base] = true
-			if runs, err = recordRuns(v.src, base, content); err != nil {
+			runs, err = recordRuns(v.src, base, content)
+			if errors.Is(err, errRecordFree) {
+				runs, err = nil, nil // deleted since its entry was read
+			}
+			if err != nil {
 				return err
 			}
+			done[base] = true
 		}
 		if len(runs) == 0 {
 			return nil
@@ -161,12 +169,21 @@ func touchedFiles(v ntfsVol, written []transfer.Extent) (out []transfer.Extent, 
 				if string(rec[:4]) == "\x00\x00\x00\x00" {
 					continue // never used
 				}
-				err := fixupDisk(rec, "FILE", 512)
-				if err == nil {
-					err = take(num, rec)
-				}
-				if err != nil {
-					return nil, 0, fmt.Errorf("entry %d of the file table: %v", num, err)
+				for look := 1; ; look++ {
+					err := fixupDisk(rec, "FILE", 512)
+					if err == nil {
+						err = take(num, rec)
+					}
+					if err == nil {
+						break
+					}
+					if look == tornLooks {
+						return nil, 0, fmt.Errorf("entry %d of the file table: %v", num, err)
+					}
+					// Windows may have been writing it at that moment.
+					if rec, err = readTable(v.src, table, num*size, size, v.cs); err != nil {
+						return nil, 0, fmt.Errorf("the file table cannot be read at entry %d: %v", num, err)
+					}
 				}
 			}
 		}

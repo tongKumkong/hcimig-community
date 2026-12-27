@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/transfer"
 )
 
 // madeSys is a made-up /sys and /dev: what the kernel shows of block devices.
@@ -290,5 +292,69 @@ func TestTheBeginningOfABtrfs(t *testing.T) {
 	of, snap, other := write("sda2", "0123456789abcdef", "8"), write("snap", "0123456789abcdef", "7"), write("sdb", "fedcba9876543210", "8")
 	if !sameStart(snap, of) || sameStart(other, of) || sameStart(filepath.Join(m.dir, "dev/none"), of) {
 		t.Errorf("a snapshot %v, another one %v, one that cannot be read %v", sameStart(snap, of), sameStart(other, of), sameStart(filepath.Join(m.dir, "dev/none"), of))
+	}
+}
+
+// A file system on a disk that nobody copies is not waited for, however much a
+// backup has written there. In doubt it is.
+func TestBesidesTheDisksOfTheCopy(t *testing.T) {
+	m := madeSys{t, t.TempDir()}
+	m.add("sda", "pci/ata1/block", true, "sda1/partition=1", "sda2/partition=2")
+	m.add("sdb", "pci/ata2/block", true, "sdb1/partition=1")
+	m.add("sdc", "pci/ata3/block", true)
+	m.add("sdd", "pci/ata4/block", true)
+	for _, v := range []string{"dm-0", "dm-1", "dm-2", "dm-3", "md0", "loop0", "scinia"} {
+		m.add(v, "virtual/block", false)
+	}
+	m.on("dm-0", "sdb/sdb1")        // a volume on the disk that is not copied
+	m.on("dm-1", "sdb/sdb1", "sdc") // one that reaches onto a copied one
+	m.on("md0", "sdb", "sdd")
+	m.on("dm-2", "md0") // a volume on a RAID set of two that are not
+	m.on("dm-3", "sdc")
+	m.on("loop0", "sdb") // (the kernel does not say it of a loop device)
+	sys := filepath.Join(m.dir, "sys")
+	if err := os.Remove(filepath.Join(sys, "block/loop0/slaves/sdb")); err != nil {
+		t.Fatal(err)
+	}
+	m.add("dm-4", "virtual/block", false, "dm/name=mpatha") // a disk with several paths
+	m.on("dm-4", "sdd")
+	if err := os.MkdirAll(filepath.Join(sys, "dev/block"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	dev := map[string]string{"8:1": "sda/sda1", "8:17": "sdb/sdb1", "8:16": "sdb", "253:0": "dm-0", "253:1": "dm-1", "253:2": "dm-2", "253:3": "dm-3", "253:4": "dm-4", "7:0": "loop0", "252:0": "scinia"}
+	for n, at := range dev {
+		if err := os.Symlink(filepath.Join(sys, "block", at), filepath.Join(sys, "dev/block", n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	of := func(names ...string) string {
+		var l []transfer.SourceDisk
+		for _, n := range names {
+			l = append(l, &transfer.FileDisk{DiskInfo: inventory.Disk{Name: n, Path: "/dev/" + n}})
+		}
+		not := besides(filepath.Join(sys, "block"), l)
+		var out []string
+		for n, at := range dev {
+			if not(n) {
+				out = append(out, at)
+			}
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+	if got := of("sda", "sdc"); got != "dm-0 dm-2 dm-4 sdb sdb/sdb1" {
+		t.Errorf("sda and sdc are copied, besides them: %s", got)
+	}
+	was := sysBlock
+	sysBlock = filepath.Join(sys, "block")
+	defer func() { sysBlock = was }()
+	if got := of("sda", "mapper/mpatha"); got != "dm-0 dm-1 dm-3 sdb sdb/sdb1" {
+		t.Errorf("a disk with several paths is copied, besides it: %s", got)
+	}
+	if got := of("sda", "gone"); got != "" {
+		t.Errorf("one of the copy's disks is not found: %s", got)
+	}
+	if besides(sysBlock, nil)("9:9") {
+		t.Error("a device that is not there")
 	}
 }

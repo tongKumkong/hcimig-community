@@ -2,6 +2,7 @@ package manager
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -40,7 +41,7 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 	if mc.Platform != old.Platform || mc.BootImage != old.BootImage || len(mc.Disks) == 0 {
 		return
 	}
-	mc = seenOS(n, m.memorySeen(n, mc))
+	mc = programsKept(old, seenOS(n, m.memorySeen(n, mc)))
 	n.Machine, n.InvAt = mc, time.Now()
 	m.invArrived(n.ID)
 	// What changed is said the way the machine's migration reads it: one
@@ -50,8 +51,31 @@ func (m *Manager) noteMachine(id, secret string, mc *inventory.Machine) {
 	if job != nil && job.State == "done" {
 		job = nil
 	}
+	m.usbStays(job, old, mc)
 	was, is := jobMachine(job, old), jobMachine(job, mc)
 	if m.memoryFollows(job, was, is) {
+		defer m.save()
+	}
+	if m.restartWaitSaid(job, was.RestartWaitSince, is.RestartWaitSince) {
+		defer m.save()
+	}
+	if m.takeAttached(job, n, false) {
+		defer m.save()
+	}
+	if m.takeStandIns(job, n) {
+		defer m.save()
+	}
+	if m.lookStart(job) {
+		defer m.save()
+	}
+	if job != nil && job.State != "cutover" && !reflect.DeepEqual(was.NICs, is.NICs) {
+		m.sayNets(job)
+		defer m.save()
+	}
+	// Each copy takes the roles too (startPass). Until the next one the Cut over dialog, a
+	// planned cutover and the machines that stand in for this one go by them.
+	if job != nil && job.State != "cutover" && job.SourceHold == nil && !reflect.DeepEqual(old.Roles, mc.Roles) {
+		m.rolesFromSource(job, n, false)
 		defer m.save()
 	}
 	added, gone := notesDiff(was.Notes, is.Notes)

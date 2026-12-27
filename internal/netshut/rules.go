@@ -61,6 +61,8 @@ var LookPorts = []int{3389, 135, 5985}
 
 // Block is a network that is shut.
 type Block interface {
+	// Holds returns nil when Windows says that it still has what shuts it.
+	Holds() error
 	// Stay has it stay shut when this process ends, until Windows is down.
 	Stay() error
 	// Open opens it. An error: it does not open before the next start.

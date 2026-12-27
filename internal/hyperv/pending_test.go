@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -74,7 +75,8 @@ func TestRCTMergeLongerThanTheWaitKeepsTheIDs(t *testing.T) {
 		}
 	}
 	r.write(bootBase, 4096, 512)
-	for _, merged := range []bool{false, true} { // the next copies: the file still there, and merged meanwhile
+	r.fakeHV.atRest = true
+	for _, merged := range []bool{false, true} { // the next copies: that merge failed and the file is still there, and merged meanwhile
 		if merged {
 			r.allMerged()
 		}
@@ -85,6 +87,108 @@ func TestRCTMergeLongerThanTheWaitKeepsTheIDs(t *testing.T) {
 	}
 	if !strings.Contains(said.String(), "were not matched to the disks when its copy ended; asked now: 2 of 2 disk(s) have theirs") || r.matches != 1 {
 		t.Fatalf("matched %d times; record:\n%s", r.matches, said.String())
+	}
+}
+
+// A final copy asks about its disks at the same time. Where their ids are matched only then,
+// each waits for that: one that looked at the record a moment before would find none for it,
+// and be compared whole with the source off.
+func TestRCTDisksAreAskedAboutAtTheSameTime(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	r.fakeHV.mergePolls = 1 << 30
+	c := rctClient(r, t.TempDir())
+	c.cfg.MergeTimeout = 20 * time.Millisecond
+	toks, _, _ := rctPass(t, c, nil)
+	r.write(bootBase, 4096, 512)
+	r.fakeHV.atRest = true
+	r.allMerged()
+	c.cfg.Runner = RunnerFunc(func(ctx context.Context, op, script string) ([]byte, error) {
+		if op == "rct-match" {
+			time.Sleep(100 * time.Millisecond)
+		}
+		return r.Run(ctx, op, script)
+	})
+	s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	errs := make([]error, len(s.Disks))
+	var wg sync.WaitGroup
+	for i, d := range s.Disks {
+		wg.Add(1)
+		go func(i int, ct transfer.ChangeTracker) {
+			defer wg.Done()
+			_, errs[i] = ct.ChangedSince(toks[i])
+		}(i, d.(transfer.ChangeTracker))
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("disk %d of %d: %v", i, len(errs), err)
+		}
+	}
+	if r.matches != 1 {
+		t.Errorf("matched %d times", r.matches)
+	}
+}
+
+// The first disk has the others asked about with it. Where the last copy's point has an id for
+// that one alone, those of an older point are matched for the others then, and a disk whose
+// turn comes meanwhile waits for that too.
+func TestRCTADiskWaitsWhileAnOlderPointIsMatched(t *testing.T) {
+	r := &rctFake{fakeHV: newFake(t, 1, "Running"), rps: map[string]int{}, fail: map[string]error{}, names: map[string]string{}, vms: map[string]string{}}
+	r.fakeHV.vm["version"] = "9.0"
+	c := rctClient(r, t.TempDir())
+	r.fakeHV.mergePolls, c.cfg.MergeTimeout = 1<<30, 20*time.Millisecond
+	rctPass(t, c, nil) // its ids stay unmatched
+	r.allMerged()
+	r.fakeHV.mergePolls, c.cfg.MergeTimeout = 2, time.Minute
+	toks, _, _ := rctPass(t, c, nil)
+	l, err := c.ledgerLoad(vmID, "job-a")
+	if err != nil || len(l.Entries) != 2 || len(l.Entries[0].IDs) == 0 || !l.Entries[1].complete() {
+		t.Fatalf("on record: %+v %v", l, err)
+	}
+	s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i, d := range s.Disks {
+		if _, _, slot, _ := parseRCTToken(d.(transfer.ChangeTracker).ChangeToken()); i > 0 {
+			of := l.Entries[1].Disks[slot]
+			of.RCT = ""
+			l.Entries[1].Disks[slot] = of
+		}
+	}
+	if err := c.ledgerSave(l, ledgerName(vmID, "job-a")); err != nil {
+		t.Fatal(err)
+	}
+	matching, once := make(chan struct{}), sync.Once{}
+	c.cfg.Runner = RunnerFunc(func(ctx context.Context, op, script string) ([]byte, error) {
+		if op == "rct-match" {
+			once.Do(func() { close(matching) })
+			time.Sleep(100 * time.Millisecond)
+		}
+		return r.Run(ctx, op, script)
+	})
+	first := make(chan error, 1)
+	go func() {
+		_, err := s.Disks[0].(transfer.ChangeTracker).ChangedSince(toks[0])
+		first <- err
+	}()
+	select {
+	case <-matching:
+	case err := <-first:
+		t.Fatalf("no ids were matched for the other disks: %v", err)
+	}
+	for i := 1; i < len(s.Disks); i++ {
+		if _, err := s.Disks[i].(transfer.ChangeTracker).ChangedSince(toks[i]); err != nil {
+			t.Errorf("disk %d: %v", i, err)
+		}
+	}
+	if err := <-first; err != nil {
+		t.Errorf("disk 0: %v", err)
 	}
 }
 
@@ -290,7 +394,7 @@ func TestRCTAVMSetBackToACheckpointComparesWhole(t *testing.T) {
 	}{
 		{"its merge outlasts the wait",
 			func(r *rctFake, c *Client) { r.fakeHV.mergePolls = 1 << 30; c.cfg.MergeTimeout = 20 * time.Millisecond },
-			func(r *rctFake, c *Client) { r.fakeHV.mergePolls = 2 }, true, "does not know the change tracking id"},
+			func(r *rctFake, c *Client) { r.fakeHV.mergesEnd() }, true, "does not know the change tracking id"},
 		{"no id fits when it ends",
 			func(r *rctFake, c *Client) { r.badIDs = true },
 			func(r *rctFake, c *Client) { r.badIDs = false }, false, "may have been set back to a checkpoint taken after that point"},
@@ -350,15 +454,19 @@ func TestRCTFinalCopyDoesNotWaitForTheMerge(t *testing.T) {
 		t.Fatal("the final copy's point is not on record")
 	}
 	r.write(bootBase, 4096, 512)
+	r.fakeHV.mu.Lock()
+	r.fakeHV.onOp = func(op string) {
+		if op == "inventory" { // the new copy has begun
+			r.fakeHV.mergesEnd()
+		}
+	}
+	r.fakeHV.mu.Unlock()
 	t0 = time.Now()
-	_, ext, errs := rctPass(t, client2(c), last)
+	_, ext, errs := rctPass(t, c, last)
 	if d := time.Since(t0); d > 5*time.Second || errs[0] != nil || fmt.Sprint(ext[0]) != "[{4096 512}]" {
 		t.Fatalf("the copy after a final one took %s: %v %v", d, ext, errs)
 	}
 }
-
-// client2 shortens the merge wait of the copies that follow.
-func client2(c *Client) *Client { c.cfg.MergeTimeout = 20 * time.Millisecond; return c }
 
 // The files of a disk were moved between two copies (Move-VMStorage, SCVMM
 // does it by itself): that Hyper-V's record covers the move is not proven.

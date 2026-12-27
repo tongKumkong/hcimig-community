@@ -25,7 +25,7 @@
   function hasOkCopy(j) { return passesOf(j).some(function (p) { return p.ok && !p.final; }); }
   function lastOkCopy(j) {
     var p = passesOf(j);
-    for (var i = p.length - 1; i >= 0; i--) if (p[i].ok) return p[i];
+    for (var i = p.length - 1; i >= 0; i--) if (p[i].ok && !p[i].from_copy) return p[i];
     return null;
   }
   // forecastKeys: the texts for a job's cutover forecast (the manager's
@@ -105,12 +105,18 @@
     if (!p || !p.people) return null;
     return aPC(n) || p.people > 1 || (p.active_at && Date.now() - ms(p.active_at) < 3600000) ? p : null;
   }
+  // filesOpen: what others have open in its shared folders now ({ files, computers }).
+  function filesOpen(n) { return (n && n.online !== false && n.open_files && n.open_files.files) ? n.open_files : null; }
   function removalState(n) { return n && n.removal ? n.removal.state || '' : ''; }
   // canRemoveAgent: the agent reports in, so it can be told to remove itself.
   function canRemoveAgent(n) {
     var r = removalState(n);
     return hasAgent(n) && !!n.online && r !== 'removing' && r !== 'removed';
   }
+
+  // vmPutBack: n is a VM of an HCI that was started to be read and was put
+  // back since (manager, Node.putBack): nothing reads it until it is added again.
+  function vmPutBack(n) { return !!(n && n.reader_ended && n.machine && n.machine.boot_image); }
 
   // describe turns a job (or a source that has no job yet) into everything the
   // screens need: lane, status, whose turn it is, tone and valid actions.
@@ -122,7 +128,7 @@
       case 'done': status = 'done'; break;
       // Asked for again and waiting its turn: nothing to do for a person.
       case 'failed': status = j.queued_at && !isZeroTime(j.queued_at) && !j.source_hold && !j.hook_hold && !wentBack(j) ? 'queued' : 'failed'; break;
-      case 'new': status = j.auto_start && !manual ? 'vm-starting' : 'create-vm'; break; // Save and start: the manager creates the VM
+      case 'new': status = (j.auto_start || j.creating) && !manual ? 'vm-starting' : 'create-vm'; break; // Save and start, or ordered: the manager creates the VM
       case 'provisioned': status = manual ? 'waiting-vm' : 'vm-starting'; break;
       case 'ready': status = j.queued_at && !isZeroTime(j.queued_at) ? 'queued' : j.interval_min > 0 && nextSync ? 'scheduled-first' : 'ready'; break; // queued: its first copy waits its turn on the host
       case 'syncing': status = st.okPass ? 'copying' : 'copying-first'; break;
@@ -140,31 +146,35 @@
     // purpose, so its silence is no news either.
     // Nor is it for a copy that waits for its PC (retry_why away).
     if (status !== 'done' && status !== 'handover-failed' && !(j.state === 'failed' && (j.source_hold || j.hook_hold || j.start_refused || wentBack(j) || (j.retry_why === 'away' && !isZeroTime(j.retry_at))))) {
-      if (src && !src.online) status = 'src-offline';
+      if (vmPutBack(src)) status = 'src-put-back';
+      else if (src && !src.online && !givenUp(j)) status = 'src-offline';
       else if (rcv && !rcv.online && !st.busy) status = 'rcv-offline';
     }
     var auto = { 'vm-starting': 1, 'scheduled-first': 1, 'queued': 1, 'copying': 1, 'copying-first': 1, 'cutting-over': 1 };
     turn = status === 'done' ? 'done' : auto[status] ? 'auto' : 'you';
     // Nothing is asked of the person for a machine whose cutover has a
     // time, or for a copy the manager tries again by itself.
-    var planAt = status === 'synced' ? planned(j) : 0;
+    var planAt = status === 'synced' ? planned(j) || groupPlanned(j) : 0;
     var retrying = status === 'failed' && !!j.retry_at && !isZeroTime(j.retry_at);
     // Nor for one whose cutover or copy was ordered and waits: it starts by itself.
     if (planAt || retrying || (status === 'synced' || status === 'ready') && (cutOrdered(j) || copyWaits(j))) turn = 'auto';
     var tone = { done: 'ok', failed: 'bad', 'handover-failed': 'bad', 'src-offline': 'bad', 'rcv-offline': 'bad', synced: 'ok', 'waiting-vm': 'warn',
-      'create-vm': 'info', ready: 'info', unknown: 'warn' }[status] || 'neutral';
+      'create-vm': 'info', ready: 'info', 'src-put-back': 'info', unknown: 'warn' }[status] || 'neutral';
     var lane = st.at >= 6 ? 5 : Math.max(1, Math.min(4, st.at));
     if (status === 'done' && j.not_adapted && j.not_adapted !== 'asked') tone = 'warn'; // on HCI, but nothing in it was adapted ("asked": left as it is by choice, no fault)
     if (retrying) tone = 'warn';
     // Cut over, and the check after it found something (job.check): a person
     // looks. The machine stays done: nothing is undone by itself.
     if (status === 'done' && j.check && j.check.state === 'look') { tone = 'warn'; turn = 'you'; }
-    if (wentBack(j)) tone = 'warn';
+    if (wentBack(j) || status === 'done' && noStart(j)) tone = 'warn'; // no green tick beside "does not start"
     // A cutover that did not happen left the source off, or off the network
     // (job.source_down): nothing serves, whatever else the machine is at.
     // Going back says so in its own story.
     var quiet = status;
     if (j.source_down && !st.busy && status !== 'done' && !wentBack(j)) { status = 'src-down'; tone = 'bad'; turn = 'you'; }
+    // A machine asks from another network to go on as the source, and only a person
+    // knows whether it is (manager/elsewhere.go).
+    if (status === 'src-offline' && asksElsewhere(j)) { status = 'src-elsewhere'; turn = 'you'; }
     var claimed = !!(j.claimed && status !== 'done');
     if (claimed) { tone = 'bad'; turn = 'you'; }
     // The new VM itself is silent: most likely the one that claims is that VM,
@@ -172,19 +182,32 @@
     var claimedSilent = claimed && !(rcv && rcv.online);
     // A pass that stands still and whose source session ended (round 11 O):
     // a problem, though the manager ends and starts the pass again itself.
-    var sessionOver = !claimed && !!(j.heard && j.heard.session_over) && (j.state === 'syncing' || j.state === 'cutover');
+    var sessionOver = !claimed && !!(standsStill(j) || {}).session_over;
     if (sessionOver) tone = 'bad';
+    // Its copy broke off in all of its tries and is tried on: nothing has to be
+    // started, and all the same somebody looks for what is in its way (the manager's cause not-through).
+    var notThrough = !claimed && !j.paused && breaksOff(j) && !!(retrying || { queued: 1, copying: 1, 'copying-first': 1, 'cutting-over': 1 }[status]);
+    if (notThrough) { tone = 'bad'; turn = 'auto'; }
     // Its planned cutover would be refused as the machine is now, and only a
     // person settles that (the manager's job.plan_held, long before its time).
     var planHeld = !!j.plan_held && tone !== 'bad' && status !== 'done';
     if (planHeld) { tone = 'bad'; turn = 'you'; planAt = 0; if (status === 'synced') status = 'plan-held'; }
     return {
       kind: 'job', id: j.id, name: j.name || '', job: j, src: src, rcv: rcv, stage: st, base: base, status: status, quiet: quiet,
-      turn: turn, tone: tone, lane: lane, manual: manual, dest: destOf(S, j.destination), planAt: planAt, retrying: retrying, claimed: claimed, claimedSilent: claimedSilent, sessionOver: sessionOver, planHeld: planHeld,
+      turn: turn, tone: tone, lane: lane, manual: manual, dest: destOf(S, j.destination), planAt: planAt, retrying: retrying, claimed: claimed, claimedSilent: claimedSilent, sessionOver: sessionOver, notThrough: notThrough, planHeld: planHeld,
       os: src && src.machine ? src.machine.os || '' : '', platform: srcPlatform(src),
-      created: ms(j.created), actions: withRemoveAgent(actionsFor(S, j, st, manual, src, rcv), src, st)
+      created: ms(j.created), actions: withRemoveAgent(actionsFor(S, j, st, manual, src, rcv, status), src, st)
     };
   }
+  // standsStill: what is known of a running copy that has not moved for a minute or longer
+  // (manager/passwatch.go), or null. Not while its source is only given free: all of it is copied then.
+  function standsStill(j) { return j && j.heard && !j.heard.freeing && (j.state === 'syncing' || j.state === 'cutover') ? j.heard : null; }
+  // breaksOff: the last tries of its copy all broke off, and it is tried every hour until data gets through (manager/retry.go);
+  // or nothing got through for so long that somebody is told (manager/linktrouble.go, lineOut).
+  function breaksOff(j) { return !!(j && !j.retry_why && (j.retry_no && !j.retry_max || (j.link_trouble || {}).long)); }
+  // waitsHours: a running copy that all but stands still until a time without copies is over.
+  function waitsHours(j) { return !!(j && j.speed_now && j.speed_now.stands && !j.speed_now.later && (j.state === 'syncing' || j.state === 'cutover')); }
+  function asksElsewhere(j) { return !!(j.source_elsewhere && !j.source_elsewhere.taken); }
   // Remove agent is offered for any source whose agent reports in and no
   // copy runs (also after the migration, while the old machine still runs).
   function withRemoveAgent(a, src, st) {
@@ -224,6 +247,21 @@
   function unseen(j, now) {
     return !!(j && j.tools === 'waiting' && j.tools_since && now - Date.parse(j.tools_since) >= 20 * 60000);
   }
+  // givenUp: the new VM is started from its last copy because its source is gone (the manager's
+  // job.from_copy): nothing is asked of that source any more.
+  function givenUp(j) { return !!(j && j.from_copy && j.from_copy.gone && !j.from_copy.back); }
+  // readFailed: a copy ended because its source could not be read (transfer/readagain.go, sender.go, cmd/hcimig/agent.go).
+  function readFailed(j) { return !!j && j.state === 'failed' && /the source disk stopped answering|the source could not be read|reading the source at offset/.test(String(j.detail || '')); }
+  // tellsWhat: a sentence of the manager that also says what to do, by the words its orders begin with
+  // ("open the console", not "open /dev/sdb: no such device" nor "the copy failed").
+  function tellsWhat(m) {
+    return /(?:^|[.;:,(] |, then |, and |, or )(?:add|allow|ask|attach|change|check|choose|close|compare|connect|copy|correct|create|cut over|delete|detach|disconnect|do|empty|enlarge|enter|fix|free|give|install|leave|let|look|make|move|open|order|pick|plug|power|press|put|read|reboot|remove|rename|repair|replace|restart|run|see|select|send|set|shut|sign|start|stop|switch|take|try|turn|type|unlock|update|upload|use|wait) (?!at all\b|[\/\\]|errors?\b|fail|tcp\b|udp\b|timed\b|timeout|is\b|was\b|has\b|had\b|did\b|does\b|of\b|at \d|\S+ at \d|state\b|SOAP\b)/i.test(String(m || ''));
+  }
+  // saysSource: the manager's line already says whether the source is at work (or the instruction does).
+  function saysSource(j) { return !!j.source_went_on || /\bsource\b[^.;]*\b(?:still runs|works on|goes on|runs|is running|is off|went off|is started again)\b/i.test(String(j.detail || '')); }
+  // toDecide: something on the machine's page refuses its cutover until a person has said what to do:
+  // parts of the source that could not be read, or a disk that was to be new and empty and is needed.
+  function toDecide(j) { return !!(j && (j.unreadable && !j.unreadable.accepted || j.empty_hold)); }
   // canTest: the destination can make a test copy of the new VM (the
   // manager's dest.TestCloner: the HCI driver).
   function canTest(S, j, manual) {
@@ -242,12 +280,34 @@
   // it) outside hcimig since the final copy: that copy misses what it did.
   function ranAgain(j) { return j && (j.source_hold || j.hook_hold || j.start_refused) && j.source_started_outside || null; }
   // isDC: its new VM is not started from such a copy, on nobody's word.
-  function isDC(j) { return ((j && j.guest_roles || {}).roles || []).some(function (r) { return r.kind === 'domain-controller'; }); }
+  function isDC(j) { return hasRole(j, 'domain-controller'); }
+  function hasRole(j, kind) { return ((j && j.guest_roles || {}).roles || []).some(function (r) { return r.kind === kind; }); }
+  // keptOnPCs: programs on PCs may keep copies of this machine's files: it shares folders, or serves web pages.
+  function keptOnPCs(j, src) {
+    var m = (src || {}).machine || {}, win = /windows/i.test(String(m.os || (src || {}).os || '')); // (a Windows has 445 open even when it shares nothing)
+    return hasRole(j, 'file-server') || !!(m.web_sites || []).length
+      || (m.listens || []).some(function (l) { return !l.udp && (l.port === 80 || l.port === 443 || l.port === 445 && !win); });
+  }
   // givesBack: giving such a cutover up gives something back to the source.
   function givesBack(j) { return /^(off|net-off|services)$/.test(heldSource(j)); }
+  // onceMore: a cutover that waits before its new VM is started is made once more: from its last copy where it was
+  // started from that (job.last_copy: the source gives no final copy).
+  function onceMore(j, first) { return j.last_copy ? { id: 'start-from-copy', label: 'act.fromCopy', primary: first } : { id: 'cutover', label: 'act.cutoverAgain', primary: first }; }
   // wentBack: a person went back after this machine's cutover, and no new
   // cutover was run since (the manager's job.back with its failed step).
   function wentBack(j) { return !!(j && j.back && j.state === 'failed' && j.failed_step === 'cutover.go-back'); }
+  // upRow: what the check after the cutover says of the new VM's system. noStart: hcimig looks, or
+  // looked, why it does not start (manager/nostart.go); null: it did not, or the system is up since.
+  function upRow(j) { return (((j && j.check) || {}).rows || []).filter(function (r) { return r.key === 'up'; })[0] || {}; }
+  function noStart(j) {
+    var l = j && j.no_start;
+    return l && (l.state !== 'over' || wentBack(j) || j.state === 'done' && j.check && j.check.state !== 'checked' && upRow(j).state !== 'checked') ? l : null;
+  }
+  // canSeeWhy: the new VM was started, and nothing says that its system is up.
+  function canSeeWhy(j) {
+    var c = j.check, l = j.no_start;
+    return j.state === 'done' && !!c && c.state !== 'off' && c.state !== 'checked' && upRow(j).state !== 'checked' && !runsNoNet(j) && !(j.scp && j.scp.pending) && !(l && l.state !== 'over');
+  }
   // clockAsk: the first copy waits for a person because the clock of the VM's
   // host is wrong (the manager's job.host_clock); null: it does not.
   function clockAsk(j) {
@@ -270,11 +330,35 @@
   function canGoBack(S, j, src) {
     return !!(j && j.state === 'done' && src && !(j.origin && j.origin.gone) && S && S.options && 'answer_look' in S.options);
   }
-  function actionsFor(S, j, st, manual, src, rcv) {
+  // oldMachine: what is known of the source of a machine that is cut over (manager/oldback.go), or null.
+  function oldMachine(j) { return (j && j.state === 'done' && j.old_now) || null; }
+  // oldFound: what was found of it after the cutover and is not over: "on-again", it was off and runs; "not-shut-down",
+  // a person ordered that and it did not work. oldFirst: and the check says that first: the new VM is not in question.
+  function oldFound(j) { var u = j && j.source_unsure; return (oldMachine(j) && u && u.found && (!u.off || isZeroTime(u.off)) && u.found) || ''; }
+  function oldFirst(j) {
+    var c = (j && j.check) || {}, r = (c.rows || []).filter(function (x) { return x.key === 'source-off'; })[0];
+    return c.state === 'look' && r && r.text === c.why ? oldFound(j) : '';
+  }
+  // backAfter: what going back has to undo on the source: what the cutover did to it, or what became of it later.
+  // "image": it was started from the boot image for the copy, and does not run its own system.
+  function backAfter(j, src) {
+    var o = oldMachine(j);
+    if (givenUp(j)) return 'gone';
+    if (((src || {}).machine || {}).boot_image) return 'image';
+    if (j.source_by_cutover === 'was-off') return 'was-off';
+    return o && (o.state === 'off' || o.state === 'going') ? 'shutdown' : oldFound(j) ? 'on' : sourceAfter(j);
+  }
+  // backByHand: the agent in the source took it off, so a person starts it or connects it again (manager/goback.go, goBackSource).
+  function backByHand(src) { return !!src && !AGENTLESS[srcPlatform(src)]; }
+  function actionsFor(S, j, st, manual, src, rcv, status) {
+    if (status === 'src-elsewhere' && !(j.claimed && j.state !== 'done')) {
+      // The answer is the one thing to do; the rest is as it is for a silent source.
+      return [{ id: 'source-take', label: 'act.sourceTake', primary: true }].concat(actionsFor(S, j, st, manual, src, rcv).map(function (a) { return a.primary ? Object.assign({}, a, { primary: false }) : a; }));
+    }
     // On a destination hcimig operates it can start the new VM from its
     // boot image again: offered when the VM does not report in.
     var restart = !manual && j.vm && j.vm.id ? { id: 'reimage', label: 'act.reimage' } : null;
-    var a = [], lp = lastPass(j);
+    var a = [], lp = lastPass(j), asIs = false;
     // Another machine claims to be the new VM: the job is paused until a
     // person chooses. While the first one reports, they are two: keep it, or
     // have the new VM created again. When it is silent there is nothing to
@@ -296,20 +380,26 @@
     };
     switch (j.state) {
       case 'new':
-        // With "Save and start" the manager creates the VM by itself.
-        if (!(j.auto_start && !manual)) a.push({ id: 'provision', label: 'act.provision', primary: true });
+        // With "Save and start", or once it was ordered, the manager creates
+        // the VM by itself.
+        if (!((j.auto_start || j.creating) && !manual)) a.push({ id: 'provision', label: 'act.provision', primary: true });
         break;
       case 'provisioned':
         if (restart && lateStart(S, j)) a.push(Object.assign({ primary: true }, restart));
-        picker();
+        // A VM that hcimig made reports in by itself: another one is offered only when it does not.
+        if (manual || lateStart(S, j)) picker();
         break;
       case 'ready':
         // While it stands in the line behind other machines: this one first.
-        a.push(j.queued_at && !isZeroTime(j.queued_at) ? { id: 'sync-now', label: 'act.aheadOfLine' } : { id: 'sync', label: 'act.firstCopy', primary: true });
+        a.push(j.queued_at && !isZeroTime(j.queued_at) ? { id: 'sync-now', label: afterHours(j) ? 'act.startNow' : 'act.aheadOfLine' } : { id: 'sync', label: 'act.firstCopy', primary: true });
+        if (!(j.passes || []).length) a.push({ id: 'start-at', label: startsAt(j) ? 'act.startAtNew' : 'act.startAt' });
         break;
       case 'synced':
-        a.push({ id: 'cutover', label: 'act.cutover', primary: true });
-        a.push(j.queued_at && !isZeroTime(j.queued_at) ? { id: 'sync-now', label: 'act.aheadOfLine' } : { id: 'sync', label: 'act.syncNow' });
+        // Places that could not be read: to copy again comes first, a cutover is refused until then or until a person says to go on.
+        var again = j.queued_at && !isZeroTime(j.queued_at) ? { id: 'sync-now', label: afterHours(j) ? 'act.startNow' : 'act.aheadOfLine' } : { id: 'sync', label: 'act.syncNow' };
+        var first = toDecide(j) && !j.empty_hold;
+        a.push({ id: 'cutover', label: 'act.cutover', primary: !toDecide(j) });
+        if (first) a.unshift(Object.assign(again, { primary: true })); else a.push(again);
         // The copy that compares every block (round 6), unless one is due.
         if (!j.rehash_next) a.push({ id: 'verify', label: 'act.verify' });
         // A test start: a look at the migrated machine, the source left
@@ -321,7 +411,7 @@
         // restarted from the boot image first, then cut over again.
         if (wentBack(j)) {
           if (rcv && rcv.online) a.push({ id: 'cutover', label: 'act.cutoverAgain', primary: true });
-          else if (restart) a.push({ id: 'reimage', label: 'back.prepare', primary: true });
+          else if (restart) a.push({ id: 'reimage', label: 'act.reimage', primary: true });
           break;
         }
         // Somebody put the source back to work since the final copy: whatever
@@ -352,10 +442,16 @@
         // on by itself when nobody answers), or a person's own word.
         if (j.source_hold && j.source_hold.why === 'address') {
           var canLook = !!(rcv && rcv.online), looking = !!j.source_hold.looking;
+          if (j.source_hold.later) { // its system has not the settings that were chosen since: only another try sets them
+            if (canLook) a.push(onceMore(j, true));
+            else if (restart) a.push({ id: restart.id, label: restart.label, primary: true });
+            if (givesBack(j)) a.push({ id: 'stop', label: 'act.giveUpHeld', danger: true });
+            break;
+          }
           if (canLook && !looking) a.push({ id: 'addr-look', label: 'addr.look', primary: true });
           a.push({ id: 'boot', label: 'addr.start', primary: !canLook });
           if (j.source_hold.cards_off) a.push({ id: 'addr-cards-off', label: 'addr.cardsOff' });
-          if (canLook && !looking) a.push({ id: 'cutover', label: 'act.cutoverAgain' });
+          if (canLook && !looking) a.push(onceMore(j));
           // Given up: a source that went off before the final copy stays
           // off while the cutover waits, and comes back only then; so do the
           // services stopped on it.
@@ -366,8 +462,8 @@
         // on the new VM (adaptcheck.go). Cured on the source and cut over
         // again, or started on a person's own word.
         if (j.source_hold && j.source_hold.why === 'adapt') {
-          if (rcv && rcv.online) a.push({ id: 'cutover', label: 'act.cutoverAgain', primary: true });
-          a.push({ id: 'boot', label: 'adapt.start', primary: !(rcv && rcv.online) });
+          if (rcv && rcv.online) a.push(onceMore(j, true));
+          if (!j.source_hold.later) a.push({ id: 'boot', label: 'adapt.start', primary: !(rcv && rcv.online) });
           if (givesBack(j)) a.push({ id: 'stop', label: 'act.giveUpHeld', danger: true });
           break;
         }
@@ -383,8 +479,10 @@
         // The platform did not start it (startlook.go). Given up, its source
         // is put back.
         if (j.start_refused) {
-          a.push({ id: 'boot', label: 'hold.start', primary: true });
-          a.push({ id: 'stop', label: 'act.giveUpHeld', danger: true });
+          // Not refused, but held: the services on the source ran again by then, so a new final copy comes first.
+          var svcRan = j.failed_step === 'source.services';
+          if (!svcRan || !isDC(j)) a.push({ id: 'boot', label: 'hold.start', primary: !svcRan });
+          a.push({ id: 'stop', label: 'act.giveUpHeld', primary: svcRan, danger: true });
           break;
         }
         // The first copy did not begin under a wrong clock: look again, or
@@ -403,16 +501,22 @@
         // back to wait for copies, so it is cut over again, not started.
         else if (lp && lp.final && lp.ok && lp.finalized && !lp.given_up) {
           // Cutting over again brings over what the source wrote since that
-          // copy: first, where the services stopped for it run again.
-          var live = rcv && rcv.online, first = live && !!j.source_services_again;
-          if (first) a.push({ id: 'cutover', label: 'act.cutoverAgain', primary: true });
-          a.push({ id: 'boot', label: 'act.boot', primary: !first });
-          if (live && !first) a.push({ id: 'cutover', label: 'act.cutoverAgain' });
-          else if (!live && restart) a.push({ id: 'reimage', label: 'back.prepare' });
+          // copy: first, where the services stopped for it run again, or the source worked on too
+          // long since (the manager refuses a start from that copy then). One way in sight, the other behind "More".
+          var live = rcv && rcv.online && !givenUp(j), ran = !givenUp(j) && !!(j.source_services_again || j.source_went_on), prepare = !live && !givenUp(j) && restart;
+          if (live && ran) a.push({ id: 'cutover', label: 'act.cutoverAgain', primary: true });
+          if (prepare && ran) a.push(Object.assign({}, restart, { primary: true }));
+          a.push({ id: 'boot', label: 'act.boot', primary: !(live || prepare) || !ran, rare: ran && !!(live || prepare) });
+          if (live && !ran) a.push({ id: 'cutover', label: 'act.cutoverAgain', rare: true });
+          else if (prepare && !ran) a.push(Object.assign({}, restart, { rare: true }));
         }
-        else if (lp && lp.final) a.push({ id: 'cutover', label: 'act.cutoverAgain', primary: true });
+        else if (lp && lp.final) {
+          if (!givenUp(j)) a.push({ id: 'cutover', label: 'act.cutoverAgain', primary: true });
+          // All is copied, and the copied system could not be prepared for the new VM. It may start all the same.
+          if ((asIs = lp.ok && !lp.given_up)) a.push({ id: 'boot', label: 'adapt.start' });
+        }
         else {
-          a.push(j.queued_at && !isZeroTime(j.queued_at) ? { id: 'sync-now', label: 'act.aheadOfLine' } : { id: 'sync', label: 'act.retry', primary: true });
+          a.push(j.queued_at && !isZeroTime(j.queued_at) ? { id: 'sync-now', label: afterHours(j) ? 'act.startNow' : 'act.aheadOfLine' } : { id: 'sync', label: j.retry_at && !isZeroTime(j.retry_at) ? 'act.retryNow' : 'act.retry', primary: true });
           if (st.okPass) a.push({ id: 'cutover', label: 'act.cutover' });
         }
         break;
@@ -420,12 +524,14 @@
     // A new VM that reported in and went silent, before any final copy.
     if (restart && j.receiver && rcv && !rcv.online && !st.busy && (j.state === 'ready' || j.state === 'synced' || j.state === 'failed') && !j.source_hold && !j.hook_hold && !(lp && lp.final)
       && !a.some(function (x) { return x.id === 'reimage'; })) a.push(restart);
+    // The source is silent or cannot be read any more, and the new VM holds a whole copy of it: it can be started from that.
+    if (j.last_copy && !st.busy && (asIs || !a.some(function (x) { return x.id === 'boot'; }))) a.push({ id: 'start-from-copy', label: 'act.fromCopy', primary: givenUp(j) });
     // A running copy can be stopped, except once the cutover's guest
     // adaptation has begun (the manager says "adapting") or while a stop is
     // already on its way.
     // A machine that waits for its application group has no copy to
     // stop: the group's cutover is given up on the group's page.
-    if ((j.state === 'syncing' || j.state === 'cutover') && !j.adapting && !j.stopping && !j.group_wait) a.push({ id: 'stop', label: 'act.stop', danger: true });
+    if ((j.state === 'syncing' || j.state === 'cutover') && !j.adapting && !j.stopping && !j.group_wait) a.push({ id: 'stop', label: j.state === 'cutover' ? 'act.stopCut' : 'act.stop', danger: true }); // it ends the cutover, also while no copy runs yet
     // Nothing runs yet, and it starts by itself: a cutover that was ordered and
     // waits, a copy that waits. The manager's stop takes either back.
     else if ((j.state === 'ready' || j.state === 'synced' || j.state === 'failed') && (cutOrdered(j) || copyWaits(j)) && !a.some(function (x) { return x.id === 'stop'; }))
@@ -446,27 +552,63 @@
     // step, and while the new VM waits for it, starting it without.
     // Started with its network cards disconnected, on a person's word.
     if (j.state === 'done' && runsNoNet(j)) a.push({ id: 'connect-cards', label: 'hold.connect', primary: true });
+    // late: nothing has said for longer than it should take that its system is up. On a destination that hcimig does not
+    // operate that says little: a person starts the new VM there, and hcimig does not learn when. So the first button is
+    // the word that it is in order, not the look for what keeps it from starting.
+    var late = !!j.check && j.check.state === 'pending' && j.check.told === 'pending' && !j.no_start;
+    // Left off with its source: started from here when somebody needs it.
+    if (leftOff(j)) a.push({ id: 'start-vm', label: 'vm.start' });
+    // Somebody looked at the new VM, and it is in order: the check has no other way to learn that.
+    else if (j.state === 'done' && j.check && j.check.state !== 'checked' && (noStart(j) || { state: 'over' }).state === 'over') a.push({ id: 'mark-checked', label: 'act.markChecked', primary: (j.check.state === 'look' || late && manual) && !runsNoNet(j) && !oldFirst(j) && !noStart(j) });
+    // Nothing says that its system is up: the disks say in many cases why. In sight once it takes longer than it should.
+    if (canSeeWhy(j)) a.push({ id: 'see-why', label: 'act.seeWhy', primary: late && !manual, rare: !j.check.told && !j.no_start && upRow(j).state !== 'look' });
+    // Its source is not needed any more, or runs beside the new VM again: shut down from here (manager/oldoff.go).
+    if ((oldMachine(j) || {}).can_shut) a.push({ id: 'old-off', label: 'act.oldOff', primary: !!oldFirst(j) && !runsNoNet(j) });
     if (j.state === 'done' && j.scp && j.scp.state === 'failed') {
       a.push({ id: 'handover', label: 'ho.again', primary: !!j.scp.pending });
       if (j.scp.pending) a.push({ id: 'start-anyway', label: 'ho.anyway' });
-      // A source that works on has gone past the final copy: the way that
-      // loses nothing. (The panel offers it where something is given back.)
-      if (j.scp.pending && !givesBack(j)) a.push({ id: 'stop', label: 'act.giveUpHeld', danger: true });
+      // The way back: a source that works on has gone past the final copy,
+      // one that was switched off for it is brought back.
+      if (j.scp.pending) a.push({ id: 'stop', label: 'act.giveUpHeld', danger: true });
     }
     if (!st.busy) a.push({ id: 'delete', label: j.state === 'done' ? 'act.removeDone' : 'act.remove', danger: j.state !== 'done' });
-    // First what keeps its planned cutover from starting; the plan stays.
+    // First what keeps its planned cutover from starting; the plan stays. Where that is
+    // settled on the card of a connection, an admin does it there.
     if (j.plan_held) {
       a.forEach(function (x) { x.primary = false; });
-      a.unshift({ id: 'plan-settle', label: 'act.planSettle', primary: true });
+      a.unshift(j.plan_held_card ? { id: 'plan-card', label: 'act.planCard', primary: true, admin: true } : { id: 'plan-settle', label: 'act.planSettle', primary: true });
     }
     return a;
   }
 
   // planned: the time a person chose for the cutover (ms), or 0.
   function planned(j) { return j && j.cutover_plan && !isZeroTime(j.cutover_plan) ? ms(j.cutover_plan) : 0; }
+  // groupPlanned: when its application group is to cut over, and it with it (ms), or 0.
+  function groupPlanned(j) { return j && j.group_plan && !isZeroTime(j.group_plan) ? ms(j.group_plan) : 0; }
   // cutOrdered: since when a cutover that was ordered for now waits before its
   // first step (ms), or 0. (cutover_plan is the same time then.)
   function cutOrdered(j) { return j && j.cutover_ordered && !isZeroTime(j.cutover_ordered) ? ms(j.cutover_ordered) : 0; }
+  // afterHours: when the copy that waits for a time in which it may run (times.js) starts by itself, as
+  // soon says it (of a job, a row or the answer to an order); '' for any other.
+  function afterHours(j) { return j && j.queue_until && !isZeroTime(j.queue_until) ? soon(j.queue_until, Date.now()) : ''; }
+  // startsAt: the start time that a person gave the first copy of j, while it is still to come (ms), or 0.
+  function startsAt(j) { var at = !(j.passes || []).length && ms(j.first_copy_at) || 0; return at > Date.now() ? at : 0; }
+  // hoursLine: the line under the status of such a row. Where the status says the time, this one does not.
+  function hoursLine(r) { var at = afterHours(r); return !at ? '' : r.status === 'queued' ? HC.t('fl.hoursThen') : HC.t('fl.hours', { time: at }); }
+  // statusWord: the state of a job or a row in a word (status.*).
+  function statusWord(status, j) { return status === 'queued' && afterHours(j) ? HC.t('status.hours', { time: afterHours(j) }) : HC.t('status.' + status); }
+  // doneWord: what a machine that is cut over is called, on its page and in the lists. own: its new VM is one
+  // that a person made, on any platform.
+  function doneWord(notAdapted, inSCP, own) {
+    var k = notAdapted === 'asked' ? 'status.done-asis' : notAdapted ? 'status.done-unadapted' : inSCP ? 'status.done.scp' : 'status.done';
+    return HC.t(own && HC.hasText(k + '.own') ? k + '.own' : k);
+  }
+  // sourcesSay: what a cutover of many does to their sources (n: a group's or a wave's "sources"), by count and without
+  // zeros; '' where the warning beside it says it all (stay: those left on the network with their new VMs).
+  function sourcesSay(n, stay) {
+    var l = ['keep', 'disconnect', 'shutdown'].filter(function (k) { return n[k] > 0; });
+    return l.length === 1 && stay && n.keep === stay ? '' : l.map(function (k) { return HC.tn('srcs.' + k, n[k], { n: n[k] }); }).join(', ');
+  }
   // copyWaits: a copy was ordered and has not begun: in a line, or for its source, collector or reader.
   function copyWaits(j) { return ['queued_at', 'source_wait', 'collector_wait', 'reader_wait'].some(function (k) { return j[k] && !isZeroTime(j[k]); }); }
 
@@ -501,7 +643,7 @@
     };
   }
 
-  var ATTN = { 'src-down': 0, failed: 0, 'src-offline': 0, 'rcv-offline': 0, 'plan-held': 1, 'src-offline-idle': 1, synced: 2, 'waiting-vm': 3, ready: 4, 'create-vm': 5, setup: 6 };
+  var ATTN = { 'src-down': 0, failed: 0, 'src-offline': 0, 'src-elsewhere': 0, 'rcv-offline': 0, 'plan-held': 1, 'src-offline-idle': 1, synced: 2, 'waiting-vm': 3, ready: 4, 'create-vm': 5, 'src-put-back': 5, setup: 6 };
   function byAttention(a, b) {
     var x = a.turn === 'you' ? (ATTN[a.status] != null ? ATTN[a.status] : 7) : 8 + (a.turn === 'done' ? 1 : 0);
     var y = b.turn === 'you' ? (ATTN[b.status] != null ? ATTN[b.status] : 7) : 8 + (b.turn === 'done' ? 1 : 0);
@@ -511,6 +653,55 @@
   // new one on each call, which costs seconds when sorting thousands.
   var COLLATOR = typeof Intl === 'object' && Intl.Collator ? new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' }) : null;
   function compareNames(a, b) { a = String(a); b = String(b); return COLLATOR ? COLLATOR.compare(a, b) : a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }); }
+
+  // What a network hands to a card (carries on an origin, on a card, on a network of the destination):
+  // one VLAN, or several with their tags. vlanPairs: "10,100-319" as from and to.
+  function vlanPairs(list) {
+    return (list === 'all' ? '1-4094' : list).split(',').map(function (x) { var p = x.split('-'); return [+p[0], +(p[1] || p[0])]; });
+  }
+  // vlanText: such a list for a person, the end of a long one as a number (inventory.VLANsText).
+  function vlanText(list) {
+    var w = list.split(',');
+    if (w.length <= 8) return w.join(', ');
+    return w.slice(0, 6).join(', ') + ' +' + vlanPairs(w.slice(6).join(',')).reduce(function (n, p) { return n + p[1] - p[0] + 1; }, 0);
+  }
+  // netSays: what it carries, in words; '' where that is not known, or nothing special. more: the rest too.
+  function netSays(k, more) {
+    if (!k) return '';
+    var out = [k.tagged === 'all' || k.tagged === 'some' ? HC.t('carry.' + k.tagged) : k.tagged ? HC.t('carry.list', { list: vlanText(k.tagged) }) : k.vlan ? 'VLAN ' + k.vlan : ''];
+    if (more) out.push(k.other_macs ? HC.t('carry.macs') : '', k.inside ? HC.t('carry.inside') : '');
+    return out.filter(Boolean).join('; ');
+  }
+  // netNamed: a network by its name and what it carries, where the name does not have its VLAN.
+  function netNamed(name, k, more) {
+    var x = netSays(k, more);
+    return !x || x === 'VLAN ' + k.vlan && new RegExp('(^|\\D)0*' + k.vlan + '(\\D|$)').test(name) ? name : name + ' (' + x + ')';
+  }
+  // cardText: a card of the source by its name, MAC address and IP addresses. Of those in VLANs a gateway has
+  // hundreds: more than a few are only said by their VLANs.
+  function cardText(x) {
+    var w = x.within || {}, on = w.on || {}, all = x.addrs || [], out = [];
+    all.forEach(function (a) {
+      var id = on[a.split('/')[0]];
+      if (id === undefined || all.length < 9) out.push(a + (id ? ' (VLAN ' + id + ')' : ''));
+    });
+    return [x.name, x.mac, out.join(', '), w.tagged ? netSays({ tagged: w.tagged }) : ''].filter(Boolean).join(' · ');
+  }
+  // ipv4: the IPv4 addresses of a list without the length of their network, and without those that a system gives
+  // itself. fewIPs: of many the first.
+  function ipv4(l) {
+    return (l || []).map(function (a) { return String(a).split('/')[0]; }).filter(function (a) { return /^\d+(\.\d+){3}$/.test(a) && !/^(127|169\.254)\./.test(a); });
+  }
+  function fewIPs(l) { return (l.length > 8 ? l.slice(0, 6).concat('+' + (l.length - 6)) : l).join(', '); }
+  // netFits: a network that hands on what another one does: its VLAN, or all of its tagged ones.
+  function netFits(was, now) {
+    if (!was || !now) return false;
+    if (!was.tagged) return was.vlan > 0 && !now.tagged && now.vlan === was.vlan;
+    if (!now.tagged) return false;
+    if (was.tagged === 'some' || now.tagged === 'some') return true;
+    var have = vlanPairs(now.tagged);
+    return vlanPairs(was.tagged).every(function (w) { return have.some(function (h) { return h[0] <= w[0] && w[1] <= h[1]; }); });
+  }
 
   // ---------------------------------------------------------------------
   // Headline sentence on the home screen.
@@ -553,7 +744,7 @@
     Object.keys(m).forEach(function (k) { if (!keep[k]) delete m[k]; });
   };
   // eta: pct (0..100), bps (bytes compared per second, 0 if unknown),
-  // left (seconds, or null when unknown or stalled), stalled.
+  // left (seconds, or null when unknown or stalled), stalled (the seconds since it moved, or false).
   Rates.prototype.eta = function (id, p, now, leftS) {
     if (!p || !p.total_size) return { pct: 0, bps: 0, left: null, stalled: false };
     var pct = Math.max(0, Math.min(100, p.total_done * 100 / p.total_size));
@@ -561,7 +752,8 @@
     if (r && r.samples.length >= 2) {
       var a = r.samples[0], b = r.samples[r.samples.length - 1], dt = (b.t - a.t) / 1000;
       if (dt >= 3 && b.d > a.d) bps = (b.d - a.d) / dt;
-      stalled = now - b.t > 60000;
+      stalled = now - b.t > 60000 && Math.floor((now - b.t) / 1000);
+      if (stalled) bps = 0; // what it had before it stopped
     }
     return { pct: pct, bps: bps, left: leftS > 0 && !stalled ? leftS : null, stalled: stalled };
   };
@@ -608,39 +800,57 @@
   // pattern has the console's own words. What is not here is shown as the manager wrote it. A sentence
   // that changes in the Go code changes in i18n.js (a page test compares them).
   var SAID = [
-    'dTry', 'dGaveUp', 'dKept', 'wWindow', 'st.none', 'st.synced', 'st.syncing', 'st.cutover', 'st.new',
+    'dTry', 'dTryHour', 'dGaveUp', 'dKept', 'dEnded', 'wWindow', 'st.none', 'st.synced', 'st.syncing', 'st.cutover', 'st.new',
+    'lnToken', 'lnUser', 'lnGroup', 'lnMonth', 'lnBusy', 'lnNot', 'lnAway', 'lnGone', 'lnSecret', 'lnOneLine', 'lnNeeds', 'lnWho', 'lnNoId',
+    'orderNo', 'emDisk', 'emCopy', 'emStart', 'emSystem', 'emSystem0', 'emPaging', 'emPaging0', 'emPrograms', 'emData', 'emHomes',
+    'emHomes0', 'emJoined', 'emEnc', 'emKind', 'emKind2', 'emOld', 'emOldImg', 'emOldRd', 'emNoSrc', 'emRuns', 'eoOld', 'eoScp', 'eoWhole',
     'st.provisioned', 'st.ready', 'st.failed', 'st.done', 'st.off', 'st.netOff', 'at.start', 'at.startImage',
     'at.restartImage', 'at.startNoNet', 'at.connect', 'at.switch', 'at.off', 'at.staysOff', 'at.ask',
-    'at.create', 'at.scp', 'at.hook', 'at.source', 'busy', 'over', 'noCopyNow', 'noCutNow', 'noVMNow',
+    'at.create', 'at.scp', 'at.hook', 'at.source', 'at.answers', 'busy', 'over', 'cutBegan', 'noCopyNow', 'noCutNow', 'noVMNow',
     'noCopyRuns', 'copyRuns', 'cutCopyRuns', 'cutOnWay', 'noNewVM', 'noNewVMCopy', 'rcvOff', 'rcvOffHeld',
-    'rcvOffGivenUp', 'adapting', 'claimTwo', 'claimSilent', 'claimOther', 'claimNoKeep', 'claimNone',
-    'unrZeros', 'unrPlaces', 'unrWhole', 'unrFinal', 'scpNo', 'testVM', 'planPast', 'planFar', 'srcOff',
-    'srcOffDo', 'rdOwn', 'rdHost', 'rdAgain', 'rdRest', 'rdSignin', 'rdGone', 'soNone', 'soAddr', 'soAdapt',
+    'rcvOffGivenUp', 'adapting', 'claimTwo', 'claimSilent', 'claimOther', 'claimNoKeep', 'claimNone', 'srcElseOther', 'srcElseNone',
+    'unrZeros', 'unrPlaces', 'unrWhole', 'unrFinal', 'scpNo',
+    'tqCoresOf', 'tqCores', 'tqMemOf', 'tqMem', 'tqDiskOf', 'tqDisk', 'tqThis', 'tqHere', 'tqAnd1', 'tqAnd', 'tqLinkDo', 'tqLink',
+    'tqGroup', 'tqNet', 'tqClass', 'tqClasses', 'tqLeft', 'tqNoLimit', 'tqCard', 'tqCardNot', 'tqCardGone', 'tqCardIP', 'tqNetFor0',
+    'tqNetFor', 'tqNetElse', 'tqWhich', 'tqNotDest', 'tqPoolSign', 'tqPoolAgain', 'tqPoolDest', 'tqPoolAddr', 'tqPoolKind', 'tqScpPlace',
+    'tqScpRead', 'tqScpPool', 'tqTwo', 'tqCase', 'tqNoTenant', 'tqScps', 'tqScpNo', 'tqScpNone', 'tqScpGone', 'tqNotRead',
+    'testVM', 'tsLive', 'planPast', 'planFar', 'srcOff',
+    'srcOffDo', 'rdOwn', 'rdHost', 'rdHostOff', 'rdSilent', 'rdAgain', 'rdRest', 'rdSignin', 'rdGone', 'soNone', 'soAddr', 'soAdapt',
     'soSvc', 'soCannot', 'guRuns', 'guRunsScp', 'guDone', 'guUnsure', 'startUnknown', 'manualStart',
     'startCannot', 'startAfter', 'startFail', 'noNetCannot', 'noNetFail', 'ccNone', 'ccWhen', 'ccDest',
     'ccFail', 'ccSrc', 'sbBack', 'sbGivenUp', 'sbGivenUpDisk', 'sbNoAddr', 'sbDc', 'sbRan', 'sbSvcRan',
-    'bcOver', 'bcWhen', 'bcNothing', 'bcNotFinal', 'adNone', 'adNotFinal', 'adRcv', 'adLooking', 'adCannot',
+    'bcOver', 'bcWhen', 'bcNothing', 'bcNotFinal', 'adNone', 'adNotFinal', 'asOpen', 'adRcv', 'adLooking', 'adCannot',
     'rlUnsure', 'rlDc', 'rlRan', 'rlOn', 'rlNoFinal', 'howOnBy', 'howOn', 'howNetBy', 'howNet', 'ranSince',
     'ranSeen', 'onFor', 'onWrites', 'onNet', 'nowOn', 'nowUnsure', 'scpNone', 'scpNotCut', 'scpOnlyFailed',
-    'scpDest', 'scpSignin', 'gbNone', 'gbSrcRemoved', 'gbVMGone', 'gbOff', 'gbOther', 'wCopy', 'wCopying',
-    'wNotReady', 'wRcvOff', 'wLate', 'wLateWaited', 'wAgain', 'wBusy', 'wEnding', 'wNetBack', 'wSrcBack',
+    'scpDest', 'scpSignin', 'siAgain', 'gbNone', 'gbSrcRemoved', 'gbVMGone', 'gbOff', 'gbOther', 'wCopy', 'wCopying',
+    'wNotReady', 'wRcvOff', 'wLate', 'wLateWaited', 'wAgain', 'wBusy', 'wLeft', 'wEnding', 'wKept', 'wNetBack', 'wSrcBack', 'wSrcStill',
     'wUpdate', 'wDisks', 'wDisksLeft', 'wDisksBad', 'wNotNow', 'wNotNowThen', 'wWave', 'wWaveOther',
+    'aheadWho', 'aheadDo', 'aheadEvery', 'aheadWait', 'aheadGone', 'aheadBack', 'aheadAll', 'aheadNone', 'wSilent', 'wCert', 'answersAgain', 'wOrders', 'wOrdersFirst', 'ordersAgain', 'obFail', 'obOrder', 'obTwice', 'obOpen', 'obLook', 'obLater',
+    'pwIs', 'pwLine', 'pwOther', 'pwCut', 'pwCheck', 'pwLook', 'pwHeld', 'pwFailed', 'pwBack', 'pwImage',
     ['dDc', 'this machine is a domain controller, and as set up its source keeps running'],
     ['dLive', 'the last copy of this machine ('], ['dMoment', 'this machine is read while it runs, and '],
     ['dMomentFinal', 'the final copy of {at} is not of one point in time: '],
-    ['dPause', 'this machine\'s writes are to be paused for its final copy'],
+    ['dPause', 'this machine\'s writes are to be paused for its final copy'], 'moOff', 'moDisks', 'moKernel', 'moFast', 'moSame', 'moUnknown', 'moOf', 'moParts', 'moIt', 'rlLicence',
     ['dStay', '{disks}: this machine uses them, and they cannot be copied the way it is read. '], 'dUnread',
-    'dLong', 'gPart', 'gActive', 'gNotReady', 'gWait', 'gPaused', 'gStopping', 'gNoCopy', 'gFailed', 'gTest',
+    'dLong', 'gPart', 'gActive', 'gNotReady', 'gWait', 'gNotReadyN', 'gPage', 'gPaused', 'gStopping', 'gNoCopy', 'gWasBack', 'gWasBackUp', 'gFailed', 'gTest',
     'gAllDone', 'gNone', 'gGoesOn', 'gNoRetry', 'gNoneFailed', 'gNoneBehind', 'gNoLeave', 'gNoTry', 'gNoCut',
-    'gTooLate', 'gStartFail', 'gWentBack', 'gByItself', 'whenOff', 'whenSvc', 'gRuns', 'hCopyTries', 'hCopy',
-    'hLog', 'hLate', 'hNotUp', 'hRan', 'hSrc', 'hNoNet', 'hSvc', 'hTooLate', 'hBack', 'hStart', 'wtTurn',
-    'wtTurnAfter', 'wtTurnAt', 'wtYield', 'wtMake', 'wtMakeSilent', 'wtColl', 'wtCollDo', 'wdUpdated',
-    'wdRemoved', 'wtCollNew', 'wtHost', 'wtWave', 'wtPc', 'wtPcLine', 'wtAgent', 'wtFor', 'thFree', 'thAfter',
-    'thDoes', 'thOn', 'wBusySaid', [/^cluster (\S+)$/, 'qw.cluster', 'name'],
-    [/^the site of (\S+)$/, 'qw.site', 'name'], [/^this manager \(all copies together\)$/, 'qw.all'], 'gtSame',
-    'dLost', 'dStill', 'dKilled', 'dSrcOff', 'dRdOff', 'dPcOff', 'dNoWord', 'dRdNew', 'dRdNew2', 'dRdNone',
-    'dMgr', 'dMgrFinal', 'dMgrOn', 'dNoFirst', 'dNoWait', 'dNoColl', 'dNoRd', 'dRdLate', 'agCopy', 'agCut',
+    'gUndo', 'gUndoOff', 'gBackOff', 'gBackRuns', 'gBackNone', 'gBackGone', 'gBackCut', 'gBackOn', 'gBackNow', 'gBackPart', 'gUndoDc', 'gUndoDcWhy', 'gUndoType', 'gRunsNow', 'ggUp', 'ggImage', 'ggNoSwitch', 'ggAgain', 'ggStill', 'ggNotGot', 'gStartFail', 'gWentBack', 'gByItself', 'upChosen', 'upSrcOff', 'upCheck', 'upTools', 'upWaitHand', 'upWaitRuns', 'upWait', 'whenOff', 'whenSvc', 'gRuns', 'hCopyTries', 'hCopy',
+    'hLog', 'hLate', 'hNotUp', 'hRan', 'hSrc', 'hNoNet', 'hSvc', 'hTooLate', 'hBack', 'hStart', 'hNotOff', 'wtTurn',
+    'wtTurnAfter', 'wtTurnAt', 'wtYield', 'wtMake', 'wtMakeSilent', 'imgUp', 'wtColl', 'wtCollDo', 'wdUpdated',
+    'wdRemoved', 'wtCollNew', 'wtHost', 'wtPc', 'wtPcLine', 'wtPcOff', 'wtAgent', 'wtFor', 'thFree', 'thLeft', 'thLeftDo', 'thAfter', 'thPlace', 'thPlaceDo', 'tmNone', 'tmStart', 'tmNever', 'tmThen', 'tmThenOn', 'tmPlan', 'tmPlanThen', 'tmAhead', 'tmAheadOn', 'tmSmall',
+    'stChg', 'stNext', 'stAlso', 'stNextBut', 'stNextGo', 'stNoLim', 'stLim', 'stTimes0', 'stTimes', 'stPath',
+    'stPlain', 'stPack', 'stNormal', 'stNoWay', 'stLow', 'stWay', 'stFirstNow', 'stFirstAt', 'stFrz', 'stNoFrz',
+    'stFrzNot', 'stHold', 'stHoldNo', 'stHoldYes2', 'stHoldNo2', 'stSet', 'stSetNo', 'stSvcNo', 'stSvc', 'stSvcRight',
+    'stSvcLate', 'stShut', 'stOpen', 'stShutAuto', 'stStart', 'stStartNo', 'stStartNo2', 'stPair', 'stPairNo',
+    'stHand', 'stHandNo', 'stAgent', 'stAgentNo', 'stMac', 'stMacNo', 'stUuid', 'stUuidNo', 'stVio', 'stVioNo',
+    'stDisp', 'stDispAuto', 'stTpm', 'stTpmNo', 'stTpmSrc', 'stCpu', 'stCpuEven', 'vmCpuEven', 'stMem', 'stPd', 'stPdBoth', 'stPdNo',
+    'stNewDisk', 'stNewFold', 'stNewShare', 'stCopied',
+    'thDoes', 'wBusySaid', [/^cluster (\S+)$/, 'qw.cluster', 'name'],
+    [/^the site of (\S+)$/, 'qw.site', 'name'], [/^this manager \(all copies together\)$/, 'qw.all'], [/^wave (\S+)$/, 'qw.wave', 'name'], 'gtSame',
+    'dLost', 'dStill', 'dJust', 'dNoLine', 'dStopped', 'dKilled', 'dNotBegun', 'dSrcOff', 'dRdOff', 'dPcOff', 'dNoWord', 'dRdNew', 'dRdNew2', 'dRdNone',
+    'dMgr', 'dMgrFinal', 'dMgrOn', 'dFell', 'dNoFirst', 'dNoWait', 'dNoTurn', 'dNoColl', 'dNoRd', 'dRdLate', 'dRdLateOn', 'agCopy', 'agCut',
     'wtRd', 'wtRdRest', 'agLink', 'agHeld', 'agGone', 'agSpace', 'agScp', 'agRecord', 'agMoved',
+    'agNoLive', 'agNoShadow', 'agNoRead', 'agCauseGone', 'agCopyFirst',
     ['lgOffSet', 'changed-block tracking is switched off in Settings'],
     ['lgOffSet2', 'changed-block tracking is switched off in hcimig\'s settings'],
     ['lgOffRec', 'the source\'s record of what changed is switched off for this kind of source (Settings) or this machine'],
@@ -655,64 +865,130 @@
     ['lgNoRec', 'the last copy left no record of what was written that the next one can use ('],
     ['lgHvVer', 'this VM\'s configuration version is {v}: every copy compares the whole disk'],
     ['lgHvNoVer', 'Hyper-V did not report this VM\'s configuration version'],
-    ['lgHvChk', 'checkpoints are turned off for this VM'],
+    ['lgHvChk', 'checkpoints are turned off for this VM'], ['hvChkOff', 'checkpoints are turned off for VM "{name}"'],
     ['lgScpOff', 'changed-block tracking is off for this VM on the platform'], 'dnBoots', 'dnBoots0',
-    'dnVirtio', 'dnIde', 'dnHidden', 'dnHciLinux', 'dnHciLinuxDo', 'dnHciIde', 'dnHciIde2', 'dnSlow',
+    'dnVirtio', 'dnIde', 'dnHidden', 'dnHciLinux', 'dnHciLinuxDo', 'dnHciIde', 'dnHciIde2', 'dnSlow', 'dnSlowNot',
     'dnHciVblk', 'dnHciVblk2', 'dnNetSched', 'dnNetSet', 'dnNetBad', 'dnNetMute', 'dnNetDhcp', 'dnNetNot',
     'dnNetNotDo', 'dnNetOff', 'dnOld', 'dnOldSched', 'dnOldNow', 'dnOldMute', 'dnOldFail', 'dnOldHand',
     'dnOldNet', 'dnTools', 'dnToolsNot', 'dnToolsNo', 'dnToolsNoDo', 'dnToolsSeen', 'dnToolsRe', 'dnToolsMute',
     'dnToolsMuteDo', 'dnToolsLast', 'dnToolsCon', 'dnToolsGone', 'dnToolsEnd', 'dnToolsEndW', 'dnToolsTry',
-    'dnToolsFail', 'dnToolsFailDo', 'dnToolsRun', 'dnNoNet', 'dnNoteAge', 'dnNoteAge2', 'dnHandOff',
+    'dnToolsFail', 'dnToolsFailDo', 'dnToolsRun', 'dnNoNet', 'dnNoteAge', 'fcNoteAge', 'dnNoteAge2', 'dnHandOff', 'dnHandStop', 'dnHandTake', 'vmOld', 'vmOldDo', 'vmOldHand', 'isPaused',
     'dnHandDisk', 'dnHandDisk2', 'dnHandIde', 'dnHandIde2', 'dnHandNic', 'ckOrder', 'ckOrderScp', 'ckOrder2',
-    'ckManual', 'ckLeftOff', 'ckNotStarted', 'ckRuns', 'ckRunsScp', 'ckScpNot', 'ckScpLook', 'ckOff', 'ckOffDo',
-    'ckGone', 'ckNoWord', 'ckWait3', 'ckWait2a', 'ckWait2b', 'ckWait2c', 'ckWait1a', 'ckWait1b', 'ckWait1c',
-    'ckCannot', 'ckUpTools', 'ckUpSelf', 'ckUpNet', 'ckUp', 'ckLooksNow', 'ckPart', 'ckParts', 'ckSvc',
-    'ckSvcDo', 'ckRefDo', 'ckRefSeen', 'ckMute', 'ckMuteDo', 'ckMuteSeen', 'ckSvcSeen', 'ckMuteLease',
-    'ckMuteLease2', 'ckMuteBoth', 'ckMuteBoth2', 'ckMuteNew', 'ckMuteNew2', 'ckCardsAt', 'ckCardsMute',
+    'ckManual', 'ckLeftOff', 'ckLeftOffToo', 'ckWasOff', 'cutSrcRan', 'ckNotStarted', 'ckRuns', 'ckItRuns', 'ckRunsScp', 'ckScpNot', 'ckScpLook', 'ckOff', 'ckOffDo',
+    'ckGone', 'ckNoWord', 'ckUnseenYet', 'ckUnseen', 'ckUnseenNet', 'ckUnseenDo', 'ckUnseenMark',
+    'fcRuns', 'fcGone', 'fcMute', 'fcAgain', 'fcNot', 'fcDo', 'fcBack', 'fcBackCut', 'fcBackImg', 'fcBackNot', 'fcAnswers', 'fcAnswersNot',
+    'fcAnswersDo', 'fcSrc', 'fcSrc0', 'fcThere', 'fcThereVm', 'fcThereImg', 'fcThereDo', 'fcWent', 'fcRowLive', 'fcRowMixed',
+    'fcRowDo', 'fcNone', 'fcWhen', 'fcHeld', 'fcWhole', 'fcSrcOn', 'fcRcv', 'fcZeros', 'fcDisks', 'fcChanged',
+    'mkNotDone', 'mkAlready', 'mkChecked', 'mkNote', 'mpCount', 'mpNotOpen', 'mpNotMarked', 'mpNoMachine', 'mpGone', 'mpAgain', 'mpNotDone', 'ckWait3', 'ckWait2a', 'ckWait2b', 'ckWait2c', 'ckWait1a', 'ckWait1b', 'ckWait1c',
+    'ckCannot', 'ckUpTools', 'ckUpLate', 'ckUpSelf', 'ckUpNet', 'ckUp', 'ckLooksNow', 'ckPart', 'ckParts', 'ckSvc',
+    'ckSvcDo', 'ckLocked', 'ckLockedDo', 'ckRefDo', 'ckRefSeen', 'ckMute', 'ckMuteDo', 'ckMuteMac', 'ckBarred', 'ckBarredDo', 'ckMuteSeen', 'ckSvcSeen', 'ckMuteLease',
+    'ckMuteLease2', 'ckMuteBoth', 'ckMuteBoth2', 'ckRefAll', 'ckRefAll2', 'ckMuteNew', 'ckMuteNew2', 'ckCardsAt', 'ckCardsMute',
     'ckCardsYet', 'ckCardsDhcp', 'ckCardsNot', 'ckCardsLog', 'ckCardsOff', 'ckCardsOwn', 'ckCardsOwn2',
     'ckCardsPlat', 'ckCardsSet', 'ckCardsBut', 'ckCardsButDo', 'ckCardsMiss', 'ckCardsMissDo', 'ckCardsSome',
-    'ckCardsSomeDo', 'ckCardsSaid', 'ckCardsWere', 'ckCardsHas', 'ckIpLease', 'ckIpNone', 'ckIpAll', 'ckIpAll2',
+    'ckCardsSomeDo', 'ckCardsSaid', 'ckCardsWere', 'ckCardsRest', 'ckCardsHas', 'ckIpLease', 'ckIpNone', 'ckIpAll', 'ckIpAll2',
+    'ckNewSet', 'ckNewYet', 'ckNewNot', 'ckNewNotDo', 'ckNewOld', 'ckNewNone', 'ckNewAll', 'ckNewHand',
+    'ckNewMiss', 'ckNewMute', 'ckNewLooks', 'ckNewMuteDo', 'ckNewNoWay', 'ckNewFiles', 'ckNewFilesDo',
+    'naWay', 'naWayCopy', 'naLaterCut', 'naLaterCopy', 'naHeld', 'naOver', 'naAsIs', 'naTwo', 'naCard', 'naAlone', 'naNot', 'naBits', 'naLen', 'naEdge', 'naGw',
+    'naGwOut', 'naGwSame', 'naDns', 'naSub', 'naSubGw', 'naTaken',
+    'cpRange', 'cpAlone', 'cpOut', 'cpIso', 'cpWay', 'cpNet', 'cpLeftOff', 'cpLeftOn',
     'ckIpMiss', 'ckIpMiss2', 'ckIpMissDo', 'ckDisksHid', 'ckDisksHidDo', 'ckDisksOn', 'ckDisksOn2',
-    'ckDisksOff', 'ckDisksOffDo', 'ckDisksNo', 'ckAddrOff', 'ckAddrOffDo', 'ckAddrLate', 'ckAddrLateDo',
-    'ckAddrAny', 'ckAddrAnyDo', 'ckUnfit', 'ckUnfitDo', 'ckLease', 'ckLeaseDo', 'ckLeaseOr', 'ckSrcOff',
-    'ckSrcNet', 'ckSrcNoOff', 'ckSrcNoNet', 'ckSrcMute', 'ckSrcDo', 'ckSrcDo2', 'ckSvcSame', 'ckSvcBoth',
+    'ckDisksOff', 'ckDisksOffDo', 'ckDisksNo',
+    'dvSeesAll', 'dvHasDo', 'dvOff', 'dvOffDo', 'dvOffs', 'dvLockedDo', 'dvMovedDo', 'dvFewer', 'dvFewerDo', 'dvLook', 'dvPool', 'dvLostDo', 'dvMountAll', 'dvHandDo', 'dvMount', 'dvCluster',
+    // A list of drives ends with its own sentence.
+    [/^this is not an hcimig backup file$/, 'hk.rs.notJson'],
+    // What the mapping rules are refused for, as they stand in their form.
+    [/^rule (\d+) has no name$/, 'rules.no.name', 'n'],
+    [/^there are two rules called "(.+)"$/, 'rules.no.two', 'name'],
+    [/^rule (.+) says nowhere to go: .+$/, 'rules.no.where', 'name'],
+    [/^rule (.+): the name pattern "(.+)" is not valid$/, 'rules.no.pattern', 'name', 'v'],
+    [/^rule (.+): the (?:tag|attribute) "(.+)" has an empty side: .+$/, 'rules.no.side', 'name', 'v'],
+    [/^rule (.+): an application group needs a name of letters.+ and a tier from 1 to (\d+)$/, 'rules.no.group', 'name', 'n'],
+    [/^the backup is of an earlier release and does not hold the manager's certificate: this manager keeps its own.+$/, 'hk.rs.cert'],
+    [/^every drive of the old machine is there: ((?:(?!\. ).)+)$/, 'ms.dvAll', 'list'],
+    [/^missing on the new VM: ((?:(?!\. ).)+)$/, 'ms.dvGone', 'list'],
+    [/^not mounted on the new VM: ((?:(?!\. ).)+)$/, 'ms.dvNoMount', 'list'],
+    [/^locked by BitLocker on the new VM: ((?:(?!\. ).)+)$/, 'ms.dvLocked', 'list'],
+    [/^without a drive letter on the new VM: ((?:(?!\. ).)+)$/, 'ms.dvBare', 'list'],
+    [/^by another drive letter on the new VM: ((?:(?!\. ).)+)$/, 'ms.dvMoved', 'list'],
+    [/^its system has these drives: ((?:(?!\. ).)+)$/, 'ms.dvHas', 'list'],
+    [/^its system sees all (.+?) disks of the new VM, with these drives: ((?:(?!\. ).)+)$/, 'ms.dvSees', 'n', 'list'],
+    [/^\/etc\/fstab there names what the new VM does not have: ((?:(?!\. ).)+)$/, 'ms.dvLost', 'what'],
+    [/^In \/etc\/fstab there, but not mounted: ((?:(?!\. ).)+)$/, 'ms.dvFstab', 'list'],
+    [/^Mounted by hand on the old machine: ((?:(?!\. ).)+)$/, 'ms.dvHand', 'list'],
+    'ckAddrOff', 'ckAddrOffDo', 'ckAddrLate', 'ckAddrLateDo',
+    'ckAddrAny', 'ckAddrAnyDo', 'ckUnfit', 'ckUnfitDo', 'ckNotPrep', 'ckLease', 'ckLeaseDo', 'ckLeaseOr', 'ckSrcOff',
+    'ckSrcNet', 'omOn', 'omOnAgent', 'omNetAgent', 'omOnDo', 'omStill', 'omNot', 'omNotDo', 'omDid', 'omOffWas', 'omOff',
+    'omRemoved', 'omMute', 'omRdr', 'omConn', 'omNoTake', 'omNoWord', 'orNotCut', 'orNoNew', 'orGone', 'orFile', 'orNoVm', 'orBusy', 'orOff',
+    'orKnow', 'orAgain', 'orAgainDone', 'orAgent', 'orMute', 'orConn', 'orImage', 'orColl', 'orHv', 'orSign', 'ckSrcNoOff', 'ckSrcNoNet', 'ckSrcMute', 'ckSrcDo', 'ckSrcDo2', 'ckSvcSame', 'ckSvcBoth',
     'ckSvcBothDo', 'ckSvcBothDo2', 'ckSvcNo', 'ckSvcNoDo', 'ckHook', 'ckHookDo', 'ckPorts', 'ckAcc1', 'ckAccN',
-    'ckRef1', 'ckSrvNo', 'ckNoAns', 'ckAsked', 'ckEvery', 'ckThereToo', 'ckPartly', 'ckNotYetOn', 'ckAgain',
+    'ckRef1', 'ckSrvNo', 'ckNoAns', 'ckAsked', 'ckEvery', 'ckElse', 'ckVlans', 'ckVlans2', 'ckThereToo', 'ckPartly', 'ckNotYetOn', 'ckAgain',
+    'udSaid', 'udBack', 'udNotYet', 'udLook', 'udNot', 'udMay', 'wmOther', 'udLookDo', 'udLost', 'udSays', 'udSaidNot', 'udLookAt', 'udAsk', 'udCannot', 'udLookIt', 'udWaits', 'udWaitsNot',
+    // Several of them may follow each other: the ports of one end before "open now".
+    [/^The server that stands in for this one \((.+?)\) has ((?:(?! open now).)+) open now$/, 'ms.wmHas', 'name', 'ports'],
+    [/^A server that stands in for this one has ((?:(?! open now).)+) open now$/, 'ms.wmHasNo', 'ports'],
+    'wsAll', 'wsOne', 'wsOf', 'wsNotOne', 'wsNot', 'wsAgain', 'wsDoAddr', 'wsDoOne', 'wsDo', 'wsRest', 'wsCannotOne', 'wsCannot', 'wsLater', 'wsAskOne', 'wsAsk', 'wsBroken',
+    'wsErr', 'wsNone', 'wsBound', 'wsToTo', 'wsTo', 'wsMore', 'wsWaitAsk', 'wsWait',
+    'usAll', 'usOne', 'usOf', 'usNotYet', 'usNever', 'usAtWork', 'usAtWorkNew', 'usServers', 'usServersDo', 'usPort', 'usNet', 'usWay', 'usWayNew',
+    'csAll', 'csOne', 'csSomeOne', 'csSome', 'csOf', 'csNotYet', 'csNever', 'csServersDo', 'csOld', 'csOldDo', 'csOldOn', 'csOut', 'csOutWas', 'csOutDo', 'csNet', 'csNetDo', 'csSilent', 'csSilentWas', 'csSilentDo', 'csSilentDoNew',
+    'owRow', 'owWhat', 'owDo', 'srAll', 'srOne', 'srBegun', 'srOf', 'srWait', 'srWas', 'srLook', 'srLookN', 'ncRight', 'ncBefore', 'ncSet', 'ncWait', 'ncWas', 'ncLookMgr', 'ncLook', 'dkWait', 'dkNobody', 'dkOpen', 'dkOld', 'dkRuns', 'pnPublic', 'pnSet', 'pnFind', 'pnOld', 'pnDomain', 'pnRest', 'pnGone', [/^Not seen running there yet: ((?:(?!\. ).)+)$/, 'ms.dkPort', 'what'],
+    'acHost', 'acAvma', 'acNewKey', 'acKms', 'acOem', 'acMoved', 'acYes', 'krOne', 'krOneRoom', 'krMany', 'krManyRoom', 'krReady', 'krFailed', 'adAdded',
+    [/^(.+) ahead of (the manager's|those of the source machines|the right time)$/, 'clock.ahead', 'n', 'whose'],
+    [/^(.+) behind (the manager's|those of the source machines|the right time)$/, 'clock.behind', 'n', 'whose'],
+    [/^the manager's$/, 'clock.mgr'], [/^those of the source machines$/, 'clock.srcs'], [/^the right time$/, 'clock.right'], 'pfCalls', 'pfCallsDo', 'pfCallsSite', 'pfCallsSiteDo',
     'ckOnNet', 'ckNoYet', 'ckNext', 'ckNotLook', 'ckLookOff', 'ckLookOffS', 'ckNoAddr', 'ckLeaseNew',
-    'ckSrcThere', 'ckLookAt', 'ckFromCopy', 'ckAskedRuns', 'ckOrder0', 'ckLive', 'ckLive2', 'ckLiveDo',
+    'nfNone', 'nfNoneDo', 'nfFw', 'nfFwDo', 'nfBl', 'nfBlDo', 'nfLuks', 'nfLuksDo', 'nfDisks', 'nfDisksDo', 'nfNoSys',
+    'nfNoSysDo', 'nfStop', 'nfStop0', 'nfRepair', 'nfGuide', 'nfAdapt', 'nfAdaptDo', 'nfFilter', 'nfFilterDo',
+    'nfFstab', 'nfFstabDo', 'nfMount', 'nfMountDo', 'nfStopped', 'nfStoppedDo', 'nfDamaged', 'nfDamagedDo', 'nfUnread', 'nfAgain',
+    'nfUpdate', 'nfUpdateDo', 'nfRelabel', 'nfRelabelDo', 'nfFull', 'nfFullDo', 'nfUnrun', 'nfUnrunDo', 'nfRanWin', 'nfRanLin',
+    'nfRanDo', 'nfEnds', 'nfEndsDo', 'nfOpened', 'nfOpenedDo', 'nfFirst', 'nfMuteWin', 'nfMuteWinDo',
+    'nfMuteLin', 'nfMuteLinDo', 'nfIde', 'nfMem', 'nfFile', 'nfDriver', 'nsAsks', 'nsHand', 'nsSame', 'nsOff',
+    'nsWaits', 'nsSlow', 'nsLooks', 'nsBack', 'nsBackOff', 'nsKeeps', 'nsImageIn', 'nsTakeOut', 'nsTryHand',
+    'nsGone', 'nsStays', 'nsOwn', 'nsStarted', 'nsLeftOff', 'nsUp', 'nsNo', 'nsNoWrite', 'nsByPerson',
+    'nsWent', 'nsStop1', 'nsStop2', 'nsSilentHand', 'nsSilent', 'nsLate', 'nsOld', 'nsUnread', 'nsReadSlow', 'nsReadFail', 'nsReadOdd', 'nsRow',
+    'nsRowNo', 'nsAgain', 'nsAgain2', 'nsTold', 'nsRuns', 'nsOnlyDone', 'nsAlready', 'nsHandover',
+    'nsNoRecord', 'nsIsUp', 'nsInOrder', 'nsCards', 'nsSrcOn', 'nsNotNow', 'nsDone', 'nsDest', 'at.why',
+    'at.whyBack',
+    'ckSrcThere', 'ckSrcAgain', 'ckOther', 'ckAny', 'ckNoCards', 'ckLookAt', 'ckFromCopy', 'ckAskedRuns', 'ckOrder0', 'ckLive', 'ckLive2', 'ckLiveDo',
     'ckMoment', 'ckMomentDo', 'ckLastFiles', 'ckLastFilesDo', 'wbTail', 'wbTail2', 'wbVm', 'wbVmImg',
-    'wbVmHand', 'wbVmNone', 'wbAgain', 'wbAgain2', 'wbOnly', 'bsAsked', 'bsAskedNet', 'bsAsked2', 'bsOn',
+    'wbVmHand', 'wbVmAway', 'wbVmNone', 'wbAgain', 'wbAgain2', 'wbOnly', 'wbOver', 'wbHolds', 'bsAsked', 'bsAskedNet', 'bsNetBack', 'bsAsked2', 'bsOn',
     'bsNet', 'bsApp', 'bsAppIp', 'bsRan', 'bsRanBack', 'bsRuns', 'bsNetWas', 'bsNetWasBack', 'bsNoNet',
     'bsNoNetDo', 'bsNoOn', 'bsNoOnDo', 'bsAgain', 'bsNot', 'bsNotDo', 'bsInside', 'bsInsideDo', 'bsWait',
-    'bsWaitNet', 'bsNoWay', 'bsNoWayNet', 'bsNoWayNetDo', 'bsNoRec2', 'bsWaitDo', 'bsWaitNetDo', 'bsNoRec',
-    'bsInNet', 'bsInNetDo', 'bsNothing', 'bsAgentGone', 'bsWasOff', 'bsWasOffDo', 'bsImage', 'bsImageDo',
+    'bsWaitCut', 'bsWaitMay', 'bsWaitNet', 'bsNoWay', 'bsNoWayNet', 'bsNoWayNetDo', 'bsNoRec2', 'bsWaitDo', 'bsWaitNetDo', 'bsNoRec',
+    'bsInNet', 'bsInNetDo', 'bsNothing', 'bsAgentGone', 'bsGoneToo', 'bsWasOff', 'bsWasOffDo', 'bsImage', 'bsImageDo',
     'bsFile', 'bsGone', 'bsAgent', 'bsAgentOn', 'wbTrust', 'wbTrustIf', 'bsMayOff', 'bsMayNet', 'bsMayWait', 'bsMayOff2',
     'bsMayNet2', 'bsMayOff3', 'bsMayNet3', 'bsMayDo', 'bsUpSince', 'bsUp', 'bsUpNet', 'bsIsOff', 'bsIsOffDo',
-    'bsIsNet', 'oiNot', 'oiUsed', 'oiFresh', 'oiOld', 'oiStill', 'oiStill2', 'oiStill3', 'oiMoved', 'oiMovedDo',
+    'bsIsNet', 'swSince', 'swWorks', 'swBeginsBy', 'swBegins', 'swOver', 'swTold', 'swSilent', 'swStill',
+    'swBack', 'swRan', 'swLook', 'swNet', 'swNoCut', 'swNoWay', 'swNoWayDo', 'oiNot', 'oiHere', 'oiUsed', 'oiFresh', 'oiOld', 'oiStill', 'oiStill2', 'oiStill3', 'oiMoved', 'oiMovedDo',
     'oiOther', 'oiOwn', 'oiOlder', 'oiOlderDo', 'oiBusy', 'oiBusy2', 'oiData', 'oiData2', 'oiData3', 'oiSmall',
     'otMute', 'otMute2', 'otMuteDo', 'otNetDo', 'otOwn', 'otEdited', 'otVmware', 'otInUse', 'otLeft',
     'otRestarted', 'otFolder', 'otLocked', 'otTime', 'otNo', 'otNo0', 'otSvc', 'otDo', 'crNot', 'crNoBoot',
-    'crYou', 'crWait', 'pfNone', 'pfStay', 'pfStay2', 'pfStay3', 'pfStay4', 'pfStay5', 'pfSet1', 'pfSet2',
+    'crYou', 'crWait', 'crSilent', 'crSilentOn', 'crShow', 'crMade', 'rmDiskRes', 'rmDisk', 'rmMem', 'rmCpu', 'rmAhead', 'rmWorst', 'rmReal', 'rmSelf', 'srGone', 'srGoneWas', 'srGoneWas0', 'srGoneSc', 'srGoneCk', 'srGoneLook', 'srGoneVss', 'srGoneVss2', 'srGoneMrg', 'srKept', 'srRead', 'srReadN', 'srReadDo', 'tbCutAgain', 'tbCutAfter', 'tbCopy', 'tbCopyPause', 'tbCopySrc', 'tbCopyPre', 'tbCompare', 'tbWaited', 'tbLimit', 'tbTurnNo', 'tbTurnNo2', 'tbTurnAt', 'tbTurn', 'tbNoVm', 'tbNoVmCopy', 'tbNoFirst', 'tbNoCut', 'tbNoCopy', 'tbStays', 'tbStaysG', 'tbBefore', 'tbNothing', 'crTaskAt', 'crOn', 'crHalf', 'crHas', 'crSave', 'crNo', 'crUsed', 'crAnother', 'crStart', 'crOrdered', 'crScpEnd', 'gbOffRec', 'crHow', 'crLong', 'crTask', 'pfNone', 'pfStay', 'pfStay2', 'pfStay3', 'pfStay4', 'pfStay5', 'pfSet1', 'pfSet2',
     'pfSet3', 'isWin', 'isWin2', 'isTwice', 'isTwice2', 'isWin3', 'isOut', 'isNone', 'isRole', 'isSome',
-    'isSome2', 'pfHand', 'pfHand2', 'pfHand3', 'enLock', 'enLock2', 'enOpen', 'enOpen2', 'enTpm', 'enBl',
+    'isSome2', 'pfHand', 'pfHand2', 'pfHand3', 'pfIdle', 'pfIdle2', 'pfIdle3', 'bhDesk', 'bhLogin', 'bhManual', 'bhRm', 'bhMount', 'bhAddr', 'bhGate', 'bhRoute', 'bhRouteWin', [/^(\S+), connected to (\S+)$/, 'bh.to', 'name', 'addr'], [/^(\d+) more$/, 'bh.more', 'n'], 'enLock', 'enLock2', 'enOpen', 'enOpen2', 'enTpm', 'enBl',
     'enBlSys', 'enBlKey', 'enBlHave', 'enBlSusp', 'enBlIs', 'enBlAgent', 'enLuksTpm', 'enLuksTpm2', 'enLuks',
     'enAsIs', 'enRoot', 'enRoot2', 'pfBoot', 'pfNoBoot', 'pfSize0', 'pfSect', 'pfSectW', 'pfSectW2', 'pfSectDo',
-    'pfSectL', 'pfSectL2', 'pfNoNic', 'pfUefi', 'pfUefi2', 'pfOneCpu', 'pfOther', 'pfOther2', 'pfOther3',
-    'pfOther4', 'pfOther5', 'pfWin', 'pfWinOld', 'pfWinOld2', 'pfWin2', 'pfWin3', 'pfXen', 'pfXen2', 'pfOff',
-    'pfOff2', 'pfOff3', 'pfOff4', 'pfProg', 'pfProg2', 'pfProg3', 'roDc', 'roDc2', 'roDc3', 'roDc4', 'roGuide',
+    'pfSectL', 'pfSectL2', 'pfNoNic', 'pfNets', 'pfNets2', 'pfNets3', 'pfTags', 'pfTagsNo', 'pfTagsIf', 'pfTagsMake', 'pfTagsAsk', 'pfUses', 'pfUsesDo', 'pfUsesMake', 'pfUsesAsk', 'pfUsesHand', 'pfTrunk', 'pfTrunk2', 'pfOne', 'pfOneAny', 'pfOneNew', 'pfOneTell', 'pfOneStay', 'pfOneEnter', 'pfUefi', 'pfUefi2', 'pfOneCpu', 'pfOther', 'pfOther2', 'pfOther3',
+    'pfOther4', 'pfOther5', 'pfOther6', 'pfOther7', 'pfMac', 'pfMacSet', 'pfMacPlat', 'pfKey', 'pfProgram', 'pfOnUsb', 'pfPort', 'pfCard', 'pfTape',
+    'pfPrinter', 'pfUps', 'pfChoice', 'pfCrypt', 'pfDesk', 'pfDeskOff', 'pfDeskNone', 'pfDeskKey', 'pfFar', 'pfUsb', 'pfUsbDo', 'pfUsbs', 'pfUsbsDo', 'pfWin', 'pfWinOld', 'pfWinOld2', 'pfWin2', 'pfWin3', 'pfXen', 'pfXen2', 'pfOff',
+    'pfOff2', 'pfOff3', 'pfOff4', 'pfProg', 'pfProg2', 'pfProg3', 'dirAgain', 'dirNet', 'dirOther', 'dirKeep', 'dirUnsure', 'dirDo', 'roDc', 'roDc2', 'roDc3', 'roDc4', 'roGuide',
     'roMem', 'roRuns', 'roHasRole', 'roSet', 'roHas', 'roSet2', 'roSet3', 'roDb', 'roDbFix', 'roDbAfter',
-    'roDbAfter2', 'roWrStop', 'roWrOff', 'roWrWill', 'roWrDid', 'roWrNone', 'roWrFail', 'roWrOut', 'roClean1',
+    'roDbAfter2', 'roWrStop', 'roWrOff', 'roWrNoSh', 'roWrWill', 'roWrDid', 'roWrNone', 'roWrNone2', 'roWrFail', 'roWrOut', 'roClean1',
     'roCleanP', 'roAvoid', 'roAvoidP', 'roSelf1', 'roSelf0', 'roNoSrc', 'roDhcp', 'roCa', 'roNum', 'roWhoDfs',
     'roWhoWins', 'roWhoLds', 'roWhoEtcd', 'roEvUnit', 'roWho', 'roNum2', 'roDfsr', 'roEtcd', 'roEtcd2',
-    'roEtcd3', 'roEtcd4', 'roClus', 'roLicN', 'roLic', 'roLic2', 'roLic3', 'roPg', 'roPg2', 'roPg3', 'roPg4',
+    'roEtcd3', 'roEtcd4', 'roClus', 'roLic', 'roLic2', 'roLic3', 'roLic4', 'roLicCard', 'roLicMac', 'roLicId', 'roLicPlace', 'roLicKey', 'roLicKms', 'idGets', 'idOwn', 'idByHand', 'idLate', 'idUpdate', 'idUnknown',
+    // The same in the record of a migration that began under a manager until 2026.12.25.
+    [/^this machine has a (licence service) \((.+?)\) \((.+)\): such licences are mostly bound to the hardware of the machine, and the new VM has other hardware$/, 'ms.roLic', 'what', 'name', 'why'],
+    [/^Ask the maker of the program for a move of the licence, or release it on the old machine, before that is switched off$/, 'ms.roLic2'],
+    [/^Ask their owners before it whether a licence is bound to this machine's hardware$/, 'ms.pfProg3'],
+    [/^A licence that is bound to the MAC addresses alone goes on when the new VM gets the same ones \(this machine's setting keep_mac\)$/, 'ms.roLic3'], 'roPg', 'roPg2', 'roPg3', 'roPg4', 'roMoment', 'roHand', 'roHand2', 'roStandby', 'roStandby2', 'roNode', 'roNode2', 'roNodePg', 'roNodePg2', 'roMirror', 'roMirror2',
+    'roSubs', 'roSubs2', 'roSubs3', 'roOldT', 'roOldT2', 'roOldT3', 'roWhoSends', 'roWhoBoth', 'roWhoTakes', 'roWhoRecv',
     'roSap', 'roSap2', 'roSap3', 'roSap4', 'roMem2', 'roMem3', 'roFiles', 'roFiles2', 'roFiles3', 'roFiles3P',
     'roFiles4', 'gnCpu', 'gnCpu2', 'gnCpu2b', 'gnCpuNeed', 'gnCpu3', 'gnFilter', 'gnFilter2', 'gnFilter3',
-    'gnRoom', 'gnRoom2', 'gnRoom3', 'gnOra', 'gnOra2', 'gnOra3', 'gnOra4', 'gnVbs', 'gnVbs2', 'gnHib', 'gnHib2',
-    'gnHib3', 'gnWf', 'gnWfU', 'gnWfE', 'gnWfF', 'gnWf2', 'gnWf3', 'gnAct', 'gnActO', 'gnActR', 'gnAct2',
-    'gnAct3', 'gnGuard', 'gnGuard2', 'gnGuard3', 'ntMount', 'ntDrives', 'ntOpen', 'ntOpen2', 'ntSoft',
+    'gnRoom', 'gnRoom2', 'gnRoom3', 'gnOra', 'gnOra2', 'gnOra3', 'gnOra4', 'gnVbs', 'gnVbs2', 'gnVbs3', 'gnVbs4', 'gnHib', 'gnHib2',
+    'gnHib3', 'gnWf', 'gnWfU', 'gnWfE', 'gnWfF', 'gnWf2', 'gnWf3', 'gnAct', 'gnActO', 'gnActR', 'gnAct2', 'gnOem', 'gnOem2', 'gnOem3', 'gnOem4', 'gnAct3', 'gnAvma', 'gnNoPw', 'gnGuard', 'gnGuard2', 'gnGuard3', 'ntMount', 'ntDrives', 'ntSan', 'ntSan2', 'ntSan3', 'ntSan4', 'ntPaths', 'ntPaths2', 'ntBond', 'ntBond2', 'ntBond3', 'ntBond4', 'ntById', 'ntById2', 'ntUdev', 'ntUdev2', 'ntUdev3', 'ntAsm', 'ntAsm2', 'ntOpen', 'ntOpen2', 'ntSoft',
     'ntSoft2', 'ntRoom', 'ntRoom2', 'ntClusFs', 'ntClus', 'ntClusW', 'ntPiece', 'nvEnc', 'nvTpl', 'nvFilter',
     'nvFilter2', 'nvFilter3', 'nvFilter4', 'nvStand', 'nvStand2', 'nvSnap', 'nvClone', 'nvNo', 'nvLow',
-    'nvLow2', 'nhSecure', 'nhSecure2', 'nhMem', 'nhClus', 'nhClus2', 'nhClus3', 'nhAuto', 'nhAuto2',
+    'nvLow2', 'nvAuto', 'nvAuto2', 'nhSecure', 'nhSecure2', 'nhMem', 'nhClus', 'nhClus2', 'nhClus3', 'nhAuto', 'nhAuto2',
     'nhRestart', 'nhRepl', 'nhChk', 'nhSkip', 'nhShared', 'nhNoFile', 'nhNoOpen', 'nhFc', 'nhFc2', 'nhNone',
     'nhDyn', 'nhDyn2', 'nhDynOff', 'nhDynOff2', 'nhDynOff3', 'nhDynOff4', 'npSkip', 'npPol', 'npPol2', 'npPol3',
     'npPol4', 'npSched', 'npSched1', 'npBack', 'npLeave', 'ckFound', 'ckFound2', 'ckRunAgain', 'ckNoVer',
@@ -742,7 +1018,7 @@
     'ckNxPeIs', 'ckNxPeDo', 'ckNxAhv', 'ckNxEsx', 'ckNxEsxIs', 'ckNxHyp', 'ckNxPick', 'ckNxRole', 'ckNxCopy',
     'ckNxAdmin', 'ckNxSlow', 'ckNxNoIp', 'ckNxIp', 'ckNxPort', 'ckNxPorts', 'ckNxOwn', 'ckNxOwnDo', 'ckNxCvm',
     'ckNxCvm2', 'ckNxCvm3', 'ckNxDl', 'ckNxV3', 'ckNxV3Odd', 'ckNxV3Do', 'ckNxNoColl', 'ckNxNoCollDo',
-    'ckNxKept', 'ckNxKept2', 'ckHvAdmin', 'ckHvPs', 'ckHvPsDo', 'ckHvList', 'ckHvMod', 'ckHvRight',
+    'ckNxKept', 'ckNxKept2', 'ckHvAdmin', 'ckHvLate', 'ckHvPs', 'ckHvPsDo', 'ckHvList', 'ckHvMod', 'ckHvRight',
     'ckHvRightDo', 'ckHvPick', 'ckHvPickDo', 'ckHvChk', 'ckHvChkDo', 'ckHvRoom', 'ckHvOldRp', 'ckHvLeft',
     'ckHvMaybe', 'ckHvMaybeDo', 'ckHvNoAsk', [/^the VM (\S+)$/, 'check.on.vm', 'vm'],
     [/^the datastore (\S+)$/, 'check.on.ds', 'ds'],
@@ -756,12 +1032,15 @@
     [/^(?:could not reach \S+: )?(?:(?:Get|Post|Put|Head|Delete) "\S+": )?dial tcp (\S+): (?:i\/o timeout|connect: (?:connection|operation) timed out)$/, 'net.silent', 'addr'],
     [/^(?:could not reach \S+: )?(?:(?:Get|Post|Put|Head|Delete) "\S+": )?dial tcp (\S+): connect: connection refused$/, 'net.refused', 'addr'],
     [/^(?:could not reach \S+: )?(?:(?:Get|Post|Put|Head|Delete) "\S+": )?dial tcp (\S+): connect: (?:no route to host|network is unreachable|host is down)$/, 'net.noWay', 'addr'],
+    [/^cannot reach the destination VM at (.+?) and no relay is allowed for this job(?:: open that port .*)?$/, 'net.direct', 'addr'],
     [/^(?:Get|Post|Put|Head|Delete) "https?:\/\/([^\/"]+)[^"]*": (?:net\/http: request canceled.*|context deadline exceeded.*)$/, 'net.slow', 'addr'],
     [/^(?:could not reach (\S+): )tls: first record does not look like a TLS handshake$/, 'net.noHttps', 'addr'],
     'cnReach', [/^.*vSphere fault InvalidLogin.*$/, 'net.wrongPw'],
     [/^(?:GET|POST) \S+: HTTP 401 .*$/, 'net.wrongPw'],
     [/^SCP refused [A-Z]+ \S+: .* \(HTTP 401, .*$/, 'net.wrongKeys'], 'siHciNo', 'siHci2fa', 'hsSilent',
     'huTry', 'huTry2', 'huSame', 'kpCut', 'kpCopy', 'kpPlan', 'kpHeld', 'kpLost', 'kpSoon', 'kpNot',
+    'hvMerges', 'hvFileAway', 'opWait', 'opHvMerge', 'opHvChk', 'opScpAnswer', 'opScpOldSnap', 'opScpCbt', 'opScpAsked',
+    'opScpBackup', 'opScpBroken', 'opScpLater', 'opScpOpen', 'opScpSnap', 'opScpLock', 'opNet',
     'coUpdating', 'coSilent', 'coWhereNx', 'coWhereScp', 'coWhereVs', 'coFailedFirst', 'coHas', 'coCluster',
     'coPool', 'coHost', 'coDeploying', 'coNone', 'coUpBusy', 'coUpBusy2', 'coUpNever', 'coLate', 'coNewLate',
     'coNewGone', 'coRestart', 'coRestart2', 'coDelErr', 'coIsoErr', 'coIsoUp', 'coOldDel', 'coNewMake',
@@ -770,7 +1049,7 @@
     'hcDest2', 'hcCol', 'hcRuns', 'hcState', 'hcNoCd', 'hcNoNic', 'hcNoDisk', 'hcById', 'hcIsoNow', 'hcIsoPct',
     'hcCdNow', 'hcStart', 'hcStarted', 'hcLate', 'hcIsoErr', 'hcCdErr', 'hcStartErr', 'hcBackNow', 'hcBackErr',
     'hcBackSign', 'hcBackWait', 'hcBackGone', 'hcBackOff', 'hcBackRuns', 'hcBackSame', 'hcBackDone',
-    'hcRunsOwn', 'hcRunsOwn2', 'hcNotOurs', 'hcBusy', 'hcBackAlready', 'hcUnfinished',
+    'hcRunsOwn', 'hcRunsOwn2', 'hcNotOurs', 'hcBusy', 'hcBackAlready', 'hcNeedCut', 'hcNeedCopy', 'hcNeedOnly', 'hcPutBack', 'hcStands',
     ['hcIn', 'reports in as a source; its disks are only read'], 'hcInAgain', 'hcOffLeft', 'hcOffNotYet',
     'hcOffBack', 'hcOffIde', 'hcOffMore', 'hcSetWait', 'hcSetAgain', 'hcKeepMac', 'hcKeepConn', 'hcWhyDone',
     'hcWhyDel', 'hcWhySrc', 'hcWhyPrep', 'hcWhyBack', 'hcBk1', 'hcBk2', 'hcBk3', 'hcBk4', 'hcBkNone',
@@ -779,20 +1058,68 @@
     'plKylin', 'plWin16', 'plWin10', 'plWin12', 'plWin08', 'plWin03', 'plNever', 'plVista', 'plXp',
     'plWhichWin', 'plWhichLin', 'plCent8', 'plCent5', 'plCent', 'plRh5', 'plRh', 'plOra', 'plSu11', 'plSu',
     'plNoOs', 'plAsIs', 'plTpl', 'plPh', 'plNoDisk', 'plNotM', 'plSevUuid', 'plSevBios', 'plSevName', 'plNoVm',
-    'plOtherUuid', 'plOtherPlace', 'plTwice', 'plUnread', 'plWaveName', 'plOrder', 'plNetMap', 'plWinStart',
+    'plOtherUuid', 'plOtherPlace', 'plTwice', 'plUnread', 'plWaveName', 'plOrder', 'plNetMap', 'plAddrAlone', 'plAddrForm', 'plAddrNo', 'plAddrTwice', 'plWinStart',
     'plWinEnd', 'plWinTurn', 'plGroupNo', 'plScope', 'plWaveLate', 'plWaveNew', 'plWaveNot', 'plWaveOff',
     'plDestNo', 'plNoPlan', 'plCannot', 'plWaveNew2', 'plWaveNot2', 'plDestNone', 'plNoRule', 'plManyDest2',
-    'plManyHow', 'plDsAlone', 'plTenNot', 'plDestNot', 'plByList', 'plByWave', 'plByOne', 'plMoveNo',
+    'plManyHow', 'plDsAlone', 'plTenNot', 'plDestNot', 'plByList', 'plByWave', 'plByOne', 'plByRule', 'plByWaveT', 'plBySite', 'plByAll', 'plMoveNo',
     'plWvNote1', 'plWvNote2', 'plWvNote3', 'plRowsGone', 'plRowsBad', 'plMayNot', 'plMayNotAdd', 'plMayNotDel',
     'plFull', 'plNoKeep', 'plKind', 'plNothing', 'plNoAdd', 'plTooBig', 'plTooBig2', 'plTooBig3', 'plTooText',
     'plTooMany', 'plNoMach', 'plLong', 'plCsv', 'plZip', 'plZipNone', 'plXls', 'plNoList', 'plNoCol', 'plBook',
     'plNoName1', 'plNoName', 'plDup', 'btProg', 'btProgStop', 'btProgN', 'btNoBegin', 'btNoBegin2', 'btNotIn',
-    'btStopped', 'btNone', 'btAdded', 'btNoRules', 'btNotYours', 'btNoConn', 'rdDisks', 'rdOldImage',
-    'rdAgentOff', 'rdAgentRun', 'rdNo', 'rdNoKnown', 'rdOldAsk', 'rdLeftNo', 'rdLeftOld', 'rdLeftBusy',
-    'sxHvMay', 'sxVmHold', 'sxVmTrack', 'ckImgRef', 'ckImgMgr', 'hlPass', 'hlShared', 'hlFc', 'hlChk', 'hlClus',
-    'hlRepl', 'hlDyn', 'hlDyn2', 'trkOnly', 'trkOff', 'trkNoUse', 'trkOlder', [/^(\d+) s$/, 'dur.s', 's'],
+    'btStopped', 'btNone', 'btAdded', 'btNoRules', 'btNotYours', 'btNoConn', 'dfGrown', 'dfSet', 'dfCopy', 'dfCount', 'dfGone', 'dfNew', 'dfOther', 'rdDisks', 'rdGrew', 'rdUsb', 'rdOldImage',
+    'rdStart', 'rdStartOld', 'rdNoStart', 'rdTwice', 'rdReadAs', 'onCol', 'onHv', 'rdAgentOff', 'rdAgentRun', 'rdNo', 'rdNoKnown', 'rdOldAsk', 'rdLeftNo', 'rdLeftOld', 'rdLeftBusy',
+    [/^left out by (.+?): it was not ready \([a-z-]+\)$/, 'ms.goLate', 'who'],
+    'gnHeld', 'gnMoment', 'gnPaused', 'gnStay', 'gnShut', 'gnFinal', 'gnTurn', 'gnSends', 'gnSign', 'gnStuckN', 'gnStuck', 'gnLinkN',
+    'gnLink', 'gnLinkFN', 'gnLinkF', 'gnFailF', 'gnAgain', 'gqHave', 'gqNone', 'gqGone', 'gqName', 'gqBusyAdd', 'gqBusyStay', 'gqBusyName', 'gqBusyDel', 'gqBusy', 'gqBusyBack', 'gqCuts', 'gqBacks',
+    'gqTier', 'gqTimes', 'gqOther', 'gqDone', 'gqNow', 'gqMay', 'gqWavePlan', 'gqWaveOff', 'gqWait', 'gqTogether',
+    'gqType', 'gqDcWhy', 'gqDcDo', 'gqNot', 'gqCopy', 'gqNoGo', 'gqGiven', 'gqRan', 'gqRanOr', 'gqRanDo',
+    'gqRanDc', 'gqAlone', 'gqAlone2', 'gqWvHeld', 'gqWvRuns',
+    'gqWvDo', 'gqWvOver', 'gqWvTimes', 'gqWvOther', 'gqWvOther2', 'gqWvRel', 'gqWvStill', 'gqWvNo', 'gqWvFine',
+    'gqWvUndone', 'gqAsk', 'gqNoVm', 'gqVms', 'gqRest', 'gqPick', 'gqSrcOff', 'gqSrcOff2', 
+    'gqList', 'gqNotIn', 'gqC1', 'gqC2', 'gqC3', 'gqC4', 'gqC5', 'gqC6', 'gGave',
+    'hdPrep', 'hdPrepDo', 'hdPrepCopy', 'hdPrepAgain', 'hdNoStart', 'hdUnknown', 'hdDisks', 'hdLack', 'hdNoWhy', 'hdGood',
+    'hdFix', 'hdHook', 'hdHookNo', 'hdHookNoS', 'hdHookMute', 'hdHookDo', 'hdOff', 'hdOffFirst', 'hdHowShut',
+    'hdHowSwitched', 'hdNet', 'hdNetFirst', 'hdBack', 'hdBackOn', 'hdBackNet', 'hdWatch', 'hdWas', 'hdWasLeave',
+    'hdWasStays', 'hdKeptOff', 'hdKeptOffW', 'hdRan', 'hdRanWait', 'hdNothing', 'hdNothing0', 'hdRuns', 'hdSvc',
+    'hdSvcW', 'hdUntil', 'hdStorage', 'hdSvcBack', 'hdMgr', 'hdMgrDo', 'hdUp', 'hdUpNot', 'hdUpRan', 'hdImg', 'hdAll', 
+    'hdTell', 'hdNetNow', 'hdHoUp', 'hdByOne', 'hdHoWait', 'hdHoGrp', 'hdHoReady', 'hdHoOff',
+    'hdHoNet', 'hdHoDo', 'hdHoLost', 'hdHoDoUp', 'hdHoLast', 'hdHoNow', 'hdHoDone', 'hdHoNot', 'hdHoAdmin',
+    'hdHoNoNet', 'hdHoAgain', 'hdHoScp', 'hdLast', 'hdOffFail', 'hdOffFailDo', 'hdSrcRan', 'hdSince', 'hdSrcWhy',
+    'hdSrcDo', 'hdSrcDo2', 'hdSrcOr', 'hdSrcDc', 'hdUnsure', 'hdUnsureDo', 'hdUnsureSelf', 'hdReady', 'hdReadyDo',
+    'hdAsk', 'hdAskNo', 'hdAskNoW', 'hdAskDo', 'hdStop', 'hdStopped', 'hdKept', 'hdCopyStop', 'hdCopyPause',
+    'hdKeptNext', 'hdKeptWhat', 'hdAddr', 'hdAddrStill', 'hdAddrWho', 'hdAddrOut', 'hdAddrSrc', 'hdAddrBy', 'hdAddrDo',
+    'hdGone', 'hdTsCopy', 'hdTsBoot', 'hdTsBootNo', 'hdTsAdapt', 'hdTsDone', 'hdTsAdaptNo', 'hdTsDest', 'hdTsOn',
+    'hdTsOnNo', 'hdTsMgr', 'hdTsMgrVm', 'hdTsMgrEnd', 'hdTsMute', 'hdTsEnd', 'hdImgMgr', 'hdNoDeep', 'hdNoVmAsk',
+    'hdPwd', 'hdMayPause',
+    'peDo', 'peRole', 'peMem', 'peRoom', 'peFull', 'peExists', 'peLicence', 'peSlow', 'peIso', 'peIsoDo',
+    'peIsoAt', 'peWhich', 'peBin', 'peBinScp', 'peScpAuth', 'peScpMay', 'peScpWhat', 'peScpNo', 'peScpKey',
+    'peSnap', 'peSnapAll', 'peSnapOff', 'peMerge', 'peRevert', 'peStore', 'peHost', 'peClone', 'peExport',
+    'peBackup', 'peCpTake', 'peCpApply', 'peCpOff', 'peFiles', 'peHvMerge', 'peRdm', 'peRdmDo', 'peRaw', 'peMulti',
+    'peMultiDo', 'peIscsi', 'peIscsiNet', 'peVirtio', 'peVirtioDo',
+    'hdSrcOn', 'hdPaused', 'hdPausedGo', 'hdPausedCut', 'hdUnpause', 'hdRemTold', 'hdRemGone', 'hdGrpNot',
+    'hdGo1', 'hdGo2', 'hdGo3', 'hdPauseCopy', 'gwMissed', 'gwNone', 'gwWindow', 'gwSignN', 'gwSign', 'gwSlowN', 'gwSlow',
+    'gwNoCopy', 'gwUp', 'gwGave', 'gwStill', 'gwNot', 'gwEmpty', [/^on (\S+): (.+)\. To go ahead that way, start the group's cutover again$/, 'ms.gwLong', 'name', 'why'], [/^on (\S+): (.+)$/, 'ms.gwOn', 'name', 'why'], [/^an admin$/, 'ms.whoAdmin'], [/^account (\S+)$/, 'ms.whoAcct', 'name'], 'guNot', 'guLook', 'guTools', 'guGiven',
+    'guAsk', 'guSays', 'guPort1', 'guPortN', 'guUpText', 'guUp', 'guTools2', 
+    'guWaitRuns', 'guWait', 'goFailed', 'goReach', 'goLate', 'goCut', 'goGone', 'gdNoWait', 'gdWithout', 'gdGood',
+    'gdLongerN', 'gdLonger', 'gdAgain', 'gdStill', 'gdGiveUp', 'gdGoBack', 'gmReady', 'gmReady2', 'gmRestart', 'gmTold', 'gmBack',
+    'gmUp',
+    'sxHvMay', 'sxVmHold', 'sxVmTrack', 'ckImgRef', 'ckImgMgr', 'hvInFile', 'hlPass', 'hlShared', 'hlFc', 'hlChk', 'hlClus',
+    'hlRepl', 'hlCopy', 'hlDyn', 'hlDyn2', 'trkOnly', 'trkOff', 'trkNoUse', 'trkOlder', 'ssBad', 'ssHowWin', 'ssHowLin', 'ssOld',
+    'hdHowNet', 'gvFound', 'gvGroup', 'gvNotOff', 'gvTold', 'gvToldOn', 'gvUndoOff', 'gvUndoNet', 'gvRemoved', 'gvSvc', 'gvSvcDo',
+    'hoOff', 'hoNet', 'hoLate', 'hoLateNew', 'hoLateRuns', 'hoLateDo', 'hoLateDo2', 'hoRuns', 'hoNoCard', 'hoNoCardDo', 'hoSvc', 'hoSrc', 'hoSrcUse',
+    'hoSvcUse', 'hoByOff', 'hoByNet', 'hoStart', 'hoConn', 'hoSelf2', 'hoSelf', 'hoSelfC2', 'hoSelfC', 'hoAgent', 'hoPlat', 'hoQuiet', 'hoDcTaken',
+    'hoDcBack', 'hoDcStay', 'hoLease', 'hoOn', 'hoOnNet', 'hoBefore', 'hoWhile', 'hoStays', 'hoStaysNet', 'suBoth', 'suOff', 'suSays', 'suStays',
+    'suNot', 'suNoWord', 'suStill', 'suByOne', 'suDidOn', 'suDidNet', 'svHold', 'svMute', 'svSays', 'svBack', 'svSelf', 'svSelfDo', 'svDc', 'svDcDo',
+    'svDcLost', 'svRan', 'svRanDc', 'svRanDo', 'svRanDo2', 'svDcRan', 'svDcRanDo', 'svWhyNow', 'svWhyBoot', 'svWhyOther', 'svWhyMute', 'svWhyMute2',
+    'svWhyLost', 'svWhyTold', 'svWhyAway', 'svStill', 'svStillDo', 'svAgain', 'svChosen', 'rsNo', 'rsQ', 'rsDisks', 'rsEmpty', 'rsNone', 'rsShut',
+    'rsReg', 'rsWin', 'rsRam', 'rsLvm', 'rsDirs', 'rsFstab', 'rsKern', 'rsKernQ', 'rsKern0', 'rsIde', 'rsSome', 'rsRo', 'rsFull', 'rsCpu', 'rsCpuDo',
+    'rsVirtio', 'atNic', 'dkFits', 'buWait', 'buSnap', 'buCp', 'buRead', 'buSnapDo', 'buCpDo', 'buRel', 'scpElse', 'scpElseDo',
+    'hoAskLate', 'hoAskNo', 'hoAskNet', 'suAsk', 'rsNoWhy',
+    'tbWith', 'tbPause', 'tbCopied', 'tbBack', 'tbCutAt', 'tbCutPlan', 'srDisk', [/^rule ([^:]+)$/, 'rules.is', 'name'],
+    [/^the default for every site$/, 'ms.plByAll'], [/^the default for ([^:]+)$/, 'ms.plBySite', 'site'], [/^(\d+) s$/, 'dur.s', 's'],
     [/^(\d+) min(?: 0 s)?$/, 'dur.m', 'm'], [/^(\d+) h(?: 0 min)?$/, 'dur.h', 'h'],
-    [/^(\d+) h (\d+) min$/, 'dur.hm', 'h', 'm'], 'minSec', 'underMin', 'noTime'
+    [/^(\d+) h (\d+) min$/, 'dur.hm', 'h', 'm'], [/^(\d+)(?:m0s| minutes?)$/, 'dur.m', 'm'], [/^(\d+)h0m0s$/, 'dur.h', 'h'], [/^(\d+)h(\d+)m0s$/, 'dur.hm', 'h', 'm'],
+    'minSec', 'underMin', 'noTime'
   ];
   var SAID_ROWS = null;
   // saidRows: the table made ready: {key, names, re, whole: it knows all of the sentence, as: how it begins}.
@@ -805,9 +1132,9 @@
       var re = p.map(function (s, i) {
         if (i % 2 === 0) return s.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&');
         names.push(s);
-        // What stands in brackets or in quotes ends where they end.
+        // What stands in brackets or in quotes ends where they end; times and parts, a time, and the name of a group end where the next one begins.
         var a = p[i - 1].slice(-1), z = p[i + 1].charAt(0);
-        return a === '(' && z === ')' ? '((?:[^()]|\\([^()]*\\))+?)' : a === '"' && z === '"' ? '([^"]+)' : '(.+?)';
+        return s === 'times' || s === 'part' ? '([^;]+)' : s === 'at' || s === 'group' ? '((?:(?!\\. ).)+?)' : a === '(' && z === ')' ? '((?:[^()]|\\([^()]*\\))+?)' : a === '"' && z === '"' ? '([^"]+)' : '(.+?)';
       }).join('');
       // own: it begins with a name or a number, which is not the end of the sentence before it.
       return { key: key, names: names, re: new RegExp('^' + re + (whole ? '$' : '')), whole: whole, as: p[0].slice(0, 24), own: !p[0] && !/^wh/.test(p[1]) };
@@ -815,10 +1142,12 @@
       return { key: k, names: [], re: new RegExp('^' + en[k].replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&') + '$'), whole: true, as: en[k].slice(0, 24) };
     })));
   }
-  // torn: a part that runs over the end of its own brackets or quotes into the next sentence.
-  function torn(s) {
+  // torn: a part that runs over the end of its own brackets or quotes into the next sentence, or into
+  // one that begins as its own did (as): "tenant a has …; tenant a has …" is two sentences.
+  function torn(s, as) {
+    if (as && s.indexOf('; ' + as) >= 0) return true;
     for (var i = 0, d = 0; i < s.length; i++) { d += s[i] === '(' ? 1 : s[i] === ')' ? -1 : 0; if (d < 0) return true; }
-    return /". [A-Z]/.test(s);
+    return /[")]\. (?:[A-Z]|hcimig )/.test(s);
   }
   // saidAs: m in the reader's words, or null. whole: only by a row that knows all of m.
   function saidAs(m, whole) {
@@ -827,33 +1156,68 @@
       var r = rows[i], x, v = {};
       if (whole && !r.whole || r.as && m.lastIndexOf(r.as, 0) !== 0) continue;
       x = r.re.exec(m);
-      if (!x || x.slice(1).some(torn) || r.own && /[;.] /.test(x[1])) continue;
-      for (var n = 0; n < r.names.length; n++) v[r.names[n]] = managerText(x[n + 1]); // a part can be one of them itself
+      if (!x || x.slice(1).some(function (y, n) { return r.names[n] !== 'rest' && torn(y, r.as); }) || r.own && /[;.] /.test(x[1])) continue;
+      for (var n = 0; n < r.names.length; n++) v[r.names[n]] = r.names[n] === 'whom' ? whomText(x[n + 1]) : r.names[n] === 'list' ? listText(x[n + 1]) : r.names[n] === 'times' ? HC.times.fromWords(x[n + 1]) : managerText(x[n + 1]); // a part can be one of them itself
       return HC.t(r.key, v);
     }
     return null;
   }
+  // listText: several things that a row knows each, as the choices of a held cutover.
+  function listText(s) { var l = s.split(', ').map(function (p) { return saidAs(p, true); }); return l.indexOf(null) < 0 ? l.join(', ') : managerText(s); }
+  // whomText: for whom a time or a speed was set, as the manager names them: "wave W1, vc-a and all copies".
+  var WHOM = [['machine', /^this machine()$/], ['wave', /^wave (.+)$/], ['site', /^the machines at (.+)$/], ['destination', /^destination (.+)$/], ['all', /^all copies()$/]];
+  function whomText(s) {
+    return listWho(String(s).split(/, | and /).map(function (p) {
+      var w = WHOM.filter(function (k) { return k[1].test(p); })[0];
+      return HC.t('tm.who.' + (w ? w[0] : 'source'), { name: w ? w[1].exec(p)[1] : p });
+    }));
+  }
+  // listWho: several of tm.who.* as one: "a, b and c". In Thai a name brings the space before it.
+  function listWho(l) { return l.map(function (p, i) { return !i ? p : i === l.length - 1 ? HC.t('tm.and') + p : (p.charAt(0) === ' ' ? ',' : ', ') + p; }).join(''); }
   var said = {}, saidN = 0;
+  // toReader: managerText with its times in the zone of this browser, for a sentence that does not stand
+  // in an element of the class server-text (which has them so by itself, ui.js).
+  function toReader(m) { return localTimes(managerText(m)); }
   function managerText(m) {
     m = String(m === undefined || m === null ? '' : m);
     var key = HC.lang() + '\n' + m;
     if (said[key] !== undefined) return said[key];
     var p = plainText(m), s = saidAs(m, false);
     if (s === null && p !== m) s = saidAs(p, false);
+    if (s === null) s = named(p, false);
     if (s === null) s = HC.lang() === 'en' ? p : bySentence(p);
     if (++saidN > 3000) { said = {}; saidN = 0; }
     return (said[key] = s);
   }
-  // bySentence: a text of several sentences that no row knows as a whole, sentence by sentence (the
-  // longest run that a row knows first). What no row knows stays as it came.
+  // inBoth: a sentence that the manager may give in both languages itself (o.why with o.why_th).
+  function inBoth(o, k) { return managerText((HC.lang() === 'th' && o[k + '_th']) || o[k]); }
+  // named: "db01: <a sentence that a row knows>", or a person or a rule in front of it: "an admin: ...", "account noi: ...".
+  function named(m, whole) {
+    var x = /^(an admin|account \S+|rule .{1,64}?|the default for .{1,64}?|(?:Hard disk|disk|SCSI|IDE|SATA|NVMe) [\d:]+|\S{1,80}): /.exec(m), s = x ? saidAs(m.slice(x[0].length), whole) : null;
+    return s === null ? null : (/ /.test(x[1]) && saidAs(x[1], true) || x[1]) + ': ' + s;
+  }
+  // recordText: a line of a machine's record in the reader's words where one row knows all of it. Any
+  // other stays as it was written: a record is not half one language and half the other.
+  function recordText(m) { return HC.lang() === 'en' ? m : saidAs(m, true) || m; }
+  // seeTo: a machine's see_to in the reader's words. Each part begins with what it is (manager/attached.go, attachedWord).
+  function seeTo(m) {
+    var en = HC.i18n.dicts.en, words = Object.keys(en).filter(function (k) { return /^see\.k\./.test(k); });
+    return String(m || '').split('; ').map(function (x) {
+      var k = words.filter(function (w) { return x.lastIndexOf(en[w] + ' ', 0) === 0; })[0];
+      return k ? HC.t(k) + x.slice(en[k].length) : x;
+    }).join(', ');
+  }
+  // bySentence: a text that no row knows as it is, sentence by sentence (the longest run that a row
+  // knows first), each also with its first letter in the other case: the same words stand at the
+  // beginning of a line and inside one. What no row knows stays as it came.
   function bySentence(m) {
     var p = m.split(/(\. |; )/), out = '';
     for (var i = 0; i < p.length; i += 2) {
       var s = null, j = p.length - 1;
       for (; s === null && j >= i; j -= 2) {
         var one = p.slice(i, j + 1).join('').replace(/\.$/, '');
-        if (one === m || !one) continue; // looked for already
-        s = saidAs(one, true);
+        if (!one) continue;
+        s = one === m ? null : saidAs(one, true) || named(one, true); // m itself was looked for already
         if (s === null) s = saidAs(one.charAt(0) === one.charAt(0).toUpperCase() ? one.charAt(0).toLowerCase() + one.slice(1) : one.charAt(0).toUpperCase() + one.slice(1), true);
       }
       if (s === null) { out += p[i] + (p[i + 1] || ''); continue; }
@@ -863,11 +1227,13 @@
     return out;
   }
   // plainText: a manager sentence without the words it carries for the command line ("say --force …",
-  // "hcimig ctl network --dns", "PUT /api/…", "(accept-live yes)"): the console has buttons for those; and
-  // without the name of the part of hcimig that says it ("vmware: …").
+  // "hcimig ctl network --dns", "PUT /api/…", "(accept-live yes)", "say which one (destination)"): the
+  // console has buttons for those; and without the name of the part of hcimig, or of the setting, that
+  // says it ("vmware: …").
   function plainText(m) {
-    return String(m).replace(/^(?:vmware|hyperv|nutanix|scp|hci|iscsi): (?=\S)/, '').replace(/;\s*say --[a-z-]+[^;.]*/g, '').replace(/,\s*(PUT|POST|GET|DELETE) \/api\/[^,)]*/g, '').replace(/,\s*(or )?hcimig ctl [^,)]*/g, '')
-      .replace(/\s*\((accept-live|accept-role|accept-stay-behind|source-after|start-held|test-start) [^)]*\)/g, '');
+    return String(m).replace(/^(?:vmware|hyperv|nutanix|scp|hci|iscsi|keep_uuid|empty_disks): (?=\S)/, '').replace(/;\s*say --[a-z-]+[^;.]*/g, '').replace(/,\s*(PUT|POST|GET|DELETE) \/api\/[^,)]*/g, '').replace(/,\s*(or )?hcimig ctl [^,)]*/g, '')
+      .replace(/\s*\((accept-live|accept-role|accept-stay-behind|source-after|start-held|test-start) [^)]*\)/g, '')
+      .replace(/ \((?:destination|storage_class|create_group|scp)\)(?=:|$)/g, '');
   }
   // (end of SAID)
   // calmKind: the manager's words about a machine that waits or whose pass
@@ -893,6 +1259,18 @@
     var x = typeof t === 'number' ? t : ms(t);
     if (!x) return '';
     return new Date(x).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit', hour12: false });
+  }
+  // soon: a time to come, as short as it is clear: the clock, with its day where that is not today or
+  // tonight ("18:00", "Thu 06:00", "3 Jan 06:00").
+  function soon(t, now) {
+    var x = typeof t === 'number' ? t : ms(t), h = (x - now) / 3600000;
+    if (!x || h < 20) return clock(x);
+    return new Date(x).toLocaleDateString(locale(), h < 144 ? { weekday: 'short' } : { day: 'numeric', month: 'short' }) + ' ' + clock(x);
+  }
+  // localInput: a time as a field for a date and a time takes it.
+  function localInput(t) {
+    var x = typeof t === 'number' ? t : ms(t), d = new Date(x);
+    return !x ? '' : d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + 'T' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
   }
   // zone: the viewer's time zone as a short name ("GMT+7", "UTC"), said
   // beside a time the manager gave so nobody reads it as the manager's.
@@ -961,6 +1339,8 @@
     if (d.toDateString() === y.toDateString()) return HC.t('time.yesterday', { time: clock(x) });
     return d.toLocaleDateString(locale(), { day: 'numeric', month: 'short' }) + ' ' + clock(x);
   }
+  // day: the date alone.
+  function day(t) { var x = ms(t); return x ? new Date(x).toLocaleDateString(HC.lang() === 'th' ? 'th-TH' : 'en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—'; }
   function intervalText(min) {
     min = +min || 0;
     if (!min) return HC.t('sched.manual');
@@ -1038,11 +1418,25 @@
   // (manager/netshut.go). netShutReady: it does so if that is chosen;
   // j.net_shut is what the manager says the job's setting comes to.
   function netShutReady(j, src) {
-    return !!(j && j.net_shut) && winAgent(src) && (src.knows || []).indexOf('net-shut') >= 0;
+    // net_stays: why its agent would leave it open (disks over the network, a cluster).
+    return !!(j && j.net_shut) && winAgent(src) && (src.knows || []).indexOf('net-shut') >= 0 && !src.machine.net_stays;
   }
   function netShut(j, src, after) {
     after = after || sourceAfter(j);
     return (after === 'shutdown' || after === 'disconnect') && netShutReady(j, src);
+  }
+  // directory: what becomes of a domain controller's directory service that is
+  // among the services to stop (manager/roles.go). '': it is not among them.
+  // 'last': the network is shut first, and it runs until the copy has ended.
+  // 'first': it is stopped before the copy, and Windows makes no shadow copy
+  // set then. 'stopped': the same, only because somebody has stopped it already.
+  // named: the services as they are chosen now.
+  function directory(j, src, after, named) {
+    var ntds = function (l) { return (l || []).some(function (n) { return n.toLowerCase() === 'ntds'; }); };
+    if (!winAgent(src) || !ntds(named || stopServices(j, src))) return '';
+    if (!netShut(j, src, after) || (src.knows || []).indexOf('directory-last') < 0 || (j.params || {}).shadow_set === 'off' || src.machine.no_shadow_copies) return 'first';
+    if (!((j.guest_roles || {}).roles || []).some(function (r) { return r.kind === 'domain-controller' && r.state === 'stopped'; })) return 'last';
+    return ntds(j.source_services_stopped) ? 'first' : 'stopped';
   }
   // stopsServices: hcimig can stop services on this source right before its
   // final copy: a Windows machine with the agent on its own system, or a
@@ -1057,9 +1451,29 @@
     var m = (src && src.machine) || {};
     return m.platform === 'linux' && !m.boot_image && (src.knows || []).indexOf('late-stop') >= 0 && !((j.one_moment || {}).disks || []).length;
   }
+  // takesNames: the agent takes every name that a Windows service can have
+  // (manager/winsource.go, winSvcName).
+  function takesNames(src) { return winAgent(src) && (src.knows || []).indexOf('service-names') >= 0; }
   // svcName: a service's own name, as "sc query" or systemctl shows it.
   function svcName(n, src) {
-    return (winAgent(src) ? /^[A-Za-z0-9_.$-]{1,80}$/ : /^[A-Za-z0-9_.:@\\][A-Za-z0-9_.:@\\-]{0,199}$/).test(n);
+    return (takesNames(src) ? /^[A-Za-z0-9_.$#-]([A-Za-z0-9_.$#()+@ -]{0,198}[A-Za-z0-9_.$#()+@-])?$/ : winAgent(src) ? /^[A-Za-z0-9_.$-]{1,80}$/ : /^[A-Za-z0-9_.:@\\][A-Za-z0-9_.:@\\-]{0,199}$/).test(n);
+  }
+  // svcOffered: the services of this machine that a person is offered to stop: those
+  // that write, else those of its databases, in the order to stop them.
+  function svcOffered(src) {
+    var m = (src && src.machine) || {}, out = (m.stop_candidates || []).slice();
+    if (!out.length) (m.roles || []).forEach(function (r) { (r.stop || []).forEach(function (n) { if (out.indexOf(n) < 0) out.push(n); }); });
+    return out.filter(function (n) { return svcName(n, src); });
+  }
+  // svcNames takes a list of them apart as the manager does (winsource.go, namesApart):
+  // a blank can be a part of a Windows service's name.
+  function svcNames(text, src) {
+    var known = svcOffered(src).map(function (n) { return n.toLowerCase(); }), has = function (n) { return known.indexOf(n.toLowerCase()) >= 0; };
+    return String(text || '').split(/[,;\t\n\r]+/).reduce(function (out, n) {
+      n = n.trim();
+      var words = n.split(/\s+/).filter(Boolean);
+      return out.concat(words.length > 1 && (has(n) || (takesNames(src) && !words.some(has))) ? [n] : words);
+    }, []);
   }
   // domainOf: the directory domain a Windows source is a member of: its
   // name, 'none', or '' where its reader cannot say (a VM read through its
@@ -1070,7 +1484,7 @@
   }
   function stopServices(j, src) {
     if (!stopsServices(src)) return [];
-    return String((j && j.params || {}).stop_services || '').split(/[\s,;]+/).filter(Boolean);
+    return svcNames((j && j.params || {}).stop_services, src);
   }
   // canPause: the kinds of source whose writes hcimig can pause for the
   // final copy (the manager keeps "freeze" only for these).
@@ -1078,9 +1492,39 @@
     var m = (src && src.machine) || {};
     return (m.platform === 'linux' && !m.boot_image) || m.platform === 'vmware';
   }
+  // liveVolumes: "F:, G:", what the last copy of a Windows machine read while
+  // Windows wrote to it (manager/shadowlive.go, liveIn); '' for none. Without
+  // those that have no letter and no folder: they mean nothing to a person.
+  function liveVolumes(j) {
+    return ((j && j.shadow || {}).live || []).map(function (v) { return v.split(' (')[0]; }).filter(function (v) { return v.slice(0, 4) !== '\\\\?\\'; }).join(', ');
+  }
+  // srcOff: a VM read through its platform is off, as far as the manager
+  // knows (it says so with the migration, manager/foundoff.go; an older one
+  // does not: as its reader last saw it). It may have been started since:
+  // the texts for it hold in both cases.
+  function srcOff(src, j) {
+    if (j && typeof j.source_off === 'boolean') return j.source_off;
+    return !!src && src.power === 'off' && !hasAgent(src);
+  }
+  // leftOff: a finished migration whose new VM was left off, because its
+  // source was switched off, and was not started since.
+  function leftOff(j) { return !!j && j.state === 'done' && !!j.check && j.check.state === 'off'; }
   function cutoverSteps(j, manual, agent, after, src) {
     after = after || sourceAfter(j);
     var s = [];
+    // takes: what the new VM has of the source's hardware. The hardware id only when the source goes off.
+    var takes = function () {
+      if (j.keep_mac) s.push(manual ? 'cut.keepMac' : 'cut.keepMacSwitch');
+      if (j.gets_uuid && (after === 'shutdown' || srcOff(src, j) || !!((src || {}).machine || {}).boot_image)) s.push('cut.keepUuid');
+    };
+    if (srcOff(src, j) && (after === 'keep' || offFirstPlatform(j, src))) {
+      s.push(after === 'keep' ? 'cut.off' : after === 'shutdown' ? 'cut.offShutdown' : 'cut.offDisconnect');
+      s.push('cut.final');
+      takes();
+      s.push(manual ? 'cut.manual' : j.start_destination ? 'cut.start' : 'cut.noStart');
+      s.push('cut.offOutage');
+      return s;
+    }
     // A Linux machine its own agent reads: what is written meanwhile is read
     // again to one moment, or its writes pause for the last of it (for all of
     // it where they are not recorded: one_moment.disks).
@@ -1090,7 +1534,7 @@
     if (shutdownFirst(j, src, after)) {
       s.push('cut.shutdownFirst');
       s.push('cut.final');
-      if (j.keep_mac) s.push(manual ? 'cut.keepMac' : 'cut.keepMacSwitch');
+      takes();
       s.push(manual ? 'cut.manual' : j.start_destination ? 'cut.start' : 'cut.noStart');
       s.push('cut.outageOff');
       return s;
@@ -1099,15 +1543,17 @@
       s.push('cut.disconnectFirst');
       s.push(frozen ? 'cut.freeze' : 'cut.noFreeze');
       s.push('cut.final');
-      if (j.keep_mac) s.push(manual ? 'cut.keepMac' : 'cut.keepMacSwitch');
+      takes();
       s.push(manual ? 'cut.manual' : j.start_destination ? 'cut.start' : 'cut.noStart');
       s.push('cut.outageNetOff');
       return s;
     }
-    if (stopServices(j, src).length) s.push(stopsLate(j, src) ? 'cut.lateStop' : 'cut.winStop');
-    s.push(frozen ? (holdPause(j, src, after) ? 'cut.freezeHold' : pauseAll ? 'cut.freezeAll' : 'cut.freeze') : netShut(j, src, after) ? 'cut.winNetShut' : win ? 'cut.winShadow' : lin ? 'cut.linuxLive' : 'cut.noFreeze');
+    var dir = directory(j, src, after);
+    if (stopServices(j, src).length > (dir === 'last' ? 1 : 0)) s.push(stopsLate(j, src) ? 'cut.lateStop' : 'cut.winStop');
+    s.push(frozen ? (holdPause(j, src, after) ? 'cut.freezeHold' : pauseAll ? 'cut.freezeAll' : 'cut.freeze') : netShut(j, src, after) ? 'cut.winNetShut' : win ? (dir === 'first' ? 'cut.winApart' : 'cut.winShadow') : lin ? 'cut.linuxLive' : 'cut.noFreeze');
     s.push('cut.final');
-    if (j.keep_mac) s.push(manual ? 'cut.keepMac' : 'cut.keepMacSwitch');
+    if (dir === 'last') s.push('cut.directoryLast');
+    takes();
     if (agent) s.push(j.keep_agent ? 'cut.keepAgent' : 'cut.removeAgent');
     s.push(after === 'shutdown' ? 'cut.shutdown' : after === 'disconnect' ? 'cut.disconnect' : 'cut.noShutdown');
     if (manual) s.push('cut.manual');
@@ -1115,8 +1561,9 @@
     // started when that is done (the two have one name and one set of addresses).
     else s.push(j.start_destination ? (after === 'shutdown' ? 'cut.startAfterOff' : after === 'disconnect' ? 'cut.startAfterNet' : 'cut.start') : 'cut.noStart');
     // What is written between the final copy and the source going off is lost,
-    // unless its writes stay paused, or its network is shut, until then.
-    s.push(after === 'keep' ? 'cut.outage' : holdPause(j, src, after) || netShut(j, src, after) ? 'cut.outageFinal' : 'cut.outageLost');
+    // unless its writes stay paused, or its network is shut, until then. Of a
+    // Windows the step about the shadow copy says so.
+    s.push(after === 'keep' ? 'cut.outage' : win || holdPause(j, src, after) || netShut(j, src, after) ? 'cut.outageFinal' : 'cut.outageLost');
     return s;
   }
 
@@ -1136,7 +1583,7 @@
     // A powered-off machine read by the boot image: nothing was installed
     // on it (its platform is the guest's own, linux or windows).
     if (!agentless && n.machine && n.machine.boot_image) {
-      rows.push({ id: 'agent', state: 'bootimage' }, { id: 'guest', state: 'bootimage' }, { id: 'snapshots', state: 'bootimage' });
+      rows.push({ id: 'agent', state: 'bootimage' }, { id: 'snapshots', state: 'bootimage' });
       rows.push({ id: 'iso', state: it.manual ? 'manual' : 'detached' });
       return rows;
     }
@@ -1150,10 +1597,11 @@
     if (!n.online && agent.state !== 'removed' && agent.state !== 'agentless' && agent.state !== 'unknown' && agent.state !== 'removing' && agent.state !== 'after-off') agent.command = (r && r.command) || n.uninstall_command || '';
     if (agent.state === 'removing' && !n.online) { agent.state = 'unreachable'; agent.command = (r && r.command) || n.uninstall_command || ''; }
     rows.push(agent);
-    var g = j.guest_cleanup || null;
-    if (agentless) rows.push({ id: 'guest', state: 'agentless' });
-    else if (g && g.state) rows.push({ id: 'guest', state: g.state, guest: g });
-    else rows.push({ id: 'guest', state: 'unknown' });
+    // Where nothing was installed on the source, there is no copy of it in the new VM.
+    var g = j.guest_cleanup || null, af = n.agent_files || {};
+    if (!agentless) rows.push({ id: 'guest', state: (g && g.state) || 'unknown', guest: g,
+      look: !af.in_guest ? [] : [af.program, af.spool].concat(af.units || [], af.files || []).filter(Boolean)
+        .concat((af.tasks || []).map(function (x) { return HC.t('clean.look.task', { name: x }); }), af.rc_local ? [HC.t('clean.look.rc', { file: af.rc_local })] : []) });
     rows.push(j.source_left ? { id: 'snapshots', state: 'there', left: j.source_left } : { id: 'snapshots', state: agentless ? 'agentless' : plat === 'windows' ? 'vss' : 'none' });
     rows.push({ id: 'iso', state: it.manual ? 'manual' : 'detached' });
     if (n.via) rows.push({ id: 'via', state: viaHyperv ? 'host' : 'collector', name: n.via });
@@ -1171,12 +1619,18 @@
     return cleanupRows(it, viaHyperv).some(function (r) { return r.id === 'bitlocker' || r.id === 'snapshots' && r.state === 'there' || r.id === 'agent' && (r.state === 'there' || r.state === 'refused' || r.state === 'partial' || r.state === 'unreachable'); });
   }
 
-  // Lines the manager wrote at job creation: "preflight: ...".
-  function preflight(j) {
-    return (j.log || []).map(function (l) {
+  // Lines the manager wrote at job creation: "preflight: ...". Of the networks only what holds for
+  // those that are chosen now (net_said): the log keeps what was said of the ones before.
+  function preflight(j, lines) {
+    var nets = ['pfNets', 'pfUses', 'pfTags', 'pfTrunk', 'pfOne'].map(function (k) { return HC.i18n.dicts.en['ms.' + k].split('{')[0]; });
+    var said = (lines || j.log || []).map(function (l) {
       var i = l.indexOf('preflight: ');
       return i >= 0 ? l.slice(i + 11) : null;
-    }).filter(function (x) { return x; });
+    }).filter(Boolean), none = HC.i18n.dicts.en['ms.pfNone'];
+    if (!said.length) return said; // the log is not here
+    // What was found later stands beside no "no problems found", and what went away leaves it.
+    said = said.filter(function (x) { return x !== none && !(j.net_said && nets.some(function (n) { return x.indexOf(n) === 0; })); }).concat(j.net_said || []);
+    return said.length ? said : [none];
   }
 
   // ---------------------------------------------------------------------
@@ -1251,6 +1705,8 @@
     var own = (cl && cl.ips) || [], from = (cl && cl.from) || '?';
     return !own.length || own.indexOf(from) >= 0 ? from : own.join(', ');
   }
+  // bothAddrs: that address and, behind NAT, the one of its site's line.
+  function bothAddrs(cl) { var a = claimAddr(cl); return a === cl.from ? a : a + ' (' + cl.from + ')'; }
   // causeOf: what a machine with a problem shares with others, so many can
   // be shown (and fixed) as one: the step it stopped at, the destination it
   // cannot use, the connection that must be signed in again, the collector
@@ -1260,8 +1716,10 @@
     var n = it.src || {}, j = it.job || {}, conn = ctx && ctx.connOf && n.via ? ctx.connOf[n.via] : '';
     if (it.claimed) return (it.claimedSilent ? 'vm-new-address:' : 'vm-claimed:') + ((j.claimed && j.claimed.from) || '');
     if (it.sessionOver) return 'pass-session-ended';
+    if (it.notThrough) return 'not-through';
     if (it.planHeld) return 'plan-held';
     if (it.status === 'src-down') return 'source-off';
+    if (it.status === 'src-elsewhere') return 'source-elsewhere:' + j.source_elsewhere.from;
     if (it.status === 'src-offline') {
       if (n.set_back) return 'source-set-back';
       if (conn && ctx.locked && ctx.locked[conn]) return 'locked:' + conn;
@@ -1300,10 +1758,10 @@
 
   HC.core = {
     STEPS: STEPS, INTERVALS: INTERVALS, FILTERS: FILTERS, SORTS: SORTS,
-    isZeroTime: isZeroTime, ms: ms, versionOlder: versionOlder, stage: stage, fits: fits, model: model, actionsFor: actionsFor, lateStart: lateStart, unseen: unseen, wentBack: wentBack, clockAsk: clockAsk, runsNoNet: runsNoNet, heldSource: heldSource, ranAgain: ranAgain, isDC: isDC, keepsDC: keepsDC, givesBack: givesBack, sourceNow: sourceNow, canGoBack: canGoBack,
-    headline: headline, Rates: Rates, size: size, duration: duration, calmKind: calmKind, managerText: managerText, saidRows: saidRows, plainText: plainText, ago: ago, clock: clock, when: when, whenZoned: whenZoned, zone: zone, localTimes: localTimes,
-    intervalText: intervalText, cutoverSteps: cutoverSteps, winAgent: winAgent, domainOf: domainOf, netShut: netShut, netShutReady: netShutReady, stopsServices: stopsServices, stopsLate: stopsLate, svcName: svcName, pauseHoldWanted: pauseHoldWanted, stopServices: stopServices, canPause: canPause, shutdownFirst: shutdownFirst, disconnectFirst: disconnectFirst, sourceAfter: sourceAfter, sourceChoices: sourceChoices, disconnectHint: disconnectHint, preflight: preflight, filterItems: filterItems, matchesQuery: matchesQuery, causeOf: causeOf, claimAddr: claimAddr, searchWords: searchWords,
-    lastPass: lastPass, verifyOf: verifyOf, lastOkCopy: lastOkCopy, forecastKeys: forecastKeys, compareNames: compareNames, isManualDest: isManualDest,
-    hasAgent: hasAgent, aPC: aPC, peopleOn: peopleOn, canRemoveAgent: canRemoveAgent, cleanupRows: cleanupRows, planned: planned, cutOrdered: cutOrdered, leftToDo: leftToDo
+    isZeroTime: isZeroTime, ms: ms, versionOlder: versionOlder, stage: stage, fits: fits, model: model, actionsFor: actionsFor, onceMore: onceMore, lateStart: lateStart, unseen: unseen, wentBack: wentBack, noStart: noStart, givenUp: givenUp, clockAsk: clockAsk, runsNoNet: runsNoNet, heldSource: heldSource, ranAgain: ranAgain, isDC: isDC, keptOnPCs: keptOnPCs, keepsDC: keepsDC, givesBack: givesBack, sourceNow: sourceNow, canGoBack: canGoBack, oldMachine: oldMachine, oldFound: oldFound, oldFirst: oldFirst, backAfter: backAfter, backByHand: backByHand,
+    headline: headline, Rates: Rates, size: size, duration: duration, calmKind: calmKind, managerText: managerText, toReader: toReader, inBoth: inBoth, recordText: recordText, seeTo: seeTo, whomText: whomText, listWho: listWho, saidRows: saidRows, plainText: plainText, ago: ago, clock: clock, day: day, when: when, soon: soon, localInput: localInput, whenZoned: whenZoned, zone: zone, localTimes: localTimes,
+    intervalText: intervalText, cutoverSteps: cutoverSteps, standsStill: standsStill, breaksOff: breaksOff, toDecide: toDecide, readFailed: readFailed, tellsWhat: tellsWhat, saysSource: saysSource, waitsHours: waitsHours, liveVolumes: liveVolumes, srcOff: srcOff, leftOff: leftOff, winAgent: winAgent, domainOf: domainOf, netShut: netShut, netShutReady: netShutReady, directory: directory, stopsServices: stopsServices, stopsLate: stopsLate, svcOffered: svcOffered, svcNames: svcNames, svcName: svcName, pauseHoldWanted: pauseHoldWanted, stopServices: stopServices, canPause: canPause, shutdownFirst: shutdownFirst, disconnectFirst: disconnectFirst, sourceAfter: sourceAfter, sourceChoices: sourceChoices, disconnectHint: disconnectHint, preflight: preflight, filterItems: filterItems, matchesQuery: matchesQuery, causeOf: causeOf, claimAddr: claimAddr, bothAddrs: bothAddrs, searchWords: searchWords,
+    lastPass: lastPass, verifyOf: verifyOf, lastOkCopy: lastOkCopy, forecastKeys: forecastKeys, compareNames: compareNames, netSays: netSays, cardText: cardText, netNamed: netNamed, ipv4: ipv4, fewIPs: fewIPs, netFits: netFits, isManualDest: isManualDest,
+    hasAgent: hasAgent, offFirst: offFirstPlatform, sourcesSay: sourcesSay, vmPutBack: vmPutBack, aPC: aPC, peopleOn: peopleOn, filesOpen: filesOpen, canRemoveAgent: canRemoveAgent, cleanupRows: cleanupRows, planned: planned, groupPlanned: groupPlanned, cutOrdered: cutOrdered, leftToDo: leftToDo, afterHours: afterHours, hoursLine: hoursLine, startsAt: startsAt, statusWord: statusWord, doneWord: doneWord
   };
 })(typeof window !== 'undefined' ? window : globalThis);

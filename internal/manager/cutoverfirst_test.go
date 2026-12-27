@@ -3,6 +3,7 @@ package manager
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"hcimig/internal/transfer"
 )
@@ -110,6 +111,44 @@ func TestACutoverIsFirstOnlyWhileItsFinalCopyReads(t *testing.T) {
 	p.OK, p.Finalized, p.Seconds = true, true, 42
 	if cut.State != "cutover" || m.cutoverFirst(cut) {
 		t.Fatalf("after its final copy ended (state %s): first again", cut.State)
+	}
+}
+
+// A Windows that installs updates while it shuts down can take an hour, and the
+// final copy reads nothing until it is off. The other copies go on meanwhile, also
+// where their host takes one at once, and give way again when it begins.
+func TestCopiesGoOnWhileASourceTakesLongToShutDown(t *testing.T) {
+	w := newPaceWorld(t)
+	m := w.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Options.CopiesPerHost = 1
+	cut, b := w.job("cut", "esx01"), w.job("b", "esx01")
+	cut.State = "synced"
+	if err := m.startPass(cut, true); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	cut.SrcShutting = &SrcShutting{Since: now, Heard: now, Works: true, Then: "final-copy"}
+	w.start(b)
+	m.queueTick()
+	if b.State != "ready" || !strings.Contains(b.Detail, "gives way to the cutover of cut") {
+		t.Fatalf("the final copy is about to begin: %s %q", b.State, b.Detail)
+	}
+	cut.SrcShutting.Said = true
+	m.queueTick()
+	if l := logOf(b); b.State != "syncing" || strings.Contains(l, "the cutover of cut is over") ||
+		!strings.Contains(l, "the source of cut takes long to shut down, and its final copy reads nothing until it is off: this copy goes on") {
+		t.Fatalf("it takes long: %s %q %v", b.State, b.Detail, b.Log)
+	}
+	m.cutoverFirstTick()
+	if b.Stopping != nil {
+		t.Fatal("paused again although the source is still on")
+	}
+	m.srcShuttingOver(cut)
+	m.cutoverFirstTick()
+	if b.Stopping == nil {
+		t.Fatal("the final copy reads its source, and b goes on beside it")
 	}
 }
 

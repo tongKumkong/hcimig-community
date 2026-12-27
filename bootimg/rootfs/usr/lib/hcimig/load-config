@@ -98,7 +98,7 @@ chmod 600 "$cfg"
 if ! jq -e 'all(.[]; type=="string" and (test("[[:cntrl:]]") | not))' "$cfg" >/dev/null 2>&1; then
   refuse "the settings of this image hold a value that is not plain text. Make the image again on the manager."
 fi
-for k in manager manager_public; do
+for k in manager manager_ip manager_public; do
   [ "$refused" = 1 ] && break
   v=$(jq -r --arg k "$k" '.[$k] // empty' "$cfg" 2>/dev/null)
   [ -z "$v" ] || manager_addr "$v" >/dev/null ||
@@ -121,7 +121,7 @@ echo "$mode" > /run/hcimig/mode
 # and a start from a newer image. The kernel command line still wins over
 # them (the way out when a saved address is wrong).
 if [ "$mode" = manager ]; then
-  /usr/lib/hcimig/data-disk > /run/hcimig/data-disk.txt 2>&1
+  /usr/lib/hcimig/data-disk 2>&1 | tee /run/hcimig/data-disk.txt # and so into the system log
   saved=/var/lib/hcimig/console-settings.json
   # 3a. What earlier images gave this manager (address, gateway, DNS, card,
   # advertised name) is kept on the data disk too: a newer image that does

@@ -73,12 +73,11 @@ func (m *Manager) noteRecordLeft(j *Job) {
 		return
 	}
 	j.NoRecord++
-	d := roundMin(compareTime(j))
 	switch j.NoRecord {
 	case 1:
-		j.logStep(trace.Info, "source.no-record", trace.PhOK, lastNoRecordWords+": the next copy compares every disk (about "+d+"). A cutover asked for before it makes that copy first, "+m.srcMeanwhile(j), nil)
+		j.logStep(trace.Info, "source.no-record", trace.PhOK, lastNoRecordWords+": the next copy compares every disk (about "+roundMin(m.compareNow(j))+"). A cutover asked for before it makes that copy first, "+m.srcMeanwhile(j), nil)
 	case 2:
-		lvl, msg := trace.Info, "a second copy left no record of what is written from then on (the copy's log says why): until one does, the final copy of a cutover compares every disk "+finalCopyHold(j, m.Nodes[j.SourceNode])+", about "+d
+		lvl, msg := trace.Info, "a second copy left no record of what is written from then on (the copy's log says why): until one does, the final copy of a cutover compares every disk "+m.finalHeld(j)+", about "+roundMin(compareTime(j))
 		if at := m.plannedAt(j); at != nil && m.longFinal(j) != "" {
 			// It can still be put right, or planned for a longer window.
 			lvl = trace.Warn
@@ -97,10 +96,24 @@ func (m *Manager) lastLeftNoRecord(j *Job) bool {
 	return j.NoRecord == 1 && j.RecordLost == nil && m.keepsRecord(j)
 }
 
+// runsAgain: the last good copy read a machine that was switched off, and it has been
+// seen running since. That copy noted that nothing is written on it, which holds for as
+// long as it is off: the next one compares every disk. m.mu held.
+func (m *Manager) runsAgain(j *Job) bool {
+	if memoReads(j.Memo) != "unchanged" || j.NoMemo || !canBeFoundOff(m.Nodes[j.SourceNode]) {
+		return false
+	}
+	off, known := m.srcPower(j)
+	return known && !off
+}
+
+// runsAgainWords: why there is no record then.
+const runsAgainWords = "the source was switched off at the last copy and runs now: what was written since it was started is not recorded"
+
 // recordComesBack: the next copy compares everything and leaves a record
 // again, as far as is known. m.mu held.
 func (m *Manager) recordComesBack(j *Job) bool {
-	return j.RecordLost != nil || m.attemptLeftNoRecord(j) || m.lastLeftNoRecord(j)
+	return j.RecordLost != nil || m.attemptLeftNoRecord(j) || m.lastLeftNoRecord(j) || m.runsAgain(j) && m.keepsRecord(j)
 }
 
 // cutoverSaid notes what the page says of the final copy to the person who
@@ -109,7 +122,7 @@ func (m *Manager) recordComesBack(j *Job) bool {
 func (m *Manager) cutoverSaid(j *Job) {
 	whole := !m.keepsRecord(j)
 	if hadGoodCopy(j) {
-		whole = (whole || memoReads(j.Memo) == "all") && !m.recordComesBack(j)
+		whole = (whole || memoReads(j.Memo) == "all" || m.runsAgain(j)) && !m.recordComesBack(j)
 	}
 	if j.CutoverSaid = saidShort; whole {
 		j.CutoverSaid = saidWhole
@@ -140,7 +153,7 @@ func (m *Manager) longFinal(j *Job) string {
 	if d > 0 && d+cutoverOverhead <= CutoverTarget {
 		return ""
 	}
-	return fmt.Sprintf("its final copy would compare the whole disks %s, about %s, which was not known when the cutover was ordered (%s)", finalCopyHold(j, m.Nodes[j.SourceNode]), roundMin(d), f.Why)
+	return fmt.Sprintf("its final copy would compare the whole disks %s, about %s, which was not known when the cutover was ordered (%s)", m.finalHeld(j), roundMin(d), f.Why)
 }
 
 // heldLong drops a cutover whose final copy must not start by itself
@@ -152,20 +165,18 @@ func (m *Manager) heldLong(j *Job, now time.Time) bool {
 		return false
 	}
 	pm := &PlanMiss{Why: why, When: now.UTC(), At: now}
-	words := "the cutover"
+	words := ""
 	switch {
 	case j.CutoverPlan != nil:
-		pm.At = *j.CutoverPlan
+		pm.At, words = *j.CutoverPlan, j.planWords()
 	case j.CutoverFor != nil:
 		pm.At = *j.CutoverFor
+		words = "the cutover planned for " + pm.At.Format("2006-01-02 15:04 MST")
 	default:
 		if pm.Asked = true; j.CutoverAsked != nil {
 			pm.At = *j.CutoverAsked
 		}
 		words = "the cutover started at " + pm.At.Format("2006-01-02 15:04 MST")
-	}
-	if !pm.Asked {
-		words = "the cutover planned for " + pm.At.Format("2006-01-02 15:04 MST")
 	}
 	j.noCutoverAfter()
 	j.CutoverPlan, j.PlanWait, j.PlanMissed = nil, "", pm
@@ -188,7 +199,7 @@ func (m *Manager) copyOnceMore(j *Job) bool {
 		j.AuditNext = false
 		return false
 	}
-	j.logStep(trace.Info, "cutover.compare-first", trace.PhStart, lastNoRecordWords+": the final copy would compare every disk "+finalCopyHold(j, m.Nodes[j.SourceNode])+". One more copy does it first (about "+roundMin(compareTime(j))+"), "+m.srcMeanwhile(j)+"; the final copy follows by itself while the time of this cutover lasts", nil)
+	j.logStep(trace.Info, "cutover.compare-first", trace.PhStart, lastNoRecordWords+": the final copy would compare every disk "+m.finalHeld(j)+". One more copy does it first (about "+roundMin(m.compareNow(j))+"), "+m.srcMeanwhile(j)+"; the final copy follows by itself while the time of this cutover lasts", nil)
 	return true
 }
 
@@ -201,7 +212,6 @@ func (m *Manager) copyOnceMore(j *Job) bool {
 // it, or may have. Reports whether it did (or whether that copy waits for its
 // source). m.mu held.
 func (m *Manager) retryFromTheCopy(j *Job) bool {
-	src := m.Nodes[j.SourceNode]
 	lost, since := j.RecordLost != nil, m.heldStale(j)
 	if !j.RetryFinal || !lost && since == 0 || j.SrcOffFirst || j.SrcNetOffFirst || j.SrcOffOrder != nil && !j.SrcOffOrder.RanOn {
 		return false
@@ -209,7 +219,7 @@ func (m *Manager) retryFromTheCopy(j *Job) bool {
 	if st, ok := m.receiverStatus(j); ok && (st.Finalized || st.Phase == "finalizing") {
 		return false // it has that final copy already, and says so
 	}
-	why, dur := recordLostWords(j), compareTime(j)
+	why, dur := recordLostWords(j), m.compareNow(j)
 	j.AuditNext, j.ThenCutover = lost, true
 	if err := m.startPass(j, false); err != nil {
 		j.AuditNext, j.ThenCutover = false, false
@@ -228,11 +238,11 @@ func (m *Manager) retryFromTheCopy(j *Job) bool {
 		return true // it waits for its source, as the final copy would have
 	}
 	if !lost {
-		j.logStep(trace.Info, "cutover.catch-up", trace.PhStart, fmt.Sprintf("the cutover waited for another program on the source, and the last copy began %s ago: what was written since then is copied first, %s. The final copy follows by itself and has only the last moments to bring over",
+		j.logStep(trace.Info, "cutover.catch-up", trace.PhStart, fmt.Sprintf("the cutover waited until the source was free, and the last copy began %s ago: what was written since then is copied first, %s. The final copy follows by itself and has only the last moments to bring over",
 			since.Round(time.Second), m.srcMeanwhile(j)), trace.F{"last_copy_age_s": int64(since.Seconds())})
 		return true
 	}
-	j.logStep(trace.Info, "cutover.compare-first", trace.PhStart, "the final copy broke off, and "+why+": tried again as it was, it would compare every disk "+finalCopyHold(j, src)+". A copy does it first (about "+roundMin(dur)+"), "+m.srcMeanwhile(j)+"; the final copy follows by itself while the time of this cutover lasts", nil)
+	j.logStep(trace.Info, "cutover.compare-first", trace.PhStart, "the final copy broke off, and "+why+": tried again as it was, it would compare every disk "+m.finalHeld(j)+". A copy does it first (about "+roundMin(dur)+"), "+m.srcMeanwhile(j)+"; the final copy follows by itself while the time of this cutover lasts", nil)
 	return true
 }
 

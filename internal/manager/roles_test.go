@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
 
@@ -155,13 +156,15 @@ func TestDomainControllerWithItsDirectoryStopped(t *testing.T) {
 func TestAStoppedDirectoryMeansNoShadowCopySet(t *testing.T) {
 	roles := inventory.GuestFacts{ProductType: "LanmanNT", Services: []string{"NTDS", "MSSQLSERVER", "DHCPServer"},
 		Running: []string{"NTDS", "MSSQLSERVER", "DHCPServer"}, TakesStop: []string{"NTDS", "MSSQLSERVER", "DHCPServer"}}.Roles()
+	set, noShadows, all := "on", false, roles
 	said := func(stop string, knows ...string) (dc, sql, line, instead string) {
+		roles := append([]inventory.Role(nil), all...) // a manager of an earlier call may still save its own
 		m, _ := testManager(t)
 		n := agentOf(t, m, "dc01", "00:11:22:33:44:29", "windows", false)
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		n.Knows, n.Machine.Roles = append(knows, KnowsServices), roles
-		j := &Job{ID: "j1", SourceNode: n.ID, SourceAfter: "shutdown", Params: map[string]string{"stop_services": stop}, GuestRoles: &GuestRoles{Roles: roles},
+		n.Knows, n.Machine.Roles, n.Machine.NoShadows = append(knows, KnowsServices), roles, noShadows
+		j := &Job{ID: "j1", SourceNode: n.ID, SourceAfter: "shutdown", Params: map[string]string{"stop_services": stop, "shadow_set": set}, GuestRoles: &GuestRoles{Roles: roles},
 			Shadow: &ShadowNote{Mode: "writers", Volumes: []string{`\\?\Volume{1}\`, "C:", "L:"}, Writers: []string{"NTDS", "SqlServerWriter"}}}
 		out, _ := m.cutoverRoles(j)
 		for _, r := range out {
@@ -174,7 +177,7 @@ func TestAStoppedDirectoryMeansNoShadowCopySet(t *testing.T) {
 		}
 		for _, r := range roles {
 			if r.Kind == inventory.RoleSQL {
-				line = roleLineOf(j, r, n.Machine)
+				line = roleLineFor(j, n, r, n.Machine)
 			}
 		}
 		return dc, sql, line, freezeInstead(j, n)
@@ -199,9 +202,88 @@ func TestAStoppedDirectoryMeansNoShadowCopySet(t *testing.T) {
 			t.Errorf("%s, stopped as well: %q", name, got)
 		}
 	}
+	// Its agent has the directory run on behind the shut network: one set with
+	// the writers. What happens when the network cannot be shut is said too.
+	dc, sql, line, instead = said("NTDS", KnowsNetShut, KnowsDirectoryLast)
+	for name, got := range map[string]string{"the controller": dc, "what stands for the pause": instead} {
+		if !strings.Contains(got, "one shadow copy set") || !strings.Contains(got, "stopped when") || !strings.Contains(got, "If the network cannot be shut, or Windows makes no such set, the directory service is stopped before the copy") || !strings.Contains(got, "(MSSQLSERVER)") {
+			t.Errorf("%s, behind the shut network: %q", name, got)
+		}
+	}
+	// Nothing promises a set where none is made: it is switched off, the agent
+	// makes no shadow copies, or a person has stopped the directory before.
+	promised := func(name string, not ...string) string {
+		dc, _, _, instead := said("NTDS", KnowsNetShut, KnowsDirectoryLast)
+		for _, w := range append(not, "are read from one shadow copy set", "until the copy has ended") {
+			if strings.Contains(dc+instead, w) {
+				t.Errorf("%s, and it says %q: %q, %q", name, w, dc, instead)
+			}
+		}
+		return dc
+	}
+	set = "off"
+	promised("the set is switched off", "net start NTDS")
+	set, noShadows = "on", true
+	promised("no shadow copies", "net start NTDS")
+	noShadows = false
+	for i := range all {
+		if all[i].Kind == inventory.RoleDC {
+			all[i].State = inventory.RoleStopped
+			if got := promised("stopped by hand"); !strings.Contains(got, "start it again before the cutover (net start NTDS)") {
+				t.Errorf("stopped by hand: %q", got)
+			}
+			all[i].State = inventory.RoleRunning
+		}
+	}
+	for name, got := range map[string]string{"SQL Server": sql, "its line": line} {
+		if strings.Contains(got, "makes no shadow copy set") || !strings.Contains(got, "took part and closed the databases it has open") {
+			t.Errorf("%s, behind the shut network: %q", name, got)
+		}
+	}
+	if !strings.Contains(sql, "name its services (MSSQLSERVER) under") {
+		t.Errorf("SQL Server, not named: %q", sql)
+	}
+	if _, sql, _, _ = said("NTDS, MSSQLSERVER", KnowsNetShut, KnowsDirectoryLast); !strings.HasSuffix(sql, "stopped right before it, as chosen: MSSQLSERVER") {
+		t.Errorf("only SQL Server is stopped before the copy: %q", sql)
+	}
 	// With the directory running nothing changes: one set, with the writers.
 	if dc, sql, _, instead = said("MSSQLSERVER"); strings.Contains(dc+sql, "makes no shadow copy set") || !strings.Contains(instead, "one shadow copy set") {
 		t.Errorf("the directory runs: %q, %q, %q", dc, sql, instead)
+	}
+}
+
+// Its agent says twice what it has stopped: the directory follows when the copy
+// has ended. Until then nobody reads that all are stopped, and while it is being
+// stopped the copy is not taken for dead.
+func TestDirectoryThatIsStoppedLater(t *testing.T) {
+	m, _ := testManager(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j := &Job{ID: "j1", State: "cutover", PassNo: 3, final: true, Params: map[string]string{"stop_services": "NTDS, MSSQLSERVER"},
+		GuestRoles: &GuestRoles{Roles: []inventory.Role{{Kind: inventory.RoleDC}}}}
+	stops := func() bool {
+		m.sourceMoment(j, &trace.Event{Role: "source", Pass: 3, Step: "source.services", Ph: trace.PhStart, F: trace.F{"stop": []string{"NTDS"}}})
+		return j.srcShutUntil.After(time.Now())
+	}
+	for _, c := range []struct {
+		stopped []string
+		says    string
+		more    bool
+	}{
+		{nil, "stopped on the source so far: none)", true},
+		{[]string{"DFSR", "IsmServ"}, "stopped on the source so far: DFSR, IsmServ)", true},
+		{[]string{"DFSR", "IsmServ", "ntds"}, "the chosen services are stopped", false},
+	} {
+		if m.servicesSaid(j, &ServicesReport{Stopped: c.stopped}); !strings.Contains(j.Detail, c.says) || stops() != c.more {
+			t.Errorf("%v: %q, given time until %v", c.stopped, j.Detail, j.srcShutUntil)
+		}
+	}
+	// A copy that is weaker than it could be: what was closed for it is said.
+	for mode, closed := range map[string]string{"writers": "(MSSQLSERVER)", "volumes": "(NTDS, MSSQLSERVER)"} {
+		j.Log = nil
+		if m.shadowSaid(j, &Report{Shadow: &ShadowNote{Mode: mode, Volumes: []string{"C:"}, Failed: []string{"one writer"}}}); !loggedIn(j, "The services chosen for this machine "+closed+" were stopped before it") {
+			t.Errorf("%s: %q", mode, j.Log)
+		}
 	}
 }
 
@@ -249,6 +331,38 @@ func TestFileServerBeforeACutover(t *testing.T) {
 	}
 	if j.SrcSvcStopped = []string{"LanmanServer"}; ranOnRoles(j, nil) != "" {
 		t.Error("its service was stopped: no work was lost")
+	}
+	mirror := &Job{GuestRoles: &GuestRoles{Roles: inventory.GuestFacts{Mirrored: []string{"store2"}, MirrorStop: "pacemaker"}.Roles()}}
+	if got := ranOnRoles(mirror, nil); got != "DRBD" {
+		t.Errorf("a mirrored disk was written to after the final copy: %q", got)
+	}
+	if mirror.SrcSvcStopped = []string{"pacemaker"}; ranOnRoles(mirror, nil) != "" {
+		t.Error("what writes to the mirrored disk was stopped: no work was lost")
+	}
+}
+
+// The virtual machines that a source runs itself are not held by anything that is
+// done to it for a final copy: said when it is set up and before the cutover.
+func TestAHostOfVirtualMachinesBeforeACutover(t *testing.T) {
+	host := func(kind string) []inventory.Role { return inventory.GuestFacts{VMHost: kind, VMs: 2}.Roles() }
+	m, _ := testManager(t)
+	n := agentOf(t, m, "hv01", "00:11:22:33:44:29", "windows", false)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n.Knows = []string{KnowsNetShut}
+	for _, after := range []string{"keep", "shutdown", "disconnect"} {
+		r, hold := m.cutoverRoles(&Job{ID: "j1", SourceNode: n.ID, SourceAfter: after, GuestRoles: &GuestRoles{Roles: host("Hyper-V")}})
+		if len(r) != 1 || hold != nil || r[0].Note != "Hyper-V host (2 virtual machines run on it now): "+vmsRunOn {
+			t.Errorf("%s: %+v, held %+v", after, r, hold)
+		}
+	}
+	for kind, way := range map[string]string{"Hyper-V": "add this machine under \"Hyper-V VM\"", "KVM": "install the agent in each of them"} {
+		if l := roleLine(host(kind)[0], nil); !strings.Contains(l, "is a "+kind+" host (2 virtual machines run on it now)") || !strings.Contains(l, way) || !strings.Contains(l, "shut them down before the cutover") {
+			t.Errorf("%s: the check before starting: %q", kind, l)
+		}
+	}
+	if got := ranOnRoles(&Job{GuestRoles: &GuestRoles{Roles: host("KVM")}}, nil); got != "KVM host" {
+		t.Errorf("work that went on after the final copy: %q", got)
 	}
 }
 
@@ -347,6 +461,16 @@ func TestRoleLineFollowsTheWriterSetAndTheServiceState(t *testing.T) {
 	if l := roleLineOf(j, express, win); !strings.Contains(l, "without the applications' writers") || !strings.Contains(l, "as after a power cut") {
 		t.Fatalf("no writers: %q", l)
 	}
+	if l := roleLineOf(j, express, win); !strings.Contains(l, "last copy was read without the applications' writers") {
+		t.Fatalf("which copy: %q", l)
+	}
+	// The last copy was read while Windows ran: what is known of the writers is
+	// of one before it.
+	j.Passes = []Pass{{OK: true, Shadow: "set"}, {OK: true, Shadow: passLive}}
+	if l := roleLineOf(j, express, win); !strings.Contains(l, "last copy from shadow copies was made without the applications' writers") {
+		t.Fatalf("which copy, after one read while Windows ran: %q", l)
+	}
+	j.Passes = nil
 	j.Shadow, j.Params["shadow_set"] = nil, "off"
 	if l := roleLineOf(j, express, win); !strings.Contains(l, "shadow_set=off") || !strings.Contains(l, "as after a power cut") {
 		t.Fatalf("off: %q", l)
@@ -855,12 +979,12 @@ func TestWhatKeepsAWindowsFromItsNextStartIsSaidOnce(t *testing.T) {
 	}
 	// Oracle: named, unless the agent kept its writer out of the copy.
 	ora := &inventory.GuestLook{Platform: "windows", Facts: &inventory.GuestFacts{ProductType: "ServerNT", Services: []string{"OracleVssWriterERP"}}}
-	m.shadowSaid(j, &ShadowNote{Mode: "writers", Volumes: []string{"C:"}, LeftOut: []string{"Oracle VSS Writer - ERP"}})
+	m.shadowSaid(j, &Report{Shadow: &ShadowNote{Mode: "writers", Volumes: []string{"C:"}, LeftOut: []string{"Oracle VSS Writer - ERP"}}})
 	report(at.Add(150*time.Second), ora)
 	if preflightLines(j, "Oracle database ERP") != 0 {
 		t.Fatal("the agent keeps Oracle's writer out: nothing to do for a person")
 	}
-	m.shadowSaid(j, &ShadowNote{Mode: "writers", Volumes: []string{"C:"}})
+	m.shadowSaid(j, &Report{Shadow: &ShadowNote{Mode: "writers", Volumes: []string{"C:"}}})
 	report(at.Add(160*time.Second), ora)
 	if preflightLines(j, "Oracle database ERP") != 1 {
 		t.Fatal("an older agent does not: the way out is named")
@@ -873,6 +997,28 @@ func TestWhatKeepsAWindowsFromItsNextStartIsSaidOnce(t *testing.T) {
 	report(at.Add(4*time.Minute), bad)
 	if preflightLines(j, "xyzflt") != 2 {
 		t.Fatal("a fault that came back is said again")
+	}
+	// A Windows that a maker sold with a machine: once and quietly, then in the machine's
+	// part of the report and in a column of its CSV.
+	for i := time.Duration(5); i < 7; i++ {
+		report(at.Add(i*time.Minute), &inventory.GuestLook{Platform: "windows", Facts: &inventory.GuestFacts{ProductType: "ServerNT", OEM: true}})
+	}
+	j.State = "done"
+	r := m.reportOf(j)
+	b, err := renderReportCSV([]*reportMachine{r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, licence := csvRows(t, b), ""
+	for i, name := range rows[0] {
+		if name == "windows_licence" {
+			licence = rows[1][i]
+		}
+	}
+	for lang, want := range map[string]string{"en": "Plan one for the new VM", "th": "ให้เตรียมไลเซนส์สำหรับ VM ใหม่"} {
+		if got := strings.Join(reportCtx{w: reportWords[lang], z: time.UTC}.notes(r), "\n"); preflightLines(j, "sold with a machine") != 1 || !strings.Contains(got, want) || licence != "oem" {
+			t.Fatalf("%v\n%s\n%q", j.Log, got, rows)
+		}
 	}
 }
 
@@ -939,11 +1085,11 @@ func TestALicenceServiceIsNamedBeforeTheCutover(t *testing.T) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if preflightLines(j, "licence service (Sentinel) (service hasplms)") != 1 || preflightLines(j, "keep_mac") != 1 {
+	if preflightLines(j, "licence service (Sentinel) (service hasplms)") != 1 || preflightLines(j, "this machine's setting \"Keep the same MAC addresses\"") != 1 {
 		t.Fatalf("the check before starting:\n%s", strings.Join(j.Log, "\n"))
 	}
 	roles, hold := m.cutoverRoles(j)
-	if len(roles) != 1 || hold != nil || !strings.Contains(roles[0].Note, "before that is switched off") || strings.Contains(roles[0].Note, "database") {
+	if len(roles) != 1 || hold != nil || !strings.Contains(roles[0].Note, "Ask their maker before the cutover how they move to the new VM") || strings.Contains(roles[0].Note, "database") {
 		t.Fatalf("the dialog: %+v %+v", roles, hold)
 	}
 	j.State = "done"

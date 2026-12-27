@@ -99,7 +99,8 @@
   }
 
   // panel(report, o): o = {key, kind, checking, open, onToggle, onRecheck,
-  // onDeep, now}. open: the full list is shown.
+  // onDeep, now, past, again}. open: the full list is shown. past: the platform cannot be reached now, so what it was then
+  // is said as that, and there is nothing to check again; again: but its certificate, which the check reads.
   function panel(r, o) {
     var U = HC.ui, el = U.el;
     o = o || {};
@@ -114,7 +115,10 @@
     }
     var n = counts(r), bad = (r.checks || []).filter(function (c) { return c.status === 'fail' || c.status === 'warn'; });
     var busy = (r.checks || []).filter(function (c) { return c.status === 'running'; });
-    var open = o.open != null ? o.open : bad.length > 0;
+    // A version that nobody tested, and nothing else: one line, as when all is well. What was tested, and what to do
+    // when a step fails later, is in the list behind it.
+    var fine = !bad.length || s === 'untested' && bad.length === 1 && bad[0].id === 'version';
+    var open = o.open != null ? o.open : !fine;
     var when = r.when ? HC.core.when(r.when, o.now || Date.now()) : '';
     var toggle = el('button', { type: 'button', class: 'disclosure chk-toggle', 'aria-expanded': open ? 'true' : 'false', key: 'chk-toggle-' + o.key,
       on: { click: function () { if (o.onToggle) o.onToggle(!open); } } }, U.icon('next', 'disclosure-icon'),
@@ -122,17 +126,17 @@
     var actions = el('div', { class: 'row chk-actions' },
       o.onRecheck ? U.button(t('check.again'), { variant: 'outline', size: 'sm', icon: 'refresh', key: 'chk-again-' + o.key, onClick: o.onRecheck, disabled: !!o.checking }) : null,
       o.onDeep ? U.button(t('check.deep'), { variant: 'quiet', size: 'sm', key: 'chk-deep-' + o.key, onClick: o.onDeep, disabled: !!o.checking }) : null,
-      when ? el('span', { class: 'muted small' }, t('check.when', { time: when }) + (r.deep ? ' · ' + t('check.wasDeep') : '')) : null);
-    if (!bad.length) {
+      when && !o.past ? el('span', { class: 'muted small' }, t('check.when', { time: when }) + (r.deep ? ' · ' + t('check.wasDeep') : '')) : null);
+    if (fine) {
       // All good: one quiet line.
-      var line = el('div', { class: 'collector-line chk-line' + (busy.length ? ' is-busy' : ''), role: 'status' },
-        busy.length ? el('span', { class: 'spinner', 'aria-hidden': 'true' }) : ring(n.ok, n.ran, 'ok', 'check', 'chk-ok-icon'),
-        el('span', { class: 'grow' }, t(s === 'untested' ? 'check.readyUntested' : 'check.ready', { ok: n.ok, n: n.ran, what: what(r, o.kind, o.about) })),
+      var line = el('div', { class: 'collector-line chk-line' + (busy.length ? ' is-busy' : bad.length ? ' is-new' : ''), role: 'status' },
+        busy.length ? el('span', { class: 'spinner', 'aria-hidden': 'true' }) : bad.length ? U.icon('info') : ring(n.ok, n.ran, 'ok', 'check', 'chk-ok-icon'),
+        el('span', { class: 'grow' }, t(o.past ? 'check.past' : s === 'untested' ? 'check.readyUntested' : 'check.ready', { ok: n.ok, n: n.ran, what: what(r, o.kind, o.about), time: when })),
         toggle);
       box.appendChild(line);
       busy.forEach(function (c) { box.appendChild(el('ul', { class: 'chk-list' }, item(c, true))); });
-      if (open) box.appendChild(el('ul', { class: 'chk-list', 'aria-label': t('check.listLabel') }, (r.checks || []).filter(function (c) { return c.status !== 'running'; }).map(function (c) { return item(c, false); })));
-      if (open || o.onDeep || o.actionsAlways) box.appendChild(actions);
+      if (open) box.appendChild(el('ul', { class: 'chk-list', 'aria-label': t('check.listLabel') }, (r.checks || []).filter(function (c) { return c.status !== 'running'; }).map(function (c) { return item(c, bad.indexOf(c) >= 0); })));
+      if (o.past ? o.again : open || o.onDeep || o.actionsAlways) box.appendChild(actions);
       if (r.leftover) box.appendChild(U.callout('warn', t('check.leftover.title'), el('p', { class: 'server-text' }, t('check.leftover.text', { what: HC.core.managerText(r.leftover) }))));
       return box;
     }
@@ -154,7 +158,7 @@
       box.appendChild(t2);
       if (o.open) box.appendChild(el('ul', { class: 'chk-list' }, rest.map(function (c) { return item(c, false); })));
     }
-    box.appendChild(actions);
+    if (!o.past || o.again) box.appendChild(actions);
     return box;
   }
 

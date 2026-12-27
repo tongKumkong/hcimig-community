@@ -85,7 +85,7 @@ func TestWhatACopyLeftOnTheSourceIsTriedAgain(t *testing.T) {
 		t.Errorf("%d orders", n)
 	}
 	m.mu.Lock()
-	m.readerEnrolled(src, "192.0.2.1")
+	m.readerEnrolled(src, "192.0.2.1", false)
 	m.mu.Unlock()
 	if n := round(time.Second); n != 1 {
 		t.Errorf("after the reader's restart %d orders", n)
@@ -213,5 +213,101 @@ func TestWhenTheSourceIsNotTidied(t *testing.T) {
 	defer m.mu.Unlock()
 	if j.SourceLeft != nil {
 		t.Error("a person said that it is gone")
+	}
+}
+
+// The reader of a source of which nothing is ordered after the final copy is told so,
+// and then it does not wait for the end of its snapshot's removal.
+func TestAFinalCopyIsOverBeforeTheRemoval(t *testing.T) {
+	for name, c := range map[string]struct {
+		platform, after, order string
+		agent, copy, want      bool
+	}{
+		"it stays as it is":            {platform: "vmware", after: "keep", want: true},
+		"it is shut down first":        {platform: "scp", after: "shutdown", want: true},
+		"it is disconnected first":     {platform: "vmware", after: "disconnect", want: true},
+		"it is shut down after":        {platform: "scp", after: "shutdown", order: "after"},
+		"it is disconnected after":     {platform: "scp", after: "disconnect", order: "after"},
+		"an agent, shut down after":    {after: "shutdown", agent: true},
+		"a copy that is not the final": {platform: "vmware", after: "keep", copy: true},
+	} {
+		m, j, src, _ := retryRig(t)
+		m.mu.Lock()
+		if !c.agent {
+			src.AgentFiles, src.Machine.Platform = nil, c.platform
+		}
+		j.SourceAfter, j.ShutdownSrc = c.after, c.after == "shutdown"
+		if c.order != "" {
+			j.Params = map[string]string{"shutdown_order": c.order}
+		}
+		m.mu.Unlock()
+		startFor(t, m, j, !c.copy)
+		if got := lastCmd(m, src); got.Cmd != "sync" || got.FreeLater != c.want {
+			t.Errorf("%s: %s, free later %v", name, got.Cmd, got.FreeLater)
+		}
+	}
+}
+
+// What a final copy made on the source is still being removed when it is over: the job
+// has it looked for as long as the reader does not say that it is through, and
+// nothing of it is a warning. What stays then is what a copy left.
+func TestTheRemovalGoesOnAfterTheFinalCopy(t *testing.T) {
+	what := []inventory.Left{{Kind: "snapshot", Name: "hcimig-1", ID: "s1"}}
+	for name, c := range map[string]struct {
+		end  *LeftWord // nil: the reader's program is gone before it
+		left bool
+	}{
+		"removed":         {end: &LeftWord{Over: true}},
+		"it stays":        {end: &LeftWord{Over: true, Left: what, Why: "locked"}, left: true},
+		"the reader dies": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, j, src, clk := retryRig(t)
+			m.mu.Lock()
+			src.AgentFiles, src.Machine.Platform, src.Knows = nil, "scp", []string{KnowsTidySource}
+			j.SourceAfter = "keep"
+			m.mu.Unlock()
+			startFor(t, m, j, true)
+			pass := lastCmd(m, src).Pass
+			pollAs(t, m, src, "", nil)
+			if err := m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: pass, Done: true, Error: "the disk could not be read", SourceLeft: &LeftWord{Again: what, Going: true}}); err != nil {
+				t.Fatal(err)
+			}
+			m.mu.Lock()
+			going, mark := reportMark(j), ""
+			if !j.removing() || j.SourceLeft != nil {
+				t.Fatalf("the job keeps %+v, %+v", j.LeftAgain, j.SourceLeft)
+			}
+			if c.end == nil {
+				m.readerEnrolled(src, "192.0.2.7", false)
+			}
+			m.mu.Unlock()
+			if c.end != nil {
+				if err := m.report(src.ID, src.Secret, &Report{Job: j.ID, Pass: pass, SourceLeft: c.end}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			clk.add(leftAgain[0])
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if mark = reportMark(j); j.removing() || mark == going {
+				t.Errorf("it still counts as going on: %+v, %s", j.LeftAgain, mark)
+			}
+			j.State, j.RetryAt = "ready", nil
+			src.LastSeen = time.Now()
+			m.srcLeftTick()
+			orders := 0
+			for _, o := range src.queue {
+				if o.Cmd == CmdTidySource {
+					orders++
+				}
+			}
+			if (orders == 1) != (c.end == nil || c.left) || c.left != (j.SourceLeft != nil) || c.end != nil && j.LeftAgain != nil {
+				t.Errorf("%d orders to look for it; kept: %+v, %+v", orders, j.LeftAgain, j.SourceLeft)
+			}
+			if said := strings.Contains(strings.Join(j.Log, "\n"), "hcimig-1"); said != c.left {
+				t.Errorf("the record names it: %v\n%s", said, strings.Join(j.Log, "\n"))
+			}
+		})
 	}
 }

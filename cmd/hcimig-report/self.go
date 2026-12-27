@@ -113,7 +113,7 @@ func selfReport(args []string, f selfFiles, env map[string]string, out io.Writer
 			sleep(w)
 		}
 		var o strings.Builder
-		rc = deliver(c, body, &o)
+		rc, _ = deliver(c, body, &o)
 		say(o.String())
 		if rc != notSent {
 			os.Remove(mark)

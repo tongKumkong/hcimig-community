@@ -366,7 +366,7 @@ func multiVolumeMappedNote(label, fs, kind string, pieces []VolPiece) string {
 		label, fs, kind, len(pieces), strings.Join(names, ", "))
 }
 
-// multiVolumeNote is what the agent says, in the pre-check and at every
+// multiVolumeLine is what the agent says, in the pre-check and at every
 // copy, about a Windows volume made of several pieces of disk: a volume of
 // Windows' own disk management (dynamic disks) that was extended or is
 // spanned, striped, mirrored or RAID-5. The agent copies whole disks, so
@@ -374,7 +374,7 @@ func multiVolumeMappedNote(label, fs, kind string, pieces []VolPiece) string {
 // again there. But the agent's shadow copies are used only for volumes
 // that are one piece of one disk (where a byte of another volume lies on
 // the disks is not a plain sum), so this one is read while Windows runs.
-func multiVolumeNote(label, fs string, pieces []VolPiece, why string) string {
+func multiVolumeLine(label, fs string, pieces []VolPiece, why string) string {
 	seen := map[int]bool{}
 	var disks []int
 	var total int64
@@ -405,7 +405,11 @@ func multiVolumeNote(label, fs string, pieces []VolPiece, why string) string {
 		why = " (" + why + ")"
 	}
 	return fmt.Sprintf("volume %s (%s) is made of %d pieces, %s of disk in all, on %s (%s). It is copied with its disks and Windows puts it together again on the new VM, so every one of these disks must be in the migration. "+
-		"The agent cannot read this volume from a shadow copy"+why+": it is read while Windows runs, and files that change during the cutover copy may not fit together on the new VM. "+
-		"For a copy from one point in time: stop what writes to this volume before the cutover, or migrate this machine powered off from the source boot image, or read it through its platform (agentless)",
-		label, fs, len(pieces), transfer.Human(total), strings.Join(names, ", "), kind)
+		"The agent cannot read this volume from a shadow copy"+why+": it is read while Windows runs", label, fs, len(pieces), transfer.Human(total), strings.Join(names, ", "), kind)
+}
+
+// multiVolumeNote is what the pre-check says of it, before a copy knows more
+// (livesettle.go).
+func multiVolumeNote(label, fs string, pieces []VolPiece, why string) string {
+	return multiVolumeLine(label, fs, pieces, why) + settlesAhead + ": then stop what writes to this volume before the cutover, or migrate this machine powered off from the source boot image, or read it through its platform (agentless)"
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	neturl "net/url"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"hcimig/internal/dest"
 	"hcimig/internal/inventory"
 	"hcimig/internal/planlist"
 )
@@ -350,6 +352,169 @@ func TestPlanImportMatchPreviewApply(t *testing.T) {
 	o = planPreview(t, m, url, m.Admin, p.ID, `{"connection":"lab","waves":["W3"],"page_size":500}`)
 	if len(o.Items) != 1 || o.Items[0].Name != "other-01" || o.Items[0].State != "same" {
 		t.Fatalf("one wave: %+v", o.Items)
+	}
+}
+
+// A list that gives thousands of machines a new address does not go through all of them
+// for each of its rows: the manager answers nobody meanwhile.
+func TestPlanNewAddressesOfThousands(t *testing.T) {
+	m, _, _ := planManager(t)
+	const n = 2000
+	var vms []vmRow
+	var plain, given []planlist.Row
+	m.locked(func() {
+		m.Waves = map[string]*Wave{"W1": {Name: "W1"}}
+		for i := 0; i < n; i++ {
+			ref, name := fmt.Sprintf("vm-%d", i), fmt.Sprintf("srv-%04d", i)
+			uuid := fmt.Sprintf("5001aaaa-0000-0000-0000-%012d", i)
+			vms = append(vms, vmRow{Ref: ref, Name: name, UUID: uuid, Origin: &Origin{Connection: "lab"}})
+			m.Jobs[ref] = &Job{ID: ref, Name: name, SourceRef: ref, Origin: &Origin{Connection: "lab"}, Destination: "hci-a", State: "synced", Wave: "W1",
+				Spec: &dest.VMSpec{NICs: []dest.NICSpec{{}}}, NewAddrs: []CardAddress{{Address: fmt.Sprintf("198.18.%d.%d/16", i/250, 1+i%250)}}}
+			r := planlist.Row{Key: ref, Name: name, UUID: uuid, Wave: "W1", Destination: "hci-a"}
+			plain = append(plain, r)
+			r.NewAddress = fmt.Sprintf("198.19.%d.%d/16", i/250, 1+i%250)
+			given = append(given, r)
+		}
+		m.Jobs["vm-7"].NewAddrs[0].Address = "198.19.0.4/16" // the list gives it to vm-3
+		given[7].NewAddress = "198.19.0.4/16"
+	})
+	connKinds["plan-test"] = listKind{rows: &vms, calls: new(int32)}
+	look := func(rows []planlist.Row) (*planOutcome, time.Duration) {
+		t0 := time.Now()
+		o, err := m.planOutcomeOf(&PlanList{ID: "p1"}, rows, planReq{Connection: "lab"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o, time.Since(t0)
+	}
+	look(plain) // the VMs are listed once
+	times := math.Inf(1)
+	for try := 0; try < 3 && times > 10; try++ { // this machine may have other work
+		_, a := look(plain)
+		o, b := look(given)
+		times = math.Min(times, float64(b)/float64(a))
+		if o.Counts["update"] != n-2 || o.Counts["same"] != 2 {
+			t.Fatalf("%v", o.Counts)
+		}
+		if it := o.all[3]; len(it.Notes) != 1 || !strings.Contains(it.Notes[0], "198.19.0.4 is the new address of srv-0007 as well") {
+			t.Fatalf("%+v", it)
+		}
+	}
+	if times > 10 {
+		t.Errorf("with new addresses it takes %.0f times as long", times)
+	}
+	if m.given != nil {
+		t.Error("who has which address is still noted")
+	}
+}
+
+// The columns new_address, new_gateway and new_dns: a machine that is added gets them
+// with it, one that is there already is changed, and a list that says nothing of them
+// changes nothing.
+func TestPlanNewAddresses(t *testing.T) {
+	m, url, _ := planManager(t)
+	head := "name,uuid,wave,destination,new_address,new_gateway,new_dns\n"
+	up := func(replace string, rows ...string) PlanList {
+		t.Helper()
+		code, b := planUpload(t, url+"/api/plans?name=move.csv"+replace, m.Admin, []byte(head+strings.Join(rows, "\n")+"\n"))
+		var p PlanList
+		json.Unmarshal(b, &p)
+		if code != 200 {
+			t.Fatalf("import: %d %s", code, b)
+		}
+		return p
+	}
+	apply := func(id, key string) planOutcome {
+		t.Helper()
+		code, b := asTok(t, "POST", url+"/api/plans/"+id+"/apply", m.Admin, `{"connection":"lab","key":"`+key+`"}`)
+		var o planOutcome
+		json.Unmarshal([]byte(b), &o)
+		if code != 200 {
+			t.Fatalf("apply: %d %s", code, b)
+		}
+		return o
+	}
+	at := func(ref string) *Job {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		for _, j := range m.Jobs {
+			if j.SourceRef == ref {
+				return j
+			}
+		}
+		t.Fatalf("%s is not a machine", ref)
+		return nil
+	}
+	has := func(j *Job, want string) {
+		t.Helper()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if got := fmt.Sprint(j.NewAddrs); got != want {
+			t.Errorf("%s has %s, want %s", j.SourceRef, got, want)
+		}
+	}
+	same := func(id, what string) {
+		t.Helper()
+		if o := planPreview(t, m, url, m.Admin, id, `{"connection":"lab"}`); o.Counts["update"] != 0 {
+			t.Errorf("%s: %v %+v", what, o.Counts, o.Items)
+		}
+	}
+	web1, other := "web-01,"+pu1+",W1,hci-a,198.51.100.20/24,198.51.100.1,198.51.100.53", "other-01,"+pu8+",W1,hci-a,,,"
+	p := up("", web1, other, "db-01,"+pu2+",W1,hci-a,198.51.100.20/24,,") // the same address by mistake
+	over := "&replace=" + p.ID
+	o := planPreview(t, m, url, m.Admin, p.ID, `{"connection":"lab"}`)
+	if it := itemNamed(t, o, "web-01", "add"); len(it.Addresses) != 1 || it.Addresses[0].Address != "198.51.100.20/24" || len(it.Notes) != 0 {
+		t.Errorf("web-01: %+v", it)
+	}
+	if it := itemNamed(t, o, "db-01", "add"); strings.Join(it.Notes, "|") != `the row "web-01" of the list has the same new address, 198.51.100.20` {
+		t.Errorf("db-01: %q", it.Notes)
+	}
+	up(over, web1, other)
+	waitBatch(t, m, url, apply(p.ID, "k1").Batch)
+	web := at("vm-1")
+	has(web, "[{198.51.100.20/24 198.51.100.1 [198.51.100.53] }]")
+	has(at("vm-8"), "[]")
+	// A list that leaves the columns out, or only the gateway and the DNS servers.
+	up(over, "web-01,"+pu1+",W1,hci-a,,,", other)
+	same(p.ID, "a list without addresses")
+	up(over, "web-01,"+pu1+",W1,hci-a,198.51.100.20/255.255.255.0,,", other)
+	same(p.ID, "the same address without its gateway")
+	// Another address, one that stays, and one that is free only after that.
+	db1 := "db-01," + pu2 + ",W1,hci-a,198.51.100.20/24,,"
+	up(over, db1, other)
+	waitBatch(t, m, url, apply(p.ID, "k2").Batch)
+	has(at("vm-2"), "[]")
+	up(over, db1, "web-01,"+pu1+",W1,hci-a,203.0.113.20/24,203.0.113.1,", "other-01,"+pu8+",W1,hci-a,source,,",
+		"old-app,5001aaaa-0000-0000-0000-000000000004,W1,hci-a,203.0.113.20/24,,")
+	o = planPreview(t, m, url, m.Admin, p.ID, `{"connection":"lab"}`)
+	for name, want := range map[string]string{"web-01": "new_address: 198.51.100.20/24 -> 203.0.113.20/24|new_gateway: 198.51.100.1 -> 203.0.113.1",
+		"db-01": "new_address: none -> 198.51.100.20/24", "other-01": "new_address: none -> source"} {
+		if it := itemNamed(t, o, name, "update"); strings.Join(it.Changes, "|") != want || len(it.Notes) > 0 {
+			t.Errorf("%s: %q %q, want %q", name, it.Changes, it.Notes, want)
+		}
+	}
+	b := waitBatch(t, m, url, apply(p.ID, "k3").Batch)
+	has(web, "[{203.0.113.20/24 203.0.113.1 [] }]")
+	has(at("vm-2"), "[{198.51.100.20/24  [] }]")
+	has(at("vm-8"), "[{  [] }]")
+	has(at("vm-4"), "[]")
+	if len(b.Items) != 1 || b.Items[0].State != "added" || b.Items[0].Reason != "the new address in the list is not used: card 1: 203.0.113.20 is the new address of "+web.Name+" as well, on the same network" {
+		t.Errorf("a machine that is added with the address of another: %+v", b.Items)
+	}
+	m.mu.Lock()
+	web.State = "done"
+	m.mu.Unlock()
+	up(over, "web-01,"+pu1+",W1,hci-a,203.0.113.20/24,,", other)
+	if it := itemNamed(t, planPreview(t, m, url, m.Admin, p.ID, `{"connection":"lab"}`), "web-01", "same"); len(it.Notes) > 0 {
+		t.Errorf("a machine that is over and has it: %q", it.Notes)
+	}
+	up(over, "web-01,"+pu1+",W1,hci-a,203.0.113.21/24,,", "db-01,"+pu2+",W1,hci-a,;198.51.100.20/24,,")
+	o = planPreview(t, m, url, m.Admin, p.ID, `{"connection":"lab"}`)
+	if it := itemNamed(t, o, "web-01", "same"); !strings.Contains(strings.Join(it.Notes, "|"), "is not used: the cutover has started or is over") {
+		t.Errorf("a machine that is over: %q", it.Notes)
+	}
+	if it := itemNamed(t, o, "db-01", "same"); !strings.Contains(strings.Join(it.Notes, "|"), "is not used: card 2: the new VM has 1 network card(s)") {
+		t.Errorf("a card that is not there: %q", it.Notes)
 	}
 }
 

@@ -196,17 +196,18 @@ head -c 955 /dev/urandom > "$TD/cert/SfVirtioSha1Root.cer"; head -c 1703 /dev/ur
 th() { sha1sum "$1" | cut -c1-40 | tr 'a-f' 'A-F'; }
 RT=$(th "$TD/cert/SfVirtioSha1Root.cer"); MT=$(th "$TD/cert/SfVirtioSha1Mediate.cer"); LT=$(th "$T/leaf.der")
 REALPIN=$WIN_TRUST_ROOT
+trust() { win_trust_drivers "$SW"; soft_write "$SW"; }
 is "$REALPIN" 0563B8630D62D75ABBC8AB1E4BDFB5A899B24D43 "the root that may be added is DigiCert Assured ID Root CA, by its fingerprint"
 # Another root than the expected one: nothing is added.
 win trustbad 3790; swver 5.2; OPT=(); : > "$T/log"; WARNINGS=0
-win_trust_drivers "$SW"
+trust
 [ -z "$WIN_TRUST" ] && [ -z "$(blob ROOT "$RT")" ] && [ -z "$(blob TrustedPublisher "$LT")" ] && ok "an unexpected root: nothing is added" || fail "an unexpected root was added"
 is "$WARNINGS" 1 "and that is a warning"
 has "is not the one expected" "$T/log" "which names the fingerprint found"
 # The expected root (the test's own, by its fingerprint).
 WIN_TRUST_ROOT=$RT
 win trust 3790; swver 5.2; OPT=(); : > "$T/log"; WARNINGS=0
-win_trust_drivers "$SW"
+trust
 is "$WIN_TRUST" 1 "Server 2003: the three certificates are added"
 is "$(blob ROOT "$RT")" "$(want "$TD/cert/SfVirtioSha1Root.cer")" "the root, under its fingerprint, as one property holding the certificate"
 is "$(blob CA "$MT")" "$(want "$TD/cert/SfVirtioSha1Mediate.cer")" "the authority between"
@@ -217,7 +218,7 @@ is "$WARNINGS" 0 "no warning"
 is "$(hivexget "$SW" '\Microsoft\Windows NT\CurrentVersion' CurrentBuildNumber 2>/dev/null | tr -d '\r')" 3790 "the rest of the hive is as it was"
 # Switched off; a Windows that needs none of it; a tools image without the certificates.
 win trustoff 3790; swver 5.2; OPT=([trust_platform_drivers]=0); : > "$T/log"
-win_trust_drivers "$SW"
+trust
 [ -z "$WIN_TRUST" ] && [ -z "$(blob ROOT "$RT")" ] && ok "trust_platform_drivers=0: nothing is added" || fail "switched off, but added"
 has 'trust_platform_drivers=0' "$T/log" "and the record says what Windows will then do"
 # Vista to 8.1: the same three and the root of the time stamps (the lab, 2026-12-15: a Windows 7
@@ -226,14 +227,14 @@ is "$WIN_TRUST_ROOT_TS" DDFB16CD4931C973A2037D3FC83A4D7D775D05E4 "the second roo
 [ -z "$(blob ROOT "$(th "$TD/cert/SfVirtioSha1Mediate.cer")")" ] || fail "an authority between ended up among the roots"
 head -c 1428 /dev/urandom > "$TD/cert/SfVirtioSha256Root.cer"; GT=$(th "$TD/cert/SfVirtioSha256Root.cer"); REALTS=$WIN_TRUST_ROOT_TS
 win trusttsbad 7601; swver 6.1; OPT=(); : > "$T/log"; WARNINGS=0
-win_trust_drivers "$SW"
+trust
 [ -z "$WIN_TRUST" ] && [ -z "$(blob ROOT "$GT")" ] && [ -z "$(blob ROOT "$RT")" ] && [ "$WARNINGS" = 1 ] && ok "Windows 7, an unexpected second root: nothing is added, and that is a warning" || fail "an unexpected second root was added"
 WIN_TRUST_ROOT_TS=$GT
-win trust5 3790; swver 5.2; OPT=(); : > "$T/log"; win_trust_drivers "$SW"
+win trust5 3790; swver 5.2; OPT=(); : > "$T/log"; trust
 [ "$WIN_TRUST" = 1 ] && [ -z "$(blob ROOT "$GT")" ] && ok "Server 2003: the second root is not added, its drivers do not need it" || fail "Server 2003 got the second root"
 for v in 6.0 6.1 6.2 6.3; do
   win "trust$v" 7601; swver "$v"; OPT=(); : > "$T/log"; WARNINGS=0
-  win_trust_drivers "$SW"
+  trust
   [ "$WIN_TRUST" = 1 ] && [ "$(blob ROOT "$RT")" = "$(want "$TD/cert/SfVirtioSha1Root.cer")" ] && [ "$(blob ROOT "$GT")" = "$(want "$TD/cert/SfVirtioSha256Root.cer")" ] \
     && [ "$(blob CA "$MT")" = "$(want "$TD/cert/SfVirtioSha1Mediate.cer")" ] && [ "$(blob TrustedPublisher "$LT")" = "$(want "$T/leaf.der")" ] && [ "$WARNINGS" = 0 ] \
     && ok "Windows $v: the three certificates and the root of the time stamps are added" || fail "Windows $v: $(cat "$T/log")"
@@ -241,26 +242,26 @@ done
 # Once more on the same hive, with one certificate an administrator has limited: left as they are.
 printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\%s]\r\n"Blob"=hex:01,02,03\r\n\r\n' "$RT" > "$T/lim.reg"
 hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/lim.reg"; H0=$(sha256sum < "$SW"); : > "$T/log"
-win_trust_drivers "$SW"
+trust
 [ -z "$WIN_TRUST" ] && [ "$(blob ROOT "$RT")" = 010203 ] && [ "$(sha256sum < "$SW")" = "$H0" ] && has "has the certificates of the platform's drivers already" "$T/log" "certificates that are there already are left exactly as they are" || fail "a certificate that was there was changed"
 win trustsome 7601; swver 6.1; OPT=(); : > "$T/log"
 printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\ROOT]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\ROOT\\Certificates]\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\SystemCertificates\\ROOT\\Certificates\\%s]\r\n"Blob"=hex:01,02,03\r\n\r\n' "$RT" > "$T/lim.reg"
 hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/lim.reg"
-win_trust_drivers "$SW"
+trust
 [ "$WIN_TRUST" = 1 ] && [ "$(blob ROOT "$RT")" = 010203 ] && [ -n "$(blob ROOT "$GT")" ] && [ -n "$(blob TrustedPublisher "$LT")" ] && ok "one is there already: only the missing ones are added" || fail "partly there: $(cat "$T/log")"
 # Windows 10 / Server 2016 and newer call themselves 6.3 too: nothing.
 win trust10 14393; swver 6.3; printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion]\r\n"CurrentMajorVersionNumber"=dword:0000000a\r\n\r\n' > "$T/ten.reg"
 hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/ten.reg"; OPT=(); : > "$T/log"
-win_trust_drivers "$SW"
+trust
 [ -z "$WIN_TRUST" ] && [ ! -s "$T/log" ] && [ -z "$(blob ROOT "$RT")" ] && ok "Windows 10 / Server 2016 and newer: nothing is added and nothing said" || fail "Windows 10: touched"
 # An older tools image without the second root: the three alone.
 rm -f "$TD/cert/SfVirtioSha256Root.cer"; win trustold 7601; swver 6.1; OPT=(); : > "$T/log"; WARNINGS=0
-win_trust_drivers "$SW"
+trust
 [ "$WIN_TRUST" = 1 ] && [ -n "$(blob ROOT "$RT")" ] && [ "$WARNINGS" = 0 ] && ok "a tools image without the second root: the three are added" || fail "older tools image: $(cat "$T/log")"
 WIN_TRUST_ROOT_TS=$REALTS
 rm -f "$TD/cert/SfVirtioSha1Mediate.cer"
 win trustpart 2600; swver 5.1; OPT=(); : > "$T/log"; WARNINGS=0
-win_trust_drivers "$SW"
+trust
 [ -z "$WIN_TRUST" ] && [ -z "$(blob ROOT "$RT")" ] && ok "Windows XP, one of the three certificates missing: none is added" || fail "a part of the chain was added"
 WIN_TRUST_ROOT=$REALPIN; unset HCIMIG_TOOLS_DIR
 grep -q '^      \[ -n "\$swh" \] && win_trust_drivers "\$swh"' "$FIN" && ok "the adaptation calls it when it has copied drivers in" || fail "win_trust_drivers is not called"
@@ -345,6 +346,26 @@ v=$(printf '%s\n' "$RUNS" | grep -n -F 'call "%FB%\hcimig-vss.cmd"' | cut -d: -f
 [ "$(grep -n '^  win_disks_online "\$P"' "$FIN" | cut -d: -f1)" -lt "$(grep -n '^  firstboot_windows "\$P"' "$FIN" | cut -d: -f1)" ] && ok "the adaptation calls it before the one-time service is written" || fail "win_disks_online is not called in time"
 OPT=(); VSS_SCHEDULED=""; DISKS_SCHEDULED=""; unset NDISK
 
+# 11b. Disks that came from iSCSI storage (win_iscsi). The keys are as a Windows Server 2025
+#      in the lab had them.
+CLS='HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Control\Class\{4D36E97B-E325-11CE-BFC1-08002BE10318}'
+fav() { printf 'cd %s\nls\n' '\ControlSet001\Control\Class\{4D36E97B-E325-11CE-BFC1-08002BE10318}\0002\PersistentTargets' | hivexsh "$H" 2>/dev/null | tr -d '\r' | sort | tr '\n' ' '; }
+isc() { # NAME MACHINE: one run on a fresh tree
+  win "$1" 20348; : > "$T/log"; REG=$T/out.reg; printf 'Windows Registry Editor Version 5.00\r\n\r\n' > "$REG"
+  { printf 'Windows Registry Editor Version 5.00\r\n\r\n'; printf '[%s]\r\n\r\n' "${CLS%\\*\\*}" "${CLS%\\*}"; for k in '' '\0000' '\0002' '\0002\PersistentTargets' '\0002\PersistentTargets\iqn.2020-01.test:files#0x8D3FA02B0195DD01' '\0002\PersistentTargets\iqn.2020-01.test:files#0x8D3FA02B0195DD01\LoginTarget' '\0002\PersistentTargets\iqn.2020-01.test:files#0x9E4FA02B0195DD01' '\0002\PersistentTargets\iqn.2020-01.test:files2#0xC1EBAF2B0195DD01'; do printf '[%s%s]\r\n\r\n' "$CLS" "$k"; done; } > "$T/i.reg"
+  hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/i.reg" 2>"$T/err" || fail "$1: targets seed: $(cat "$T/err")"
+  printf '%s\n' "$2" > "$T/isc.json"
+  JOB=$T/isc.json win_iscsi "$H" ControlSet001 "$REG"
+  hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$REG" 2>"$T/err" || fail "$1: merge: $(cat "$T/err")"
+}
+isc i1 '{"machine":{"disks":[{"name":"PhysicalDrive0"},{"name":"PhysicalDrive1"}],"iscsi":[{"target":"iqn.2020-01.test:files","luns":[["PhysicalDrive1"]],"auto":true},{"target":"iqn.2020-01.test:files2","luns":[["PhysicalDrive2"]],"auto":true}]}}'
+is "$(fav)" "iqn.2020-01.test:files2#0xC1EBAF2B0195DD01 " "a target whose disks were copied leaves the list with all its sessions, one whose disks were not stays"
+is "$ISCSI_OUT" 1 "and that is counted as a change"
+grep -q 'iscsi msg=no longer signs in to iqn.2020-01.test:files (' "$T/log" && grep -q 'iscsi msg=still signs in to iqn.2020-01.test:files2 by itself' "$T/log" && ok "the record says both" || fail "record: $(grep -i iscsi "$T/log" | head -3)"
+isc i2 '{"machine":{"disks":[{"name":"PhysicalDrive0"},{"name":"PhysicalDrive1"}],"iscsi":[{"luns":[["PhysicalDrive1"]],"auto":true},{"target":"iqn.2020-01.test:gone","luns":[["PhysicalDrive1"]]}]}}'
+[ -z "$ISCSI_OUT" ] && [ "$(fav | wc -w | tr -d ' ')" = 3 ] && [ ! -s "$T/log" ] && ok "disks whose target is not known, or that was signed in to by hand: nothing is changed, nothing said" || fail "no name: $(fav)"
+[ "$(grep -c '^  win_iscsi "\$hive" "\$cs" "\$reg"' "$FIN")" = 1 ] && [ "$(grep -n '^  win_iscsi "\$hive"' "$FIN" | cut -d: -f1)" -lt "$(grep -n '^  firstboot_windows "\$P"' "$FIN" | cut -d: -f1)" ] && ok "the adaptation calls it" || fail "win_iscsi is not called"
+
 # 12. The drivers of a real processor, in a Windows before Vista on a virtual one.
 echo "flags : fpu hypervisor sse2" > "$T/virtual"
 sta() { hivexget "$H" "\\ControlSet001\\Services\\$1" "${2:-Start}" 2>/dev/null | tr -d '\r'; }
@@ -388,6 +409,32 @@ is "$(sta intelppm) $(sta AmdK8) $(sta Processor)" "1 1 " "Vista / Server 2008 a
 [ -z "$HW_CPU" ] && [ -z "$FIRSTBOOT_PLACED" ] && ok "and nothing is placed" || fail "placed on Vista"
 CPUINFO=/dev/null; seed real 3790; run
 is "$(sta intelppm) $(sta AmdK8) $(sta Processor)" "1 1 " "a new machine that is a real one keeps them"
+
+# 13. A Windows that must not start without its own hypervisor.
+# must NAME VALUE: Mandatory is VALUE ("" = the key is there without it); what else
+# is set for these functions has to stay.
+must() {
+  win "$1" 26100
+  { printf 'Windows Registry Editor Version 5.00\r\n\r\n'; regchain 'HKEY_LOCAL_MACHINE\SYSTEM' ControlSet001 Control DeviceGuard
+    printf '[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Control\\DeviceGuard]\r\n"EnableVirtualizationBasedSecurity"=dword:00000001\r\n'
+    [ -z "$2" ] || printf '"Mandatory"=dword:0000000%s\r\n' "$2"; printf '\r\n'; } > "$T/g.reg"
+  hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/g.reg" 2>"$T/err" || fail "$1: seed: $(cat "$T/err")"
+  : > "$T/log"; REG=$T/out.reg; printf 'Windows Registry Editor Version 5.00\r\n\r\n' > "$REG"
+  win_vbs_must "$H" ControlSet001 "$REG"
+  hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$REG" 2>"$T/err" || fail "$1: the line does not merge: $(cat "$T/err")"
+}
+dg() { hivexget "$H" '\ControlSet001\Control\DeviceGuard' "$1" 2>/dev/null | tr -d '\r'; }
+CPUINFO=$T/virtual; must vbs 1
+is "$(dg Mandatory) $(dg EnableVirtualizationBasedSecurity) $VBS_OUT" "0 1 1" "it may start without, and nothing else of these settings changes"
+has '##hcimig step=registry status=fact key=vbs_mandatory msg=0, before: 1' "$T/log" "a fact line for the bundle"
+has 'Undo: the value back to 1' "$T/log" "the record has the way back"
+must vbs0 0; is "$(dg Mandatory)$VBS_OUT$(cat "$T/log")" 0 "one that may start without already: nothing done, nothing said"
+must vbsno ""; is "$(dg Mandatory)$VBS_OUT$(cat "$T/log")" "" "one that says nothing about it: the same"
+echo "flags : fpu vmx hypervisor" > "$T/nested"; CPUINFO=$T/nested; must vbsnest 1
+is "$(dg Mandatory)$VBS_OUT" 1 "a new VM with nested virtualization keeps the setting"
+CPUINFO=/dev/null; must vbsreal 1
+is "$(dg Mandatory)$VBS_OUT" 1 "a new machine that is a real one keeps it too"
+[ "$(grep -n '^  win_vbs_must "\$hive"' "$FIN" | cut -d: -f1)" -lt "$(grep -n 'hive_merge "\$hive" SYSTEM "\$reg"' "$FIN" | head -1 | cut -d: -f1)" ] && ok "the adaptation calls it before the registry is written" || fail "win_vbs_must is not called in time"
 [ "$(grep -n '^  win_cpu_drivers "\$P"' "$FIN" | cut -d: -f1)" -lt "$(grep -n '^  firstboot_windows "\$P"' "$FIN" | cut -d: -f1)" ] && ok "the adaptation calls it before the one-time service is written" || fail "win_cpu_drivers is not called in time"
 OPT=()
 

@@ -12,7 +12,8 @@ package manager
 // its own earlier copies), and what happens to a copy that was refused or
 // ended for this reason: it is not a failure somebody has to look at at
 // once. It waits and is tried again by itself, for hours, and becomes a
-// failure only when the space has not come back by then. A cutover is
+// failure only when the space has not come back by then, or comes back and is
+// used up again with nothing gained (countSpaceTries). A cutover is
 // never tried again by itself: its source may be off or off the network
 // for it, and is put back (shutfirst.go).
 
@@ -114,6 +115,47 @@ var spaceWait = &retryWait{
 	over:     "the source datastore has room again",
 	notFinal: "not tried again by itself: a cutover does not wait for free space on the source datastore. Free space there (or lower the floor in Settings), then cut over again",
 	unheard:  "the source datastore " + spaceguard.ShortText,
+}
+
+// spaceParts: a copy that compared at least this part of its plan more than
+// every copy before it gets on. There can be no more than so many of them
+// before the machine is through. A first value.
+const spaceParts = 20
+
+// countSpaceTries sets how many tries j has had when its last copy ended for
+// want of free space on its source's storage. plan: what that copy had set out to
+// compare (0: not known).
+//
+// A copy that got on starts the count again. The first copy of a large VM on a
+// volume without much room is ended every few hours, its snapshot goes, the
+// space is back, and the next copy goes on from there: after the seventh such
+// part it was given up, and the waits before had grown to 8 hours, although
+// nothing was missing any more.
+//
+// One that did not get on counts with those before it, also when it waited for
+// something else in between (scheduleWait starts the count of each kind again).
+// Without a record of what was written each part reads the source from the first
+// block to the same place, and Hyper-V can be merging the file of its checkpoint
+// when the next is due: that machine would read its source for ever, and
+// "waits" is all that its row would say. m.mu held.
+func (j *Job) countSpaceTries(plan int64) {
+	last := len(j.Passes) - 1
+	var far int64 // how far the copies since the last good one had come
+	for i := last - 1; i >= 0 && !j.Passes[i].OK; i-- {
+		if c := j.Passes[i].Compared; c > far {
+			far = c
+		}
+	}
+	j.RetryNo, j.RetryWhy = 0, retryWhySpace
+	if plan > 0 && j.Passes[last].Compared-far >= plan/spaceParts {
+		return
+	}
+	for i := last; i > 0 && j.Passes[i].Retry > 0 && !j.Passes[i].OK; i-- {
+		if spaceShort(j.Passes[i-1].Error) {
+			j.RetryNo = j.Passes[i].Retry // the try that followed the one before for this reason
+			return
+		}
+	}
 }
 
 // scheduleSpaceRetry runs after a copy that was refused, or ended, because

@@ -81,6 +81,9 @@ func (m *Manager) setTarget(id string, given *Target, a *Account, remake bool) (
 	if m.Dests[d] == nil {
 		return nil, fmt.Errorf("destination %q is not configured", d)
 	}
+	if j.Test != nil && d != j.Destination {
+		return nil, j.testHolds() // it can be ended only on the destination it was made on
+	}
 	if remake && j.VM != nil {
 		// Checked before anything is deleted: the VM must be one hcimig
 		// can delete, and no copy may be running.
@@ -152,6 +155,7 @@ func (m *Manager) setTarget(id string, given *Target, a *Account, remake bool) (
 	}
 	j.Target, j.Destination, j.SCP = t, d, tmp.SCP
 	j.logStep(trace.Info, "job.target", trace.PhOK, "the target was changed: "+orUnknown(t.Words()), trace.F{"destination": d, "target": t})
+	m.sayNets(j)
 	m.save()
 	return j, nil
 }
@@ -213,6 +217,9 @@ func (m *Manager) ApplyRules(id string, a *Account) (bool, error) {
 		}
 		return false, nil
 	}
+	if j.Test != nil && d != j.Destination {
+		return false, j.testHolds()
+	}
 	if err := m.gateDestination(d); err != nil {
 		return false, err
 	}
@@ -233,6 +240,7 @@ func (m *Manager) ApplyRules(id string, a *Account) (bool, error) {
 		return fmt.Sprintf("the rule %q", rule)
 	}
 	j.logStep(trace.Info, "job.target", trace.PhOK, fmt.Sprintf("the mapping rules were applied again: placed by %s now, before by %s. The target: %s", by(t.Rule), by(was), orUnknown(t.Words())), trace.F{"destination": d, "target": t, "rule": t.Rule, "was": was})
+	m.sayNets(j)
 	m.save()
 	return true, nil
 }

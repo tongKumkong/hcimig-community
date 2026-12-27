@@ -73,12 +73,26 @@ func TestAPersonStartsOneCopyAheadOfTheLine(t *testing.T) {
 	if err := m.Action(j.ID, "sync", ""); err != nil || j.QueuedAt == nil {
 		t.Errorf("the next copy does not take its turn: %v, %s", err, j.State)
 	}
-	// Said of a copy whose source is not there: no copy, and the word is not kept.
+	// Said of a copy that is refused: no copy, and the word is not kept.
 	m.mu.Lock()
-	j.QueuedAt, src.LastSeen = nil, time.Now().Add(-time.Hour)
+	j.QueuedAt, j.Claimed = nil, &ClaimNote{}
 	m.mu.Unlock()
 	if err := m.Action(j.ID, "sync", "now"); err == nil || j.AheadOfLine {
 		t.Errorf("a copy that could not start: %v, the word stays %v", err, j.AheadOfLine)
+	}
+	// Of one whose source is not there: it waits for that, and does not stand in the line then.
+	m.mu.Lock()
+	src.VMRef = "" // read by the agent in it: this VM has no connection here
+	j.Claimed, src.LastSeen = nil, time.Now().Add(-time.Hour)
+	m.mu.Unlock()
+	if err := m.Action(j.ID, "sync", "now"); err != nil || j.SourceWait == nil || !j.AheadOfLine {
+		t.Fatalf("its source is away: %v, waits since %v, the word stays %v", err, j.SourceWait, j.AheadOfLine)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src.LastSeen = time.Now()
+	if m.sourceWaitTick(); j.State != "syncing" || other.State != "syncing" || j.AheadOfLine {
+		t.Errorf("it is back: %s: %s; the other %s, the word stays %v", j.State, j.Detail, other.State, j.AheadOfLine)
 	}
 }
 

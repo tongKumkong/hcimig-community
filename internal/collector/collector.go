@@ -90,6 +90,15 @@ type VMStatus struct {
 // an account out.
 const RefusedMark = "SIGN-IN REFUSED"
 
+// GoneMark is in the last line of a reader that ended because its platform says
+// that it does not have the VM (platform.NoVM). It is started again like any other,
+// for the VM may come back, but the pauses grow to GonePause: until 2026-12-27 a VM
+// that had been deleted was asked for every 5 minutes for ever.
+const (
+	GoneMark  = "VM NOT FOUND"
+	GonePause = time.Hour
+)
+
 // Status is what a collector (or a Hyper-V host) sends with each poll.
 type Status struct {
 	Collector bool       `json:"collector"`
@@ -137,6 +146,10 @@ type HostVM struct {
 	Notes       []string `json:"notes,omitempty"`
 	// Dynamic: MemoryMB is what the VM needs, not a fixed size of it.
 	Dynamic *inventory.DynamicMemory `json:"dynamic_memory,omitempty"`
+	// Networks of its cards and what each hands to its card, as in Origin; none from a
+	// host agent before 2026-12-26.
+	Networks []string             `json:"networks,omitempty"`
+	Carries  []*inventory.Carries `json:"carries,omitempty"`
 }
 
 // ChildSpec is one process to start. Stdin carries the login.
@@ -167,6 +180,7 @@ type Starter func(ChildSpec) (Proc, error)
 type Supervisor struct {
 	Exe     string // this hcimig binary
 	Manager string // manager URL handed to the children
+	at      string // the one at which it is reached now, when that is another one (ManagerAt)
 	Enroll  string // enrollment secret handed to the children (environment, as the manager does)
 	Self    string // this collector's name: children report it to the manager
 	// EnrollFor, when set, gives each reader its own one-time enrolment
@@ -176,8 +190,9 @@ type Supervisor struct {
 	Start     Starter
 	Trace     *trace.Logger
 	// Restart pauses: BackoffMin doubling up to BackoffMax; a child that ran
-	// longer than StableAfter starts again from BackoffMin.
-	BackoffMin, BackoffMax, StableAfter time.Duration
+	// longer than StableAfter starts again from BackoffMin. GoneMax is for one
+	// whose VM the platform does not have (GoneMark).
+	BackoffMin, BackoffMax, StableAfter, GoneMax time.Duration
 	// RefusedHold: after a platform refused a connection's sign-in, none of
 	// that connection's readers is started with the same sign-in before this
 	// time has passed, and then only one of them tries. Account lockout
@@ -190,6 +205,8 @@ type Supervisor struct {
 	// behind it did not answer in time. One that worked until then is tried
 	// again after these waits before it is held and a person is asked.
 	RefusedSoon []time.Duration
+	// StartGap: between the starts of two readers of a Hyper-V host (turn).
+	StartGap time.Duration
 	// Memory: how much memory is free, and all there is (room.go; nil: the
 	// system is asked).
 	Memory func() (free, total int64, ok bool)
@@ -205,7 +222,9 @@ type Supervisor struct {
 	seen    []Attach
 	signIns map[string]*signIn // by connection
 	starts  []time.Time        // of the readers started within RoomSettles
-	shortAt time.Time          // when it was last said that there is no memory for more
+	// nextStart: when the next reader of this Hyper-V host may start (turn).
+	nextStart time.Time
+	shortAt   time.Time // when it was last said that there is no memory for more
 }
 
 // signIn is what the collector knows of one connection's sign-in. Readers
@@ -342,8 +361,10 @@ type entry struct {
 	proc     Proc
 	stop     chan struct{}
 	stopped  bool
-	refused  bool // waits because the platform refused its connection's sign-in
-	short    bool // waits because there is no memory for its reader
+	refused  bool          // waits because the platform refused its connection's sign-in
+	short    bool          // waits because there is no memory for its reader
+	wake     chan struct{} // while it waits out its pause: closed, it starts now (Attach)
+	turn     time.Time     // its place in the row of a Hyper-V host's readers (Supervisor.turn)
 }
 
 func key(conn, vm string) string { return conn + "/" + vm }
@@ -357,6 +378,9 @@ func (s *Supervisor) defaults() {
 	}
 	if s.BackoffMax <= 0 {
 		s.BackoffMax = 5 * time.Minute
+	}
+	if s.GoneMax <= 0 {
+		s.GoneMax = GonePause
 	}
 	if s.StableAfter <= 0 {
 		s.StableAfter = 10 * time.Minute
@@ -372,6 +396,9 @@ func (s *Supervisor) defaults() {
 	}
 	if s.HoldPoll <= 0 {
 		s.HoldPoll = 5 * time.Second
+	}
+	if s.StartGap <= 0 {
+		s.StartGap = 500 * time.Millisecond
 	}
 	if s.Start == nil {
 		s.Start = ExecStarter(s.Output)
@@ -400,8 +427,31 @@ func (s *Supervisor) full() string {
 	return ""
 }
 
+// turn: how long e's reader still waits before it starts; 0: it starts now. When
+// hcimig or a Hyper-V host starts, all of the host's readers do, and each begins
+// with its questions to Hyper-V, in a PowerShell of 90 MiB. They take turns, so
+// that a host with a hundred of them has a few at a time. s.mu held.
+func (s *Supervisor) turn(e *entry) time.Duration {
+	if e.spec.Kind != "hyperv" {
+		return 0
+	}
+	now := time.Now()
+	if e.turn.IsZero() {
+		if e.turn = s.nextStart; e.turn.Before(now) {
+			e.turn = now
+		}
+		s.nextStart = e.turn.Add(s.StartGap)
+	}
+	if wait := e.turn.Sub(now); wait > 0 {
+		return wait
+	}
+	e.turn = time.Time{}
+	return 0
+}
+
 // Attach starts reading a VM. Attaching a VM that is already being read
-// only takes the (possibly new) login for later restarts.
+// only takes the (possibly new) login for later restarts; one whose reader
+// waits out its pause is started now: somebody wants it.
 func (s *Supervisor) Attach(a Attach) error {
 	trace.Secret(a.Password)
 	switch a.Kind {
@@ -441,8 +491,13 @@ func (s *Supervisor) Attach(a Attach) error {
 	k := key(a.Connection, a.VM)
 	if e := s.vms[k]; e != nil {
 		e.spec = a
+		said := "is already being read"
+		if e.wake != nil {
+			close(e.wake)
+			e.wake, said = nil, "is wanted now: its reader does not wait any longer"
+		}
 		s.mu.Unlock()
-		s.Trace.Event(trace.Debug, "collector.attach", fmt.Sprintf("VM %s is already being read", a.VM), trace.F{"vm": a.VM, "connection": a.Connection})
+		s.Trace.Event(trace.Debug, "collector.attach", fmt.Sprintf("VM %s %s", a.VM, said), trace.F{"vm": a.VM, "connection": a.Connection})
 		return nil
 	}
 	e := &entry{spec: a, stop: make(chan struct{}), since: time.Now()}
@@ -632,7 +687,7 @@ func (s *Supervisor) childEnv(enroll string) []string {
 		switch strings.ToUpper(k) {
 		case "VSPHERE_USER", "VSPHERE_PASS", "HCIMIG_VSPHERE_USER", "HCIMIG_VSPHERE_PASS",
 			"NUTANIX_USER", "NUTANIX_PASS", "HCIMIG_NUTANIX_USER", "HCIMIG_NUTANIX_PASS",
-			"SCP_ACCESS_KEY", "SCP_SECRET_KEY", "SCP_USER", "SCP_PASS", "HCIMIG_ENROLL", "HCIMIG_TOKEN", "HCIMIG_ADMIN_TOKEN":
+			"SCP_ACCESS_KEY", "SCP_SECRET_KEY", "SCP_USER", "SCP_PASS", "HCIMIG_ENROLL", "HCIMIG_TOKEN", "HCIMIG_ADMIN_TOKEN", "HCIMIG_MANAGER_AT":
 			continue
 		}
 		env = append(env, kv)
@@ -640,7 +695,20 @@ func (s *Supervisor) childEnv(enroll string) []string {
 	if enroll != "" {
 		env = append(env, "HCIMIG_ENROLL="+enroll)
 	}
+	if s.at != "" {
+		env = append(env, "HCIMIG_MANAGER_AT="+s.at)
+	}
 	return env
+}
+
+// ManagerAt: this collector or host reaches the manager at u now. The readers that it
+// starts from now on begin there; those that run find it by themselves.
+func (s *Supervisor) ManagerAt(u string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.at = u; u == s.Manager {
+		s.at = ""
+	}
 }
 
 func (s *Supervisor) run(e *entry) {
@@ -669,6 +737,16 @@ func (s *Supervisor) run(e *entry) {
 			case <-e.stop:
 				return
 			case <-time.After(s.HoldPoll):
+			}
+			attempt--
+			continue
+		}
+		if wait := s.turn(e); wait > 0 {
+			s.mu.Unlock()
+			select {
+			case <-e.stop:
+				return
+			case <-time.After(wait):
 			}
 			attempt--
 			continue
@@ -748,6 +826,7 @@ func (s *Supervisor) run(e *entry) {
 		}
 		start := time.Now()
 		var tail []string
+		most := s.BackoffMax
 		if err == nil {
 			e.proc, e.running, e.since = p, true, start
 		} else {
@@ -814,11 +893,19 @@ func (s *Supervisor) run(e *entry) {
 			if time.Since(start) > s.StableAfter {
 				backoff = s.BackoffMin
 			}
+			if strings.Contains(msg, GoneMark) {
+				most = s.GoneMax
+			}
 		} else {
 			sp.End(err)
 		}
+		if backoff > most {
+			backoff = most
+		}
+		wake := make(chan struct{})
 		s.mu.Lock()
 		errText := e.err
+		e.wake = wake
 		s.mu.Unlock()
 		said := ""
 		if len(tail) > 1 {
@@ -832,12 +919,13 @@ func (s *Supervisor) run(e *entry) {
 		select {
 		case <-e.stop:
 			return
+		case <-wake:
 		case <-time.After(backoff):
 		}
+		s.mu.Lock()
+		e.wake = nil
+		s.mu.Unlock()
 		backoff *= 2
-		if backoff > s.BackoffMax {
-			backoff = s.BackoffMax
-		}
 	}
 }
 

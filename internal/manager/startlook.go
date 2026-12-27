@@ -52,10 +52,13 @@ func (m *Manager) orderStart(j *Job) error {
 	now := time.Now().UTC()
 	j.StartOrdered = &now
 	m.save()
-	gen := m.gen
+	gen, cardsOff := m.gen, j.VMCardsOff != nil
 	m.mu.Unlock()
 	if err := m.startOnDisk(gen); err != nil {
 		return fmt.Errorf("%w: the new VM is not started, because a manager that is started again now would not know that it runs", err)
+	}
+	if !cardsOff { // (with its cards disconnected nobody hears it: looked at before they are connected, connectNew)
+		m.strangerLook(j, false)
 	}
 	return nil
 }
@@ -195,7 +198,7 @@ func (m *Manager) refusedRuns(j *Job) error {
 		return errors.New("nothing was given up: the platform started the new VM after all, so the cutover is complete. The source stays as the cutover left it. To return to the source, choose Go back on the machine's page")
 	case err != nil && time.Since(j.giveUpAsked) > giveUpAgain:
 		j.giveUpAsked = time.Now()
-		return fmt.Errorf("nothing was given up: hcimig could not make sure that the new VM is off (%w), and the source must not run beside it. Look on the platform; if the new VM is off, ask for this once more", err)
+		return fmt.Errorf("nothing was given up: hcimig could not make sure that the new VM of %s is off (%w), and the source must not run beside it. Look on the platform; if the new VM is off, ask for this once more", j.Name, err)
 	}
 	return nil
 }

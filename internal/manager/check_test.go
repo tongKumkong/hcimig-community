@@ -597,3 +597,36 @@ func TestHypervCheckWithAHostClockBehind(t *testing.T) {
 		t.Fatalf("the test's host clock is not behind: when %v asked %v", when, asked)
 	}
 }
+
+// Where only VMs that are off can be read, each VM that is added is looked up in the list of
+// the platform: a hundred added in one order are looked up in one list, and one that was
+// switched off after that list was made is not refused.
+func TestTheLiveGateReadsOneListForMany(t *testing.T) {
+	m, _ := testManager(t)
+	var calls int32
+	var rows []vmRow
+	for i := 0; i < 200; i++ {
+		rows = append(rows, vmRow{Ref: fmt.Sprintf("vm-%d", i), Name: fmt.Sprintf("srv-%d", i), Power: map[bool]string{true: "poweredOn", false: "poweredOff"}[i >= 100]})
+	}
+	connKinds["gate-test"] = listKind{rows: &rows, calls: &calls}
+	defer delete(connKinds, "gate-test")
+	r := &compat.Report{Kind: "vsphere", Checks: []compat.Check{{ID: "licence", Title: "Licence", Status: compat.Fail, Needs: []string{compat.NeedLive}, Detail: "a free licence"}}}
+	r.Finish()
+	c := &Connection{Name: "esx", Kind: "gate-test", Check: r}
+	refused := 0
+	for i := range rows {
+		if m.gateSource(c, rows[i].Ref) != nil {
+			refused++
+		}
+	}
+	if refused != 100 || calls != 1 {
+		t.Errorf("%d of the 100 that run were refused, by %d lists", refused, calls)
+	}
+	rows[150].Power = "poweredOff"
+	m.lists.mu.Lock()
+	m.lists.m["esx"].At = time.Now().Add(-30 * time.Second)
+	m.lists.mu.Unlock()
+	if err := m.gateSource(c, "vm-150"); err != nil || calls != 2 {
+		t.Errorf("switched off since the list was made: %v, %d lists", err, calls)
+	}
+}

@@ -187,11 +187,15 @@ func (m *Manager) roomTick(now time.Time) {
 		own := m.inOwnVM()
 		free, size, err := look(m.cfg.DataDir)
 		if err == nil && free < roomWanted(size) {
+			before := size
 			if own && !m.cfg.DataInMemory {
 				growDataDisk()
 			}
 			m.store.enforce()
 			free, size, err = look(m.cfg.DataDir)
+			if err == nil && size > before {
+				m.tr.Event(trace.Info, "state.room", "the data disk was made larger on its platform and is used to its end now: "+humanBytes(free)+" of "+humanBytes(size)+" are free", trace.F{"free": free, "size": size, "size_before": before, "folder": m.cfg.DataDir})
+			}
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()

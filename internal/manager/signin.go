@@ -292,6 +292,9 @@ const (
 	CmdHoldLooks   = "hold-looks"    // refused: no look with this sign-in any more
 	CmdRenewSignIn = "renew-sign-in" // signed in again: end when no copy runs, to be started with the new one
 	ReaderEnv      = "HCIMIG_READER"
+	// ManagerHereEnv gives a reader that this manager starts itself the manager on its
+	// own machine: when that machine gets another IP, the reader finds it there.
+	ManagerHereEnv = "HCIMIG_MANAGER_HERE"
 )
 
 // signInSettle: a refusal reported this soon after a person signed in again

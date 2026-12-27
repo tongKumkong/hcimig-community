@@ -5,6 +5,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"hcimig/internal/trace"
 )
 
 // A connection that crawls although its link is free.
@@ -130,7 +132,7 @@ func (l *LinkTuner) Step(sending time.Duration) string {
 		}
 		if rate >= l.base*linkGain {
 			l.from, l.kept, l.worse, l.rest = "", l.from, 0, 0
-			return fmt.Sprintf("the link loses packets: this connection goes by BBR now, %.1f MB/s get through (%.1f with %s)", rate/1e6, l.base/1e6, l.kept)
+			return fmt.Sprintf("the link loses packets: this connection goes by BBR now, %s MB/s get through (%s with %s)", trace.Num(rate/1e6, 1), trace.Num(l.base/1e6, 1), l.kept)
 		}
 		if l.idle++; !slow && l.idle < linkUndone {
 			return "" // little to send just now
@@ -171,14 +173,14 @@ func (l *LinkTuner) Step(sending time.Duration) string {
 		return ""
 	}
 	l.from, l.base, l.settle, l.idle = from, rate, true, 0
-	return fmt.Sprintf("the link loses packets (%d of %d) although it is not full (round trip %s, at best %s), %.1f MB/s get through: BBR is tried in place of %s",
-		lost, segs, in.rtt.Round(100*time.Microsecond), in.best.Round(100*time.Microsecond), rate/1e6, from)
+	return fmt.Sprintf("the link loses packets (%d of %d) although it is not full (round trip %s, at best %s), %s MB/s get through: BBR is tried in place of %s",
+		lost, segs, in.rtt.Round(100*time.Microsecond), in.best.Round(100*time.Microsecond), trace.Num(rate/1e6, 1), from)
 }
 
 // back sets the former congestion control again. No trial for a while.
 func (l *LinkTuner) back(from, why string, now time.Time, rate float64) string {
 	l.from, l.kept = "", ""
-	why = fmt.Sprintf("%s (%.1f MB/s, %.1f with %s before)", why, rate/1e6, l.base/1e6, from)
+	why = fmt.Sprintf("%s (%s MB/s, %s with %s before)", why, trace.Num(rate/1e6, 1), trace.Num(l.base/1e6, 1), from)
 	if l.rest *= 2; l.rest == 0 {
 		l.rest = linkRest
 	} else if l.rest > linkRestMax {

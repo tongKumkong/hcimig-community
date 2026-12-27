@@ -1,24 +1,25 @@
 package source
 
-// Which programs write to this Linux machine's disks, and the service each
-// belongs to.
+// Which programs write to this machine's disks, and the service each belongs
+// to.
 //
 // A person who wants a database closed for the final copy has to name its
-// service (job setting stop_services). hcimig knows four databases by name
+// service (job setting stop_services). hcimig knows a few databases by name
 // (inventory/roles.go) and there are hundreds: so the names are offered by
-// what the kernel counts for every process, whatever the product is. They
+// what the system counts for every process, whatever the product is. They
 // are only offered; nothing is stopped because it writes.
 //
-// /proc/<pid>/io says how much a process has sent to a file system since it
-// started. The first look gives the average since then, each later one what
-// came in between; nothing waits for a second look. What is told changes
-// only when it is another order of size, so an agent does not send its
+// Linux (/proc/<pid>/io, below) and Windows (winwrote.go) say how much a process
+// has written since it started. The first look gives the average since then, each
+// later one what came in between; nothing waits for a second look. What is told
+// changes only when it is another order of size, so an agent does not send its
 // inventory every five minutes because a rate moved.
 
 import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,77 +47,60 @@ var notData = []string{"hcimig*", "systemd-*", "user@*", "getty@*", "init", "rsy
 	"polkit", "NetworkManager", "chronyd", "ntpd", "ntp", "snapd", "packagekit", "apt-daily*", "unattended-upgrades", "dnf-*", "yum-cron", "tuned", "udev", "multipathd", "iscsid", "lvm2-*",
 	"qemu-guest-agent", "open-vm-tools", "vmtoolsd", "vmware-tools", "logrotate", "man-db", "mlocate-updatedb", "plocate-updatedb", "sysstat*"}
 
-type procWrote struct {
-	start uint64 // a process number is used again: the start tells them apart
-	bytes uint64
+// wrote is a program that has written, as one look finds it.
+type wrote struct {
+	pid     int
+	start   int64   // a process number is used again: the start tells them apart
+	age     float64 // seconds since the start
+	bytes   uint64  // since the start
+	name    string
+	service string // "": none
 }
 
 // writersLook keeps the last look, for the rates of the next.
 type writersLook struct {
 	mu   sync.Mutex
 	at   time.Time
-	last map[int]procWrote
+	last map[int]wrote
 	told map[string]int64 // the rate last told, by service or program
 	out  []inventory.Writer
 }
 
 var localWriters writersLook
 
-// take looks at the processes below root ("/": this machine).
-func (w *writersLook) take(root string, now time.Time) []inventory.Writer {
+// take makes the list from what a look finds, at most every writersEvery.
+func (w *writersLook) take(now time.Time, look func() []wrote) []inventory.Writer {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.last != nil && now.Sub(w.at) < writersEvery {
 		return w.out
 	}
-	up, _ := strconv.ParseFloat(strings.Fields(readSmall(filepath.Join(root, "proc/uptime")) + " 0")[0], 64)
 	type sum struct {
 		w    inventory.Writer
 		rate float64
 		by   map[string]uint64
 	}
-	sums, seen := map[string]*sum{}, map[int]procWrote{}
-	dirs, _ := filepath.Glob(filepath.Join(root, "proc/[0-9]*"))
-	for _, d := range dirs {
-		pid, err := strconv.Atoi(filepath.Base(d))
-		if err != nil {
-			continue
+	sums, seen := map[string]*sum{}, map[int]wrote{}
+	for _, p := range look() {
+		seen[p.pid] = p
+		bytes, seconds := p.bytes, p.age
+		if was, ok := w.last[p.pid]; ok && was.start == p.start && p.bytes >= was.bytes {
+			bytes, seconds = p.bytes-was.bytes, 0
 		}
-		wrote := ioWrote(readSmall(filepath.Join(d, "io")))
-		if wrote < writerLeast {
-			continue
+		if w.last != nil {
+			seconds = math.Max(seconds, now.Sub(w.at).Seconds())
 		}
-		name, start := procStat(readSmall(filepath.Join(d, "stat")))
-		if name == "" || strings.HasPrefix(name, "hcimig") || readSmall(filepath.Join(d, "cmdline")) == "" {
-			continue // gone meanwhile, this program, or the kernel's own
-		}
-		seen[pid] = procWrote{start, wrote}
-		svc := cgroupService(readSmall(filepath.Join(d, "cgroup")))
-		if svc == "" {
-			svc = initScriptOf(root, name)
-		}
-		if skipWriter(svc) {
-			continue
-		}
-		var rate float64
-		if was, ok := w.last[pid]; ok && was.start == start && wrote >= was.bytes {
-			rate = float64(wrote-was.bytes) / now.Sub(w.at).Seconds()
-		} else if w.last != nil {
-			rate = float64(wrote) / now.Sub(w.at).Seconds()
-		} else {
-			rate = float64(wrote) / math.Max(up-float64(start)/userHZ, 1)
-		}
-		key := svc
+		key := p.service
 		if key == "" {
-			key = "program " + name
+			key = "program " + p.name
 		}
 		s := sums[key]
 		if s == nil {
-			s = &sum{w: inventory.Writer{Service: svc}, by: map[string]uint64{}}
+			s = &sum{w: inventory.Writer{Service: p.service}, by: map[string]uint64{}}
 			sums[key] = s
 		}
-		s.rate += rate
-		s.by[name] += wrote
+		s.rate += float64(bytes) / math.Max(seconds, 1)
+		s.by[p.name] += p.bytes
 	}
 	told := map[string]int64{}
 	var out []inventory.Writer
@@ -145,6 +129,37 @@ func (w *writersLook) take(root string, now time.Time) []inventory.Writer {
 		out = out[:writersMost]
 	}
 	w.at, w.last, w.told, w.out = now, seen, told, out
+	return out
+}
+
+// procWrites: the programs of the Linux below root ("/": this machine).
+func procWrites(root string) []wrote {
+	var out []wrote
+	up, _ := strconv.ParseFloat(strings.Fields(readSmall(filepath.Join(root, "proc/uptime")) + " 0")[0], 64)
+	dirs, _ := filepath.Glob(filepath.Join(root, "proc/[0-9]*"))
+	for _, d := range dirs {
+		pid, err := strconv.Atoi(filepath.Base(d))
+		if err != nil {
+			continue
+		}
+		bytes := ioWrote(readSmall(filepath.Join(d, "io")))
+		if bytes < writerLeast {
+			continue
+		}
+		name, start := procStat(readSmall(filepath.Join(d, "stat")))
+		if name == "" || strings.HasPrefix(name, "hcimig") || readSmall(filepath.Join(d, "cmdline")) == "" {
+			continue // gone meanwhile, this program, or the kernel's own
+		}
+		svc := cgroupService(readSmall(filepath.Join(d, "cgroup")))
+		if svc == dockerService && liveRestore(root) {
+			svc = ""
+		} else if svc == "" {
+			svc = initScriptOf(root, name)
+		}
+		if !skipWriter(svc) {
+			out = append(out, wrote{pid: pid, start: start, age: up - float64(start)/userHZ, bytes: bytes, name: name, service: svc})
+		}
+	}
 	return out
 }
 
@@ -195,7 +210,7 @@ func ioWrote(text string) uint64 {
 
 // procStat reads a program's name and its start off /proc/<pid>/stat. The
 // name stands in brackets and can hold blanks and brackets itself.
-func procStat(text string) (name string, start uint64) {
+func procStat(text string) (name string, start int64) {
 	i, k := strings.IndexByte(text, '('), strings.LastIndexByte(text, ')')
 	if i < 0 || k < i {
 		return "", 0
@@ -204,7 +219,7 @@ func procStat(text string) (name string, start uint64) {
 	if len(f) < 20 {
 		return "", 0
 	}
-	start, _ = strconv.ParseUint(f[19], 10, 64)
+	start, _ = strconv.ParseInt(f[19], 10, 64)
 	return text[i+1 : k], start
 }
 
@@ -239,13 +254,23 @@ func cgroupService(text string) string {
 			}
 			return p
 		case p == "docker" || strings.HasPrefix(p, "docker-"):
-			return "docker.service" // stopping it stops its containers
+			return dockerService
 		default:
 			return ""
 		}
 	}
 	return ""
 }
+
+// dockerService: stopping it stops its containers, unless it is set to leave them
+// running (liveRestore).
+const dockerService = "docker.service"
+
+func liveRestore(root string) bool {
+	return liveRestoreOn.MatchString(readSmall(filepath.Join(root, "etc/docker/daemon.json")))
+}
+
+var liveRestoreOn = regexp.MustCompile(`"live-restore"\s*:\s*true`)
 
 // cgroupUnit: the same, or the login the process was started from
 // ("session-4.scope").
@@ -307,9 +332,21 @@ func stopCandidates(ws []inventory.Writer, roles []inventory.Role) []string {
 		for _, s := range out[:n] {
 			seen = seen || inventory.UnitOfRole(r.Kind, s)
 		}
-		if !seen {
-			out = append(out, r.Stop...)
+		for _, s := range r.Stop {
+			if !seen && !isOneOf(out, s) {
+				out = append(out, s)
+			}
 		}
 	}
 	return out
+}
+
+// isOneOf: Windows does not tell capitals from small letters in a service's name.
+func isOneOf(names []string, name string) bool {
+	for _, n := range names {
+		if strings.EqualFold(n, name) {
+			return true
+		}
+	}
+	return false
 }

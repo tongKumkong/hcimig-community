@@ -37,7 +37,7 @@ opt()  { local v=${OPT[$1]:-}; echo "${v:-$2}"; }
 chroot() { local r=$1; shift; [ "$1" = env ] && case "$2" in TMPDIR=*) shift 2 ;; esac; ( PATH="$r/fakebin:/usr/bin:/bin" FAKE_ROOT="$r" "$@" ); }
 eval "$(sed -n '/^# BEGIN kernels/,/^# END kernels/p' "$FIN")"
 eval "$(sed -n '/^# BEGIN initramfs/,/^# END initramfs/p' "$FIN")"
-eval "$(sed -n '/^check_virtio() {/,/^}/p' "$FIN")"
+eval "$(sed -n '/^check_virtio() {/,/^}/p; /^linux_ramdisks() {/,/^}/p; /^ramdisks_place() {/,/^}/p' "$FIN")"
 eval "$(sed -n '/^# BEGIN starts/,/^# END starts/p' "$FIN")"; LVM_LOST=""; NAMES_OPEN=""; FOLDERS_LOST=""
 type rebuild_initramfs >/dev/null 2>&1 && type ramdisk_ready >/dev/null 2>&1 && ok "the initramfs block loads on its own" || { fail "block not found"; exit 1; }
 
@@ -69,7 +69,8 @@ X
 #!/bin/sh
 echo "${0##*/} $*" >> "$FAKE_ROOT/calls"
 case "$1" in -*) shift ;; esac
-[ -e "$FAKE_ROOT/tool-fails" ] && { echo cut > "$FAKE_ROOT$1"; echo "E: no space left"; exit 1; }
+: > "$FAKE_ROOT/at-work.$2"; ls "$FAKE_ROOT"/at-work.* | wc -l >> "$FAKE_ROOT/at-once"; sleep "$(cat "$FAKE_ROOT/tool-takes" 2>/dev/null || echo 0)"; rm "$FAKE_ROOT/at-work.$2"
+[ -e "$FAKE_ROOT/tool-fails" ] || grep -qsx "$2" "$FAKE_ROOT/tool-fails-for" && { echo cut > "$FAKE_ROOT$1"; echo "E: no space left"; exit 1; }
 d=$(mktemp -d) || exit 1; mkdir -p "$d/usr/bin" "$d/usr/lib/modules/$2/kernel"
 [ -e "$FAKE_ROOT/tool-forgets" ] || for m in "$FAKE_ROOT/lib/modules/$2/kernel"/*.ko*; do : > "$d/usr/lib/modules/$2/kernel/${m##*/}"; done
 for a in $(cat "$FAKE_ROOT/tool-adds" 2>/dev/null); do : > "$d/usr/bin/$a"; done
@@ -94,7 +95,7 @@ noted() {
 }
 # built KVER...: the tool was run for exactly these kernels, none of them
 # told to write into /boot.
-built() { [ "$(awk '{print $NF}' "$R/calls" | tr '\n' ' ')" = "$*${1:+ }" ] && ! grep -q ' /boot/' "$R/calls"; }
+built() { [ "$(awk '{print $NF}' "$R/calls" | sort)" = "$(printf '%s\n' "$@" | sort)" ] && ! grep -q ' /boot/' "$R/calls"; }
 want() { # description, condition already evaluated as $?
   [ "$2" = 0 ] && ok "$1" || { fail "$1"; echo "--- output"; cat "$OUT"; echo "--- calls"; cat "$R/calls"; }
 }
@@ -111,10 +112,10 @@ grep -q 'ramdisk kept' "$OUT"; want "the log says the ramdisks were kept" $?
 # 2. One kernel's ramdisk lacks a driver: only that one is rebuilt.
 guest one update-initramfs
 listing 5.15.0-119-generic $ALL > "$R/boot/initrd.img-5.15.0-119-generic.list"
-listing 5.15.0-91-generic virtio_blk virtio_pci ata_piix sd_mod > "$R/boot/initrd.img-5.15.0-91-generic.list"
+listing 5.15.0-91-generic virtio_blk virtio_pci ata_piix > "$R/boot/initrd.img-5.15.0-91-generic.list"
 noted 5.15.0-91-generic; rebuild_initramfs
 [ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 1 ] && [ "$INITRD_REBUILT" = 1 ] && built 5.15.0-91-generic; want "only the ramdisk that lacks a driver is rebuilt" $?
-grep -q 'key=lacks msg=/boot/initrd.img-5.15.0-91-generic: virtio_scsi' "$OUT"; want "the record names the missing driver" $?
+grep -q 'key=lacks msg=/boot/initrd.img-5.15.0-91-generic: sd_mod' "$OUT"; want "the record names the missing driver" $?
 [ "$(cat "$N")" = "4567  /boot/initrd.img-5.15.0-91-generic" ]; want "update-initramfs' own note of the ramdisk follows" $?
 
 # 2b. The listing tool of Ubuntu 14.04 prints the file's name and fails at the
@@ -140,6 +141,88 @@ for k in 5.15.0-119-generic 5.15.0-91-generic; do
 done
 rebuild_initramfs
 [ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 2 ] && [ "$(calls)" = 0 ]; want "drivers built into the kernel need no ramdisk rebuild" $?
+
+# 3b. Which drivers a ramdisk needs: of the controller that the new VM's disk is
+#     on, and of the one the manager moves it to. RAMDISK_SYS is this machine's /sys.
+disk() { # NAME, then its drivers from the disk up to the bus, as DRIVER or DRIVER=MODULE
+  local n=$1 p=$T/sys/devices/pci0000:00 d i=9; shift
+  for d in "$@"; do i=$((i-1)); set -- "$@" "$i:$d"; shift; done
+  for d in $(printf '%s\n' "$@" | sort); do
+    d=${d#*:}; p="$p/${d%=*}.0"; mkdir -p "$p" "$T/sys/bus/drivers/${d%=*}"; ln -s "$T/sys/bus/drivers/${d%=*}" "$p/driver"
+    [ "$d" = "${d%=*}" ] || { mkdir -p "$T/sys/module/${d#*=}"; ln -s "$T/sys/module/${d#*=}" "$T/sys/bus/drivers/${d%=*}/module"; }
+  done
+  mkdir -p "$T/sys/class/block/$n"; ln -s "$p" "$T/sys/class/block/$n/device"; TDISKS="${TDISKS:+$TDISKS }/dev/$n"
+}
+RAMDISK_SYS=$T/sys; TDISKS=""; disk vda virtio_blk virtio-pci=virtio_pci
+kvm() { # GUEST: what a KVM host's VM has: a ramdisk made for its own disk
+  INITRD_OK=0; VIRTIO_OK=0; INITRD_KEPT=0
+  guest "$1" dracut; for k in 5.15.0-119-generic 5.15.0-91-generic; do listing $k virtio_blk virtio_pci ext4 > "$R/boot/initramfs-$k.img.list"; done
+}
+kvm kvm; OPT[disk_after]=virtio; linux_ramdisks; check_virtio; linux_ramdisks ide
+[ "$INITRD_OK$VIRTIO_OK" = 11 ] && [ "$INITRD_KEPT" = 2 ] && [ "$(calls)" = 0 ] && ! grep -q lacks "$OUT"; want "a ramdisk with the driver of the new VM's own controller is kept, whatever other machines need" $?
+kvm kvmide; OPT[disk_after]=virtio; printf '/dev/sda3 swap swap defaults 0 0\n' > "$R/etc/fstab"; linux_ramdisks; check_virtio; linux_ramdisks ide
+[ "$INITRD_OK$VIRTIO_OK" = 10 ] && [ "$INITRD_REBUILT" = 2 ] && [ "$(calls)" = 2 ]; want "a name in fstab keeps its disk on IDE after all: the ramdisks get the drivers for IDE" $?
+kvm kvmno; linux_ramdisks; check_virtio; linux_ramdisks ide
+[ "$INITRD_OK$VIRTIO_OK" = 11 ] && [ "$INITRD_REBUILT" = 2 ] && [ "$(calls)" = 2 ] && grep -q 'key=lacks msg=.*: ata_piix' "$OUT"; want "a manager that does not say where the disk goes: IDE is asked for as before" $?
+kvm kvmfail; OPT[disk_after]=virtio; : > "$R/tool-fails"; listing 5.15.0-119-generic ata_piix sd_mod > "$R/boot/initramfs-5.15.0-119-generic.img.list"; linux_ramdisks; check_virtio; linux_ramdisks ide
+[ "$INITRD_OK$VIRTIO_OK" = 00 ] && [ "$(grep -c 'WARN: dracut failed for kernel 5.15.0-119' "$OUT")" = 1 ] && [ "$(grep -c 119-generic "$R/calls")" = 1 ]; want "the ramdisk that could not be made is not tried a second time" $?
+TDISKS=""; disk vdb virtio_blk virtio-pci=virtio_pci shpchp=shpchp; echo 0x060400 > "$T/sys/devices/pci0000:00/shpchp.0/class"
+kvm kvmbridge; OPT[disk_after]=virtio; for k in 5.15.0-119-generic 5.15.0-91-generic; do : > "$R/lib/modules/$k/kernel/shpchp.ko"; done
+linux_ramdisks; check_virtio; linux_ramdisks ide
+[ "$INITRD_OK$VIRTIO_OK" = 11 ] && [ "$INITRD_KEPT" = 2 ] && [ "$(calls)" = 0 ] && ! grep -q lacks "$OUT"; want "a disk behind a PCI bridge: the driver for the bridge's hot plugging is not asked for" $?
+TDISKS=""; disk nvme0n1 nvme=nvme; disk xvda vbd=xen_blkfront; kvm metal
+for k in 5.15.0-119-generic 5.15.0-91-generic; do : > "$R/lib/modules/$k/kernel/nvme.ko.zst"; : > "$R/lib/modules/$k/kernel/xen-blkfront.ko.zst"; listing $k $ALL > "$R/boot/initramfs-$k.img.list"; done
+echo usr/lib/modules/5.15.0-91-generic/kernel/nvme.ko >> "$R/boot/initramfs-5.15.0-91-generic.img.list"
+rebuild_initramfs
+[ "$INITRD_REBUILT" = 2 ] && grep -q 'key=lacks msg=.*119-generic.img: nvme' "$OUT" && grep -q 'key=lacks msg=.*91-generic.img: xen_blkfront' "$OUT" && [ "$(calls)" = 2 ]; want "disks on another controller: its driver is asked for too, by either spelling of its file" $?
+RAMDISK_SYS=/sys; TDISKS=""
+
+# 3c. The machine is off for the kernel that it starts by itself. The others wait for
+#     the first start of the new system, where something of hcimig's runs then.
+N=5.15.0-119-generic; O=5.15.0-91-generic; P=5.15.0-60-generic
+waits() { # GUEST [TOOL]: a system with three kernels, no ramdisk has a driver, and one that says how it goes
+  guest "$1" "${2:-dracut}"; INITRD_OK=0; VIRTIO_OK=0; LVM_CHANGED=""; cp -a "$R/lib/modules/$O" "$R/lib/modules/$P"
+  for k in $N $O $P; do f="$R/boot/initramfs-$k.img"; [ "${2:-dracut}" = dracut ] || f="$R/boot/initrd.img-$k"; : > "$f"; listing $k ext4 > "$f.list"; done
+  mkdir -p "$R/etc/systemd/system" "$R/usr/lib/systemd"; : > "$R/usr/lib/systemd/systemd"
+  OPT[tools_report_ramdisks]=1; OPT[tools_report_token]=t; OPT[tools_report_url]=u
+}
+for t in dracut update-initramfs; do
+  waits "wait-$t" $t; linux_ramdisks; check_virtio
+  built $N && [ "$INITRD_OK$VIRTIO_OK" = 11 ] && [ "$RAMDISK_LATER" = "$P $O" ] && [ "$WARNINGS" = 0 ] && grep -q "($P $O) are looked at after its first start" "$OUT"; want "$t: one build for three kernels, the others wait for the first start" $?
+done
+mkdir -p "$R/d"; ramdisks_sh() { echo '# end'; }; RAMDISK_NEEDS="virtio_blk virtio_pci "; ramdisks_place "$R/d"
+[ "$(cat "$R/d/ramdisks")" = "tool update-initramfs
+needs virtio_blk virtio_pci 
+later 0 $P /boot/initrd.img-$P
+later 0 $O /boot/initrd.img-$O" ]; want "  the new system gets the list: the tool, the drivers, the kernels with their files" $?
+LVM_CHANGED=" filter"; ramdisks_place "$R/d"; LVM_CHANGED=""; grep -qx 'anew 1' "$R/d/ramdisks"; want "  and hears when every ramdisk must be made anew" $?
+ramdisks_sh() { echo cut; }; ramdisks_place "$R/d"; [ -z "$(ls "$R/d")" ]; want "  a list without the script that reads it is not left there" $?
+mkdir -p "$R/var/lib/hcimig-tools"; echo x > "$R/var/lib/hcimig-tools/ramdisks"; ramdisks_now; built $N && [ -n "$RAMDISK_LATER" ]; want "  nothing more is done here where it is placed" $?
+rm "$R/var/lib/hcimig-tools/ramdisks"; ramdisks_now; built $N $O $P && [ -z "$RAMDISK_LATER" ]; want "  where it could not be, the others are made here after all" $?
+waits wait-bad; echo $N > "$R/tool-fails-for"; linux_ramdisks; check_virtio; ramdisks_left
+built $N $O $P && [ "$INITRD_OK$VIRTIO_OK" = 00 ] && [ -z "$RAMDISK_LATER" ] && [ "$INITRD_REBUILT" = 2 ] && [ "$WARNINGS" = 2 ] && ! grep -q RESULT.ramdisks_left "$OUT"; want "the one it starts by itself fails: the others are made before the start, as they are what is left to start it with" $?
+for t in "no manager that hears it" "no first start by systemd" "started once with another kernel" "/boot is not written to" "all are wanted anew"; do
+  waits wait-no
+  case "$t" in "no manager"*) OPT[tools_report_ramdisks]= ;; "no first"*) rm -r "$R/etc/systemd" ;; started*) mkdir "$R/boot/grub2"; echo "next_entry=$O" > "$R/boot/grub2/grubenv" ;;
+    /boot*) echo 'UUID=1 /boot xfs defaults,ro 0 0' > "$R/etc/fstab" ;; all*) OPT[fix_rebuild_ramdisk]=1 ;; esac
+  linux_ramdisks; check_virtio
+  built $N $O $P && [ "$INITRD_OK$VIRTIO_OK" = 11 ] && [ -z "$RAMDISK_LATER" ]; want "none waits: $t" $?
+done
+waits wait-one; rm "$R/lib/modules/$O/kernel/virtio_blk.ko.zst"; mv "$R/boot/initramfs-$P.img" "$R/boot/other-$P.img"; mv "$R/boot/initramfs-$P.img.list" "$R/boot/other-$P.img.list"
+mkdir "$R/boot/grub"; printf 'menuentry x {\n\tlinux /vmlinuz-%s root=/dev/sda1\n\tinitrd /other-%s.img\n}\n' $P $P > "$R/boot/grub/grub.cfg"; : > "$R/boot/vmlinuz-$P"; linux_ramdisks
+[ -z "$RAMDISK_LATER" ] && built $N $O $P; want "nor one under another name, or of a kernel without VirtIO: they are judged here as before" $?
+
+# 3d. Side by side, as many as this VM has CPUs; the record is in the order of the kernels.
+for n in 1 2 9; do
+  waits "side$n"; OPT[tools_report_ramdisks]=; echo 0.5 > "$R/tool-takes"; echo $O > "$R/tool-fails-for"; eval "nproc() { echo $n; }"; linux_ramdisks; check_virtio; ramdisks_left; unset -f nproc
+  [ "$(sort -n "$R/at-once" | tail -n 1)" = $((n < 3 ? n : 3)) ] && built $N $O $P && [ "$INITRD_REBUILT" = 2 ] && [ "$INITRD_OK$VIRTIO_OK" = 10 ] && [ "$RAMDISK_BAD" = " $O" ] && [ "$WARNINGS" = 1 ] &&
+    [ "$(grep -o "initramfs rebuilt with.*$P\|WARN: dracut failed for kernel $O: E: no space left\|initramfs rebuilt with.*$N" "$OUT" | grep -o '5.15.0-[0-9]*' | tr '\n' ' ')" = "5.15.0-119 5.15.0-60 5.15.0-91 " ] &&
+    grep -qx "\[finalize\] RESULT ramdisks_left=dracut tool:$O" "$OUT" && [ -z "$(ls "$R/var/tmp")" ]; want "$n CPU(s): $((n < 3 ? n : 3)) at once, and one that fails is named and holds nobody up" $?
+done
+
+waits onide; OPT[tools_report_ramdisks]=; echo $O > "$R/tool-fails-for"; listing $O ata_piix sd_mod ext4 > "$R/boot/initramfs-$O.img.list"; linux_ramdisks; check_virtio; linux_ramdisks ide; ramdisks_left
+[ "$INITRD_OK$VIRTIO_OK" = 10 ] && [ "$RAMDISK_BAD" = " $O" ] && ! grep -q RESULT.ramdisks_left "$OUT"; want "the disk stays on IDE, and the kernel without a new ramdisk finds it there: nothing is said of it" $?
+INITRD_TOOL="mkinitrd (SUSE)"; rm "$R/boot/initramfs-$O.img.list"; ramdisks_left; grep -qx "\[finalize\] RESULT ramdisks_left=mkinitrd(SUSE) tool:$O" "$OUT"; want "  the tool's name is one word there" $?
 
 # 4. A ramdisk that cannot be listed is rebuilt, and so is everything when asked.
 guest unreadable update-initramfs
@@ -352,7 +435,7 @@ grep -q -- '--with=virtio_blk' "$R/calls" && ! grep -q -- '--with=virtio_scsi' "
 cmp -s "$T/el5.orig" "$R/boot/initrd-2.6.18-164.el5.img.before-hcimig"; want "mkinitrd: the ramdisk the system had is kept beside the new one" $?
 grep -q 'key=before msg=/boot/initrd-2.6.18-164.el5.img.before-hcimig' "$OUT"; want "mkinitrd: the record names the kept file" $?
 ramdisk_list /boot/initrd-2.6.18-164.el5.img | grep -q 'virtio_blk'; want "a ramdisk without a listing tool is read as a cpio archive" $?
-ramdisk_ready 2.6.18-164.el5 /boot/initrd-2.6.18-164.el5.img; want "the rebuilt ramdisk counts as ready (virtio_scsi, which this kernel lacks, is not asked of it)" $?
+ramdisk_ready 2.6.18-164.el5 /boot/initrd-2.6.18-164.el5.img; want "the rebuilt ramdisk counts as ready" $?
 # A second run: nothing to do, and the kept copy is not replaced.
 : > "$R/calls"; rebuild_initramfs
 [ "$INITRD_OK" = 1 ] && [ "$INITRD_KEPT" = 1 ] && [ "$INITRD_REBUILT" = 0 ] && [ "$(calls)" = 0 ] && cmp -s "$T/el5.orig" "$R/boot/initrd-2.6.18-164.el5.img.before-hcimig"; want "mkinitrd: a second run keeps the ramdisk and the first copy" $?

@@ -5,9 +5,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"hcimig/internal/dest"
 	"hcimig/internal/trace"
@@ -180,6 +183,96 @@ func TestARefusedCutoverKeepsWhatTheSourceNeedsBack(t *testing.T) {
 	r.want("not answered", []string{"start-source"}, "is started again through its platform")
 }
 
+// What the start of a cutover clears of the record is all put back when that cutover is
+// refused: every field of a job is set, and none may be missing afterwards.
+func TestARefusedCutoverPutsBackAllThatItCleared(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src := r.source("src", "192.0.2.10", false, "Ubuntu 22.04")
+	src.Machine.MachineID = "dmi=1"
+	j := &Job{}
+	v := reflect.ValueOf(j).Elem()
+	fillAll(v, 3)
+	// "answer_look" "off" clears what is known of the source's ports and users, and asks nobody.
+	j.ID, j.Destination, j.SourceNode, j.State, j.Params = "erp", "d", src.ID, "synced", map[string]string{"answer_look": "off"}
+	before := map[string]interface{}{}
+	each := func(f func(name string, now interface{})) {
+		for i := 0; i < v.NumField(); i++ {
+			if v.Field(i).Kind() != reflect.Func {
+				f(v.Type().Field(i).Name, fieldOf(v, i).Interface())
+			}
+		}
+	}
+	each(func(name string, now interface{}) { before[name] = now })
+	changed := func() (l []string) {
+		each(func(name string, now interface{}) {
+			if !reflect.DeepEqual(before[name], now) {
+				l = append(l, name)
+			}
+		})
+		sort.Strings(l)
+		return l
+	}
+	back := j.asItWas()
+	j.cutoverAsked(time.Now())
+	m.cutoverBegins(j)
+	m.answerBeforeStart(j)
+	if n := len(changed()); n < 40 {
+		t.Fatalf("the case: the start of a cutover changed %d fields only: %v", n, changed())
+	}
+	back()
+	// A cutover no longer follows a copy, and the looks at the source's address begin anew
+	// by themselves.
+	if got := strings.Join(changed(), " "); got != "ThenCutover between offWatch" {
+		t.Errorf("not as it was after a refused cutover: %s", got)
+	}
+}
+
+// fieldOf: a field of a struct, to read and to set, also one that is not exported.
+func fieldOf(v reflect.Value, i int) reflect.Value {
+	f := v.Field(i)
+	return reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem()
+}
+
+// fillAll sets everything in v to something else than nothing.
+func fillAll(v reflect.Value, deep int) {
+	switch v.Kind() {
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(1)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v.SetUint(1)
+	case reflect.Float32, reflect.Float64:
+		v.SetFloat(1)
+	case reflect.String:
+		v.SetString("x")
+	case reflect.Ptr:
+		if v.Set(reflect.New(v.Type().Elem())); deep > 0 {
+			fillAll(v.Elem(), deep-1)
+		}
+	case reflect.Slice:
+		if v.Set(reflect.MakeSlice(v.Type(), 1, 1)); deep > 0 {
+			fillAll(v.Index(0), deep-1)
+		}
+	case reflect.Map:
+		k, e := reflect.New(v.Type().Key()).Elem(), reflect.New(v.Type().Elem()).Elem()
+		fillAll(k, 0)
+		v.Set(reflect.MakeMap(v.Type()))
+		v.SetMapIndex(k, e)
+	case reflect.Struct:
+		if v.Type() == reflect.TypeOf(time.Time{}) {
+			v.Set(reflect.ValueOf(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)))
+			return
+		}
+		for i := 0; i < v.NumField(); i++ {
+			fillAll(fieldOf(v, i), deep)
+		}
+	}
+}
+
 // cutAgain: a person cuts the machine over again, and the copy before the
 // final one ends well, when there is one.
 func (r *backRig) cutAgain() {
@@ -319,7 +412,7 @@ func (a *again) newVMOnlyAfterSource() (off *bool) {
 			}
 		})
 	}
-	dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+	dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 	SourceOffWait = 10 * time.Second // (newGroupFix puts it back)
 	return off
 }
@@ -408,7 +501,7 @@ func TestTheSourceIsPutBackAfterAStartThatDidNotHappen(t *testing.T) {
 			return "stopped", nil
 		}}
 		drv.onStart = func() { copyTree(t, filepath.Join(a.dir, "data"), stopped) }
-		dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+		dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 		a.do("cutover", "")
 		a.says(Report{SourceOff: true})
 		a.says(Report{Done: true, Result: goodFinal(), SourceDone: "off", SourceOff: true})
@@ -467,7 +560,7 @@ func TestStartOfAHeldVMIsOnDiskFirst(t *testing.T) {
 		b, _ := os.ReadFile(filepath.Join(a.dir, "data", "state", "jobs", "db.json"))
 		onDisk = string(b)
 	}
-	dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+	dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 	a.do("cutover", "")
 	a.finish("db", "")
 	a.with(func(*Manager) {
@@ -506,7 +599,7 @@ func TestAStartThatIsTriedAgainLooksAtTheSource(t *testing.T) {
 					a.drv.mu.Unlock()
 				}
 			}
-			dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+			dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 			a.do("cutover", "")
 			a.says(Report{SourceOff: true})
 			if srcLookWait = 20 * time.Millisecond; c.answers {
@@ -590,7 +683,7 @@ func TestAStartThatThePlatformRefuses(t *testing.T) {
 	})
 	t.Run("given up while the platform does not answer", func(t *testing.T) {
 		a := refused(t)
-		dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return noPower{a.drv}, nil })
+		dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return noPower{a.drv}, nil })
 		if err := a.m.Action("db", "stop", ""); err == nil || !strings.Contains(err.Error(), "Look on the platform") || a.takes() != "" {
 			t.Fatalf("the source is told without a word on the new VM: %v", err)
 		}
@@ -679,7 +772,7 @@ func TestAWordOnTheSourceAfterTheCopysEnd(t *testing.T) {
 func TestNoStartFromACopyWhoseSourceWorksOn(t *testing.T) {
 	a := newAgain(t, "vmware")
 	drv := &noSwitch{groupDriver: a.drv}
-	dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+	dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 	a.do("cutover", "")
 	a.says(Report{SourceOff: true})
 	a.says(Report{Done: true, Result: goodFinal(), SourceDone: "off", SourceOff: true})

@@ -125,7 +125,7 @@ func TestALargeDiskTakesHCILonger(t *testing.T) {
 		if vm == nil || vm.ID == "" || len(s.f.vms) != 1 {
 			t.Fatalf("%s: %+v %v", c.name, vm, err)
 		}
-		if c.made != (err == nil) || !c.made && (!errors.Is(err, dest.ErrStillMaking) || errors.Is(err, dest.ErrNoAnswer) || !strings.Contains(err.Error(), "at 40 %") || !strings.Contains(err.Error(), "looked for first")) {
+		if c.made != (err == nil) || !c.made && (!errors.Is(err, dest.ErrStillMaking) || errors.Is(err, dest.ErrNoAnswer) || !strings.Contains(err.Error(), "at 40 %") || !strings.Contains(err.Error(), "create the VM again when it has ended")) {
 			t.Errorf("%s: %v", c.name, err)
 		}
 		if c.ends && !strings.Contains(s.rec.String(), told) {
@@ -134,5 +134,96 @@ func TestALargeDiskTakesHCILonger(t *testing.T) {
 	}
 	if a, b, c := dest.DiskTime([]int64{500 << 10, 100 << 10}), dest.DiskTime([]int64{9 << 20}), dest.DiskTime([]int64{16 << 20, 16 << 20, 16 << 20, 16 << 20}); a != 0 || b != 90*time.Minute || c != 640*time.Minute {
 		t.Errorf("600 GB: %s, 9 TB: %s, 64 TB: %s", a, b, c)
+	}
+}
+
+// A manager that ended while HCI made the VM asks HCI's own task later: how far it
+// is, also when the VM looks complete already, or why HCI did not make it. What HCI
+// does not know any more is seen by the VM alone.
+func TestHCISaysWhatBecameOfACutCreation(t *testing.T) {
+	quick(t)
+	s := newLostSite(t, "")
+	var told []dest.VM
+	spec := lostSpec("Debian GNU/Linux 12")
+	spec.Asked = func(v dest.VM) { told = append(told, v) }
+	st, _ := s.c.pickStorage("DS1")
+	nw, _ := s.c.pickNetwork("DefaultEdge")
+	vm, err := s.d.createVM(s.c, &plan{st: st, net: nw, iso: "none,media=cdrom"}, spec)
+	if err != nil || vm.Task != "" || len(told) != 2 || told[0].Task != "" || !strings.HasPrefix(told[1].Task, "UPID:") || told[1].ID != vm.ID {
+		t.Fatalf("made: %+v %v; told %+v", vm, err, told)
+	}
+	for _, c := range []struct {
+		name  string
+		at    int
+		said  string
+		lose  string
+		is    error
+		words string
+		whole bool
+	}{
+		{name: "at work", at: 40, said: "Creating the disks", is: dest.ErrStillMaking, words: "its task is at 40 %", whole: true},
+		{name: "failed", at: -1, said: "the storage is gone", is: dest.ErrNotMade, words: "the storage is gone"},
+		{name: "failed without a word", at: -1, is: dest.ErrNotMade, words: "does not say why"},
+		{name: "ended", at: 100, whole: true},
+		{name: "not known any more", lose: "denied", whole: true},
+		{name: "no answer", lose: "cut", is: dest.ErrNoAnswer},
+	} {
+		s.f.mu.Lock()
+		s.f.taskAt = func(upid string) (int, string) {
+			if upid != told[1].Task {
+				t.Errorf("%s: asked about %q", c.name, upid)
+			}
+			return c.at, c.said
+		}
+		s.f.lose = func(_, path string) string {
+			if strings.HasSuffix(path, "/log/process") {
+				return c.lose
+			}
+			return ""
+		}
+		s.f.mu.Unlock()
+		found, whole, err := s.d.FindAsked(&told[1], 2)
+		if found == nil || found.ID != vm.ID || found.Task != "" || whole != c.whole || (err == nil) != (c.is == nil) || c.is != nil && !errors.Is(err, c.is) || err != nil && !strings.Contains(err.Error(), c.words) {
+			t.Errorf("%s: %+v, complete %v: %v", c.name, found, whole, err)
+		}
+	}
+}
+
+// HCI ends its task between the look at the VM and the question about the task: the VM is
+// there, whatever that look said. "HCI does not have it" would make a second one.
+func TestATaskThatEndsAfterTheLookAtTheVM(t *testing.T) {
+	quick(t)
+	for _, shown := range []bool{false, true} { // before its task ended, without all of its disks
+		s := newLostSite(t, "")
+		var told []dest.VM
+		spec := lostSpec("Debian GNU/Linux 12")
+		spec.Asked = func(v dest.VM) { told = append(told, v) }
+		st, _ := s.c.pickStorage("DS1")
+		nw, _ := s.c.pickNetwork("DefaultEdge")
+		vm, err := s.d.createVM(s.c, &plan{st: st, net: nw, iso: "none,media=cdrom"}, spec)
+		if err != nil || len(told) != 2 {
+			t.Fatalf("made: %+v %v; told %+v", vm, err, told)
+		}
+		s.f.mu.Lock()
+		made, part := s.f.vms, map[string]map[string]interface{}{}
+		if shown {
+			part[vm.ID] = map[string]interface{}{}
+			for k, v := range made[vm.ID] {
+				if k != "ide1" {
+					part[vm.ID][k] = v
+				}
+			}
+		}
+		s.f.vms = part
+		s.f.taskAt = func(string) (int, string) {
+			s.f.mu.Lock()
+			s.f.vms = made
+			s.f.mu.Unlock()
+			return 100, ""
+		}
+		s.f.mu.Unlock()
+		if found, whole, err := s.d.FindAsked(&told[1], 2); err != nil || !whole || found == nil || found.ID != vm.ID {
+			t.Errorf("shown before: %v: %+v, complete %v: %v", shown, found, whole, err)
+		}
 	}
 }

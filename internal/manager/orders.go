@@ -40,6 +40,8 @@ type nodeWord struct {
 	// Record: the session of the record of writes an agent holds in its
 	// memory ("": none; agentrecord.go).
 	Record *string `json:"record"`
+	// Managers: the addresses that it knows this manager at (addresses.go).
+	Managers *Addresses `json:"managers"`
 }
 
 // NodeRuns is the copy a reader runs, from the moment it takes the order
@@ -129,24 +131,40 @@ func (m *Manager) takeOrders(n *Node, upTo int64) []Command {
 			q = append(q, n.given[i])
 		}
 	}
+	var later []Command // of a job whose source is looked at (lookfirst.go)
 	for i := range n.queue {
-		if !m.orderStands(n, &n.queue[i]) {
+		c := &n.queue[i]
+		if !m.orderStands(n, c) {
 			continue
 		}
-		if n.queue[i].no > upTo && lasting(n.queue[i]) {
-			n.queue = n.queue[i:]
+		if m.waitsForLook(c) || behind(later, c.Job) {
+			later = append(later, *c)
+			continue
+		}
+		if c.no > upTo && lasting(*c) {
+			n.queue = append(later, n.queue[i:]...)
 			if n.given = nil; n.marks {
 				n.given = q
 			}
 			return q
 		}
-		q = append(q, n.queue[i])
+		q = append(q, *c)
 	}
-	n.queue, n.given = nil, nil
+	n.queue, n.given = later, nil
 	if n.marks {
 		n.given = q
 	}
 	return q
+}
+
+// behind: an order of this job is among those that wait, so its next ones wait too.
+func behind(later []Command, job string) bool {
+	for i := range later {
+		if job != "" && later[i].Job == job {
+			return true
+		}
+	}
+	return false
 }
 
 // orderStands: c is still to be carried out. An order can reach its node
@@ -166,10 +184,14 @@ func (m *Manager) orderStands(n *Node, c *Command) bool {
 		return j != nil && j.Receiver == n.ID
 	case CmdMomentGo:
 		return j != nil && j.State == "cutover" && j.PassNo == c.Pass
+	case CmdCutPower:
+		return j != nil && j.SrcShutting != nil && j.SrcShutting.CutOrdered != nil
 	case "start-source", "reconnect-source":
 		// Asked for again after the copy that runs, when it is still to be
 		// done (srcBackAgainTick).
 		return j == nil || j.State != "syncing" && j.State != "cutover" && j.State != "done"
+	case CmdRecordOff:
+		return !m.oldRecordOn(n)
 	case CmdTidySource:
 		return j != nil && (j.SourceLeft != nil || j.LeftAgain != nil)
 	case CmdKeepServices:

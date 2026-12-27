@@ -197,6 +197,14 @@ func (b *bitmap) runs() (n int) {
 	return n
 }
 
+// named is extents, in larger areas where they would be too many (maxExtents).
+func (b *bitmap) named(size int64) []transfer.Extent {
+	for b.runs() > maxExtents {
+		b.coarser()
+	}
+	return b.extents(size)
+}
+
 // extents lists the marked areas as byte ranges in order, adjacent areas
 // joined, the last one cut at the end of the disk.
 func (b *bitmap) extents(size int64) []transfer.Extent {

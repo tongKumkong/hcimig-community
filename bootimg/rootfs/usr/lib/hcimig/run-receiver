@@ -1,11 +1,13 @@
 #!/bin/bash
 # Started by hcimig-receiver.service. All fixed disks of this VM are
-# destinations: this image must only be booted on the new, empty VM.
+# destinations: this image must only be booted on the new, empty VM. Not those
+# on USB, except the ones chosen on this machine's screen (hcimig-menu, key 7).
 cfg=/run/hcimig/config.json
 # First of all, before anything below touches a disk: the manager says what
 # this machine is. The same image also starts VMs of an HCI that the manager
 # reads (it starts them from this image itself): those are SOURCES, their
-# disks are only read. "hcimig role" asks until the manager answers; while it
+# disks are only read. So are those of a new VM that was cut over and does not
+# start: the manager has this image say why (run-look). "hcimig role" asks until the manager answers; while it
 # cannot be reached or says "hold", nothing happens here (the menu shows why).
 if [ -n "$(jq -r '.manager // empty' "$cfg" 2>/dev/null)" ]; then
   rm -f /run/hcimig/role
@@ -18,10 +20,17 @@ if [ -n "$(jq -r '.manager // empty' "$cfg" 2>/dev/null)" ]; then
       echo source > /run/hcimig/mode
       systemctl --no-block start hcimig-source.service
       exec sleep infinity ;;
+    look)
+      rm -f /run/hcimig/mode.receiver
+      : > /run/hcimig/mode.look
+      echo look > /run/hcimig/mode
+      systemctl --no-block start hcimig-look.service
+      exec sleep infinity ;;
     *) exec sleep infinity ;;
   esac
 fi
 args=(receiver --all-disks --finalize-cmd /usr/lib/hcimig/finalize.sh --look-cmd /usr/lib/hcimig/probe-guest --config "$cfg")
+[ -f /run/hcimig/usb-disks ] && while read -r d; do args+=(--usb-disk "$d"); done < /run/hcimig/usb-disks
 listen=$(jq -r '.listen // empty' "$cfg" 2>/dev/null)
 [ -n "$listen" ] && args+=(--listen "$listen")
 # Give the disks a moment to appear on slow controllers.
@@ -41,4 +50,6 @@ if [ ! -e /run/hcimig/stage-tools.started ]; then
   : > /run/hcimig/stage-tools.started
   systemd-run --quiet --unit=hcimig-stage-tools --collect /usr/lib/hcimig/stage-tools 2>/dev/null || (/usr/lib/hcimig/stage-tools >/dev/null 2>&1 &)
 fi
+# The program writes the manager's present addresses there (cmd/hcimig/mgraddr.go).
+export HCIMIG_BOOT_CONFIG="$cfg"
 exec /usr/bin/hcimig "${args[@]}"

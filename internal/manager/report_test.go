@@ -79,7 +79,7 @@ func TestMigrationReport(t *testing.T) {
 		}
 	}
 	th, _ := renderReport(ms, "th", "v", time.Now(), reportOptions{})
-	if !strings.Contains(string(th), "รายงานการย้ายเครื่อง") || !strings.Contains(string(th), "ย้ายเสร็จแล้ว") {
+	if !strings.Contains(string(th), "รายงานการย้ายเครื่อง") || !strings.Contains(string(th), "ผู้ตรวจดูรายงาน") {
 		t.Error("the Thai report is not in Thai")
 	}
 	// Every word used in English exists in Thai.
@@ -203,7 +203,7 @@ func TestAdaptationResultsAsSentences(t *testing.T) {
 		"network=not-restored (this VM has 2 network cards)":        "not set (this VM has 2 network cards)",
 		"network=dhcp (nothing to restore)":                         "DHCP",
 		"network=off (switched off in Settings)":                    "as chosen (switched off in Settings)",
-		"initramfs=dracut ok":                                       "made anew for the new hardware, with dracut",
+		"initramfs=dracut ok":                                       "ready for the new hardware (dracut)",
 		"initramfs=update-initramfs failed":                         "could not be made anew with update-initramfs",
 		"adapted=as-is":                                             "Left as it is, as chosen",
 		"agent-cleanup removed=3 not-found=1 refused=0 skipped=0":   "3 removed, 1 not found, 0 refused, 0 skipped",
@@ -222,6 +222,8 @@ func TestAdaptationResultsAsSentences(t *testing.T) {
 func TestAdaptationLinesOfTheReportAreSentences(t *testing.T) {
 	r := &reportMachine{Adaptation: []string{"os=linux|ubuntu|22.04|Ubuntu 22.04.4 LTS", "initramfs=update-initramfs ok", "virtio=yes (the guest can start from a VirtIO disk)",
 		"virtio_net=yes (in every kernel)", "display=vmware,cirrus (display adapters the kernel that starts has a driver for)", "tools=scheduled", "oldtools=none", "starts=yes",
+		"look=placed", "services=placed", `needed=[{"serial":"6000c29","size":10737418240}]`, "ramdisks_left=dracut tool:5.14.0-570.18.1.el9_6.x86_64",
+		"nic_model=rtl8139 (this Windows has a driver of its own for that card and none for the e1000)",
 		"network=dhcp (nothing to restore)", "addrs=192.0.2.10", "dhcp-addrs=192.0.2.10=id", "addr-probe=clear 192.0.2.10#0=-", "agent-cleanup removed=3 not-found=1 refused=0 skipped=0", "warnings=0"}}
 	for _, l := range []string{"en", "th"} {
 		var got []string

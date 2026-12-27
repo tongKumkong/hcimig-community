@@ -8,12 +8,15 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/platform"
 	"hcimig/internal/scp"
+	"hcimig/internal/transfer"
 )
 
 // SCP takes the snapshot, and nobody hears it: the copy goes on with another
@@ -109,6 +112,115 @@ func TestSourceWaitsForALockOfItsOwn(t *testing.T) {
 	}
 }
 
+// The manager was restarted while it read a VM. The reader of that copy is gone, its snapshot
+// is on the VM, and its lock lasts until its time is over. The next copy waits for that, says
+// so, and removes the snapshot; it does not give up (the lab, 2026-12-27: three VMs that were
+// off, whose record says nothing of the lock). The same for a backup of the platform's own.
+func TestSourceAfterACopyThatWasBrokenOff(t *testing.T) {
+	for _, c := range []struct{ off, own bool }{{true, true}, {false, true}, {true, false}, {false, false}} {
+		r, ctx := newRig(t), context.Background()
+		if c.off {
+			r.f.TurnOff("web01")
+		}
+		var mu sync.Mutex
+		refused, waits := 0, []string{}
+		if c.own {
+			if _, err := r.c.CreateSnapshot(ctx, r.vm, "hcimig-m0a1b2c3d-20261227-011328", false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.c.LockForBackup(ctx, r.vm, 300); err != nil {
+				t.Fatal(err)
+			}
+			r.f.Lose = func(method, path string) string {
+				if method == "DELETE" && strings.Contains(path, "/snapshots/") {
+					if refused++; refused == 3 {
+						go r.f.EndLock(r.vm) // its time is over
+					}
+				}
+				return ""
+			}
+		} else {
+			r.f.PlatformBacksUp(r.vm, 4)
+		}
+		o := r.opts(scp.SourceOptions{LockSeconds: 30, Owner: "0a1b2c3d", BusyWait: 10 * time.Second, Waits: func(what string) {
+			mu.Lock()
+			waits = append(waits, what)
+			mu.Unlock()
+		}})
+		s, err := r.c.OpenSource(ctx, r.vm, o)
+		if err != nil {
+			t.Errorf("%+v: %v", c, err)
+			continue
+		}
+		if err := s.Close(); err != nil {
+			t.Errorf("%+v: %v", c, err)
+		}
+		if st := r.f.Backup(r.vm); st.Locked || len(st.Snapshots) != 0 {
+			t.Errorf("%+v: after the copy: %+v", c, st)
+		}
+		said := strings.Join(waits, "; ")
+		if strings.Contains(said, "SCP to end the copy that was broken off") != c.own || strings.Contains(said, "own backup of the VM") == c.own {
+			t.Errorf("%+v: it said %q", c, said)
+		}
+	}
+}
+
+// SCP has other work on the VM and puts the lock off: "Virtual machine (...) is creating
+// snapshot. Please try again later." The snapshot stays, and only the lock is asked for again.
+// So it is with an order for the snapshot, and with the error inside SCP that has no words. (The
+// lab, 2026-12-27, nine copies at once: two copies failed for good.) What is put off for longer
+// than a lock can last ends the copy in the words by which the manager tries it again.
+func TestSourceWaitsWhenSCPPutsAnOrderOff(t *testing.T) {
+	const creating = "400:Virtual machine (web01) is creating snapshot. Please try again later."
+	for name, c := range map[string]struct {
+		path, how    string
+		times, snaps int // refused so often; snapshots asked for in all
+		held         bool
+	}{
+		"the lock":                    {"/backup-resources", creating, 4, 1, false},
+		"the snapshot":                {"/snapshots", "later", 3, 4, false},
+		"an error without words":      {"/backup-resources", "400:<attribute 'message' of 'exceptions.BaseException' objects>", 1, 2, false},
+		"the lock, for far too long":  {"/backup-resources", creating, 1 << 30, 1, true},
+		"the snapshot, for ever, too": {"/snapshots", "later", 1 << 30, 0, true},
+	} {
+		r := newRig(t)
+		var mu sync.Mutex
+		refused, snaps, waits, clock := 0, 0, []string{}, time.Now()
+		r.f.Lose = func(method, path string) string {
+			if method == "POST" && strings.HasSuffix(path, "/snapshots") {
+				snaps++
+			}
+			if method == "POST" && strings.HasSuffix(path, c.path) && refused < c.times {
+				refused++
+				return c.how
+			}
+			return ""
+		}
+		o := scp.SourceOptions{LockSeconds: 300, BusyWait: time.Minute, Final: true, Waits: func(what string) { waits = append(waits, what) },
+			Now: func() time.Time { mu.Lock(); defer mu.Unlock(); clock = clock.Add(5 * time.Second); return clock }}
+		s, err := r.c.OpenSource(context.Background(), r.vm, r.opts(o))
+		if c.held {
+			if err == nil || !transfer.IsHeld(err.Error()) {
+				t.Errorf("%s: %v", name, err)
+			}
+		} else if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		} else if err := s.Close(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if st := r.f.Backup(r.vm); st.Locked || len(st.Snapshots) != 0 {
+			t.Errorf("%s: after the copy: %+v", name, st)
+		}
+		if c.snaps > 0 && snaps != c.snaps {
+			t.Errorf("%s: %d snapshots were asked for, want %d", name, snaps, c.snaps)
+		}
+		if said := strings.Join(waits, "; "); strings.Contains(said, "SCP to be done with something else on this VM") != strings.Contains(c.how, "ater") {
+			t.Errorf("%s: it said %q", name, said)
+		}
+	}
+}
+
 // The lock ran out while SCP did not answer. The platform opens a port only for
 // a VM that is locked: it is locked again, and the copy comes to its other disk.
 func TestSourceLocksTheVMAgain(t *testing.T) {
@@ -187,8 +299,20 @@ func TestShutDownThatSCPDidNotTellOf(t *testing.T) {
 		}
 		return ""
 	}
-	if err := r.c.ShutDown(context.Background(), r.vm, time.Hour); err == nil || scp.Unsure(err) {
+	if err := r.c.ShutDown(context.Background(), r.vm, time.Hour); err == nil || scp.Unsure(err) || !errors.As(err, new(platform.NotAsked)) {
 		t.Errorf("refused: %v", err)
+	}
+}
+
+// What a VM does stands in its record, where SCP measures it at all.
+func TestLoadOfAVM(t *testing.T) {
+	r := newRig(t)
+	if l, err := r.c.Load(context.Background(), r.vm); err != nil || l != (platform.Load{CPUs: -1, Of: 2, Writes: -1}) {
+		t.Errorf("%+v, %v", l, err)
+	}
+	r.f.SetLoad("web01", 0.25, 42)
+	if l, err := r.c.Load(context.Background(), r.vm); err != nil || l != (platform.Load{CPUs: 0.5, Of: 2, Writes: 42}) {
+		t.Errorf("%+v, %v", l, err)
 	}
 }
 
@@ -225,5 +349,31 @@ func TestCardsThatSCPDidNotTellOf(t *testing.T) {
 		if len(was) != c.cards || (err != nil) != c.fails {
 			t.Errorf("%+v: %v, %v", c, was, err)
 		}
+	}
+}
+
+// SCP does not start a VM whose CD drive holds an image that is gone, and says nothing of it:
+// the error names the drive and what to do. Of a VM without one it says what SCP said.
+func TestStartOfAVMWhoseDiscIsGone(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	if err := r.c.Stop(ctx, r.vm, true); err != nil {
+		t.Fatal(err)
+	}
+	r.f.PutISO(r.vm, "ds1:iso/setup-2019.iso")
+	if err := r.c.Start(ctx, r.vm); err != nil {
+		t.Errorf("an image that is there: %v", err)
+	}
+	if err := r.c.Stop(ctx, r.vm, true); err != nil {
+		t.Fatal(err)
+	}
+	r.f.GoneISO = "setup-2019"
+	err := r.c.Start(ctx, r.vm)
+	if err == nil || !strings.Contains(err.Error(), "its CD drive holds the image setup-2019.iso") || !strings.Contains(err.Error(), "Take it out of the drive") {
+		t.Errorf("an image that is gone: %v", err)
+	}
+	r.f.PutISO(r.vm, "")
+	if err := r.c.Start(ctx, r.vm); err != nil {
+		t.Errorf("an empty drive: %v", err)
 	}
 }

@@ -57,7 +57,8 @@ func TestConsoleReadsWhileTheStateChanges(t *testing.T) {
 	loop(func() { get("/api/state") })
 	loop(func() { get("/api/connections/hci-000/check") })
 	loop(func() { get("/api/destinations/dest-hci-000/check") })
-	loop(func() { m.stateSum() })
+	w := newStateLook()
+	loop(func() { m.changedSince(w) })
 	n := 0
 	loop(func() {
 		n++

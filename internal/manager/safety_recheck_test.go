@@ -77,7 +77,7 @@ func TestGroupNeverStartsAMachineThatWentBack(t *testing.T) {
 	f.until("held", func(m *Manager) bool { return m.AppGroups["shop"].Cut.Hold != nil })
 	f.with(func(m *Manager) {
 		h := m.AppGroups["shop"].Cut.Hold
-		if h.Why != "went-back" || strings.Join(h.Choices, ",") != "start-good" || !strings.Contains(h.Text, "its source works again") {
+		if h.Why != "went-back" || strings.Join(h.Choices, ",") != "start-good,give-up" || !strings.Contains(h.Text, "its source works again") {
 			t.Fatalf("the hold: %+v", h)
 		}
 	})
@@ -147,8 +147,8 @@ func TestHeldWaveHoldsItsGroups(t *testing.T) {
 	}
 	f.with(func(m *Manager) {
 		bad.State, bad.CutoverPlan = "done", nil
-		bad.Check = &AfterCheck{State: checkLook, Since: time.Now(), At: time.Now(), Why: "a disk is offline"}
-		m.waveHoldBy(bad, "a disk is offline")
+		bad.Check = &AfterCheck{State: checkPending, Since: time.Now(), At: time.Now()}
+		m.checkRow(bad, rowDisks, rowLook, "a disk is offline")
 		w := m.Waves["night"]
 		if w.Hold == nil || !logHas(bad, "2 planned now") {
 			t.Fatalf("held: %+v\n%s", w.Hold, strings.Join(bad.Log, "\n"))

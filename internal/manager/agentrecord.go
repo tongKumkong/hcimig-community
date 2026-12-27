@@ -25,6 +25,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/platform"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -74,6 +75,64 @@ func (m *Manager) recordSaid(n *Node, sess *string) {
 			m.recordNow(n, *sess)
 		}
 	}
+	m.oldRecord(n)
+}
+
+// CmdRecordOff: the agent of a Linux with a kernel before 3.10 is to end its record
+// of what is written there.
+const CmdRecordOff = "record-off"
+
+// oldRecordOn: n is a Linux with a kernel before 3.10 (platform.LinuxOld), and its agent
+// may record what is written there: for its migration, unless that is switched off.
+// m.mu held.
+func (m *Manager) oldRecordOn(n *Node) bool {
+	if recordKind(n) != platform.LinuxOld {
+		return false
+	}
+	j := m.Jobs[n.JobID]
+	return j != nil && j.SourceNode == n.ID && j.State != "done" && m.recordTrust(j).Mode != RecordOff
+}
+
+// oldRecord brings such a machine in line with that setting: what its agent records, and
+// what is known beforehand of its final copy (onemoment.go). Looked at after each copy,
+// with each poll and when a mode is chosen, but not during a copy: that goes by the
+// record to its end. m.mu held.
+func (m *Manager) oldRecord(n *Node) {
+	if recordKind(n) != platform.LinuxOld {
+		return
+	}
+	j, on := m.Jobs[n.JobID], m.oldRecordOn(n)
+	if j != nil && (j.State == "syncing" || j.State == "cutover") {
+		return
+	}
+	if j != nil && j.SourceNode == n.ID && j.State != "done" {
+		switch note := j.OneMoment; {
+		case on && note != nil && note.Off:
+			if j.OneMoment = nil; memoReads(j.Memo) == "all" {
+				j.NoRecord = 1 // a cutover asked for now makes that copy first (norecord.go)
+			}
+			j.logStep(trace.Info, "source.moment", trace.PhOK, "what is written on this machine is recorded from its next copy on: from then on its final copy can be of one point in time", nil)
+			m.save()
+		case !on && len(j.SrcDisks) > 0 && (note == nil || len(note.Disks) == 0):
+			said := &SourceMoment{}
+			for _, d := range j.SrcDisks {
+				said.Unrecorded = append(said.Unrecorded, d.Name)
+			}
+			m.noteMoment(j, said)
+			m.save()
+		}
+	}
+	if !on && n.record != nil && *n.record != "" && n.runs != nil && n.runs.Job == "" && !n.ordered(CmdRecordOff) {
+		m.enqueue(n, Command{Cmd: CmdRecordOff})
+	}
+}
+
+// recordModeSet: a mode was chosen that may be the one of n's machine. m.mu held.
+func (m *Manager) recordModeSet(n *Node) {
+	m.oldRecord(n)
+	if n.recordHeard == 2 {
+		m.recordNow(n, *n.record) // nobody compared it while the mode was off
+	}
 }
 
 // recordNow: n's program holds the record of session sess now ("": none).
@@ -91,7 +150,7 @@ func (m *Manager) recordNow(n *Node, sess string) {
 // on before (vmmoved.go). m.mu held.
 func (m *Manager) recordGone(j *Job, n *Node, moved bool) {
 	j.Memo, j.RecordLost = nil, &RecordLost{At: time.Now().UTC(), Source: true, Moved: moved}
-	dur := compareTime(j)
+	dur := m.compareNow(j)
 	msg := recordLostWords(j) + ". The next copy reads and compares every disk once (about " + roundMin(dur) + "; what is on the new VM already is not sent again). A cutover asked for before it makes that copy first, while the source keeps running"
 	lvl := trace.Info
 	if plan := m.plannedAt(j); plan != nil {

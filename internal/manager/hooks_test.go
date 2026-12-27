@@ -152,22 +152,29 @@ func TestHookBeforeCutoverGatesTheCutover(t *testing.T) {
 	if code, _ := api(t, m, srv, "DELETE", "/api/hooks?scope=wave&name=W1&point="+hookBefore, nil); code != 200 {
 		t.Fatal("remove the wave's")
 	}
-	h.reset()
 	h.set(409, "freeze period", 0)
 	past := time.Now().Add(-time.Minute)
-	m.mu.Lock()
-	j.CutoverPlan = &past
-	m.cutoverPlanTick()
-	m.cutoverPlanTick() // a second round while it is asked: not asked twice
-	m.mu.Unlock()
-	waitSoon(t, "the plan to be dropped", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return j.PlanMissed != nil })
-	m.mu.Lock()
-	if j.CutoverPlan != nil || !strings.Contains(j.PlanMissed.Why, "did not agree: HTTP 409: freeze period") || j.State != "synced" || !logHas(j, "was not started: the cutover hook before the cutover") {
-		t.Fatalf("a planned cutover the hook refused: plan=%v missed=%+v", j.CutoverPlan, j.PlanMissed)
-	}
-	m.mu.Unlock()
-	if n := len(h.calls()); n != 1 || finals() != 0 {
-		t.Fatalf("asked %d times, finals %d", n, finals())
+	for _, what := range []string{"the cutover planned for ", "the cutover ordered at "} { // (for now, and it waited)
+		h.reset()
+		m.mu.Lock()
+		if j.CutoverPlan, j.PlanMissed = &past, nil; what == "the cutover ordered at " {
+			j.CutoverOrdered = &past
+		}
+		n := len(j.Log)
+		m.cutoverPlanTick()
+		m.cutoverPlanTick() // a second round while it is asked: not asked twice
+		m.mu.Unlock()
+		waitSoon(t, "the plan to be dropped", func() bool { m.mu.Lock(); defer m.mu.Unlock(); return j.PlanMissed != nil })
+		m.mu.Lock()
+		rec := strings.Join(j.Log[n:], "\n")
+		plan, missed, state := j.CutoverPlan, j.PlanMissed, j.State
+		m.mu.Unlock()
+		if plan != nil || !strings.Contains(missed.Why, "did not agree: HTTP 409: freeze period") || state != "synced" || !strings.Contains(rec, what) || !strings.Contains(rec, " was not started: the cutover hook before the cutover") {
+			t.Fatalf("%s, and the hook refused: plan=%v missed=%+v\n%s", what, plan, missed, rec)
+		}
+		if n := len(h.calls()); n != 1 || finals() != 0 {
+			t.Fatalf("asked %d times, finals %d", n, finals())
+		}
 	}
 	h.set(200, "ok", 0)
 	past2 := time.Now().Add(-2 * time.Minute)

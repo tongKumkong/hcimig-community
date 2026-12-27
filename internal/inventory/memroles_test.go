@@ -34,18 +34,20 @@ func TestTheLookKnowsTheSameUnits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := regexp.MustCompile(`(?s)unit_wanted\(\) \{\s*case "\$1" in\s*(.*?)\) return 0`).FindSubmatch(b)
-	if m == nil {
-		t.Fatal("unit_wanted not found")
-	}
-	got := strings.Split(strings.Join(strings.Fields(strings.ReplaceAll(string(m[1]), "\\", "")), ""), "|")
-	var want []string
-	for _, d := range linuxDB {
-		want = append(want, d.units...)
-	}
-	sort.Strings(got)
-	sort.Strings(want)
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("probe-guest %v\nroles.go    %v", got, want)
+	for name, of := range map[string]func(int) []string{"unit_wanted": func(i int) []string { return databases[i].units }, "engine_wanted": func(i int) []string { return databases[i].win }} {
+		m := regexp.MustCompile(`(?s)` + name + `\(\) \{\s*case "\$1" in\s*(.*?)\) return 0`).FindSubmatch(b)
+		if m == nil {
+			t.Fatal(name + " not found")
+		}
+		got := strings.Split(strings.Join(strings.Fields(strings.ReplaceAll(string(m[1]), "\\", "")), ""), "|")
+		var want []string
+		for i := range databases {
+			want = append(want, of(i)...)
+		}
+		sort.Strings(got)
+		sort.Strings(want)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: probe-guest %v\nroles.go    %v", name, got, want)
+		}
 	}
 }

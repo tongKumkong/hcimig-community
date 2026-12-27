@@ -79,6 +79,8 @@ func (m *Manager) listConn(c *Connection, maxAge time.Duration) (*listing, error
 	m.lists.mu.Unlock()
 	m.mu.Lock()
 	m.refreshOrigins(name, l)
+	m.oldPower(c, l)
+	m.offListed(c, l)
 	m.save()
 	m.mu.Unlock()
 	return l, nil
@@ -122,6 +124,12 @@ func vmFilterOf(r *http.Request) vmFilter {
 	q := r.URL.Query()
 	return vmFilter{q: strings.ToLower(strings.TrimSpace(q.Get("q"))), datacenter: q.Get("datacenter"), cluster: q.Get("cluster"),
 		host: q.Get("host"), folder: strings.Trim(q.Get("folder"), "/"), power: q.Get("power"), added: q.Get("added")}
+}
+
+// filter: a scope of a batch, a dry run or a rule's networks as that filter.
+func (s BatchSelect) filter() vmFilter {
+	return vmFilter{q: strings.ToLower(strings.TrimSpace(s.Q)), datacenter: s.Datacenter, cluster: s.Cluster, host: s.Host,
+		folder: strings.Trim(s.Folder, "/"), power: s.Power}
 }
 
 func (f vmFilter) match(v *vmRow, added string) bool {

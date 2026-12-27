@@ -34,7 +34,7 @@ func TestTheSourceIsLeftAloneForAFinalCopyThatCannotBegin(t *testing.T) {
 	on, connected, opened := true, true, 0
 	src := &passSource{name: "db1", platform: "vmware",
 		refuses:  func(a finalAsk) error { q = a; asked = append(asked, a.off); return why },
-		shutdown: func() error { on = false; return nil }, isOff: func() (bool, error) { return !on, nil },
+		shutdown: justShut(func() error { on = false; return nil }), isOff: func() (bool, error) { return !on, nil },
 		disconnect: func() (string, []manager.NetCard, error) { connected = false; return "card 1", nil, nil },
 		open: func(*trace.Logger, bool, []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			opened++
@@ -131,6 +131,9 @@ func TestOpeningHearsWhatTheManagerNeedsAndAStop(t *testing.T) {
 		if len(src.needShadow) != 1 || src.needShadow[0] != "D:" || src.stopped == nil || src.stopped() {
 			t.Errorf("need %v", src.needShadow)
 		}
+		if !src.liveRounds || strings.Join(src.needMoment, ",") != "F:" {
+			t.Errorf("one moment: %v, needed for %v", src.liveRounds, src.needMoment)
+		}
 		ctl.mu.Lock()
 		ctl.aborted = true
 		ctl.mu.Unlock()
@@ -145,8 +148,33 @@ func TestOpeningHearsWhatTheManagerNeedsAndAStop(t *testing.T) {
 	}
 	defer vm.Close()
 	_, err = managedPass(&mgrClient{clock: newNodeClock(false)}, &agentFlags{}, src,
-		manager.Command{Job: "j1", Pass: 3, Token: "t", Final: true, Targets: []string{vm.Addr().String()}, Options: map[string]string{}, NeedShadow: []string{"D:"}}, ctl)
+		manager.Command{Job: "j1", Pass: 3, Token: "t", Final: true, Targets: []string{vm.Addr().String()}, Options: map[string]string{}, NeedShadow: []string{"D:"}, LiveRounds: true, NeedMoment: []string{"F:"}}, ctl)
 	if !errors.Is(err, errStopped) {
 		t.Fatalf("%v", err)
+	}
+}
+
+// The manager orders an ordinary copy of a Windows to be read while it runs. A
+// final copy never is, whatever the order says.
+func TestTheFinalCopyIsNotReadWhileWindowsRuns(t *testing.T) {
+	vm, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vm.Close()
+	for _, c := range []struct{ order, final, want bool }{{true, false, true}, {true, true, false}, {false, false, false}} {
+		src, opened := &passSource{name: "fs1", readLive: !c.want}, false
+		src.open = func(*trace.Logger, bool, []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
+			opened = true
+			if src.readLive != c.want {
+				t.Errorf("%+v: %v", c, src.readLive)
+			}
+			return nil, nil, nil, errors.New("seen")
+		}
+		managedPass(&mgrClient{clock: newNodeClock(false)}, &agentFlags{}, src,
+			manager.Command{Job: "j1", Pass: 3, Token: "t", Final: c.final, ReadLive: c.order, Targets: []string{vm.Addr().String()}, Options: map[string]string{}}, newPassCtl("j1", 3))
+		if !opened {
+			t.Errorf("%+v: not opened", c)
+		}
 	}
 }

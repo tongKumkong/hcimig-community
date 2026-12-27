@@ -497,6 +497,37 @@ func TestDifferencingChain(t *testing.T) {
 	}
 }
 
+// Hyper-V merges a file of an open chain into the one below, cuts it and
+// deletes it: a read of what it held fails, it never gives zeros, and the disk
+// says which file it was.
+func TestAFileThatIsMergedAwayUnderTheReader(t *testing.T) {
+	_, want, _, child, grand := diffChain(t)
+	d, err := Open(grand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	compareAll(t, d, want)
+	if f := d.MergedAway(); f != "" {
+		t.Fatalf("%s is whole", f)
+	}
+	p := make([]byte, 64<<10)
+	for _, gone := range []func() error{func() error { return os.Truncate(child, 2*mib) }, func() error { return os.Remove(child) }} {
+		if err := gone(); err != nil {
+			t.Fatal(err)
+		}
+		if f := d.MergedAway(); f != child {
+			t.Fatalf("%q, want %s", f, child)
+		}
+		if n, err := d.ReadAt(p, 0); err == nil { // block 0 is in the child
+			t.Fatalf("read %d bytes of a file that is not there any more", n)
+		}
+		if _, err := d.ReadAt(p, 17*mib); err != nil || !bytes.Equal(p, want[17*mib:17*mib+int64(len(p))]) { // in the file above it
+			t.Fatalf("the other files are read as before: %v", err)
+		}
+	}
+}
+
 func TestParentMismatchAndMissing(t *testing.T) {
 	dir := t.TempDir()
 	fixture(t, dir, "dyn1m.vhdx")

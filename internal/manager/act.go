@@ -33,6 +33,10 @@ var actActions = map[string]string{
 	"settings":      "settings",     // arg: what changes as JSON (jobsettings.go)
 	"apply-rules":   "apply-rules",  // place it again by the mapping rules as they are now (jobtarget.go)
 	"accept-clock":  "accept-clock", // copy although the clock of the VM's host is wrong (hostclock.go)
+	"mark-checked":  "mark-checked", // arg: a note; a person looked at the new VM, and it is in order (checkword.go)
+	// arg: yes | mixed; their sources are gone for good (fromcopy.go)
+	"start-from-copy": "start-from-copy",
+	CmdOldOff:         CmdOldOff, // their sources are not needed any more: shut down (oldoff.go)
 }
 
 // ActReq is the body of POST /api/machines/act.
@@ -182,11 +186,18 @@ func (m *Manager) act(r *http.Request, req ActReq) (*ActResult, int, error) {
 			case "source":
 				res.Refused = append(res.Refused, actItem{ID: row.ID, Name: row.Name, Reason: "this source has no migration set up yet"})
 			default:
+				if req.Action == "remove" && m.wentBack(row.ID) {
+					res.Refused = append(res.Refused, actItem{ID: row.ID, Name: row.Name, Reason: onlyThere})
+					break
+				}
 				todo = append(todo, row)
 			}
 		}
 		res.op = m.startOp(r, req.Action, string(req.Arg), len(rows), todo, res.Refused)
 		return res, 202, nil
+	}
+	if len(rows) > 1 {
+		defer m.manyBegins()()
 	}
 	for _, row := range rows {
 		it := actItem{ID: row.ID, Name: row.Name}
@@ -210,7 +221,7 @@ func (m *Manager) act(r *http.Request, req ActReq) (*ActResult, int, error) {
 			}
 			arg := string(req.Arg)
 			if action == "settings" {
-				arg = settingsBy(arg, whoOf(r))
+				arg = settingsBy(arg, whoOf(r), reqZone(r))
 			}
 			if action == "cutover-at" && arg != "" && arg != "off" {
 				if err = m.plannedWithItsGroup(row.ID); err != nil {

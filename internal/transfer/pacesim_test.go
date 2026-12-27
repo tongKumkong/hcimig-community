@@ -17,7 +17,7 @@ type simDisk struct {
 	mbps   float64                                   // and then its bytes
 	noise  func(rnd *rand.Rand, now float64) float64 // on top of a request: other VMs on the same storage
 	others func(now float64) (reads, writes float64) // small ones of the machine's programs, a second
-	flush  float64                                   // one program writes three times, one after the other, and then rests for so long; 0: there is none
+	flush  func(now float64) float64                 // one program writes three times, one after the other, and then rests for so long; nil: there is none
 	free   float64                                   // it has done all that was asked by then
 	now    float64
 	next   float64   // of the machine's programs
@@ -39,6 +39,8 @@ type simDisk struct {
 }
 
 type simWrite struct{ at, done float64 }
+
+func rests(ms float64) func(float64) float64 { return func(float64) float64 { return ms } }
 
 // flow is what the system counts of the writes from one moment to another.
 func (d *simDisk) flow(from, to float64) paceFlow {
@@ -69,11 +71,11 @@ func (d *simDisk) serve(at float64, bytes int) float64 {
 // other serves what the programs ask up to `until`.
 func (d *simDisk) other(until float64) {
 	for {
-		if d.flush > 0 && d.turn <= math.Min(d.next, until) {
+		if d.flush != nil && d.turn <= math.Min(d.next, until) {
 			done := d.serve(d.turn, ProbeBytes)
 			d.wrote = append(d.wrote, simWrite{d.turn, done})
 			if d.turn, d.nth = done, d.nth+1; d.nth%3 == 0 {
-				d.turn += d.rnd.ExpFloat64() * d.flush
+				d.turn += d.rnd.ExpFloat64() * d.flush(done)
 				d.commits++
 			}
 			continue
@@ -160,7 +162,7 @@ func (d *simDisk) heed(began float64) {
 	still := d.now - began
 	room, _ := d.p.writeRoom(off)
 	x, more := heldUp(on, off, room)
-	if x >= paceHeldTwice || off.slow() && x >= paceHeldSlow {
+	for n := 1; askAgain(n, x, off); n++ {
 		from := d.now
 		d.run(from+math.Max(2*ms(paceEvery.watch), 3*ms(d.p.cycle)), &d.p.c, nil)
 		on = d.flow(from, d.now)
@@ -308,14 +310,15 @@ func TestPaceOnADiskThatTakesOneAtATime(t *testing.T) {
 	}{
 		{"most answers quick, some very slow", simDisk{each: 1.5, mbps: 100, noise: slowNowAndThen, others: load(20, 10)}, 0.55, 18, 0.8, 0},
 		{"the same disk without the others on its storage", simDisk{each: 1.5, mbps: 100, others: load(40, 200)}, 0.65, 9, 0.6, 0},
-		{"and a program that flushes without a pause", simDisk{each: 1.5, mbps: 100, others: load(40, 200), flush: 0.01}, 0.65, 14, 0.8, 1.4},
-		{"slow for everybody for a minute", simDisk{each: 1.5, mbps: 100, others: load(12, 12), flush: 100, noise: func(rnd *rand.Rand, now float64) float64 {
+		{"and a program that flushes without a pause", simDisk{each: 1.5, mbps: 100, others: load(40, 200), flush: rests(0.01)}, 0.65, 14, 0.8, 1.4},
+		{"a program that does nothing but write, one after the other", simDisk{each: 3, mbps: 130, others: load(4, 0), flush: rests(0.01)}, 0.45, 12, 0.9, 2},
+		{"slow for everybody for a minute", simDisk{each: 1.5, mbps: 100, others: load(12, 12), flush: rests(100), noise: func(rnd *rand.Rand, now float64) float64 {
 			if now > 200e3 && now < 260e3 {
 				return 15 + slowNowAndThen(rnd, now)
 			}
 			return 0
 		}}, 0.75, 9, 1, 1},
-		{"a ceiling and a database", simDisk{each: 0.1, mbps: 200, others: load(300, 100), flush: 5}, 0.8, 0.8, 0.3, 2},
+		{"a ceiling and a database", simDisk{each: 0.1, mbps: 200, others: load(300, 100), flush: rests(5)}, 0.8, 0.8, 0.3, 2},
 		{"a head that moves, most of its time for the programs", simDisk{each: 8, mbps: 150, others: load(50, 25)}, 0.5, 36, 0.85, 0},
 		{"nearly all of its time", simDisk{each: 8, mbps: 150, others: load(80, 26)}, 0.25, 70, 0.6, 0},
 	} {
@@ -420,6 +423,92 @@ func TestPaceComesBackSoon(t *testing.T) {
 		t.Logf("%s: %.1f MB/s from 20 s after it on, %.1f never giving way", c.name, got, all)
 		if got < all*c.part {
 			t.Errorf("%s: %.1f MB/s from 20 s after it on, want at least %.0f %% of %.1f", c.name, got, c.part*100, all)
+		}
+	}
+}
+
+// The program for which the copy stands still ends, or writes half as much by itself: after
+// one or two looks the copy reads all the time again. It took up to 80 s, the minute for
+// which it keeps to its breaks after tries that failed, and the time to the next look.
+func TestPaceComesBackWhenLessIsWritten(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		then float64 // simDisk.flush from then on
+	}{
+		{"it ends", 1e12},
+		{"half as much", 9}, // three writes of 3 ms, and so long something else
+	} {
+		const runs = 8
+		stood, most := 0, 0.0
+		for seed := int64(1); seed <= runs; seed++ {
+			over := 100e3 + 7e3*float64(seed)
+			d := simDisk{each: 3, mbps: 700, rnd: rand.New(rand.NewSource(seed)), p: newReadPace(PaceConfig{Yield: true}),
+				others: func(float64) (float64, float64) { return 4, 0 }, flush: func(now float64) float64 {
+					if now < over {
+						return 0.01
+					}
+					return c.then
+				}}
+			d.p.g.since = simTime(0)
+			level, back := 0, 0.0
+			d.copy(over/1e3+100, &d.p.c, usualOf, func(v paceView) {
+				if d.p.c.judge(v) {
+					d.compare(&d.p.c)
+				}
+				if d.now < over {
+					level = d.p.g.level
+				} else if back == 0 && d.p.g.level == 0 {
+					back = (d.now - over) / 1e3
+				}
+			})
+			if level > 0 {
+				stood++
+				if back == 0 {
+					back = math.Inf(1)
+				}
+				most = math.Max(most, back)
+			}
+		}
+		t.Logf("%s: the copy stood still for it in %d of %d runs, and for %.0f s more at the most", c.name, stood, runs, most)
+		if stood < runs/2 {
+			t.Errorf("%s: the copy stood still for it in %d of %d runs only", c.name, stood, runs)
+		}
+		if limit := (paceEvery.look + 5*time.Second).Seconds(); most > limit {
+			t.Errorf("%s: the copy stands still for %.0f s more, want at most %.0f", c.name, most, limit)
+		}
+	}
+}
+
+// A machine that has hardly anything to do and writes now and then: the copy never stands
+// still for that, and the looks at it cost hardly anything.
+func TestPaceLeavesAnIdleMachineAlone(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		d    simDisk
+	}{
+		{"one write a second", simDisk{each: 3, mbps: 130, others: func(float64) (float64, float64) { return 1, 1 }}},
+		{"three in a row every five seconds", simDisk{each: 3, mbps: 130, others: func(float64) (float64, float64) { return 1, 0 }, flush: rests(5000)}},
+		{"three in a row every five seconds, a quick disk", simDisk{each: 0.1, mbps: 200, others: func(float64) (float64, float64) { return 1, 0 }, flush: rests(5000)}},
+	} {
+		for seed := int64(1); seed <= 8; seed++ {
+			d := c.d
+			d.rnd, d.p = rand.New(rand.NewSource(seed)), newReadPace(PaceConfig{Yield: true})
+			d.p.g.since = simTime(0)
+			stood, looks, next := 0.0, 0, time.Time{}
+			d.copy(600, &d.p.c, usualOf, func(v paceView) {
+				if d.p.c.judge(v) {
+					d.compare(&d.p.c)
+				}
+				if stood == 0 && d.p.g.level > 0 {
+					stood = d.now / 1e3
+				}
+				if d.p.nextLook != next {
+					looks, next = looks+1, d.p.nextLook
+				}
+			})
+			if stood > 0 || looks > 30 {
+				t.Errorf("%s, run %d: the copy stood still for it after %.0f s (0: never), and for %d looks", c.name, seed, stood, looks)
+			}
 		}
 	}
 }

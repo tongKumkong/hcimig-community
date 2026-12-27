@@ -352,22 +352,36 @@ func TestServeOpensWhenNobodyTellsItToGoOn(t *testing.T) {
 
 // testBlock is a network that is shut in a test.
 type testBlock struct {
-	open func()
-	stay func() error
+	open        func()
+	holds, stay func() error
 }
 
-func (b testBlock) Stay() error { return b.stay() }
-func (b testBlock) Open() error { b.open(); return nil }
+func (b testBlock) Holds() error { return b.holds() }
+func (b testBlock) Stay() error  { return b.stay() }
+func (b testBlock) Open() error  { b.open(); return nil }
 
 // TestMain: started with this in its environment the test program is the
 // process that keeps the network shut.
 func TestMain(m *testing.M) {
 	warm := func(string) error { return nil }
+	var asked atomic.Int32
+	holds := func() error { return nil }
 	shut := func(Plan) (Block, error) {
-		return testBlock{open: func() {}, stay: func() error { return nil }}, nil
+		return testBlock{open: func() {}, holds: holds, stay: func() error { return nil }}, nil
 	}
 	switch os.Getenv("NETSHUT_TEST_CHILD") {
 	case "shut":
+	case "lost":
+		holds = func() error {
+			if asked.Add(1) > 1 {
+				return errors.New("no\nsublayer")
+			}
+			return nil
+		}
+	case "slow":
+		holds = func() error { time.Sleep(200 * time.Millisecond); return nil }
+	case "deaf":
+		holds = func() error { time.Sleep(time.Minute); return nil }
 	case "cannot":
 		warm = func(string) error { return errors.New("no filtering platform") }
 	case "hangs":
@@ -443,6 +457,55 @@ func TestDoorIsAProcessThatEnds(t *testing.T) {
 	}
 	if !within(d.Ended(), 5*time.Second) {
 		t.Error("nobody told it to go on, and the network stays shut")
+	}
+}
+
+// Asked, the process says whether Windows still has the block. Only a yes is
+// one, and a Windows that does not answer does not keep the process from ending.
+func TestDoorSaysWhetherItIsStillShut(t *testing.T) {
+	shut := func(how string) *Door {
+		t.Helper()
+		d, err := warmed(t, how).Shut(Plan{Program: "me"}, 10*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	d := shut("shut")
+	for i := 0; i < 3; i++ {
+		if err := d.Beat(); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Holds(10 * time.Second); err != nil {
+			t.Fatalf("it is shut: %v", err)
+		}
+	}
+	d.Open()
+	if err := d.Holds(10 * time.Second); err != ErrEnded {
+		t.Errorf("open: %v", err)
+	}
+	d = shut("lost")
+	defer d.Open()
+	if err := d.Holds(10 * time.Second); err != nil {
+		t.Errorf("not lost yet: %v", err)
+	}
+	if err := d.Holds(10 * time.Second); err == nil || err.Error() != "no sublayer" {
+		t.Errorf("Windows has it no more: %v", err)
+	}
+	d = shut("slow")
+	defer d.Open()
+	if err := d.Holds(20 * time.Millisecond); err == nil {
+		t.Error("an answer that did not come yet is a yes")
+	}
+	if err := d.Stay(10 * time.Second); err != nil {
+		t.Errorf("the late answer is taken for the one to the next question: %v", err)
+	}
+	d = shut("deaf")
+	if err := d.Holds(50 * time.Millisecond); err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Errorf("no answer: %v", err)
+	}
+	if !within(d.Ended(), 5*time.Second) {
+		t.Error("nobody tells it to go on, and it waits for Windows")
 	}
 }
 

@@ -21,13 +21,15 @@ package manager
 //   - A collector enrols only with the join code the manager made for
 //     exactly that collector (one use, baked into its own image; it may
 //     rejoin with it after a restart, as the same node only, while that
-//     node is silent and from the network it reported from: codeReclaim).
+//     node is silent and from the network it reported from, or in the same
+//     VM: codeReclaim).
 //     A Hyper-V host enrols only with a join code made for a Hyper-V host;
 //     one made for an account binds only a Hyper-V connection in that
 //     account's scope. Re-enrolling otherwise needs the node's own secret.
-//   - A known agent or new VM found again by its name and addresses (it
-//     restarted and lost its secret) is taken back, while it is live or in a
-//     job, only from the network (/24, /64) it reported from before.
+//   - A known agent found again by its name and addresses (it restarted and
+//     lost its secret) is taken back, while it is live or in a job, from the
+//     network (/24, /64) it reported from before; from another one only with
+//     proof of what it is, or on a person's word (elsewhere.go).
 //   - A new VM is bound to a job once: the first node reporting the MACs of
 //     the VM the manager created wins; a later claim for a VM already bound
 //     is refused, audited and shown on the job as a problem.
@@ -100,9 +102,9 @@ func (m *Manager) sameIdentity(n *Node, r *RegisterReq, remote string) error {
 }
 
 // mayReclaim: a known node found again without its secret (by name and
-// addresses) is taken back, while it is live or in a job, only from the
-// network it reported from. Collectors and Hyper-V hosts are found only
-// through their own join code. m.mu held.
+// addresses) is taken back, while it is live or in a job, from the network it
+// reported from; from another one as fromElsewhere says. Collectors and
+// Hyper-V hosts are found only through their own join code. m.mu held.
 func (m *Manager) mayReclaim(n *Node, r *RegisterReq, remote string, s *enrolScope) error {
 	if enrolOnlyByCode(n.Kind) && s != nil && s.code != nil {
 		return m.codeReclaim(n, r, remote)
@@ -123,16 +125,7 @@ func (m *Manager) mayReclaim(n *Node, r *RegisterReq, remote string, s *enrolSco
 		return errEnrol{"identity", why}
 	}
 	if (n.online() || n.JobID != "") && n.Remote != "" && !sameNet(n.Remote, remote) {
-		why := fmt.Sprintf("%s %q reported from %s; a claim to be it from %s is not accepted", n.Kind, n.Name, hostOf(n.Remote), hostOf(remote))
-		if j := m.Jobs[n.JobID]; j != nil {
-			why += ", because it has a migration. If this is that machine, moved to another network: install hcimig on it while it is in the network it was in, or delete its migration first"
-			if from := hostOf(remote); n.elsewhere != from {
-				n.elsewhere = from // said once: it tries again by itself
-				j.logStep(trace.Warn, "enroll", trace.PhSkip, "the source is not taken back: "+why, trace.F{"node_id": n.ID, "remote": remote})
-			}
-		}
-		m.identityRefused(r, remote, n.ID, why)
-		return errEnrol{"identity", why}
+		return m.fromElsewhere(n, r, remote, s)
 	}
 	m.auditNode(remote, "node.reclaimed", n.ID, "", trace.F{"kind": n.Kind, "name": n.Name})
 	return nil
@@ -143,7 +136,8 @@ func (m *Manager) mayReclaim(n *Node, r *RegisterReq, remote string, s *enrolSco
 // enrolled, its standing identity is its node secret; the code takes the
 // node back only as a restart would: the node it names is silent (no
 // report for 90 seconds) and the claim comes from the network (/24, /64)
-// that node reported from. A collector keeps its secret over a restart of
+// that node reported from, or from the very VM that it is (sameBoard: its
+// site's line may have got another address meanwhile). A collector keeps its secret over a restart of
 // its program (a file in its memory, cmd/hcimig collector --node-file);
 // only a restart of its VM, which starts again from its image, needs the
 // code. Every such reclaim is audited and said in the manager's events.
@@ -159,7 +153,7 @@ func (m *Manager) codeReclaim(n *Node, r *RegisterReq, remote string) error {
 		m.identityRefused(r, remote, n.ID, why)
 		return errEnrol{"identity", why}
 	}
-	if n.Remote != "" && !sameNet(n.Remote, remote) {
+	if n.Remote != "" && !sameNet(n.Remote, remote) && !sameBoard(n, r) {
 		why := fmt.Sprintf("%s %q reported from %s; its join code is not accepted from %s. If it was moved to another network, update it (or remove it and deploy it again) from its connection in the console",
 			what, n.Name, hostOf(n.Remote), hostOf(remote))
 		if n.Kind == "hyperv-host" {
@@ -186,7 +180,10 @@ func (m *Manager) codeReclaim(n *Node, r *RegisterReq, remote string) error {
 //   - both carry the same machine identity (inventory.Machine.MachineID): the
 //     hardware UUID and the system's own id. The id that Windows gave itself
 //     at setup is in every copy of its disks: alone it counts only together
-//     with a network card's MAC address; or
+//     with a network card's MAC address. So does the pair when the disks are
+//     others: one finished disk copied to many PCs whose boards all give the
+//     same UUID, and the second PC took the place of the first. A new VM that was
+//     given the hardware id of its source has the pair too (notItsNewVM); or
 //   - the known one is from an agent too old to report it, hcimig was removed
 //     from it while it had a migration, and the name and a network card's MAC
 //     address are the same (never the name alone); or
@@ -224,7 +221,7 @@ func (m *Manager) sameMachineAgain(r *RegisterReq, s *enrolScope) *Node {
 		case id == "":
 			same = card && e.Removal != nil && e.Removal.Job != "" && e.Name == r.Name
 		case id == r.Machine.MachineID:
-			same = card || !e.online() && strings.HasPrefix(id, "dmi=")
+			same = (card || !e.online() && strings.HasPrefix(id, "dmi=") && !otherDisks(e.Machine, r.Machine)) && m.notItsNewVM(e, r)
 		}
 		if !same {
 			continue
@@ -235,6 +232,27 @@ func (m *Manager) sameMachineAgain(r *RegisterReq, s *enrolScope) *Node {
 		}
 	}
 	return best
+}
+
+// otherDisks: both name disks by numbers of their own, and none is in both.
+func otherDisks(a, b *inventory.Machine) bool {
+	same, told := ownDisks(a, b)
+	return told && !same
+}
+
+// twinSaid: r, which is listed as a source of its own, has the identity of another one.
+// m.mu held.
+func (m *Manager) twinSaid(r *RegisterReq) {
+	if r.Kind != "agent" || r.Machine == nil || !strings.HasPrefix(r.Machine.MachineID, "dmi=") {
+		return
+	}
+	for _, e := range m.Nodes {
+		if e.Kind == "agent" && e.Machine != nil && e.Machine.MachineID == r.Machine.MachineID && otherDisks(e.Machine, r.Machine) {
+			m.tr.Event(trace.Info, "enroll", fmt.Sprintf("%q has the machine identity of the source %q (last heard from %s), but other disks and another network card: it is a source of its own. Machines made from one disk image, whose boards all give the same number, look like this",
+				r.Name, e.Name, clockAt(e.LastSeen)), trace.F{"node": r.Name, "node_id": e.ID})
+			return
+		}
+	}
 }
 
 // errEarlier: the machine that enrols is the source node, which reported a
@@ -318,10 +336,11 @@ func (m *Manager) machineAgain(n *Node, r *RegisterReq) {
 
 // sameDisks: b has a disk of a, by what the disk says of itself. Where one of them
 // reports nothing of the kind (an older boot image): as many disks, of the same sizes.
+// A disk on USB says nothing of the machine it is plugged into; the older image counted
+// it among the others.
 func sameDisks(a, b *inventory.Machine) bool {
-	told, sizes := false, map[int64]int{}
+	told := false
 	for _, x := range a.Disks {
-		sizes[x.Size]++
 		for _, y := range b.Disks {
 			if x.Place != "" && y.Place != "" {
 				if told = true; x.Place == y.Place {
@@ -330,12 +349,20 @@ func sameDisks(a, b *inventory.Machine) bool {
 			}
 		}
 	}
-	for _, y := range b.Disks {
-		if sizes[y.Size]--; sizes[y.Size] < 0 {
+	return !told && len(a.Disks) > 0 && (sameSizes(a.Disks, b.Disks) || sameSizes(a.Disks, everyDisk(b, false)))
+}
+
+func sameSizes(a, b []inventory.Disk) bool {
+	n := map[int64]int{}
+	for _, d := range a {
+		n[d.Size]++
+	}
+	for _, d := range b {
+		if n[d.Size]--; n[d.Size] < 0 {
 			return false
 		}
 	}
-	return !told && len(a.Disks) == len(b.Disks) && len(a.Disks) > 0
+	return len(a) == len(b)
 }
 
 // sameImage: a and b are the same image file, not written in between. Readers of older
@@ -390,32 +417,39 @@ func (m *Manager) jobOfSource(id string) *Job {
 }
 
 // adoptWentBack is the safety net behind sameMachineAgain: a source that
-// enrolled as a new node is given a migration that went back and whose own
-// source node is gone or no longer reports, when the machine identity
-// recorded at that cutover (Job.SrcMachineID) is the new node's. Never by
-// name. m.mu held.
+// enrolled as a new node, or as an older one for which nothing waits, is given
+// a migration that went back and whose own source node is gone or no longer
+// reports, when the machine identity recorded at that cutover
+// (Job.SrcMachineID) is that node's. Never by name, and never the new VM of a
+// migration, which can have its source's hardware id. m.mu held.
 func (m *Manager) adoptWentBack(n *Node) {
-	if n.Kind != "agent" || n.Machine == nil || n.Machine.MachineID == "" || n.Machine.BootImage || n.Machine.Platform == "image" && !strings.HasPrefix(n.Machine.MachineID, inventory.ImageID) {
+	if n.Kind != "agent" || n.MigratedFrom != "" || n.Machine == nil || n.Machine.MachineID == "" || n.Machine.BootImage || n.Machine.Platform == "image" && !strings.HasPrefix(n.Machine.MachineID, inventory.ImageID) {
 		return
 	}
+	var its *Job // of several, the one that went back last
 	for _, j := range m.Jobs {
 		if j.Back == nil || j.State != "failed" || j.FailedStep != stepGoBack || j.SrcMachineID != n.Machine.MachineID || j.Account != n.Account || j.SourceNode == n.ID {
 			continue
 		}
 		old := m.Nodes[j.SourceNode]
-		if old != nil && old.online() {
+		if old != nil && (old.online() || old.Machine != nil && !sameMACs(old.Machine, n.Machine) && otherDisks(old.Machine, n.Machine)) {
 			continue
 		}
-		was := j.SourceNode
-		if old != nil && old.JobID == j.ID {
-			old.JobID = ""
+		if its == nil || j.Back.At.After(its.Back.At) {
+			its = j
 		}
-		j.SourceNode, n.JobID = n.ID, j.ID
-		j.logStep(trace.Info, "enroll", trace.PhOK, fmt.Sprintf("the hcimig agent installed again on %q has the machine identity this migration's source had at its cutover: it is this migration's source from now on (it was node %s, which no longer reports). The next copy reads the source through it", n.Name, was),
-			trace.F{"node_id": n.ID, "was": was})
-		m.save()
+	}
+	if its == nil {
 		return
 	}
+	was := its.SourceNode
+	if old := m.Nodes[was]; old != nil && old.JobID == its.ID {
+		old.JobID = ""
+	}
+	its.SourceNode, n.JobID = n.ID, its.ID
+	its.logStep(trace.Info, "enroll", trace.PhOK, fmt.Sprintf("the hcimig agent installed again on %q has the machine identity this migration's source had at its cutover: it is this migration's source from now on (it was node %s, which no longer reports). The next copy reads the source through it", n.Name, was),
+		trace.F{"node_id": n.ID, "was": was})
+	m.save()
 }
 
 // nameTaken: a new collector or Hyper-V host may not take the name of one
@@ -520,12 +554,15 @@ func (m *Manager) resolveClaim(j *Job, choice string) error {
 		return errors.New("hcimig does not operate this destination: delete the new VM on the platform, create it again from a fresh boot image (the machine's page), then choose to keep it")
 	}
 	m.traceDriver(drv, j)
-	old := j.VM
+	old, kept := j.VM, ""
 	if old != nil {
-		if err := m.platform(j, "deleting the claimed new VM", func() error { return rm.Remove(old) }); err != nil {
+		err := m.platform(j, "deleting the claimed new VM", func() error { return rm.Remove(old) })
+		gone := errors.Is(err, dest.ErrVMGone)
+		if err != nil && !gone {
 			j.logStep(trace.Warn, "bind.claimed", trace.PhFail, "the new VM could not be deleted: "+err.Error(), trace.F{"vmid": old.ID})
 			return fmt.Errorf("the new VM could not be deleted: %v", err)
 		}
+		kept = m.copyDeleted(j, drv, old, copyEarlier, gone)
 	}
 	if rcv := m.Nodes[j.Receiver]; rcv != nil {
 		rcv.JobID = ""
@@ -536,9 +573,9 @@ func (m *Manager) resolveClaim(j *Job, choice string) error {
 	j.NewVMBack, j.NewVMAddr = nil, nil
 	m.newJobToken(j, "the claimed new VM was deleted")
 	j.State, j.Detail = "new", ""
-	j.logStep(trace.Info, "bind.claimed", trace.PhOK, "the claimed new VM was deleted; a new one is created", trace.F{"choice": "recreate"})
+	j.logStep(trace.Info, "bind.claimed", trace.PhOK, "the claimed new VM was deleted; a new one is created"+kept, trace.F{"choice": "recreate"})
 	m.save()
-	return m.provision(j)
+	return m.provisionNow(j)
 }
 
 // ClaimNote: a refused claim to be a job's new VM.

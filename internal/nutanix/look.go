@@ -3,7 +3,7 @@ package nutanix
 // What a reader asks of Prism while it copies nothing. Every VM has a reader of
 // its own, so a call that lists the whole cluster is made hundreds of times: a
 // reader that knows its VM's id asks for that VM alone, and one that waits asks
-// for the lists only when the VM's own description has changed, or once an hour.
+// for the lists only when the VM's own description has changed, or once a week.
 
 import (
 	"context"
@@ -13,12 +13,14 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/platform"
 )
 
 // lookLists: how long the networks, volume groups and protection domains that
 // Look saw last are taken as they were. A copy reads them itself, and so does a
-// look that somebody asked for (Inventory).
-const lookLists = time.Hour
+// look that somebody asked for (Inventory). It was an hour, and with many readers
+// each looks less often than that: every look of theirs was a whole one.
+const lookLists = 7 * 24 * time.Hour
 
 // looked is the last whole inventory of a VM.
 type looked struct {
@@ -28,24 +30,18 @@ type looked struct {
 	at  time.Time
 }
 
-// copyOf: whoever gets a machine may write to it and its disks.
-func copyOf(m *inventory.Machine) *inventory.Machine {
-	c := *m
-	c.Disks = append([]inventory.Disk(nil), m.Disks...)
-	return &c
-}
-
 // FindVM finds the VM with this uuid or, among all of the cluster, the only one
-// with this name.
+// with this name. One that is gone is not looked for in the list of all.
 func (c *Client) FindVM(ctx context.Context, ref string) (*VMSummary, error) {
-	if len(ref) == 36 && strings.Count(ref, "-") == 4 {
+	if platform.IsUUID(ref) {
 		v, err := c.vmConfig(ctx, strings.ToLower(ref))
-		if err == nil {
+		switch {
+		case err == nil:
 			return v.summary(), nil
+		case IsStatus(err, 404):
+			return nil, platform.NoVM(fmt.Sprintf("nutanix: the cluster has no VM with the UUID %s", ref))
 		}
-		if !IsStatus(err, 404) {
-			return nil, err
-		}
+		return nil, err
 	}
 	vms, err := c.allVMs(ctx)
 	if err != nil {
@@ -61,7 +57,7 @@ func (c *Client) FindVM(ctx context.Context, ref string) (*VMSummary, error) {
 	}
 	switch {
 	case n == 0:
-		return nil, fmt.Errorf("nutanix: no VM named %q (use its UUID or exact name; --list-vms shows them)", ref)
+		return nil, platform.NoVM(fmt.Sprintf("nutanix: no VM named %q (use its UUID or exact name; --list-vms shows them)", ref))
 	case n > 1:
 		return nil, fmt.Errorf("nutanix: %d VMs are named %q; use the UUID", n, ref)
 	}
@@ -83,5 +79,5 @@ func (c *Client) Look(ctx context.Context, vm string) (*inventory.Machine, error
 	if !reflect.DeepEqual(*v, l.cfg) {
 		return c.InventoryContext(ctx, vm)
 	}
-	return copyOf(l.m), nil
+	return l.m.Copy(), nil
 }

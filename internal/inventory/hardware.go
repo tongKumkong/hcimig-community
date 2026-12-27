@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // Hardware says what kind of machine a system runs on, as far as the
@@ -22,9 +23,17 @@ type Hardware struct {
 	// Vendor, Model: what the machine's firmware calls it (DMI).
 	Vendor string `json:"vendor,omitempty"`
 	Model  string `json:"model,omitempty"`
+	// Serial, Asset: of a physical machine, the serial number that its maker gave it, and
+	// the asset number that its owner wrote into the firmware; empty where the firmware
+	// has none. (That of a VM names no equipment.)
+	Serial string `json:"serial,omitempty"`
+	Asset  string `json:"asset,omitempty"`
 	// CPULevel: the x86-64 level its processor has (cpuLevel): on a new VM,
 	// what the CPU model the platform gave it really offers.
 	CPULevel int `json:"cpu_level,omitempty"`
+	// Firmware: what it was started with, "bios" or "uefi". A new VM of the one kind
+	// never starts a system that is set up for the other.
+	Firmware string `json:"firmware,omitempty"`
 }
 
 // cpuLevel is the x86-64 level of a processor by its flags in
@@ -48,13 +57,22 @@ func cpuLevel(flags string) int {
 	return level
 }
 
+// Name is what its maker calls the machine: "Dell Inc. PowerEdge R740". Some write
+// their own name before the model as well ("HP", "HP ProLiant DL380 G7").
+func (h *Hardware) Name() string {
+	if f := strings.Fields(h.Vendor); len(f) > 0 && strings.HasPrefix(strings.ToLower(h.Model), strings.ToLower(f[0])+" ") {
+		return h.Model
+	}
+	return strings.TrimSpace(h.Vendor + " " + h.Model)
+}
+
 // Text is the machine in a few words: "Dell Inc. PowerEdge R740",
 // "a VM (KVM)".
 func (h *Hardware) Text() string {
 	if h == nil {
 		return ""
 	}
-	name := strings.TrimSpace(h.Vendor + " " + h.Model)
+	name := h.Name()
 	if h.Physical {
 		if name == "" {
 			return "a physical machine"
@@ -100,17 +118,12 @@ func ReadHardware(root string) *Hardware {
 	}
 	dmi := func(f string) string {
 		v, _ := os.ReadFile(filepath.Join(root, "/sys/class/dmi/id", f))
-		s := strings.TrimSpace(string(v))
-		switch strings.ToLower(s) {
-		case "to be filled by o.e.m.", "system manufacturer", "system product name", "default string", "not specified", "none":
-			return ""
-		}
-		if len(s) > 60 {
-			s = s[:60]
-		}
-		return s
+		return firmwareText(string(v))
 	}
-	h := &Hardware{Physical: !strings.Contains(flags, " hypervisor "), Vendor: dmi("sys_vendor"), Model: dmi("product_name"), CPULevel: cpuLevel(flags)}
+	h := &Hardware{Physical: !strings.Contains(flags, " hypervisor "), Vendor: dmi("sys_vendor"), Model: dmi("product_name"), CPULevel: cpuLevel(flags), Firmware: "bios"}
+	if _, err := os.Stat(filepath.Join(root, "/sys/firmware/efi")); err == nil {
+		h.Firmware = "uefi"
+	}
 	if t, _ := os.ReadFile(filepath.Join(root, "/sys/hypervisor/type")); strings.TrimSpace(string(t)) == "xen" {
 		h.Physical, h.Hypervisor = false, "Xen"
 		return h
@@ -118,7 +131,54 @@ func ReadHardware(root string) *Hardware {
 	if v := VirtualPlatform(h.Vendor + " " + h.Model); v != "" {
 		h.Physical, h.Hypervisor = false, v
 	}
+	if h.Physical {
+		h.Serial, h.Asset = dmi("product_serial"), dmi("chassis_asset_tag")
+	}
 	return h
+}
+
+// WindowsHardware is the same of a Windows system: vendor and model as its registry has
+// them from the firmware, tables as SMBIOSUUID takes them. nil: the firmware does not say
+// what the machine is. The processor's word is no sign there: it says "hypervisor" on a
+// PC whose Windows protects itself with one, too.
+func WindowsHardware(vendor, model string, tables []byte) *Hardware {
+	name := strings.TrimSpace(vendor + " " + model)
+	if name == "" {
+		return nil
+	}
+	h := &Hardware{Vendor: firmwareText(vendor), Model: firmwareText(model), Hypervisor: VirtualPlatform(name)}
+	if h.Physical = h.Hypervisor == ""; h.Physical {
+		eachSMBIOS(tables, func(kind byte, _ []byte, text func(int) string) bool {
+			switch {
+			case kind == 1 && h.Serial == "":
+				h.Serial = firmwareText(text(7))
+			case kind == 3 && h.Asset == "":
+				h.Asset = firmwareText(text(8))
+			}
+			return true
+		})
+	}
+	return h
+}
+
+// firmwareText: a word of the firmware about the machine it is in; "" for what stands
+// there because the maker filled nothing in.
+func firmwareText(s string) string {
+	s = strings.Join(strings.FieldsFunc(s, func(r rune) bool { return r <= ' ' || r == 0x7f || r == utf8.RuneError }), " ")
+	low := strings.TrimRight(strings.ToLower(s), ".")
+	switch low {
+	case "", "to be filled by o.e.m", "default string", "not specified", "not available", "not applicable", "none", "n/a", "unknown", "invalid", "empty", "oem", "o.e.m",
+		"system manufacturer", "system product name", "system serial number", "serial number", "chassis serial number", "asset tag", "chassis asset tag", "no asset tag", "no asset information":
+		return ""
+	}
+	// "00000000", "xxxxxxxx", "0123456789", "123456789".
+	if strings.Trim(low, low[:1]) == "" || len(low) > 5 && strings.Contains("01234567890123456789", low) {
+		return ""
+	}
+	if len(s) > 60 {
+		s = strings.ToValidUTF8(s[:60], "")
+	}
+	return s
 }
 
 // VirtualPlatform: the platform whose VMs the firmware calls name (maker and
@@ -167,18 +227,74 @@ func ReadMachineID(root string) string {
 }
 
 // UsableUUID: u (lower case, 36 characters) is a hardware UUID that tells
-// one machine from another. Firmware that has none to give says all zeros,
-// all F, or a placeholder some boards ship with by the thousand.
+// one machine from another. Firmware that has none to give says one byte
+// sixteen times (all zeros, all F, all FE) or a placeholder that boards ship
+// with by the thousand.
 func UsableUUID(u string) bool {
-	if len(u) != 36 || strings.Trim(u, "0-") == "" || strings.Trim(u, "f-") == "" {
-		return false
-	}
-	for _, bad := range []string{"03000200-0400-0500-0006-000700080009"} {
-		if u == bad {
-			return false
+	h := strings.Replace(u, "-", "", -1)
+	return len(u) == 36 && len(h) == 32 && h != strings.Repeat(h[:2], 16) && !placeholderUUID[u]
+}
+
+// placeholderUUID: known ones, as they are read from firmware with SMBIOS 2.6 or
+// later, and from an older one (the first three fields the other way round). The last
+// two pairs are on many boards of one maker (the block list of the inventory system GLPI,
+// https://github.com/glpi-project/glpi/blob/main/src/Blacklist.php).
+var placeholderUUID = map[string]bool{
+	"03000200-0400-0500-0006-000700080009": true, "00020003-0004-0005-0006-000700080009": true,
+	"03020100-0504-0706-0809-0a0b0c0d0e0f": true, "00010203-0405-0607-0809-0a0b0c0d0e0f": true,
+	"10000000-0000-8000-0040-000000000000": true, "00000010-0000-0080-0040-000000000000": true,
+	"6ab5b300-538d-1014-9fb5-b0684d007b53": true, "00b3b56a-8d53-1410-9fb5-b0684d007b53": true,
+}
+
+// BoardUUID is the hardware UUID in a machine's identity (Machine.MachineID): "" where
+// the firmware gives none that tells machines apart.
+func BoardUUID(machineID string) string {
+	for _, f := range strings.Split(machineID, ";") {
+		if u := strings.TrimPrefix(f, "dmi="); u != f {
+			return strings.ToLower(u)
 		}
 	}
-	return true
+	return ""
+}
+
+// OwnID is what the disk says of itself and no copy of its content says: its World Wide
+// Name or serial number. "" where it says nothing of the kind: neither the place it sits
+// at nor the id in its partition table counts, and the numbers by which QEMU counts the
+// disks of each of its VMs (QM00001, drive-scsi0) and those that makers leave in place
+// of one are no ids.
+func (d Disk) OwnID() string {
+	id := d.Serial
+	for _, p := range []string{"naa.", "eui.", "t10.", "uuid.", "nvme.", "serial "} {
+		if strings.HasPrefix(d.Place, p) {
+			id = d.Place // what an earlier version said of the disk as well
+		}
+	}
+	w := strings.Fields(strings.ToLower(id))
+	if len(w) == 0 {
+		return ""
+	}
+	last := w[len(w)-1]
+	if i := strings.LastIndexByte(last, '.'); i >= 0 && len(w) == 1 {
+		last = last[i+1:]
+	}
+	if len(last) < 6 || strings.HasPrefix(last, "qm0") || strings.HasPrefix(last, "drive-") || strings.Trim(last, last[:1]) == "" || last == strings.Repeat(last[:2], len(last)/2) ||
+		strings.HasPrefix("0123456789abcdef", last) || strings.HasPrefix("1234567890abcdef", last) {
+		return ""
+	}
+	return strings.Join(w, " ")
+}
+
+// GiveSerial is what a platform is given so that the disk of a new VM has this disk's
+// serial number, "" where that cannot be: the disk gives none, or it has more than the 20
+// characters that a VirtIO or an IDE disk can show, or others than a disk's line takes.
+func (d Disk) GiveSerial() string {
+	s := strings.TrimSpace(d.Serial)
+	if len(s) > 20 || strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || strings.ContainsRune("-_.", r))
+	}) >= 0 {
+		return ""
+	}
+	return s
 }
 
 // SMBIOSUUID is the system's hardware UUID from the firmware's SMBIOS
@@ -187,53 +303,81 @@ func UsableUUID(u string) bool {
 // written as Linux writes product_uuid: from SMBIOS 2.6 on, the first three
 // fields are little-endian. "" when there is no usable one.
 func SMBIOSUUID(raw []byte) string {
-	if len(raw) < 8 {
-		return ""
+	u, old := smbiosUUID(raw)
+	if old {
+		u = OtherUUID(u)
 	}
-	major, minor := raw[1], raw[2]
+	return u
+}
+
+// SMBIOSHardwareID is the same id as Windows itself shows it.
+func SMBIOSHardwareID(raw []byte) *HardwareID {
+	u, old := smbiosUUID(raw)
+	return NewHardwareID(u, old)
+}
+
+// eachSMBIOS calls f for each structure of the tables: its type, its formatted part, and
+// the text whose number stands at a place of that part ("": none). f returns false to stop.
+func eachSMBIOS(raw []byte, f func(kind byte, b []byte, text func(at int) string) bool) {
+	if len(raw) < 8 {
+		return
+	}
 	n := int(uint32(raw[4]) | uint32(raw[5])<<8 | uint32(raw[6])<<16 | uint32(raw[7])<<24)
 	t := raw[8:]
-	if n < len(t) {
+	if n >= 0 && n < len(t) { // (as an int of 32 bits it can be less)
 		t = t[:n]
 	}
-	for len(t) >= 4 {
-		typ, l := t[0], int(t[1])
+	for len(t) >= 4 && t[0] != 127 { // that one ends the table
+		l := int(t[1])
 		if l < 4 || l > len(t) {
-			return ""
-		}
-		if typ == 1 && l >= 0x19 {
-			b := t[8:24]
-			if major > 2 || major == 2 && minor >= 6 {
-				b = []byte{b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]}
-			}
-			const hex = "0123456789abcdef"
-			var sb strings.Builder
-			for i, c := range b {
-				if i == 4 || i == 6 || i == 8 || i == 10 {
-					sb.WriteByte('-')
-				}
-				sb.WriteByte(hex[c>>4])
-				sb.WriteByte(hex[c&15])
-			}
-			if u := sb.String(); UsableUUID(u) {
-				return u
-			}
-			return ""
-		}
-		if typ == 127 {
-			return "" // the end of the table
+			return
 		}
 		// The strings after the formatted part end with two zero bytes.
 		i := l
 		for i+1 < len(t) && !(t[i] == 0 && t[i+1] == 0) {
 			i++
 		}
-		if i+2 > len(t) {
-			return ""
+		b, texts := t[:l], strings.Split(string(t[l:i]), "\x00")
+		if !f(t[0], b, func(at int) string {
+			if at >= len(b) || b[at] == 0 || int(b[at]) > len(texts) {
+				return ""
+			}
+			return texts[b[at]-1]
+		}) || i+2 > len(t) {
+			return
 		}
 		t = t[i+2:]
 	}
-	return ""
+}
+
+// smbiosUUID: the id with its first three fields taken as little-endian ("": no usable
+// one), and whether the tables are older than SMBIOS 2.6.
+func smbiosUUID(raw []byte) (uuid string, old bool) {
+	if len(raw) < 8 {
+		return "", false
+	}
+	old = raw[1] < 2 || raw[1] == 2 && raw[2] < 6
+	eachSMBIOS(raw, func(kind byte, b []byte, _ func(int) string) bool {
+		if kind != 1 || len(b) < 0x19 {
+			return true
+		}
+		b = b[8:24]
+		b = []byte{b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]}
+		const hex = "0123456789abcdef"
+		var sb strings.Builder
+		for i, c := range b {
+			if i == 4 || i == 6 || i == 8 || i == 10 {
+				sb.WriteByte('-')
+			}
+			sb.WriteByte(hex[c>>4])
+			sb.WriteByte(hex[c&15])
+		}
+		if u := sb.String(); UsableUUID(u) {
+			uuid = u
+		}
+		return false
+	})
+	return uuid, old
 }
 
 // WindowsMachineID makes Machine.MachineID of a Windows system from its

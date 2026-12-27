@@ -166,13 +166,24 @@ func (m *Manager) sourceWentOn(j *Job, end time.Time, paused, shut bool) string 
 	return ""
 }
 
-// stoppedAtSwitch: j's cutover has a good final copy and stopped before its source
-// was told anything: the new VM could not be switched to its own disk, or the
-// services on the source ran again. m.mu held.
-func (m *Manager) stoppedAtSwitch(j *Job) bool {
+// stoppedAtSwitch: j's cutover has a whole final copy and stopped before its source was
+// told anything: the new VM could not be switched to its own disk, the copied system could
+// not be prepared for it, or the services on the source ran again.
+func stoppedAtSwitch(j *Job) bool {
 	n := len(j.Passes)
-	return j.State == "failed" && !cutoverHeld(j) && !startUnknown(j) && j.CutSrc == "" && j.VM != nil && m.starterFor(j) != nil &&
-		n > 0 && j.Passes[n-1].Final && j.Passes[n-1].OK && j.Passes[n-1].Finalized && !j.Passes[n-1].GivenUp
+	return j.State == "failed" && !cutoverHeld(j) && !startUnknown(j) && j.CutSrc == "" && j.VM != nil &&
+		n > 0 && j.Passes[n-1].Final && j.Passes[n-1].OK && !j.Passes[n-1].GivenUp
+}
+
+// wentOnSince: such a cutover, and why too much may be missing on its new VM by now when
+// it goes on from that copy ("": not so). startByHand refuses that once, so the page
+// offers a new final copy first. m.mu held.
+func (m *Manager) wentOnSince(j *Job) string {
+	if j.FromCopy != nil || !stoppedAtSwitch(j) {
+		return ""
+	}
+	end, _ := finalCopyEnd(j)
+	return m.sourceWentOn(j, end, j.SrcPaused, j.SrcNetShut != nil)
 }
 
 // goOnFromCopy: a person has such a cutover go on from its final copy, with all that
@@ -180,6 +191,13 @@ func (m *Manager) stoppedAtSwitch(j *Job) bool {
 // source, which was to go off, worked on beside it. m.mu held; released during the
 // platform calls.
 func (m *Manager) goOnFromCopy(j *Job) error {
+	st, err := m.starterOf(j)
+	if err != nil {
+		return needsDest(err)
+	}
+	if !j.Passes[len(j.Passes)-1].Finalized && m.goneAnswersNow(j) {
+		return errors.New(j.Detail)
+	}
 	if ok, err := m.releaseAfterRun(j, true); !ok {
 		m.save()
 		return err
@@ -189,12 +207,17 @@ func (m *Manager) goOnFromCopy(j *Job) error {
 	j.GivenUpSwitched, j.ImageAgain, j.ImageTries = false, nil, 0
 	m.noteFinalAge(j, "boot")
 	p := &j.Passes[len(j.Passes)-1]
+	if !p.Finalized && j.StartedAnyway != startedUnfit+notPrepared {
+		j.logStep(trace.Warn, "boot.switch-to-disk", "", "a person started the new VM although "+notPrepared+" (everything is copied; the adaptation failed). It may not find its disks or its network", nil)
+		j.StartedAnyway = startedUnfit + notPrepared
+		j.IntervalMin, j.Guest = 0, guestCleanup(j, m.Nodes[j.SourceNode], p.Finalize)
+	}
 	end, _ := finalCopyEnd(j)
 	waited := m.now().Sub(end)
 	p.Held += waited.Seconds()
-	j.State, j.Detail, j.FailedStep = "cutover", "switching the new VM to its own disk", ""
+	j.State, j.Detail, j.FailedStep = "cutover", toOwnDisk, ""
 	if j.VM.OwnDisk { // switched already, and perhaps started on the platform since
-		m.cutoverFinish(j, p, m.starterFor(j), j.Target != nil && j.Target.Pool != "", nil, 0, m.now(), 0, nil, waited)
+		m.cutoverFinish(j, p, st, j.Target != nil && j.Target.Pool != "", nil, 0, m.now(), 0, nil, waited)
 	} else {
 		m.cutoverRest(j, p, m.Nodes[j.SourceNode], waited)
 	}
@@ -204,6 +227,9 @@ func (m *Manager) goOnFromCopy(j *Job) error {
 	}
 	return nil
 }
+
+// notPrepared: the adaptation of the copied system failed, inside a sentence.
+const notPrepared = "the copied system could not be prepared for the new VM"
 
 // lostOver: something else is to happen (action) with j, whose copy was given up
 // while its source did not report. The copy is not taken up again, and the
@@ -243,19 +269,23 @@ func (j *Job) asItWas() (back func()) {
 	apart, since, unsure, svcUnsure, answer := j.NetApart, j.SrcWaitSince, j.SrcUnsure, j.SvcUnsure, j.AnswerBefore
 	wasOff, onFinal, after, cut, said, started := j.SrcWasOff, j.SrcOnForFinal, j.CutAfter, j.CutSrc, j.SrcOffSaid, j.SrcStarted
 	looked, lookUnsure, ask, down, told := j.srcLooked, j.srcLookUnsure, j.SrcBackAsk, j.SrcDown, j.srcToldAt
-	off, netOff, cards := j.SrcOffFirst, j.SrcNetOffFirst, j.SrcNetCards
+	off, netOff, cards, order, powerCut := j.SrcOffFirst, j.SrcNetOffFirst, j.SrcNetCards, j.SrcOffOrder, j.SrcCut
 	addrs, id := j.SrcAddrsCut, j.SrcMachineID
-	shut, keep, tries, why := j.SrcNetShut, j.SrcNetKeep, j.FinalTries, j.FinalWhy
-	vmAddrs, tools := j.VMAddrs, j.ToolsReport
+	shut, keep, stays, tries, why := j.SrcNetShut, j.SrcNetKeep, j.SrcNetStays, j.FinalTries, j.FinalWhy
+	old, fromCopy := j.Old, j.FromCopy
+	vmAddrs, tools, between, first := j.VMAddrs, j.ToolsReport, j.AnswerBetween, j.lookFirst
+	look, drives, udp, users, calls, web, desk := j.NewLook, j.NewDrives, j.ServesUDP, j.Users, j.Calls, j.WebLook, j.Desk
 	return func() {
 		j.CutoverAsked, j.PlanMissed, j.CutoverFor, j.CutoverUntil = asked, missed, forAt, until
 		j.OffBeforeFinal, j.AgentLater, j.AddrSrcSeen, j.StartedAnyway, j.SrcOffFinal = before, later, seen, anyway, final
 		j.NetApart, j.SrcWaitSince, j.SrcUnsure, j.SvcUnsure, j.AnswerBefore = apart, since, unsure, svcUnsure, answer
 		j.SrcWasOff, j.SrcOnForFinal, j.CutAfter, j.CutSrc, j.SrcOffSaid, j.SrcStarted = wasOff, onFinal, after, cut, said, started
 		j.srcLooked, j.srcLookUnsure, j.SrcBackAsk, j.SrcDown, j.srcToldAt = looked, lookUnsure, ask, down, told
-		j.SrcOffFirst, j.SrcNetOffFirst, j.SrcNetCards = off, netOff, cards
+		j.SrcOffFirst, j.SrcNetOffFirst, j.SrcNetCards, j.SrcOffOrder, j.SrcCut = off, netOff, cards, order, powerCut
 		j.SrcAddrsCut, j.SrcMachineID = addrs, id
-		j.SrcNetShut, j.SrcNetKeep, j.FinalTries, j.FinalWhy = shut, keep, tries, why
-		j.VMAddrs, j.ToolsReport = vmAddrs, tools
+		j.SrcNetShut, j.SrcNetKeep, j.SrcNetStays, j.FinalTries, j.FinalWhy = shut, keep, stays, tries, why
+		j.Old, j.FromCopy = old, fromCopy
+		j.VMAddrs, j.ToolsReport, j.AnswerBetween, j.lookFirst = vmAddrs, tools, between, first
+		j.NewLook, j.NewDrives, j.ServesUDP, j.Users, j.Calls, j.WebLook, j.Desk = look, drives, udp, users, calls, web, desk
 	}
 }

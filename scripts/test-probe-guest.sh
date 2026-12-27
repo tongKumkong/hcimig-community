@@ -13,10 +13,16 @@
 # between two copies (HCIMIG_PROBE_DISKS) runs on a loop device where the
 # container has one. No LVM or RAID tools are installed in this container
 # on purpose: it is privileged, and they would act on the host's own sets.
+# The hcimig program that the script asks is built from this tree.
 set -e
 if [ "${1:-}" != --inside ]; then
   root=$(cd "$(dirname "$0")/.." && pwd)
-  exec docker run --rm --privileged -v "$root":/src:ro "${HCIMIG_TEST_IMAGE:-ubuntu:26.04}" bash /src/scripts/test-probe-guest.sh --inside
+  work=$(mktemp -d "$HOME/.cache/hcimig-probe.XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  docker run --rm -m 2500m --cpus 2 -v "$root":/src:ro -v hcimig-gocache:/root/.cache -v "$work":/out -w /src \
+    -e CGO_ENABLED=0 -e GOFLAGS=-buildvcs=false "${HCIMIG_GO_IMAGE:-golang:alpine}" go build -o /out/hcimig ./cmd/hcimig
+  docker run --rm --privileged -v "$root":/src:ro -v "$work":/t:ro -e HCIMIG_BIN=/t/hcimig "${HCIMIG_TEST_IMAGE:-ubuntu:26.04}" bash /src/scripts/test-probe-guest.sh --inside
+  exit
 fi
 need="jq mkfs.ext4 mkfs.xfs hivexget hivexsh hivexregedit python3"
 for c in $need; do command -v "$c" >/dev/null 2>&1 || miss=1; done
@@ -127,7 +133,9 @@ is "$(sha256sum "$T/ubuntu.img" | cut -d' ' -f1)" "$before" "the disk is byte-fo
 
 # 8. A plain system has no "look" at all.
 out=$(probe "$T/ubuntu.img:ext4")
-is "$(echo "$out" | jq -c '.look // "none"')" '"none"' "a system with no database and no such service has no look"
+# The clock that its jobs go by is always said, also where it has none.
+bare() { jq -c '(.look // {}) | del(.scheduled) | if . == {} then "none" else . end'; }
+is "$(echo "$out" | bare)" '"none"' "a system with no database and no such service has nothing else in its look"
 
 # 9. Linux databases: the units the system starts (links, as systemd makes
 #    them: their targets are elsewhere), SysV start links, and oratab.
@@ -142,7 +150,7 @@ is "$(echo "$out" | jq -r '.look.oratab')" true "Linux: /etc/oratab names a data
 is "$(echo "$out" | jq -r .hostname)" db-02 "and the name is still read"
 printf '# nothing configured\n' > "$R/etc/oratab"; rm -rf "$R/etc/systemd" "$R/etc/rc3.d"
 ext4 "$R" "$T/dbsrv.img"; out=$(probe "$T/dbsrv.img:ext4")
-is "$(echo "$out" | jq -c '.look // "none"')" '"none"' "an oratab of comments only is not a database"
+is "$(echo "$out" | bare)" '"none"' "an oratab of comments only is not a database"
 
 # 9b. SAP: the user of each system where /usr/sap is a file system of its own
 #     (empty here), and not the users of its agents.
@@ -152,7 +160,7 @@ printf 'root:x:0:0::/root:/bin/sh\nsapadm:x:900:79::/home/sapadm:/bin/false\nc11
 printf 'root:x:0:\nsapsys:x:79:\n' > "$R/etc/group"
 ext4 "$R" "$T/sap.img"; is "$(probe "$T/sap.img:ext4" | jq -c '.look.sap')" '["C11"]' "SAP: found by the user of its system"
 mkdir -p "$R/usr/sap/H01/SYS"; ext4 "$R" "$T/sap.img"; is "$(probe "$T/sap.img:ext4" | jq -c '.look.sap')" '["C11","H01"]' "SAP: found by the folder of its system"
-printf 'root:x:0:\n' > "$R/etc/group"; rm -rf "$R/usr/sap"; ext4 "$R" "$T/sap.img"; is "$(probe "$T/sap.img:ext4" | jq -c '.look // "none"')" '"none"' "a user named like one is not an SAP system"
+printf 'root:x:0:\n' > "$R/etc/group"; rm -rf "$R/usr/sap"; ext4 "$R" "$T/sap.img"; is "$(probe "$T/sap.img:ext4" | bare)" '"none"' "a user named like one is not an SAP system"
 
 # 9c. iSCSI storage: the targets the system signs in to by itself, in either
 #     place its tools keep them.
@@ -195,6 +203,9 @@ win() {
   hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/sw.reg" 2>"$T/err" || fail "$1: SOFTWARE seed: $(cat "$T/err")"
 }
 rootprobe() { HCIMIG_PROBE_ROOT="$1" bash "$PROBE"; }
+# why COMMAND...: the same in a new VM that was started now and does not start (10f)
+printf '{"role":"look","look":{"job":"j","code":"c","since":"%s","virtio":true}}' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$T/look.json"
+why() { HCIMIG_PROBE_WHY=$T/look.json "$@"; }
 win DC01 LanmanNT 'NTDS=2 MSSQL$ERP=2 SQLAgent$ERP=3 MSSQLSERVER=4 ClusSvc=4 Spooler=2 Netlogon=2'
 out=$(rootprobe "$R")
 is "$(echo "$out" | jq -r .platform)" windows "Windows: platform"
@@ -221,12 +232,54 @@ out=$(rootprobe "$R")
 is "$(echo "$out" | jq -c '.look.services | sort')" '["ClusSvc","MSExchangeFrontEndTransport","MSExchangeIS","MSExchangeTransport"]' "Exchange with its transport services, and a cluster service that is not disabled"
 win ORA01 ServerNT 'OracleServiceERP=2 OracleVssWriterERP=2 OracleVssWriterOLD=4 Spooler=2'
 is "$(rootprobe "$R" | jq -c '.look.services')" '["OracleVssWriterERP"]' "Oracle's shadow copy writer, by its database"
-# How an XP or Server 2003 was sold: that one word of its product id, and no
-# more of it. From Vista on nothing is read.
-for c in '3790 69712-OEM-0011903-00102 OEM' '2600 55274-335-0011903-22334 335' '2600 55274-640-0011903-23081 640' '6002 89587-OEM-7332157-00204 none' '3790  none'; do
+# Database servers: by the program that a service starts, whatever the service is
+# called; and the MyISAM tables of a MySQL that were written lately.
+win CLINIC WinNT 'Spooler=2'
+cat > "$T/f.reg" <<'EOC'
+Windows Registry Editor Version 5.00
+
+[HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Services\MySQL56_HIS]
+"Start"=dword:00000002
+"ImagePath"=str(2):"\"C:\\Program Files\\MySQL\\MySQL Server 5.6\\bin\\mysqld.exe\" --defaults-file=\"C:\\ProgramData\\MySQL\\My.ini\" MySQL56_HIS"
+
+[HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Services\MySQL56_HIS\Parameters]
+"ImagePath"="C:\\other\\mongod.exe"
+
+[HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Services\postgresql-x64-9.2]
+"ImagePath"="\"C:/Program Files/PostgreSQL/9.2/bin/pg_ctl.exe\" runservice -N \"postgresql-x64-9.2\" -w"
+"Start"=dword:00000002
+
+[HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Services\Pervasive.SQL (relational)]
+"Start"=dword:00000003
+"ImagePath"=str(2):"C:\\PVSW\\bin\\ntdbsmgr.exe -srde"
+
+[HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Services\OldDB]
+"Start"=dword:00000004
+"ImagePath"="C:\\Firebird\\bin\\fbserver.exe -s"
+
+[HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001\Services\Dumper]
+"Start"=dword:00000002
+"ImagePath"="C:\\Tools\\mysqldump.exe"
+EOC
+hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/f.reg" 2>"$T/err" || fail "database servers seed: $(cat "$T/err")"
+D="$R/ProgramData/MySQL/Data 5.6"; mkdir -p "$D/his" "$D/mysql" "$D/old"
+printf '[mysqld]\r\nport=3333\r\ndatadir="C:/ProgramData/MySQL/Data 5.6"\r\n' > "$R/ProgramData/MySQL/my.ini"
+for f in his/patient his/visit mysql/user old/log; do head -c 1000 /dev/zero > "$D/$f.MYD"; head -c 24 /dev/zero > "$D/$f.MYI"; done
+touch -d '3 days ago' "$D/his/visit.MYI" "$D/old/log.MYI" "$D/old/log.MYD"; head -c 5000 /dev/zero > "$D/his/drug.ibd"
+out=$(rootprobe "$R")
+is "$(echo "$out" | jq -c '.look.engines | sort')" '[{"service":"MySQL56_HIS","program":"mysqld"},{"service":"Pervasive.SQL (relational)","program":"ntdbsmgr"},{"service":"postgresql-x64-9.2","program":"pg_ctl"}]' "database servers: the services that start one and are not disabled"
+is "$(echo "$out" | jq -c '[.look.old_tables, .look.old_tables_size]')" '[2,2048]' "MyISAM tables written within the last day, not the server's own and not the old ones"
+R=$T/lamp; mkdir -p "$R/etc/mysql/mariadb.conf.d" "$R/bin" "$R/srv/db/shop"; printf 'PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"\n' > "$R/etc/os-release"; : > "$R/etc/fstab"
+printf '[mysqld]\ndatadir = /srv/db\n' > "$R/etc/mysql/mariadb.conf.d/50-server.cnf"; echo x > "$R/srv/db/shop/cart.MYI"; echo x > "$R/srv/db/shop/cart.MYD"
+is "$(rootprobe "$R" | bare)" '{"old_tables":1,"old_tables_size":4}' "Linux: the same, in the data directory its settings name"
+# How a Windows was sold: that one word of its product id, and no more of it. From Vista on
+# only whether it is a maker's copy, under a name of its own: an older manager has other
+# words for sold_as.
+for c in '3790 69712-OEM-0011903-00102 OEM' '2600 55274-335-0011903-22334 335' '2600 55274-640-0011903-23081 640' '3790  none' \
+  '6002 89587-OEM-7332157-00204 maker' '9600 00252-80000-00000-AAOEM maker' '19045 00330-50000-00000-AAOEM maker' '17763 00429-70000-00000-AA123 none' '6003  none'; do
   IFS=' ' read -r WIN_BUILD WIN_PID want <<<"$c"; [ -n "$want" ] || { want=$WIN_PID; WIN_PID=""; }
   win SOLD01 WinNT 'Spooler=2'; out=$(rootprobe "$R")
-  is "$(echo "$out" | jq -r '.look.sold_as // "none"')" "$want" "build $WIN_BUILD, product id ${WIN_PID:-not there}: sold as $want"
+  is "$(echo "$out" | jq -r '.look | .sold_as // (if .oem then "maker" else "none" end)')" "$want" "build $WIN_BUILD, product id ${WIN_PID:-not there}: sold as $want"
   [ -z "$WIN_PID" ] || { echo "$out" | grep -qF -- "${WIN_PID#*-*-}" && fail "the product id itself went out" || ok "the rest of the id stays on the disk"; }
 done
 unset WIN_BUILD WIN_PID
@@ -293,6 +346,36 @@ win WIN-PLAIN ServerNT 'NTDS=- MSSQL$SQLEXPRESS=2'
 out=$(rootprobe "$R")
 is "$(echo "$out" | jq -c '.look.services')" '["MSSQL$SQLEXPRESS"]' "a service key without its own Start value is not a service (NTDS on a plain server)"
 
+# Updates (or a role) that wait for a restart, by what the component store keeps on
+# the disk for it: since the earliest, and only what is younger than the last time
+# Windows was shut down.
+waits() { is "$(rootprobe "$R" | jq -r '.restart_wait_since // "none"')" "$1" "waits for a restart: $2"; }
+stamp() { # KEY DATE: the time of a key in the SOFTWARE hive of the Windows made last
+  perl -MWin::Hivex -e 'my ($f, $k, $t) = @ARGV; my $h = Win::Hivex->open($f); my $n = $h->root; for (split /\\/, $k) { $n = $h->node_get_child($n, $_) or die "no key $_" }
+    open my $o, "+<", $f or die; binmode $o; seek $o, $n + 8, 0; print $o pack "Q<", ($t + 11644473600) * 10000000' "$SW" "$1" "$(date -u -d "$2" +%s)" || fail "the time of $1"
+}
+sdate() { # DATE: when that Windows was last shut down
+  printf 'Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\ControlSet001\\Control\\Windows]\r\n"ShutdownTime"=hex:%s\r\n' \
+    "$(perl -e 'print join ",", map { sprintf "%02x", $_ } unpack "C8", pack "Q<", ($ARGV[0] + 11644473600) * 10000000' "$(date -u -d "$1" +%s)")" > "$T/f.reg"
+  hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/f.reg" 2>"$T/err" || fail "ShutdownTime: $(cat "$T/err")"
+}
+CBS='Microsoft\Windows\CurrentVersion\Component Based Servicing'
+cbs() { # KEY...: keys of the component store in the SOFTWARE hive
+  { printf 'Windows Registry Editor Version 5.00\r\n'
+    for k in 'Microsoft\Windows' 'Microsoft\Windows\CurrentVersion' "$CBS" "$@"; do printf '\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\%s]\r\n' "$k"; done; } > "$T/f.reg"
+  hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/f.reg" 2>"$T/err" || fail "component store: $(cat "$T/err")"
+}
+win FILE02 ServerNT 'Spooler=2'; waits none "nothing of the kind there"
+cbs "$CBS\\PackagesPending"; sdate '2026-12-01 03:00:00'; waits none "an empty list of packages"
+cbs "$CBS\\PackagesPending\\Package_for_RollupFix~1" "$CBS\\PackagesPending\\Package_for_RollupFix~2"
+stamp "$CBS\\PackagesPending\\Package_for_RollupFix~1" '2026-12-22 07:05:10'; stamp "$CBS\\PackagesPending\\Package_for_RollupFix~2" '2026-12-22 07:20:00'
+waits 2026-12-22T07:05:10Z "packages of an update: the first of them"
+sdate '2026-12-23 01:00:00'; waits none "it was shut down since: that restart has been"
+mkdir -p "$R/Windows/winsxs"; echo '<x/>' > "$R/Windows/winsxs/Pending.xml"; touch -d '2026-12-24 05:00:00 UTC' "$R/Windows/winsxs/Pending.xml"
+waits 2026-12-24T05:00:00Z "the list of what is to be done at the restart"
+cbs "$CBS\\RebootPending"; stamp "$CBS\\RebootPending" '2026-12-24 04:00:00'; waits 2026-12-24T04:00:00Z "the component store's own mark"
+is "$(rootprobe "$R" | jq -r .hostname)" FILE02 "and the rest is still read"
+
 # 10a. What may keep a Windows from its next start: a driver in the filter
 #      lists of its disks whose file is gone or whose service is disabled or
 #      not there. Drivers that are there are not named, whatever way their
@@ -314,6 +397,7 @@ svc() { printf '[%s\\%s]\r\n"Start"=dword:0000000%s\r\n%s\r\n' "$SRV" "$1" "$2" 
 hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/f.reg" 2>"$T/err" || fail "filters: $(cat "$T/err")"
 out=$(rootprobe "$R")
 is "$(echo "$out" | jq -c '.look.dead_filters')" '["disks: xyzflt","volumes: nofile","volumes: off"]' "drivers of the disks that are gone or disabled are named, and no other"
+is "$(why rootprobe "$R" | jq -c '[.why.found[] | select(.code == "filter") | .args.class + " " + .args.driver] | sort')" '["disks xyzflt","volumes nofile","volumes off"]' "and a new VM that does not start says so of itself"
 is "$(echo "$out" | jq -c '.look.hibernated // "none"')" '"none"' "no hibernation file: nothing said"
 head -c 8192 /dev/zero > "$R/hiberfil.sys"; is "$(rootprobe "$R" | jq -c '.look.hibernated // "none"')" '"none"' "a used-up hibernation file: nothing said"
 printf 'HIBR' | dd of="$R/HIBERFIL.SYS" conv=notrunc 2>/dev/null; rm -f "$R/hiberfil.sys"; is "$(rootprobe "$R" | jq -c '.look.hibernated')" true "a hibernated Windows says so"
@@ -331,7 +415,75 @@ out=$(probe "$T/none1:reiserfs")
 echo "$out" | jq -r '.notes[0]' | grep -q 'no driver in this boot image for what is on none1 (ReiserFS)' && ok "a root this image cannot open is named with its file system" || fail "ReiserFS note: $out"
 out=$(probe "$T/ubuntu.img:ext4" "$T/none1:zfs_member"); is "$(echo "$out" | jq -c .notes)" null "a system was found: a data disk with ZFS is no matter for a note"
 
-# 10c. On the new VM a program of the system says whether the VM's CPU is new
+# 10c. Disks on USB that are not the machine's own (the agent says which: here it
+#      is made up, as are the tools that list disks). The system on one is not
+#      taken for the machine's, though the kernel lists that disk first.
+mkdir -p "$T/bin" "$T/dev"; : > "$T/vg.txt"
+printf '#!/bin/sh\n[ "$*" != "agent --list" ] || echo "$AGENT_LIST"\n' > "$T/bin/hcimig"
+printf '#!/bin/sh\n' | tee "$T/bin/mdadm" "$T/bin/blockdev" > "$T/bin/udevadm"
+printf '#!/bin/sh\necho "$*" >> "%s"\n' "$T/vg.txt" > "$T/bin/vgchange"
+# The table: DEVICE DISK TYPE FSTYPE PARTUUID, "-" for nothing.
+cat > "$T/bin/lsblk" <<'EOC'
+#!/bin/sh
+how=$1 cols=$2; shift 2
+awk -v how="$how" -v cols="$cols" -v of=" $(for d; do printf '%s ' "${d##*/}"; done)" '
+  { n = split($1, p, "/"); v["NAME"] = $1; v["TYPE"] = $3; v["FSTYPE"] = $4; v["PARTUUID"] = $5 }
+  how == "-dnpo" && $3 != "disk" { next }
+  how == "-snlpo" { if (index(of, " " p[n] " ")) print "/dev/" $2, "disk"; next }
+  of != " " && !index(of, " " $2 " ") { next }
+  { m = split(cols, c, ","); s = ""; for (i = 1; i <= m; i++) if (v[c[i]] != "-") s = s " " v[c[i]]; print substr(s, 2) }' "$LSBLK_TABLE"
+EOC
+# TAG DEVICE lines.
+printf '#!/bin/sh\nawk -v t="$4" \047$1 == t { print $2 }\047 "%s"\n' "$T/tags.txt" > "$T/bin/blkid"
+chmod 755 "$T"/bin/*; export LSBLK_TABLE=$T/table.txt
+cp "$T/ubuntu.img" "$T/dev/sda1"; cp "$T/sap.img" "$T/dev/nvme0n1p1"
+usual() { env -u HCIMIG_PROBE_DEVS -u HCIMIG_PROBE_ROOT PATH="$T/bin:$PATH" AGENT_LIST="$1" bash "$PROBE"; }
+disks() { printf '%s\n' "$T/dev/sda sda disk - -" "$T/dev/sda1 sda part $1 -" "$T/dev/nvme0n1 nvme0n1 disk $3 -" "$T/dev/nvme0n1p1 nvme0n1 part $2 -" > "$LSBLK_TABLE"; }
+disks ext4 ext4 -
+is "$(usual '{"disks":[{"name":"nvme0n1"}],"usb_disks":[{"name":"sda"}]}' | jq -r .hostname)" erp-01 "the machine's own system, not the one on a disk on USB that is listed before it"
+is "$(cat "$T/vg.txt")" "-ay --config devices { global_filter = [ \"r|^$T/dev/sda[0-9]*\$|\" ] }
+-an" "a volume group on that disk is not put together: it may be a backup of the machine's own"
+: > "$T/vg.txt"; is "$(usual '{"disks":[{"name":"sda"},{"name":"nvme0n1"}]}' | jq -r .hostname)" web01 "disks that are all the machine's own: in the kernel's order, as before"
+is "$(cat "$T/vg.txt")" "-ay
+-an" "and every volume group is looked at"
+disks ext4 BitLocker -
+is "$(usual '{"usb_disks":[{"name":"sda"}]}')" "{}" "nothing recognised on its own disk: the system on a disk on USB does not stand in for it"
+disks isw_raid_member ext4 -; sed -i 's/ part isw/ disk isw/' "$LSBLK_TABLE"
+is "$(usual '{"usb_disks":[{"name":"sda"}]}' | jq -c .notes)" null "a disk of a server's RAID set in a USB case is no matter for a note"
+
+# Which shared folders lie on such a disk: Windows, by the drive's letter.
+AGENT_LIST='{"disks":[{"name":"nvme0n1"}],"usb_disks":[{"name":"sda"},{"name":"sdc"}]}'
+usbprobe() { HCIMIG_PROBE_ROOT="$1" HCIMIG_SYS=$T/usbsys PATH="$T/bin:$PATH" AGENT_LIST="${2-$AGENT_LIST}" bash "$PROBE" | jq -c '.look.usb_shares // "none"'; }
+printf '%s\n' "/dev/nvme0n1 nvme0n1 disk - -" "/dev/nvme0n1p1 nvme0n1 part ext4 -" "/dev/nvme0n1p2 nvme0n1 part ext4 -" "/dev/sda sda disk - -" "/dev/sda1 sda part ntfs 12ab00cd-01" \
+  "/dev/sdc sdc disk - -" "/dev/sdc1 sdc part - -" "/dev/sdc2 sdc part ntfs 0fc63daf-8483-4772-8e79-3d69d8477de4" > "$LSBLK_TABLE"
+for c in "sda1 2048" "sdc2 264192"; do set -- $c; mkdir -p "$T/usbsys/class/block/$1"; echo "$2" > "$T/usbsys/class/block/$1/start"; done
+share() { printf '"%s"=hex(7):%s\r\n' "$1" "$(multi CSCFlags=0 MaxUses=4294967295 "Path=$2" Permissions=0 "ShareName=$1" "Type=$3")"; }
+shares() { # START
+  win PC07 WinNT 'Spooler=2'
+  { printf 'Windows Registry Editor Version 5.00\r\n\r\n[%s\\LanmanServer]\r\n"Start"=dword:0000000%s\r\n\r\n[%s\\LanmanServer\\Shares]\r\n' "$SRV" "$1" "$SRV"
+    share Scan 'E:\Scan' 0; share Data 'C:\Data' 0; share 'Old jobs 2019' 'f:\old' 0; share 'print$' 'E:\drivers' 0; share Canon 'Canon LBP,LocalsplOnly' 1; share Users 'E:\Users' 0; share 'back$' 'E:\' 0; share งานสแกน 'E:\งาน' 0
+    printf '\r\n[HKEY_LOCAL_MACHINE\\SYSTEM\\MountedDevices]\r\n"\\\\DosDevices\\\\C:"=hex(3):44,4d,49,4f,3a,49,44,3a,01,02,03,04,05,06,07,08,09,0a,0b,0c,0d,0e,0f,10\r\n'
+    printf '"\\\\DosDevices\\\\E:"=hex(3):cd,00,ab,12,00,00,10,00,00,00,00,00\r\n"\\\\DosDevices\\\\F:"=hex(3):44,4d,49,4f,3a,49,44,3a,af,3d,c6,0f,83,84,72,47,8e,79,3d,69,d8,47,7d,e4\r\n'
+  } > "$T/f.reg"
+  hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/f.reg" 2>"$T/err" || fail "shares: $(cat "$T/err")"
+}
+shares 2
+is "$(usbprobe "$R")" '{"sda":["back$","Scan","งานสแกน"],"sdc":["Old jobs 2019"]}' "Windows: the shared folders on disks on USB, by an MBR and by a GPT disk; no printer, no driver folder, none of drive C:"
+is "$(usbprobe "$R" '{"disks":[{"name":"sda"}]}')" '"none"' "Windows: no disk stays aside, nothing is looked for"
+shares 4; is "$(usbprobe "$R")" '"none"' "Windows: sharing is switched off"
+
+# Linux: Samba's folders, by /etc/fstab, or by the label a desktop mounts a disk under.
+R=$T/smb; mkdir -p "$R/etc/samba" "$R/bin" "$R/usr/sbin" "$R/var/lib/samba/usershares"; echo 'PRETTY_NAME="Example Linux 9"' > "$R/etc/os-release"
+printf '%s\n' '# UUID=aaaa /srv ext4' 'UUID=0000 / ext4 defaults 0 1' 'UUID="aaaa" /srv/usb/ ext4 nofail 0 2' 'LABEL=OLD /srv/my\040old ext4 nofail 0 2' '/dev/sda1 /srv/plain ext4 nofail 0 2' > "$R/etc/fstab"
+printf '%s\n' "UUID=0000 /dev/nvme0n1p1" "UUID=aaaa /dev/sda1" "LABEL=OLD /dev/nvme0n1p2" "LABEL=OLD /dev/sdc2" "LABEL=BACKUP /dev/sdc2" > "$T/tags.txt"
+printf '%s\n' '[global]' '  path = /srv/usb/no' '[homes]' '  path = /srv/usb/home/%U' '# [Gone]' '[ Scan ]' '  comment = [x]' '  Path = "/srv/usb/scan" ' '[Users]' 'directory=/srv/usb/%U' '[Data]' '  path = /srv/usb2' \
+  '[Old]' '  path = /srv/my old/x' '[Plain]' '  path = /srv/plain' '[print$]' '  path = /srv/usb/drivers' > "$R/etc/samba/smb.conf"
+printf '#VERSION 2\npath=/media/somchai/BACKUP/pics\ncomment=\nsharename=Pictures\n' > "$R/var/lib/samba/usershares/pictures"
+is "$(usbprobe "$R")" '"none"' "Samba's settings without its server: nothing is shared"
+: > "$R/usr/sbin/smbd"
+is "$(usbprobe "$R")" '{"sda":["Scan","Users"],"sdc":["Pictures"]}' "Samba: the folders on disks on USB; none where the machine's own disk has the same file system, or fstab only says which name the disk had"
+
+# 10d. On the new VM a program of the system says whether the VM's CPU is new
 #      enough for it; on its own machine nobody asks. It does not run as root.
 R=$T/cpu; mkdir -p "$R/etc" "$R/usr/bin"; ln -s usr/bin "$R/bin"; echo 'PRETTY_NAME="Rocky Linux 10.0 (Red Quartz)"' > "$R/etc/os-release"; : > "$R/etc/fstab"; chmod 755 "$R"
 s=$(readlink -f "$(command -v sh)"); cp "$s" "$R/usr/bin/sh"; for so in $(ldd "$s" | grep -o '/[^ ]*'); do mkdir -p "$R$(dirname "$so")"; cp -L "$so" "$R$so"; done
@@ -344,6 +496,123 @@ is "$(cpusays 'echo "error while loading shared libraries" >&2; exit 127')" - "n
 is "$(cpusays '[ -w / ] && echo "CPU does not support root"; exit 0')" - "the program does not run as root"
 rm -f "$R/usr/bin/true"; is "$(HCIMIG_PROBE_ROOT=$R HCIMIG_PROBE_DISKS=/dev/null bash "$PROBE" | jq -r '.look.cpu_short // "-"')" - "a system without such a program: nothing said"
 is "$(cpusays "$V3" "")" - "on its own machine the CPU is not asked about"
+
+# 10e. What hangs on the machine, and licences ("hcimig guest-look"). Windows: of the
+#      devices in its registry those that were there when it last ran, licence
+#      services by what they are called, and what the licence file is bound to.
+win PC7 WinNT 'Spooler=2 WINS=2'
+ft() { python3 -c 'import struct, sys; print("@=hex:" + ",".join("%02x" % c for c in struct.pack("<Q", int(sys.argv[1]))))' "$1"; } # a time as Windows keeps it
+E='HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001'; D='{83da6326-97a6-4088-9453-a1923f573b29}'
+{ printf 'Windows Registry Editor Version 5.00\n\n'
+  for k in Enum 'Enum\ACPI_HAL' 'Enum\ACPI_HAL\PNP0C08' 'Enum\ACPI_HAL\PNP0C08\0' 'Enum\ACPI_HAL\PNP0C08\0\Properties' "Enum\\ACPI_HAL\\PNP0C08\\0\\Properties\\$D"; do printf '[%s\\%s]\n\n' "$E" "$k"; done
+  printf '[%s\\%s]\n%s\n\n[%s\\Enum\\USB]\n\n' "$E" "Enum\\ACPI_HAL\\PNP0C08\\0\\Properties\\$D\\0066" "$(ft 5000)" "$E"
+  while read -r id came; do
+    printf '[%s\\Enum\\USB\\%s]\n\n[%s\\Enum\\USB\\%s\\1]\n"ClassGUID"="{36fc9e60-c465-11cf-8056-444553540000}"\n"Service"="hardlock"\n"DeviceDesc"="@oem3.inf,%%x%%;Licence key %s"\n\n' "$E" "$id" "$E" "$id" "${id#*PID_}"
+    printf '[%s\\Enum\\USB\\%s\\1\\Properties]\n\n[%s\\Enum\\USB\\%s\\1\\Properties\\%s]\n\n[%s\\Enum\\USB\\%s\\1\\Properties\\%s\\0066]\n%s\n\n' "$E" "$id" "$E" "$id" "$D" "$E" "$id" "$D" "$(ft "$came")"
+  done <<'EOC'
+VID_0529&PID_0001 5009
+VID_0529&PID_0602 4000
+EOC
+  printf '[%s\\Services\\Acme]\n"Start"=dword:00000002\n"DisplayName"="Acme"\n"ImagePath"="\\"C:\\\\Program Files\\\\Acme\\\\lmgrd.exe\\" -c C:\\\\FlexLM\\\\Acme.lic"\n\n' "$E"
+  printf '[%s\\Services\\CAD]\n"Start"=dword:00000003\n"DisplayName"="CAD Licensing Service"\n"ImagePath"="C:\\\\CAD\\\\cadlic.exe"\n\n' "$E"
+  printf '[%s\\Control\\Terminal Server]\n"fDenyTSConnections"=dword:00000001\n\n' "$E"
+  # Two folders that people save files in, one of them hidden, and what is none: a
+  # printer's drivers, and a printer.
+  printf '[%s\\Services\\LanmanServer]\n"Start"=dword:00000002\n\n[%s\\Services\\LanmanServer\\Shares]\n' "$E" "$E"
+  share() { python3 -c 'import sys; print("\"%s\"=hex(7):%s" % (sys.argv[1], ",".join("%02x" % c for c in ("\0".join(sys.argv[2:]) + "\0\0").encode("utf-16-le"))))' "$@"; }
+  share data 'Path=D:\Data' 'Type=0'; share 'archive$' 'Path=E:\Archive' 'Type=2147483648'; share 'print$' 'Path=C:\Windows\system32\spool\drivers' 'Type=0'; share HP 'Path=HP,LocalsplOnly' 'Type=1'
+} > "$T/dev.reg"
+hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/dev.reg" 2>"$T/err" || fail "devices seed: $(cat "$T/err")"
+mkdir -p "$R/flexlm"; printf 'SERVER lic01 001122aabbcc 27000\r\nVENDOR acmelmd\r\n' > "$R/flexlm/acme.LIC"
+sum=$(sha256sum "$H" | cut -d' ' -f1)
+out=$(HCIMIG_PROBE_DISKS=/dev/null rootprobe "$R")
+is "$(echo "$out" | jq -c '.look.attached')" '[{"kind":"licence-key","name":"Licence key 0001 (Aladdin, now Thales)"}]' "Windows, copied disks: the licence key that was there at the last run, not the one of earlier"
+is "$(echo "$out" | jq -c '.look.licences')" '{"Acme":"FlexNet","CAD":"CAD Licensing Service"}' "Windows: the services that keep licences, by their program or by what they are called"
+is "$(echo "$out" | jq -c '.look.licence_hosts')" '[{"kind":"mac","value":"00:11:22:aa:bb:cc"}]' "Windows: what the licence file is bound to"
+is "$(echo "$out" | jq -r '.look.desktop // "-"')" - "Windows, copied disks: a VM is no PC that somebody sits at"
+is "$(echo "$out" | jq -r .look.product_type)" WinNT "and the rest of the look is there"
+is "$(echo "$out" | jq -c '[.look.shares, .look.services]')" '[2,["WINS","LanmanServer"]]' "Windows: how many folders it shares, and the service that does, beside the others"
+out=$(rootprobe "$R")
+is "$(echo "$out" | jq -c '.look.attached // "none"')" '"none"' "Windows, its own machine: a key that is not plugged in there now is not told"
+is "$(echo "$out" | jq -r .look.desktop)" off "Windows, its own machine: Remote Desktop is switched off"
+is "$(sha256sum "$H" | cut -d' ' -f1)" "$sum" "the registry is not written"
+is "$(HCIMIG_BIN=/none rootprobe "$R" | jq -c '[.hostname, .look.product_type, .look.licences]')" '["PC7","WinNT",null]' "without the program the rest is told"
+#      A program that was set to one of two network cards: its settings name the card, and
+#      the new VM has another. One that lists both has chosen none.
+python3 - > "$T/cards.reg" <<'EOP'
+seen, net = set(), '{4D36E972-E325-11CE-BFC1-08002BE10318}'
+prop = r'\{83da6326-97a6-4088-9453-a1923f573b29}'
+def key(path, *values):
+    parts = path.split('\\')
+    for i in range(2, len(parts) + 1):
+        up = '\\'.join(parts[:i])
+        if up not in seen:
+            seen.add(up)
+            print('[%s]' % up)
+            if i == len(parts):
+                print('\n'.join(values))
+            print()
+def raw(kind, b): return 'hex%s:%s' % (kind, ','.join('%02x' % c for c in b))
+print('Windows Registry Editor Version 5.00\n')
+sys = r'HKEY_LOCAL_MACHINE\SYSTEM\ControlSet001'
+for n, (name, addr) in enumerate([('Office', '192.0.2.10'), ('Machines', '198.51.100.10')], 1):
+    guid, dev = '{6F1A2B3C-000%d-4D4E-8F90-A1B2C3D4E5F6}' % n, r'PCI\VEN_15AD&DEV_07B0\FF0%d' % n
+    key(sys + r'\Control\Network' + '\\' + net + '\\' + guid + r'\Connection', '"Name"="%s"' % name, '"PnpInstanceID"="%s"' % dev.replace('\\', '\\\\'))
+    key(sys + '\\Enum\\' + dev, '"FriendlyName"="vmxnet3 Ethernet Adapter%s"' % ('' if n == 1 else ' #2'))
+    key(sys + '\\Enum\\' + dev + r'\Properties' + prop + r'\0066', '@=' + raw('', (5009).to_bytes(8, 'little')))
+    key(sys + r'\Services\Tcpip\Parameters\Interfaces' + '\\' + guid, '"IPAddress"=' + raw('(7)', (addr + '\0\0').encode('utf-16-le')))
+key(sys + r'\Services\exlock', '"Group"="FSFilter Security Enhancer"', '"Start"=dword:00000001', '"DisplayName"="@oem7.inf,%D%;Example Lock"')
+key(sys + r'\Services\exguard', '"Group"="FSFilter Encryption"', '"Start"=dword:00000000')
+EOP
+hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SYSTEM' "$H" "$T/cards.reg" 2>"$T/err" || fail "network cards seed: $(cat "$T/err")"
+{ printf 'Windows Registry Editor Version 5.00\n\n'
+  for k in WOW6432Node 'WOW6432Node\Example Automation' 'WOW6432Node\Example Automation\Bus' 'Example Scan' 'Example Scan\Engine'; do printf '[HKEY_LOCAL_MACHINE\\SOFTWARE\\%s]\n\n' "$k"; done
+  printf '[HKEY_LOCAL_MACHINE\\SOFTWARE\\%s]\n"Device"="vmxnet3 Ethernet Adapter #2.TCPIP.1"\n\n' 'WOW6432Node\Example Automation\Bus\Online'
+  printf '[HKEY_LOCAL_MACHINE\\SOFTWARE\\%s]\n"1"="vmxnet3 Ethernet Adapter"\n"2"="vmxnet3 Ethernet Adapter #2"\n\n' 'Example Scan\Engine\Cards'
+  # The kind of its product key, and what Windows writes where it activates others.
+  printf '[HKEY_LOCAL_MACHINE\\SOFTWARE\\%s]\n%s\n\n' 'Microsoft\Windows NT\CurrentVersion' "\"DigitalProductId4\"=hex:$(python3 -c 'print((bytes(1016) + "VT:IA".encode("utf-16-le") + bytes(246)).hex(","))')"
+  printf '[HKEY_LOCAL_MACHINE\\SOFTWARE\\%s]\n"KeyManagementServiceVersion"="10.0.17763.1"\n\n' 'Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform'
+} > "$T/choice.reg"
+hivexregedit --merge --prefix 'HKEY_LOCAL_MACHINE\SOFTWARE' "$SW" "$T/choice.reg" 2>"$T/err" || fail "settings seed: $(cat "$T/err")"
+sum=$(sha256sum "$SW" | cut -d' ' -f1)
+is "$(HCIMIG_PROBE_DISKS=/dev/null rootprobe "$R" | jq -c '[.look.attached[] | select(.kind == "card-choice") | [.name, .on]]')" '[["Example Automation\\Bus","Machines"]]' "Windows: the program whose settings name one of two network cards, and the connection of that card"
+is "$(sha256sum "$SW" | cut -d' ' -f1)" "$sum" "its settings are not written"
+is "$(HCIMIG_PROBE_DISKS=/dev/null rootprobe "$R" | jq -c '[.look.attached[] | select(.kind | test("encryption|control")) | [.kind, .name, .on]]')" '[["program-control","Example Lock","exlock"]]' "Windows: a driver that lets programs do only what they may; one that can encrypt files is not told of a PC"
+is "$(HCIMIG_PROBE_DISKS=/dev/null rootprobe "$R" | jq -c '[.look.key_kind, .look.licences.sppsvc]')" '["VT:IA","KMS"]' "Windows: the kind of its product key, and that it activates others"
+#      Linux: units by what they are called, and those of a database once.
+R=$T/lic; mkdir -p "$R/etc/systemd/system/multi-user.target.wants" "$R/etc/cups" "$R/opt" "$R/bin"; echo 'PRETTY_NAME="Rocky Linux 9.6 (Blue Onyx)"' > "$R/etc/os-release"; echo lic02 > "$R/etc/hostname"; : > "$R/etc/fstab"
+for u in lmgrd acme-license-server mariadb sshd; do ln -s "/etc/systemd/system/$u.service" "$R/etc/systemd/system/multi-user.target.wants/$u.service"; done
+printf '[Service]\nExecStart=/opt/lmgrd -c /opt/acme.lic\n' > "$R/etc/systemd/system/lmgrd.service"; printf 'SERVER lic02 ANY\nVENDOR acmelmd\n' > "$R/opt/acme.lic"
+printf '<Printer Forms>\nDeviceURI parallel:/dev/lp0\n</Printer>\n' > "$R/etc/cups/printers.conf"
+printf 'root:x:0:0::/root:/bin/bash\n' > "$R/etc/passwd"; printf 'root:!!:19000::::::\n' > "$R/etc/shadow"
+is "$(rootprobe "$R" | jq -c '.look.no_password')" true "Linux: no account has a password"
+is "$(rootprobe "$R" | jq -c '[(.look.units | sort), .look.licence_hosts, .look.attached]')" '[["acme-license-server.service","lmgrd.service","mariadb.service"],[{"kind":"stays"}],[{"kind":"printer","name":"Forms","on":"parallel port"}]]' "Linux: licence services, what the licence is bound to, a printer on a cable"
+#      A system that is neither: which cards its settings name. Not what it wrote down as
+#      it ran, not beside an encrypted disk, and not of a disk of a Linux.
+R=$T/router; mkdir -p "$R/boot/1.4.0/rw/opt/vyatta/etc/config" "$R/boot/1.4.0/rw/var/log"
+printf 'interfaces {\n ethernet eth0 {\n  hw-id 00:50:56:00:00:01\n }\n}\n' > "$R/boot/1.4.0/rw/opt/vyatta/etc/config/config.boot"; echo 'eth9 00:50:56:00:00:09' > "$R/boot/1.4.0/rw/var/log/messages"
+ext4 "$R" "$T/router.img"
+is "$(probe "$T/router.img:ext4" | jq -c .)" '{"look":{"named_macs":[{"mac":"00:50:56:00:00:01","file":"config.boot"}]}}' "a router: the addresses that its settings name"
+is "$(probe "$T/none:BitLocker" "$T/router.img:ext4" | jq -c .)" '{}' "beside an encrypted disk nothing is said"
+is "$(probe "$T/router.img:ext4" "$T/ubuntu.img:ext4" | jq -c '[.platform, .look.named_macs]')" '["linux",null]' "nor of another disk of a Linux"
+is "$(HCIMIG_BIN=/none probe "$T/router.img:ext4" | jq -c .)" '{}' "nor without the program"
+
+# 10f. A new VM that does not start ("hcimig guest-why"; what it reads is tested in
+#      cmd/hcimig/guestwhy_test.go): the system's disk is asked while it is mounted.
+R=$T/stops; mkdir -p "$R/etc" "$R/usr/lib/systemd" "$R/var/log"; : > "$R/usr/lib/systemd/systemd"
+printf 'UUID=11111111-2222-3333-4444-555555555555 /data xfs defaults 0 0\n' > "$R/etc/fstab"; : > "$R/.autorelabel"
+ext4 "$R" "$T/stops.img"
+is "$(probe "$T/stops.img:ext4" | jq -c 'has("why")')" false "a source is not asked why it does not start"
+sum=$(sha256sum "$T/stops.img" | cut -d' ' -f1)
+out=$(why probe "$T/stops.img:ext4")
+is "$(echo "$out" | jq -c '[.platform, ([.why.found[].code] - ["disks"] | sort)]')" '["linux",["fstab","relabel"]]' "a new VM that does not start: the disk that its fstab wants, and what else keeps it"
+is "$(echo "$out" | jq -c '.why.found[] | select(.code == "fstab") | .args')" '{"what":"UUID=11111111-2222-3333-4444-555555555555","where":"/data"}' "with its name and its folder"
+is "$(sha256sum "$T/stops.img" | cut -d' ' -f1)" "$sum" "its disk is byte-for-byte unchanged"
+is "$(why probe "$T/ubuntu.img:ext4" | jq -c '.why | has("found") | not')" true "nothing says why: that is an answer too"
+head -c 4000000 /dev/zero > "$T/broken.img"
+is "$(why probe "$T/broken.img:ext4" | jq -c '[.why.found[] | select(.code == "unread") | .args.dev, (.args.why | length > 5)]')" "[\"$T/broken.img\",true]" "a file system that does not open is named, with a reason"
+is "$(why probe "$T/none:swap" | jq -c '[.why.found[].code] | contains(["no-system"]) or contains(["luks"]) or contains(["bitlocker"])')" true "no system on the disks: said"
+is "$(HCIMIG_BIN=/none why probe "$T/stops.img:ext4" | jq -c 'has("why")')" false "without the program: no answer, and the caller sees that"
 
 # 11. The look at a new VM's disks between two copies: the disk named is
 #     read-only while it is looked at and writable again afterwards,
@@ -361,6 +630,22 @@ if [ -n "$LOOP" ] && [ -b "$LOOP" ]; then
   sync; is "$(sha256sum "$T/newvm.img" | cut -d' ' -f1)" "$before" "the new VM's disk is byte-for-byte unchanged after the look"
   blockdev --setro "$LOOP"; HCIMIG_PROBE_DISKS="$LOOP" bash "$PROBE" --release
   is "$(blockdev --getro "$LOOP")" 0 "--release alone gives a disk left read-only back to the copy"
+  # A look that was ended in the middle: a file system stays open as long as something of it reads on.
+  left() { # SECONDS: left open for so long
+    blockdev --setro "$LOOP"; mkdir -p "$HCIMIG_PROBE_MNT"; mount -o ro,noload "$LOOP" "$HCIMIG_PROBE_MNT"
+    sleep "$1" 3< "$HCIMIG_PROBE_MNT/etc" & sleep 0.2
+  }
+  open_on() { grep -c " $HCIMIG_PROBE_MNT " /proc/mounts; }
+  left 2; HCIMIG_PROBE_DISKS="$LOOP" bash "$PROBE" --release
+  is "$? $(open_on) $(blockdev --getro "$LOOP")" "0 0 0" "--release waits for what a look that was cut short still reads"
+  left 30; hold=$!; HCIMIG_PROBE_DISKS="$LOOP" bash "$PROBE" --release
+  is "$? $(open_on) $(blockdev --getro "$LOOP")" "1 1 0" "what does not end is said, and the next copy can write all the same"
+  ( sleep 2; kill "$hold" ) & HCIMIG_PROBE_DISKS="$LOOP" bash "$PROBE" --let-go
+  is "$? $(open_on)" "0 0" "before the adaptation it is waited for longer"
+  printf '#!/bin/sh\necho "$*" >> %s\n' "$T/asked" > "$T/vgchange"; chmod +x "$T/vgchange"
+  PATH=$T:$PATH HCIMIG_PROBE_DISKS="$LOOP" bash "$PROBE" --let-go
+  is "$? $([ -e "$T/asked" ] && echo asked || echo "not asked")" "0 not asked" "nothing is open: --let-go asks LVM and RAID nothing"
+  rm -f "$T/vgchange"
   losetup -d "$LOOP" 2>/dev/null
 else
   echo "skip the look at a new VM's disk: this container has no loop device"

@@ -36,12 +36,18 @@ var (
 	procProcessTrace   = advapi32.NewProc("ProcessTrace")
 	procCloseTrace     = advapi32.NewProc("CloseTrace")
 	procEnableTraceEx2 = advapi32.NewProc("EnableTraceEx2") // Windows 7 and later
+	// Not in Microsoft's documentation; perfdisk.dll, the performance monitor's own
+	// part for disks, is built on them (etw.count).
+	procWmiOpenBlock     = advapi32.NewProc("WmiOpenBlock")
+	procWmiQueryAllDataW = advapi32.NewProc("WmiQueryAllDataW")
+	procWmiCloseBlock    = advapi32.NewProc("WmiCloseBlock")
 
 	kernel32                              = syscall.NewLazyDLL("kernel32.dll")
 	procQueryPerformanceCounter           = kernel32.NewProc("QueryPerformanceCounter")
 	procQueryPerformanceFrequency         = kernel32.NewProc("QueryPerformanceFrequency")
 	procRtlGetVersion                     = syscall.NewLazyDLL("ntdll.dll").NewProc("RtlGetVersion")
 	procGetVolumePathNameW                = kernel32.NewProc("GetVolumePathNameW")
+	procGetTickCount64                    = kernel32.NewProc("GetTickCount64")
 	procGetVolumeNameForVolumeMountPointW = kernel32.NewProc("GetVolumeNameForVolumeMountPointW")
 	procGetDiskFreeSpaceW                 = kernel32.NewProc("GetDiskFreeSpaceW")
 	procGetVolumeInformationW             = kernel32.NewProc("GetVolumeInformationW")
@@ -69,9 +75,11 @@ const (
 	controlStop  = 1
 	controlFlush = 3
 
-	errAccessDenied  = 5
-	errAlreadyExists = 183
-	errMoreData      = 234
+	errAccessDenied       = 5
+	errSharingViolation   = 32
+	errInsufficientBuffer = 122
+	errAlreadyExists      = 183
+	errMoreData           = 234
 
 	// sizeof(EVENT_TRACE_PROPERTIES) on 64-bit Windows; the session name
 	// follows it.
@@ -79,6 +87,10 @@ const (
 
 	kernelLoggerName = "NT Kernel Logger"
 	privateName      = "hcimig write tracking"
+
+	// In the state folder: hcimig started the NT Kernel Logger; the self-test's file.
+	markerFile = "kernel-logger-started"
+	testFile   = "write-tracking-test.bin"
 
 	ioctlVolumeGetDiskExtents = 0x00560000
 	// IOCTL_VOLUME_LOGICAL_TO_PHYSICAL: where a byte of a volume lies on
@@ -193,8 +205,9 @@ type etw struct {
 	logfile  *eventTraceLogfile
 	namePtr  *uint16
 	freq     int64
-	owned    string // marker file saying this program started the NT Kernel Logger
-	ordinary error  // set: not one of the kernel's sessions, and why (startOrdinarySession)
+	owned    string  // marker file saying this program started the NT Kernel Logger
+	ordinary error   // set: not one of the kernel's sessions, and why (startOrdinarySession)
+	demand   uintptr // what has Windows count the disks' requests (count)
 	pf       *probeFile
 	done     chan struct{}
 	once     sync.Once
@@ -215,25 +228,54 @@ func dirExists(p string) bool {
 // this machine when it was ended without stopping it (a session outlives
 // the process that started it), and deletes the tracker's two files. The
 // NT Kernel Logger is only stopped when the marker file says hcimig started
-// it. For the removal of hcimig: nothing of it keeps tracing the disks.
-// Not for a process whose own tracker still runs (Tracker.Close first).
-func StopLeftover() {
-	stopLeft()
+// it. For the removal of hcimig, and for the start of an agent when none that
+// runs has a session (Held): nothing keeps tracing the disks for nobody. Not
+// for a process whose own tracker still runs (Tracker.Close first). was: there
+// was one.
+func StopLeftover() (was bool) {
+	was = stopLeft()
 	// The marker is believed only in a folder that is safe; nothing is
 	// made when the folder is not there.
 	dir := statedir.Path()
 	if dir == "" || !dirExists(dir) {
-		return
+		return was
 	}
 	if _, err := statedir.Ensure(); err != nil {
-		return
+		return was
 	}
-	owned := filepath.Join(dir, "kernel-logger-started")
+	owned := filepath.Join(dir, markerFile)
+	dropOld(owned)
 	if _, err := os.Stat(owned); err == nil {
-		control(0, kernelLoggerName, controlStop)
+		_, err = control(0, kernelLoggerName, controlStop)
+		was = was || err == nil
 		os.Remove(owned)
 	}
-	os.Remove(filepath.Join(dir, "write-tracking-test.bin"))
+	os.Remove(filepath.Join(dir, testFile))
+	return was
+}
+
+// Held: an hcimig that runs on this machine keeps a record of writes now. It holds
+// the test file open for as long, and lets nobody else open it to write.
+func Held() bool {
+	p, err := syscall.UTF16PtrFromString(filepath.Join(statedir.Path(), testFile))
+	if err != nil {
+		return false
+	}
+	h, err := syscall.CreateFile(p, syscall.GENERIC_WRITE, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE, nil, syscall.OPEN_EXISTING, syscall.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return err == syscall.Errno(errSharingViolation)
+	}
+	syscall.CloseHandle(h)
+	return false
+}
+
+// dropOld deletes the marker when it is from before this Windows started. No session
+// outlives a restart: who holds the NT Kernel Logger since then is another program.
+func dropOld(marker string) {
+	up, _, _ := procGetTickCount64.Call()
+	if st, err := os.Stat(marker); err == nil && !sinceStart(st.ModTime(), time.Now(), time.Duration(up)*time.Millisecond) {
+		os.Remove(marker)
+	}
 }
 
 func newProps(name string, guid GUID, mode uint32) []byte {
@@ -299,11 +341,13 @@ func control(h uint64, name string, code uint32) ([]byte, error) {
 // Windows 8 there is seldom one (startOrdinarySession), and it is stopped only
 // when Windows says that it runs: the lab's Windows 7 lost a session of its own
 // (controlProps) when stopping one by this name was tried and there was none.
-func stopLeft() {
+// was: there was one.
+func stopLeft() (was bool) {
 	if !privatePossible(windowsVersion()) && !runs(privateName) {
-		return
+		return false
 	}
-	control(0, privateName, controlStop)
+	_, err := control(0, privateName, controlStop)
+	return err == nil
 }
 
 // runs: there is a session of this name. The answer names the session it is
@@ -424,7 +468,8 @@ func (e *etw) startKernelSession() error {
 	if err != nil {
 		return fmt.Errorf("the NT Kernel Logger session is not used: %v", err)
 	}
-	e.owned = filepath.Join(dir, "kernel-logger-started")
+	e.owned = filepath.Join(dir, markerFile)
+	dropOld(e.owned)
 	stopLeft()
 	h, r := startTrace(kernelLoggerName, SystemTraceControlGUID, eventTraceRealTimeMode)
 	if r == errAccessDenied {
@@ -542,19 +587,92 @@ func (e *etw) lost() (uint64, error) {
 	return uint64(le.Uint32(p[88:])) + uint64(le.Uint32(p[96:])) + uint64(le.Uint32(p[100:])), nil
 }
 
-// written reads the disk's count of bytes written (IOCTL_DISK_PERFORMANCE,
-// DISK_PERFORMANCE.BytesWritten at offset 8).
-func (e *etw) written(disk uint32) (uint64, error) {
-	h, err := openPath(fmt.Sprintf(`\\.\PhysicalDrive%d`, disk), 0)
+// diskPerfGUID names the block of data in which Windows' partition manager keeps what
+// it counts of each disk.
+var diskPerfGUID = mustGUID("bdd865d1-d7c1-11d0-a501-00a0c9062910")
+
+// count asks for the disks' performance data and holds on to it. Windows counts "on
+// demand", as its own diskperf says: until some program has asked for these data,
+// IOCTL_DISK_PERFORMANCE answers "Incorrect function" (lab, 2026-12-26, Server 2008 R2
+// and 2025 as they were installed), although its documentation has it switch the
+// counters on. Once they are asked for it answers for every disk. It is asked here the
+// way the performance monitor asks, but not through the performance monitor
+// (HKEY_PERFORMANCE_DATA): that would load other programs' libraries into this one.
+func (e *etw) count() error {
+	for _, p := range []*syscall.LazyProc{procWmiOpenBlock, procWmiQueryAllDataW, procWmiCloseBlock} {
+		if err := p.Find(); err != nil {
+			return err
+		}
+	}
+	if r, _, _ := procWmiOpenBlock.Call(uintptr(unsafe.Pointer(&diskPerfGUID)), syscall.GENERIC_READ, uintptr(unsafe.Pointer(&e.demand))); r != 0 {
+		e.demand = 0
+		return syscall.Errno(r)
+	}
+	for size := uint32(64 << 10); ; { // some 400 bytes for each disk and each volume
+		b := make([]byte, size)
+		r, _, _ := procWmiQueryAllDataW.Call(e.demand, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&b[0])))
+		switch {
+		case r == 0:
+			return nil
+		case r != errInsufficientBuffer || int(size) <= len(b) || size > 64<<20:
+			return syscall.Errno(r)
+		}
+	}
+}
+
+// counters is what Windows counts of a disk (IOCTL_DISK_PERFORMANCE; count): a
+// DISK_PERFORMANCE, with BytesWritten at 8 and QueueDepth at 48.
+func counters(disk uint32) ([]byte, error) {
+	h, err := openPath(drivePath(disk), 0)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer syscall.CloseHandle(h)
 	out := make([]byte, 88)
-	if _, err := ioctl(h, ioctlDiskPerformance, nil, out); err != nil {
+	_, err = ioctl(h, ioctlDiskPerformance, nil, out)
+	return out, err
+}
+
+func drivePath(disk uint32) string { return fmt.Sprintf(`\\.\PhysicalDrive%d`, disk) }
+
+func (e *etw) written(disk uint32) (uint64, error) {
+	c, err := counters(disk)
+	if err != nil {
 		return 0, err
 	}
-	return binary.LittleEndian.Uint64(out[8:]), nil
+	return binary.LittleEndian.Uint64(c[8:]), nil
+}
+
+// underWay: what the performance monitor shows as "Current Disk Queue Length",
+// "the number of requests outstanding on the disk", those in service included.
+func (e *etw) underWay(disk uint32) (uint32, error) {
+	c, err := counters(disk)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(c[48:]), nil
+}
+
+func (e *etw) readMark(disk uint32, off uint64) error {
+	p, err := syscall.UTF16PtrFromString(drivePath(disk))
+	if err != nil {
+		return err
+	}
+	h, err := syscall.CreateFile(p, syscall.GENERIC_READ, syscall.FILE_SHARE_READ|syscall.FILE_SHARE_WRITE|syscall.FILE_SHARE_DELETE, nil,
+		syscall.OPEN_EXISTING, fileFlagNoBuffering, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.CloseHandle(h)
+	var n uint32
+	o := syscall.Overlapped{Offset: uint32(off), OffsetHigh: uint32(off >> 32)}
+	if err := syscall.ReadFile(h, transfer.AlignedBuf(markSize), &n, &o); err != nil {
+		return err
+	}
+	if n != markSize {
+		return fmt.Errorf("%d of %d bytes", n, markSize)
+	}
+	return nil
 }
 
 // arrival: PhysicalDriveN stands for a device \Device\HarddiskN\DRm, and
@@ -581,6 +699,9 @@ func (e *etw) close() error {
 		select {
 		case <-e.done:
 		case <-time.After(2 * time.Second):
+		}
+		if e.demand != 0 {
+			procWmiCloseBlock.Call(e.demand)
 		}
 		e.dropOwned()
 		e.pf.close()
@@ -644,7 +765,7 @@ func openProbe() (*probeFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	path := filepath.Join(dir, "write-tracking-test.bin")
+	path := filepath.Join(dir, testFile)
 	pp, err := syscall.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err

@@ -36,24 +36,28 @@ Every change hcimig makes, also on the source and its platform, with the overrid
 | Aspect | Source | New VM on HCI | Done by hcimig? | What you do |
 |---|---|---|---|---|
 | Disks and data | Its disks | The same content, block for block, up to the moment the final copy read it. Files the adaptation changes (sections 3 and 4) are the only differences. | Yes | Stop the services on the source, or treat them as down, from the start of the final copy until the new VM is up: what the source writes after the final copy has read it does not reach the new VM. |
+| A disk chosen to be new and empty | Its volumes and files | The same size and place, the same drive letter or UUID, the same label, the same permissions on the first folder, and no files. | Yes, where a person chose it | Look whether the program that writes there has made its folders again (Linux: section 3.4). Make folders that were shared from it by hand, with their permissions, and restart the new VM: it shares them again then. |
 | Disk size | As on the source | Rounded up to whole GiB. A larger GPT disk gets its backup header moved to the new end. Partitions and file systems are **not** grown. | Partly | Grow partitions yourself if you want the extra space. |
 | Disk controller | Whatever the source had (VMware PVSCSI/LSI, Hyper-V, physical RAID, ...) | VirtIO disk (HCI "Support VirtIO") when the copied system was found to carry the VirtIO disk driver; emulated IDE otherwise. | Yes | If the VM is on IDE, see sections 3 and 4: it starts slowly (minutes of black screen in the boot loader). |
 | Network card model | Whatever the source had | VirtIO for every card when the copied system was found to carry the VirtIO network driver (Linux: `virtio_net` for every kernel; Windows: `netkvm` installed, or put in from HCI's tools image and installed at the first start); Intel e1000 otherwise (Server 2003, very old Linux); Realtek RTL8139 for a Windows that has a driver for that card and none for the e1000 (Windows XP). The machine's page and the report say which, and why. | Yes | Nothing. A fixed model for one machine can be set through the API (`nic_model`). |
-| Network the card is on | The source's networks | **Every card** of the new VM is connected to the one network chosen in the destination. | Yes | Move cards to other networks in HCI if the source had cards on several networks. |
-| MAC address | The source's | New addresses from HCI. With "Keep the same MAC addresses": the source's addresses. On HCI the new VM has addresses of its own while it copies and gets the source's at cutover, when it is switched to its own disk. When that cutover is given up and the new VM goes back to copying, it has its own again; on a destination you operate yourself, from the moment you create the VM. | Yes | On HCI: choose "taken off the network" or "shut down" for the source at cutover. By default hcimig does nothing to the source (see "The source machine" below): the new VM then starts beside it with the same MAC addresses, and you must take the source off the network yourself first, or cut over with the new VM left off. On a destination you operate yourself: keep the new VM on a network the source is not on until the source is off. |
-| IP settings | Linux and Windows: what the system's own settings say | Linux: the system's own settings, unchanged, except that old MAC addresses written in them are replaced by the new ones. Windows: the new card is new hardware and starts with DHCP; **fixed IPv4 settings are set again on it at the first start** when it is certain which card they belong to (section 4.4; run on the lab). HCI's own address injection is not used (its fields are sent empty). | Windows: yes, when the card is certain (switchable) | A DHCP system gets an address from DHCP for the new MAC (a reservation by MAC no longer matches unless the MAC was kept). A **Windows** system with a fixed address: read the machine's page. "fixed IP settings: in place" means check the address after the first start; "not given back" means set what the log lists (section 4.4). |
+| Network the card is on | The source's networks | The network chosen for the cards on that network of the source: at the set-up ("Networks of the new VM"), by a mapping rule or in a list. Where nothing is chosen: the destination's network, for **every card**. A source read by its agent names no networks, so the subnets of its cards stand for them ("Cards on 192.0.2.0/24"). A card that the new VM had only for the copy (operations.md, 5.8) is gone. | Yes | Choose one for each when the source has cards on several networks. "Checked before starting" names cards that are on different networks and would all get the same one. |
+| MAC address | The source's | New addresses from HCI. With "Keep the same MAC addresses": the source's addresses. On HCI the new VM has addresses of its own while it copies and gets the source's at cutover, when it is switched to its own disk. When that cutover is given up and the new VM goes back to copying, it has its own again; on a destination you operate yourself, from the moment you create the VM. | Yes | On HCI: choose "taken off the network" or "shut down" for the source at cutover. By default hcimig does nothing to the source (see "The source machine" below): the new VM then starts beside it with the same MAC addresses, and you must take the source off the network yourself first, or cut over with the new VM left off. On a destination you operate yourself: keep the new VM on a network the source is not on until the source is off. Routers and neighbours have to learn the new addresses: a new Linux whose tools hcimig installs announces all its IPv4 addresses at its first start, and Windows does it by itself; for any other system see "Only some of its addresses answer" in [operations.md](operations.md). |
+| IP settings | Linux and Windows: what the system's own settings say | Linux: the system's own settings, unchanged, except that old MAC addresses written in them are replaced by the new ones. Windows: the new card is new hardware and starts with DHCP; **fixed IPv4 settings are set again on it at the first start** when it is certain which card they belong to (section 4.4; run on the lab). Another address that you gave the new VM is written in place of the old one, on both (operations guide, 5.7). HCI's own address injection is not used (its fields are sent empty). | Windows: yes, when the card is certain (switchable) | A DHCP system gets an address from DHCP for the new MAC (a reservation by MAC no longer matches unless the MAC was kept). A **Windows** system with a fixed address: read the machine's page. "fixed IP settings: in place" means check the address after the first start; "not given back" means set what the log lists (section 4.4). |
 | Interface names (Linux) | `ens160`, `eth0`, ... | The same names, pinned to the new MAC addresses by a udev rule. | Yes | Check `ip addr` after the first start (section 3.5). |
 | Host name | As on the source | Unchanged | No (block copy) | Nothing. |
 | Machine identity (Windows SID, Linux `/etc/machine-id`, SSH host keys, certificates) | As on the source | Unchanged: the disks are copied block for block and the adaptation does not touch these. | No | The new VM and the source must not both run on the same network. |
-| Firmware | BIOS or UEFI | The same as the source reported (BIOS when unknown). UEFI: the fallback loader `EFI/BOOT/BOOTX64.EFI` is added if missing. Secure Boot must be off. | Yes | Nothing (UEFI Linux and Windows migrations to HCI have run on the lab). |
+| Firmware | BIOS or UEFI | The same as the source reported (BIOS when unknown). Where the new VM is one that you made or changed yourself and starts with the other one, its page says so before the cutover, with what to do. UEFI: the fallback loader `EFI/BOOT/BOOTX64.EFI` is added if missing. Secure Boot must be off. | Yes | Nothing (UEFI Linux and Windows migrations to HCI have run on the lab). |
 | Boot loader | As on the source | The same boot loader. Linux: `/dev/sdX` and `/dev/disk/by-id`, `by-path` names are replaced by `UUID=`. It is not reinstalled. | Yes | Nothing, unless the record has WARN lines. |
 | CPU | Source's count | Same number of cores, as 1 socket; as more when they do not fit into one processor of the smallest node (docs/changes.md, "CPUs"). CPU type: the cluster's own setting for new VMs (HCI's "vCPU type", asked from HCI; on the lab `Haswell-noTSX`), unless the destination's parameter `cpu` names another. When that setting is too old for current systems (`core2duo`, `phenom`) or for this one, and every node runs a newer model, the VM gets the newer one. Whether a copied Linux runs on that type is tried on the new VM after the first copy: Red Hat's release 9 and its relatives need `Nehalem` or newer, release 10 `Haswell` or newer. When it does not, the check before starting says so, and a cutover waits instead of starting it. | Yes | Adjust in HCI if needed. |
 | Memory | Source's size | Same size, but at least 2048 MB (the boot image needs it during the copy). A Hyper-V VM with dynamic memory: a fixed size, the most that VM was seen with. | Yes | A source with less than 2 GB now has 2 GB; lower it in HCI if you wish. |
-| Time and clock | As on the source | The adaptation does not change time zone, NTP or clock settings. | No | Check the time after the first start. |
+| Limits and guarantees (a CPU limit or reservation, reserved memory, shares, a ceiling of disk operations, the bandwidth of a card) | As somebody set them on VMware or Hyper-V | None. hcimig reads them from the platform and names them: on the machine's page, in the record when the new VM is made, in the report, and in its Excel file for all machines in one column. A limit that comes from a storage policy, a resource pool or a port group is not seen. | No, on purpose: many are leftovers, and a limit nobody knows of makes a machine slow | Where somebody pays for one or relies on it, set it on the new platform. |
+| Time and clock | As on the source | The adaptation does not change time zone, NTP or clock settings. The new VM starts with the clock of the node it runs on; the new system says what its clock shows, and the check after the cutover names one that is off and that no time service has set right (docs/operations.md, 8.7a). | No | Nothing, unless the check says so. Give a system that had its time from the old platform a time server. |
 | Old platform tools (VMware Tools, open-vm-tools, Hyper-V integration services) | Installed | VMware Tools and open-vm-tools are taken out of the new VM (section 5.5; run on the lab): on Linux during the adaptation, on Windows at the first start. Other platforms' tools stay and are named. The source keeps its tools. | Yes, by default (Settings, or `remove_old_tools=off`) | Read the row "Guest tools of the old platform" on the machine's page; uninstall yourself what it names as left for you. |
-| HCI guest tools (vmTools) | Not there (unless the source was an HCI VM) | Installed by themselves at the first start when "Install the HCI tools (vmTools) in migrated systems" is on (the default). | Yes (switchable) | If the machine's page says "guest tools: their install failed in the new VM", install them yourself (section 5). |
-| Licences and activation tied to hardware or MAC | Valid on the source | hcimig changes none and activates nothing. A Windows XP or Server 2003 that came with its machine (OEM) or was bought in a box is named before the cutover: it will ask for activation, and after some days it lets nobody sign in. The new VM has different hardware (CPU type, BIOS UUID, disk serial numbers, disk controller, network card) and, unless kept, other MACs. The common licence services are named before the cutover (section 13.6). | No | Check Windows activation and any application licence tied to hardware or MAC. |
-| Backup | In its backup jobs | In no backup job: hcimig does not add it. A backup knows a machine by its platform's id or by its BIOS UUID, and both are new, so a job that names the old VM does not take the new one, and a backup agent inside the system counts as a new computer. | No | Add the new VM to a job and make a full backup. Keep the restore points of the old machine; they are not continued. |
+| HCI guest tools (vmTools) | Not there (unless the source was an HCI VM) | Installed by themselves at the first start when "Install HCI tools (vmTools) after migration" is on (the default). | Yes (switchable) | If the machine's page says "guest tools: their install failed in the new VM", install them yourself (section 5). |
+| Licences and activation tied to hardware or MAC | Valid on the source | hcimig changes none and activates nothing. A Windows XP or Server 2003 that came with its machine (OEM) or was bought in a box is named before the cutover: it will ask for activation, and after some days it lets nobody sign in. A later Windows that came with its machine (Server 2008, Vista and newer) is named, too: it runs on, but its licence stays with that machine. One that activates other PCs (KMS), and one that its Hyper-V host activates (AVMA), are named as well. After the first start each Windows since 7 and Server 2008 R2 says itself when it is no longer activated (section 13.6). The new VM has different hardware (CPU type, disk serial numbers, disk controller, network card) and, unless kept, another BIOS UUID and other MACs. Licence services are named before the cutover, and of a FlexNet server what its licence is bound to (section 13.6). | No | For Windows, what the check after the cutover says. Check every application licence tied to hardware or MAC, Office among them. |
+| Devices on a cable and special cards (a licence key on USB, serial lines, a capture card, a tape drive) | Connected | Not there: a copy of the disks does not have them. What is found on the machine is named before the cutover, with what to do about it (section 13.9). | No | Map the device to the new VM on its platform, or what the line on the machine's page says. |
+| Backup | In its backup jobs | In no backup job: hcimig does not add it. A backup knows a machine by its platform's id or by its BIOS UUID, and both are new (the BIOS UUID unless you keep it, section 13.6), so a job that names the old VM does not take the new one, and a backup agent inside the system counts as a new computer. | No | Add the new VM to a job and make a full backup. Keep the restore points of the old machine; they are not continued. |
+| Second copy elsewhere | Perhaps one: Hyper-V Replica, vSphere Replication or a Nutanix protection domain keeps it at another site | None: hcimig sets none up, and the old one belongs to the old machine. The report has "Set up a second copy elsewhere again" as left to do for every machine whose platform said that one of these was set up. A replication in the storage, by another product, or of a machine read by the agent is not seen | – | Set one up for the new VM on the new platform and test it. Keep the old machine and its copy until then. |
 | hcimig agent | On the source, if one was used | Its copy is removed from the new VM during the adaptation; the agent removes itself from the source after cutover (a source left running: once the new VM is started, so that a cutover that waits for a person can still copy again). Both unless "Remove the agent after cutover" is unticked. | Yes | See "Clean up" on the machine's page. |
 | The source machine | Running | What you chose under "The source at cutover": left as it is (the default: hcimig does nothing to it), taken off the network (its network cards are disabled, it keeps running, nothing is unplugged or reassigned), or shut down. Never deleted. | Only what you chose | Left as it is: take it off the network or shut it down yourself before the new VM is used. Taken off the network: to go back, enable its network cards again. Shut down: to go back, start it again. Delete it only when you are satisfied with the new VM. |
 
@@ -71,7 +75,7 @@ once more at cutover (`BootDisk`).
 | Disks | one per source disk, boot disk first (slots `ide0`, `ide1`, `ide3`, ...; `ide2` is the CD drive), qcow2, dynamic (thin with metadata preallocated; a very large disk is thin: docs/changes.md, "Disks"), on the datastore and storage policy of the destination | unchanged |
 | Disk type | VirtIO ("Support VirtIO" on), guest type Linux (`l2664`): the boot image runs in the VM | VirtIO when the adaptation reported `RESULT virtio=yes`, IDE otherwise. For a Windows system HCI shows "Support VirtIO" as off until its tools are installed, although the disks are VirtIO: do not save a change to the VM's settings on HCI before then, or HCI moves the disks to IDE (the record says so at `boot.switch-to-disk`). If HCI refuses VirtIO for the guest type, IDE (the record says so in `boot.switch-to-disk`) |
 | Guest type | Linux 64-bit | the migrated system's type, taken from the system name the source reported (for example "Windows Server 2016" gives `ws1664`) |
-| Network cards | one VirtIO card per source card that the source works with (docs/changes.md, "Network cards"; one card if the source reported none), all on the destination's network, connected: the boot image has the driver, and a VirtIO card is not limited to an emulated 1 Gbit link | VirtIO when the adaptation reported `RESULT virtio_net=yes`, e1000 otherwise; each card keeps its MAC address, network and connect state (set in an edit of its own while the VM is powered off; the record says so at `boot.switch-to-disk` and `boot.nic-model`). A job's `nic_model` sets one model for both |
+| Network cards | one VirtIO card per source card that the source works with (docs/changes.md, "Network cards"; one card if the source reported none), each on the network chosen for it, else on the destination's, connected: the boot image has the driver, and a VirtIO card is not limited to an emulated 1 Gbit link | VirtIO when the adaptation reported `RESULT virtio_net=yes`, e1000 otherwise; each card keeps its MAC address, network and connect state (set in an edit of its own while the VM is powered off; the record says so at `boot.switch-to-disk` and `boot.nic-model`). A job's `nic_model` sets one model for both |
 | MAC addresses | generated by HCI, or the source's with "Keep the same MAC addresses" | unchanged |
 | CD drive `ide2` | the hcimig boot image, boot order CD first | emptied, boot order disk first |
 | Second CD drive (HCI tools image) | loaded at the start of Cut over (step `tools.load`), see section 5 | the VM is powered off at cutover; HCI says this image is gone after a power-off (not yet checked on the lab) |
@@ -80,7 +84,9 @@ once more at cutover (`BootDisk`).
 Other values the VM is created with, as API fields (their names in HCI's console were not checked):
 `onboot=0`, `ha_enable=1`, `balloon_memory=1`, `numa=1`, `hotplug=3` (CPU and memory can be added
 while the VM runs), `timing_sync_vm_clock_enable=0`, `tpm_enabled=0` (`1`, "Enable TPM 2.0", when the source has a TPM or the machine's setting asks for one: see "The new VM's TPM" in section 11), `graphic_type=cirrus` (a UEFI VM: `std`, Standard VGA, see docs/changes.md),
-`mouse_type=usb`, a new BIOS UUID (not the source's). Change them in HCI if your standard differs.
+`mouse_type=usb`, a new BIOS UUID (the source's with "Keep the same hardware id", section 13.6). Change them in HCI if your standard differs.
+`onboot=0` is HCI's "Power on at node startup": switch it on for a machine that must start by itself after a
+power cut.
 
 **Through SCP (a pool with no HCI sign-in) the VM is made by SCP and differs in a few settings**
 (`internal/scp/config.go`): memory and disks are rounded up to whole GB; memory ballooning and
@@ -88,7 +94,7 @@ CPU and memory hot-add are off (NUMA, dynamic disks, Pause-Loop Exiting and, for
 are asked for, as on HCI; an SCP that refuses them makes the VM without them, and the record says so); the board is Q35 (the only one SCP 6.12's call takes); the CPU model is
 whatever SCP and its HCI give a new VM (hcimig does not send one; when the new VM's processor lacks what
 the system needs, the machine is warned about as soon as the VM reports in: change the VM's CPU type and
-start it from the boot image again); a new BIOS UUID as well. The cards are VirtIO while the VM copies and VirtIO or e1000 after the cutover on both routes (the model is set with SCP's edit of the VM's cards, which keeps each card's address and network). A team that wants one
+start it from the boot image again); a new BIOS UUID as well, unless the source's is kept (section 13.6). The cards are VirtIO while the VM copies and VirtIO or e1000 after the cutover on both routes (the model is set with SCP's edit of the VM's cards, which keeps each card's address and network). A Windows with one or two disks has its own guest type already while the boot image runs, one with more from the cutover on. A team that wants one
 standard for every migrated VM sets these in HCI or SCP after the cutover. On a lab HCI 6.12 with 60
 hand-made VMs both values of each of these settings were in use, so neither route's choice is unusual.
 
@@ -116,7 +122,7 @@ and `unknown` the cutover waits for a person ([operations.md](operations.md) 8.4
 | (between `finalize.mount` and `finalize.initramfs`, when the migration made software RAID sets plain disks, section 12) | the system no longer looks for the sets | `ARRAY` lines in `/etc/mdadm.conf` or `/etc/mdadm/mdadm.conf` commented out (`# hcimig: this RAID set is a plain disk on this VM:`); the `mdmonitor.service` links in `/etc/systemd/system/*.wants/` deleted when no set is left; `/dev/mdN` and `/dev/md/NAME` names replaced by `UUID=` (with the next two steps) | the sets are copied as they are |
 | (before `finalize.initramfs`, when LVM's settings name the old disks) | asks the system's own LVM which volumes it finds on the new disks; when one it uses is missing, takes what hides it out of the way | `/etc/lvm/devices/system.devices` renamed to `system.devices.hcimig-<UTC time>`; a `filter` in `/etc/lvm/lvm.conf` or `lvmlocal.conf` that names the new disks too (`sda` becomes `x?[hsv]da`), or is put into comments where that is not enough | LVM finds its volumes as it is |
 | `finalize.initramfs` | makes sure every kernel's ramdisk can find a VirtIO or IDE disk (section 3.2) | `/etc/dracut.conf.d/99-hcimig.conf`, or `/etc/initramfs-tools/modules` and `initramfs.conf`, or `/etc/mkinitcpio.conf`, or `/etc/sysconfig/kernel` (SUSE), and the ramdisks in `/boot` or on the EFI partition that are rebuilt | never (WARN when a ramdisk lacks a driver and none of these tools exists) |
-| `finalize.fstab` | replaces `/dev/sdXN`-style names, `/dev/mdN` names of sets made plain, and `/dev/disk/by-id`, `by-path` names by `UUID=`; gives a line whose disk was left out of the copy the option `nofail` (section 3.4); writes udev rules that know a partition by the serial number of its old disk (Oracle ASM) a second time, by the partition's own identity. A rule for a whole disk is named instead (WARN): change it on the new VM | `/etc/fstab`, `/etc/crypttab`, `/etc/udev/rules.d/99-hcimig-disks.rules` (new), `/etc/systemd/system/local-fs.target.requires/` | option `fix_names=0` |
+| `finalize.fstab` | replaces `/dev/sdXN`-style names, `/dev/mdN` names of sets made plain, and `/dev/disk/by-id`, `by-path` names by `UUID=`; gives a line whose disk was left out of the copy the option `nofail` (section 3.4), and a line where nothing is mounted on the source (section 13.8); writes udev rules that know a partition by the serial number of its old disk (Oracle ASM) a second time, by the partition's own identity. A rule for a whole disk is named instead (WARN): change it on the new VM | `/etc/fstab`, `/etc/crypttab`, `/etc/udev/rules.d/99-hcimig-disks.rules` (new), `/etc/systemd/system/local-fs.target.requires/` | option `fix_names=0` |
 | `finalize.grub` | the same replacement in the boot loader's files; an old system whose menu starts a kernel for Xen alone is set to its ordinary kernel. HCI's tools do not install while that Xen kernel is still in the system: remove its package in the new VM and restart | `/etc/default/grub`, `/etc/kernel/cmdline`, `/boot/grub/grub.cfg`, `/boot/grub2/grub.cfg`, `menu.lst`, `grub.cfg` and `grub.conf` on the EFI partition, `loader/entries/*.conf` in `/boot` and on the EFI partition, `extlinux.conf`, `/etc/sysconfig/grub`, and the kernel's options in `grubenv` (release 8 of Red Hat's family) | option `fix_names=0` |
 | `finalize.nics` | keeps the interface names (section 3.5) | `/etc/udev/rules.d/70-hcimig-net.rules` (new); `70-persistent-net.rules` and `30-net_persistent_names.rules` emptied; the old MAC replaced by the new one in `ifcfg-*` (also SUSE's `/etc/sysconfig/network/` and `/etc/sysconfig/networking/`), netplan, NetworkManager, `/etc/network/interfaces*`, `/etc/systemd/network/*`; the old card's driver replaced by the new card's in netplan, NetworkManager and `/etc/systemd/network/*`, where an entry for the card asks for it. On old systems (section 3.8): the network records in `/etc/sysconfig/hwconf` rewritten for this VM's cards (records of cards it does not have are taken out), the `alias ethN` line in `/etc/modprobe.conf` or `/etc/modules.conf`; `LINKDELAY=30` added to the `ifcfg-*` of DHCP cards where the system's network service knows it (section 3.8, switch `fix_linkdelay=0`); a `70-hcimig-net.rules` of an earlier run deleted where udev is too old; on a machine that cloud-init set up in a cloud, and where it would run again: `/etc/cloud/cloud-init.disabled` or `/etc/cloud/cloud.cfg.d/99-hcimig.cfg` (new; section 3.6, switch `fix_cloud_init=0`); SUSE 9 and 10: files named after the card's address (`ifcfg-eth-id-<MAC>`, `ifroute-`, `ifservices-`) get the new address in their names | no network card to pin. The naming rule alone is left out when the system has no `/etc/udev/rules.d` or a udev older than 098 |
 | `finalize.tools` (lines `tools state`) | places the HCI tools installer for the first start (section 5) | `/var/lib/hcimig-tools/` (with `report.conf`, 0600, and `report.sh`, `hcimig-report` when the new VM reports to the manager), `/etc/systemd/system/hcimig-vmtools.service` and its link in `multi-user.target.wants`, or two lines in `rc.local` (an `rc.local` with mode 0755 is created when the system has none) | switched off, tools already installed, no tools image, or no way to run it at the first start |
@@ -139,15 +145,35 @@ version, from the boot menu itself: `grub.cfg`, `menu.lst`, `extlinux.conf` and 
 GRUB2-BLS). A unified kernel image (one `.efi` file with kernel and ramdisk) is looked into; hcimig does not
 make such a file anew, and says so when it lacks a driver.
 
-A ramdisk that already contains `virtio_blk`,
-`virtio_scsi`, `virtio_pci`, `ata_piix` and `sd_mod` (or whose kernel has them built in, or does not ship
-them at all) is **kept as it is**: the record says
-"ramdisks kept: all N need nothing more to find the disk of the new hardware".
+**Before the first start, only the ramdisks of the kernels that the system starts by itself are made ready**: its
+newest kernel, and one that GRUB's default or saved entry names. The machine is off for these. Those of its other
+kernels are looked at by the new system, after its first start and with its own tool: one after the other, behind
+everything else that runs (lowest priority for CPU and disk), and a restart goes on with what is left. One that has
+the driver is kept. A new one is made aside and looked through before it takes the place of the old one, which stays
+when anything fails. `/var/log/hcimig-vmtools.log` on the new VM has a line for each. The platform's tools are
+installed after that: their installer refuses while the ramdisk of any kernel lacks VirtIO.
+
+All of them are looked at before the start, as many side by side as the new VM has CPUs (and memory and room for),
+where the new system could not do it: without systemd, with another tool than dracut or update-initramfs, when the
+new VM does not report to the manager, when `/boot` is not mounted for writing or GRUB is set to start another
+kernel once, and when a kernel that the system starts by itself got no good ramdisk, because the others are then what
+is left to start it with.
+
+A kernel that has no ramdisk for the new VM in the end is named in the check after the cutover, with the command that
+makes one ([operations.md](operations.md), "Its other kernels"). When all went well, nothing is said.
+
+A ramdisk that already has the driver of the new VM's disk is **kept as it is**: `virtio_blk` and
+`virtio_pci`, and the driver of any other controller that a disk of this VM is on now. `ata_piix` and `sd_mod`
+are asked for too when the disks are to stay on IDE, when the system turns out not to start from VirtIO
+(section 3.3), and for a VM that hcimig does not operate. A driver that is built into the kernel counts; one
+that the kernel does not have at all is not asked for. So a system that comes from KVM or HCI keeps its
+ramdisks. The record says "ramdisks kept: all N need nothing more to find the disk of the new hardware".
 
 Otherwise **the missing drivers are added to the ramdisk the system has** (dracut, update-initramfs, or no
 tool at all). It is unpacked, the drivers and what they need are copied in from the system's own
 `/lib/modules` (as plain `.ko` files, also where that folder has them compressed), the system's own `depmod`
-makes its list of modules again, and it is packed as it was. The file hardly grows, and everything else in
+makes its list of modules again, and it is packed as it was, but quickly, because the machine is off for it: the
+file grows by a tenth or so (not where `/boot` has no room for that). Everything else in
 it stays.
 
 It is **rebuilt with the system's own tool** only when it has no udev (Red Hat 5 and older), waits for a disk
@@ -175,12 +201,15 @@ stays as it was, and a warning says so with the numbers. A kernel the system sta
 without a good ramdisk fails the step, whatever the other kernels have.
 
 On the lab, a full build of one ramdisk took 33 of the 40 seconds of a Linux adaptation; a kept ramdisk
-costs nothing.
+costs nothing. Rocky Linux 9.6 with four kernels, measured on a test machine with two CPUs (2026-12-27): 8 s before
+the start, where the four took 53 s one after the other in earlier releases. The other three took two minutes in the
+new system, while it ran.
 
 ### 3.3 VirtIO or IDE
 
 The new VM's disk is VirtIO only when the adaptation proved all three: the ramdisk step succeeded,
-every kernel that has a ramdisk carries `virtio_blk`, and `/etc/fstab` no longer names a disk as
+every kernel that has a ramdisk carries `virtio_blk` (one whose ramdisk waits for the first start is not
+asked, section 3.2), and `/etc/fstab` no longer names a disk as
 `/dev/sdX`, `/dev/hdX` or `/dev/xvdX` (a line for a CD or floppy drive, or one with `noauto` or `nofail`,
 does not count; nor do names that no IDE disk has either, such as `/dev/cciss/...`). The record shows `RESULT virtio=yes` or `RESULT virtio=no (the
 disk stays on IDE)` and, for no, the reason (line `initramfs virtio`). A system on IDE starts very slowly
@@ -204,6 +233,10 @@ RAID set with a member there starts degraded (seen on the lab). hcimig therefore
   first under "Left to do" in the report. Nothing is lost: once the system has the VirtIO disk driver,
   "Support VirtIO" on the VM shows it every disk.
 
+A new VM that SCP makes has a second CD drive, with the platform's tools, and with three disks or more it
+shows two of them on IDE (job field `vm.ide_seen`). A machine with three disks that is known to stay on
+IDE gets its new VM without that drive and sees all three.
+
 ### 3.4 Disk names
 
 Only names that depend on the old hardware are replaced (`/dev/sda2`, `/dev/cciss/c0d0p1`,
@@ -214,7 +247,7 @@ folder would get the data of the other), it is left unchanged and the record has
 ... was". When `/etc/fstab` mounts a folder by such a name, the cutover waits for a person: write the
 `UUID=` on the source and cut over again. In the boot loader's files, replace it after the first start.
 
-**A folder whose disk was left out of the copy.** Without its disk, a line such as
+**A folder whose disk was left out of the copy**, as a disk on USB is unless somebody ticked it. Without its disk, a line such as
 `UUID=... /data ext4 defaults 0 2` makes the start wait 90 seconds and then stop in the repair shell. When
 no disk of the new VM has the `UUID=`, `LABEL=`, `PARTUUID=`, `by-id`, `by-path`, LVM or RAID name of a
 line, the line gets the option `nofail` on the new VM; nothing is changed on the source. The system starts,
@@ -228,6 +261,15 @@ for a volume in `/etc/crypttab`, and for a systemd mount unit that the start req
   line stays as it was and the cutover waits. Copy that disk too, or correct the line on the source;
 - the copy has an encrypted volume or another container that cannot be opened here: the name can be inside.
   The line stays as it was, and a WARN line says both cases.
+
+**A folder on a disk that is new and empty, as chosen** (`new_empty` in the hand-off record, "New and empty on
+the new VM" in the report). Its line in `/etc/fstab` is unchanged: the new file system has the UUID and the label of the old one,
+so it is mounted at the same place, with the same owner and rights at its first folder. Folders that `/etc/fstab` binds from
+it, or mounts something at, are there too. All other folders and files are missing. Look whether the
+program that writes there has made its folders again; where it has not, make them, with the owner that they had on the
+source, and restart that program. When the file system could not be made, a WARN line names the disk, and the line has the
+option `nofail`: the system starts, and the folder is on the system's own disk until you make a
+file system there.
 
 Which disk a plain name such as `/dev/sdb1` meant is known when an agent in the running system read the
 disks. For a machine read through its platform, or started from the hcimig image, it is worked out: the
@@ -303,6 +345,18 @@ is for a card of the new VM, the record has a WARN line with what they ask for.
   (operations guide, "The source's IP address is in use on the new VM's network").
 - If the new VM has a different number of cards than the source, the record has a WARN line: check the
   network settings.
+- **Another address that you gave the new VM** (operations guide, 5.7) is written into the files that hold the old
+  one, each in its own form: `ifcfg-*` of Red Hat and SUSE, `/etc/network/interfaces`, netplan, NetworkManager,
+  systemd-networkd. With it go the gateway, the network and broadcast lines, the routes through the old gateway and,
+  when you gave some, the DNS servers. A second address and routes of the old network stay in the file as
+  comments; in the same network they stay in force. A file in a form hcimig does not know (the address twice in it, for one) stops all of it: nothing is
+  changed, and the record and the page say why. `RESULT new-addrs=192.0.2.10=198.51.100.20` names what was set,
+  `RESULT old-addr-in=/etc/hosts` the files under `/etc` that still name an address which the new VM no longer has.
+- **Settings for more cards than the new VM has**, left behind by a template or an earlier card: a source
+  that is read from outside does not say which of them is in use. On VMware the card's slot says it
+  (slot 192 is `ens192`). Elsewhere the card gets a name that the system brings up by itself (`ONBOOT`,
+  `STARTMODE`, `autoconnect`, `auto`), and of several the one NetworkManager had up last. The record names
+  the others. When a card of the source was left out, the cards behind it keep their own settings.
 - If the system's own settings name no card at all (seen on the lab: a netplan with `ethernets: {}`), the
   record says so, and whether any settings for a wired card were found.
 - Addresses, gateways and DNS servers in these files are not changed. Only the old MAC is replaced by
@@ -421,7 +475,7 @@ guest's kernel, which Red Hat 6 has.
 The adaptation finds the Windows system volume (a volume with `Windows\System32\config`, or `WINNT\System32\config`), mounts it with
 the in-kernel `ntfs3` driver and, when that refuses or mounts it read-only ("the volume was not closed
 cleanly"), with `ntfs-3g` and the option `remove_hiberfile`. The record names the driver used
-(`finalize.mount`, line `mount driver`).
+(`finalize.mount`, line `mount driver`), and the kernel's own reason when `ntfs3` refused (line `mount ntfs3`).
 
 A Windows that was **hibernated, or shut down with Fast Startup** (the default of a PC) and read while it was
 off keeps its running kernel in `hiberfil.sys` and would wake it up on the new hardware. That state is given
@@ -430,11 +484,51 @@ and Windows starts afresh. Nothing is lost after Fast Startup; after a real hibe
 saved is. The check before starting says so when such a disk is read. For a full shutdown of the source use
 `shutdown /s /t 0`.
 
-`ntfs3` applies the volume's journal (the changes NTFS had begun
-when the copy was made); `ntfs-3g` empties it. So when `ntfs-3g` had to be used and the journal was in use, the
-record has a warning that files of the last seconds before the copy may be missing or damaged, and the volume
-gets the mark that makes Windows check it at its first start (`ntfsfix`). For a whole copy shut the source
-down and copy once more. The adaptation then edits the offline registry and copies files. Only the
+NTFS writes a change of its own structures (the file table, the folders) into a **journal** first and to its
+place some seconds later. A volume that Windows had not closed is whole only together with its journal: the
+copy of a running machine without a shadow copy, the snapshot of a running VM whose Windows took no part in it,
+a machine whose power was cut. Windows applies the journal when it opens the volume. Here the boot image opens
+it first, so since 2026-12-26 hcimig applies the journal itself before a driver of Linux sees the volume. The
+record says how many changes that were (`finalize.mount`, line `mount journal`); nobody has to do anything.
+Before, `ntfs3` did it, and on the lab it left wrong names in the folders of a Server 2025. If a new VM was made
+from such a copy before 2026-12-26, look at it once: `chkdsk C: /scan` (before Windows 8 and Server 2012
+`chkdsk C:`) changes nothing and says whether something is wrong.
+
+hcimig writes nothing when the journal holds something it does not know. It then tries `ntfs3` on a layer over the
+volume, which is thrown away (line `mount journal_ntfs3`):
+- `ntfs3` gets through the journal: it applies it on the volume, and the new VM starts. A warning asks you to look
+  once on the new VM: `chkdsk C: /scan` (before Windows 8 and Server 2012 `chkdsk C:`);
+- it does not: **nothing is written to the volume.** The new VM is not started, and the cutover waits for you before
+  anything is done to the source. Shut Windows down on the source (`shutdown /s /t 0`) and copy it once more while
+  it is off; a machine that the agent copies is started from the boot image for that. **Start anyway** is for a
+  system that already has the drivers for the new VM: its Windows then applies the journal itself.
+
+Every file record and folder block of NTFS carries the number of its last change. `ntfs3` always leaves the
+journal empty, `ntfs-3g` does when Windows had not closed the volume. In an empty journal Windows **counts from
+the start again**, below the numbers that are on the volume. When the power of the new VM was cut later, Windows
+then left out the first change of everything that had not been changed since the migration: wrong names in
+folders. So since 2026-12-26 the last thing written to the volume is the mark that `chkdsk` has for this case. It
+says up to which number the volume has counted, and Windows goes on above it (`finalize.unmount`, line
+`unmount journal`).
+
+A Windows that was migrated before 2026-12-26 runs well, but keeps this weakness for a power cut. To end it,
+order `chkdsk C: /f` and restart at a quiet time: `chkdsk` sets the same mark (seen on data volumes of both
+Windows below). If the power was cut already, `chkdsk C: /scan` says whether something is wrong.
+
+How far this is tried (lab, 2026-12-26): volumes of a Server 2025 and a Server 2008 R2 that were caught at work,
+with clusters of 512 bytes to 64 KB. Their own `chkdsk` found nothing wrong after hcimig had applied the journal
+and `ntfs3` had written to them. With the mark both went on above the old numbers, and of volumes caught in the
+first moments of a new journal six of six came out sound, without it none of six. Then a Server 2025 and a
+Server 2008 R2 were migrated whole, without shadow copies and while programs wrote: the journal was applied
+(13,679 of 86,875 changes were not on the disk yet, and 1,897 of 1,897), `chkdsk` found nothing, and two hard
+power cuts on each, during 10,000 and 8,000 file operations, left no damage. Other versions of Windows have not
+been tried.
+
+No volume is known so far whose journal hcimig refuses. What happens then was tried with the boot image's own
+kernel, on volumes that it was made to refuse: `ntfs3` got through the `C:` of a Server 2008 R2, and refused four
+that were caught at work; those stayed as they were.
+
+The adaptation then edits the offline registry and copies files. Only the
 system volume is adapted (the one exception: the first-start clean-up of unread shadow-copy stores in
 section 5.2 runs on every volume).
 
@@ -446,7 +540,7 @@ section 5.2 runs on every volume).
 | `finalize.registry` | sets the inbox disk drivers that exist in this Windows (`atapi`, `intelide`, `pciide`, `msahci`, `storahci`, and `viostor`, `vioscsi` if present) to start at boot (`Start` = 0) and removes their `StartOverride` keys; where the hive has a critical device database (Windows XP/2003 and other older versions) also adds the IDE controllers (`atapi`, `intelide`, `pciide`) to it | `HKLM\SYSTEM\<current control set>\Services\...` |
 | `finalize.registry` (line `registry virtio`) | gives Windows the VirtIO disk driver (section 4.2) | `System32\drivers\viostor.sys` (overwritten when the file is there without its service), `%SystemRoot%\Drivers\hcimig-virtio\`, the `viostor` service, the driver database (Windows 8 and later) or the critical device database (older), `DevicePath` in `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion` |
 | `finalize.tools` (line `tools state`) | places the HCI tools installer (section 5) | `%SystemRoot%\Temp\hcimig-vmtools\` |
-| `finalize.network` | reads the fixed IPv4 settings and, when the card is certain, places a script that sets them again at the first start (section 4.4) | `%SystemRoot%\Temp\hcimig-firstboot\hcimig-net.cmd` |
+| `finalize.network` | reads what was set by hand on the network cards and, when the card is certain, places a script that sets it again at the first start (section 4.4); gives the old adapter another name | `%SystemRoot%\Temp\hcimig-firstboot\hcimig-net.cmd`, `hcimig-net.ps1` where PowerShell is needed; the name of the old adapter in the SYSTEM registry |
 | (part of `finalize.registry`) | one one-time service for the first start (section 5.2), placed when any of its jobs is needed: the network driver `netkvm`, the fixed network settings, quieting devices that have no driver, deleting unread shadow-copy stores, putting back the new-disk policy, the tools | `%SystemRoot%\Temp\hcimig-firstboot\` (`hcimig-run.cmd`, and as needed `hcimig-net.cmd`, `hcimig-hw.cmd`, `hcimig-vss.cmd`, `hcimig-disks.cmd`, `hcimig-report.ps1`, `hcimig-report.exe` with `report.conf` when the new VM reports to the manager), the service `hcimig-vmtools` (own process, automatic start, LocalSystem). Logs left in `%SystemRoot%\Temp`: `hcimig-net.log`, `hcimig-hw.log`, `hcimig-vss.log`, `hcimig-disks.log`, `hcimig-vmtools.log` |
 | (part of `finalize.registry`) | new-disk policy "online" for the first start, so the data disks come up (put back at the first start, section 5.2; switch `fix_disks_online`) | `HKLM\SYSTEM\<control set>\Services\partmgr\Parameters\SanPolicy` = 1 |
 | (part of `finalize.registry`, Windows before Vista) | disables the platform's USB pointer device (section 4.3; switch `usb_pointer_off=0`) | `HKLM\SYSTEM\<control set>\Enum\USB\Vid_0627&Pid_0001\...\ConfigFlags` (bit 1 added, or `0x41` for a new entry) |
@@ -467,12 +561,17 @@ SECURITY, the users' own) are left to Windows, which takes them over at its star
 
 A registry file is changed in a work copy in the boot image's memory, checked, and only what differs is
 written back into the file, in its place. When that fails (no room, an error of the disk), the file is what
-it was, and the record says why.
+it was, and the record says why. hcimig's own changes are collected and written together, one time into
+SYSTEM and one time into SOFTWARE; when those for SOFTWARE cannot be written together, each is tried by
+itself. One process keeps both files open while they are read. With files of the size of a Server 2022 (93
+and 26 MB) this step took 6 seconds on a test machine with 2 CPUs, against 26 to 30 when each question and
+each change read a whole file.
 
 Before hcimig's own changes the SYSTEM file, complete with its log, is copied to
 `Windows\System32\config\SYSTEM.hcimig-bak`, when the volume has the room for it and 32 MB more. The copy is
 **not removed** after a successful change: it stays in the migrated system. You may delete it once the
-VM runs well. No copy of SOFTWARE (`DevicePath`, the certificates, the agent's task) is kept. Files copied
+VM runs well. When the same disks are adapted once more before a first start has ended, the first copy is kept: the
+file itself has hcimig's changes by then. No copy of SOFTWARE (`DevicePath`, the certificates, the agent's task) is kept. Files copied
 before a registry change that then fails (`viostor.sys`, the
 `Drivers\hcimig-virtio` folders, `Temp\hcimig-vmtools`, `Temp\hcimig-firstboot`) stay in place; without
 their registry entries nothing starts them.
@@ -492,7 +591,7 @@ an earlier release, no file is damaged: `chkdsk C: /spotfix` (before Windows 8 /
 and a restart put it right.
 
 The computer name, the domain membership, the SID, users, services, the time settings and the page
-file are not changed. The network settings in the registry are only read; they are set again on the new
+file are not changed (two machines of one computer name in one network: section 13.12). The network settings in the registry are only read; they are set again on the new
 card by Windows' own `netsh` at the first start (section 4.4).
 
 ### 4.2 VirtIO disk driver
@@ -632,8 +731,9 @@ the platform's tools again at every start. Switch it off on the source for the m
 a restart), copy once more, and switch it on again on the new VM when its tools are installed. And it names a
 Windows that is told not to start without its own hypervisor (`Mandatory` = 1 under
 `HKLM\SYSTEM\CurrentControlSet\Control\DeviceGuard`): in a VM that needs nested virtualization, which hcimig does
-not switch on, so the first start would stop. Set the value to 0 on the source and copy once more, or switch
-nested virtualization on for the new VM where the platform offers it.
+not switch on. The cutover sets the value to 0 on the new VM, so that it starts, without Credential Guard and memory
+integrity. Where your rules ask for these, switch nested virtualization on for the new VM before the cutover, if its
+platform offers it; the value then stays as it is.
 
 **When the new Windows stops at its first start.** By itself Windows restarts after a stop, and after the
 second one it shows "Preparing Automatic Repair", which has no driver for a VirtIO disk and finds no Windows.
@@ -641,6 +741,9 @@ So for the first start the adaptation switches the automatic restart off (`AutoR
 `HKLM\SYSTEM\<control set>\Control\CrashControl`): the blue screen with its stop code stays on the VM's
 console. When the first start has ended well, the first-start script puts back what the source had; it counts
 from the next start of Windows on.
+
+When nobody saw the console, choose **See why it does not start** on the machine's page: hcimig reads the stop code
+and what else says why from the new VM's disks (docs/operations.md, 8.7a). It finds it for a Linux too.
 
 | On the console | Most likely | What to do |
 |---|---|---|
@@ -662,16 +765,33 @@ device. Without this step the engineer types address, mask, gateway and DNS agai
 **At cutover** (step `finalize.network`) the adaptation reads, for every interface in
 `HKLM\SYSTEM\<control set>\Services\Tcpip\Parameters\Interfaces\{id}` with `EnableDHCP` = 0 and a real
 address: `IPAddress` and `SubnetMask` (several pairs possible), `DefaultGateway` (several possible) and
-`NameServer`, and the connection name from `Control\Network\{4D36E972-...}\{id}\Connection`. The record
+`NameServer`, and the connection name from `Control\Network\{4D36E972-...}\{id}\Connection`; of a card that
+takes its address from DHCP, what somebody set on it by hand (DNS servers, a route, an MTU ...). The record
 lists each one ("network: fixed settings found: ..."). Then it decides which new card gets which
-settings, **never by guessing**:
+settings, **never by guessing**. The source's card N is the new VM's card N (as for Linux, section 3.5), and
+which of the source's cards an adapter in the registry was is known by the first of these that fits exactly
+one card:
 
-| Case | What happens |
+| What tells it | Where it is known |
 |---|---|
-| The source had an hcimig agent inside the running Windows, which reported the addresses of each card | each fixed configuration goes to the card that had its address, and the source's card N is the new VM's card N (as for Linux, section 3.5). A configuration that was on no card of the source (an adapter of earlier hardware) is named in the record and left alone |
-| The new VM has one card and the system has one fixed configuration (the same settings on an old adapter and its successor count as one) | that configuration goes to the card |
-| A machine started from the boot image, with several cards | the image says where each card sits on the PCI bus and what it is, and Windows has kept both for every card it drove. When each configuration meets exactly one card, and no two the same, it goes to that card. Built, tested with stand-in registry hives only |
-| Anything else: several cards without addresses per card (VMware, Hyper-V, Nutanix), a machine started from the boot image where a configuration meets no card or two meet the same (cards that were replaced; the addresses the image reports are its own), one card and several different configurations, settings only on a team or virtual switch, no card | **nothing is changed**. The record has one WARN line per configuration: "network: not given back, set it on the console after the first start: "Ethernet0": address ..., gateway ..., DNS ..." |
+| the id under which Windows keeps the card's settings: the hcimig agent inside the running Windows names it for each card (since 2026-12-26) | sources with an agent |
+| the address: the agent saw it on that card | sources with an agent |
+| the card's MAC address: Windows 10 / Server 2016 and later keep it for every adapter | all sources |
+| the card's place in the VM: VMware's slot number, Hyper-V's id of the card on its bus, the place on the PCI bus on Sangfor HCI and SCP; for a machine started from the boot image its place on the PCI bus and what it is | what the platform or the image says is compared with what Windows kept |
+| an address that the platform itself saw on the card (Nutanix, VMware with its tools, Hyper-V) | where the platform shows one |
+| nothing of these, but there is one card and one fixed configuration (the same settings on an old adapter and its successor count as one) | all sources |
+
+Several adapters can have been the same card: the server had other hardware before, or its card's type was changed. The card of
+today is the one that the agent names. Where no agent does, it is the one whose connection (its name, such as "Office") an older
+agent saw with that address, else the one that Windows saw last. A Windows before 8 / Server 2012 keeps only when each was
+installed: the last one installed is taken there. A card that was tried and taken out again has the later date too, so where their settings
+differ one WARN line names both and says what to look at on the new VM ("network: two adapters of this Windows fit the source's card 1 ..."). What
+the older one had is named in the record and not given to anybody. So a server that takes its address from DHCP today does not get the fixed address of a card it had
+years ago. Where nothing decides (two different configurations that both may be today's, settings only on a
+team or a virtual switch, no card), **nothing is changed**, and the record has one WARN line per
+configuration: "network: not given back, set it on the console after the first start: "Ethernet0": address
+..., gateway ..., DNS ...". A new VM with fewer cards than the source: the settings of the cards that are
+missing are named the same way.
 
 **On a subnet of an SCP tenant** the new network decides: with an address chosen for the card
 (`--network vpc:sub-1=198.51.100.50`), that address is set, with the subnet's mask and gateway and the
@@ -697,8 +817,25 @@ install. For each card it:
    lists a set address some seconds later, longer on a card whose driver has just been installed), sets
    once more if it did not come, and waits up to two more minutes before it writes `FAILED`.
 
-Only adapters it was told about are touched, by MAC address, and nothing is changed on an interface that
-used DHCP. It does not use `wmic` or PowerShell.
+Only adapters it was told about are touched, by MAC address; a card that used DHCP keeps DHCP and gets only
+what was set by hand on the old one. It does not use `wmic`. PowerShell is used for three things that netsh
+cannot do, only where the source had one of them (the table below), and is ended after five minutes at most
+so that nothing waits for it.
+
+**The Windows service "DHCP Client"** has to run for this, on a card with fixed addresses too: `netsh` sets IPv4
+addresses and DNS servers through it, and otherwise only answers "The interface is unknown." or "The RPC server is
+unavailable.". On a server with fixed addresses somebody may have switched it off. Since 2026-12-26 the script runs it
+while the cards get their settings and then switches it off again; the record and the script's log each have a line
+for it. (Before, such a server came up without its addresses.) Run with a Server 2008 R2 in an emulator: both cards
+had their addresses, the service was off again, and at the next start the addresses were still there.
+
+**Several network cards.** While Windows installs a card it has read what the other cards are set to, and at the end it
+writes that back. A card that gets its settings in between has no DNS servers afterwards and asks for another address
+at the next start, although `netsh` reported no error. Since 2026-12-26 the script sets nothing before Windows lists
+every card of the new VM (it waits three minutes at most, and its log says for which card). Seen on a Server 2008 R2
+with two cards in an emulator, before the change and after it.
+For a server with several cards that was moved before: look at `ipconfig /all` once. A card that has its fixed address
+and says "DHCP Enabled: Yes" loses it at the next start: set its address and its DNS servers by hand again.
 
 On **Windows XP and Server 2003** `netsh` has other words for the same, and the script uses those: `netsh
 interface ip set address ... source=static addr= mask= gateway= gwmetric=` (1 where the source's metric is
@@ -717,6 +854,15 @@ after the card has its address, the same script (subroutine `:moreN`) sets
 | The connection's DNS suffix (`Tcpip\...\{id}\Domain`; there is no netsh word for it) | `reg add` of `Domain` in the NEW adapter's own key; its id is read from `getmac /v /fo csv`, "Transport Name" `\Device\Tcpip_{id}` (for a card without a link, which has none there, from the registry by the connection's name), and used only when that key is there | `reg query` |
 | NetBIOS over TCP/IP set on or off by hand (`NetbiosOptions` 1 or 2) | `reg add` in `NetBT\Parameters\Interfaces\Tcpip_{new id}` | `reg query` |
 | "Register this connection's addresses in DNS" off (`RegistrationEnabled` 0), or "Use this connection's DNS suffix in DNS registration" on (`RegisterAdapterName` 1) | `reg add` in the new adapter's key | `reg query` |
+| Fixed routes of the card (`route -p add`, `netsh ... add route`; from Vista / Server 2008 on Windows keeps them in `Control\Nsi\{eb004a00-...}\16`, by the card) with their metric. Routes that name no card are in force by themselves and are left alone | `netsh interface ipv4 add route prefix= interface= nexthop= metric= store=persistent` | `netsh interface ipv4 show route store=persistent` lists it on this card, or for no card (number 0): when the same route was set both ways it is in force already, and `netsh` refuses the second one ("The object already exists") |
+| Fixed IPv6 addresses and routes (`Control\Nsi\{eb004a01-...}\10` and `\16`) | `netsh interface ipv6 add address`, `add route`, both with `store=persistent` | `netsh interface ipv6 show addresses`, `show route` |
+| An address that is not used for outgoing traffic ("skip as source") | `add address ... skipassource=true`. Where every address of the card has the mark, the first one by `Set-NetIPAddress` (Windows 8 / Server 2012 and later; named on older ones) | |
+| An MTU below 1,500 set by hand. A larger one (large frames) belongs to the new card's driver and its network: it is noted in the log and not set | `netsh interface ipv4 set subinterface ... mtu= store=persistent`, the same with `ipv6` | `show subinterfaces` |
+| `TcpAckFrequency`, `TCPNoDelay`, `TcpDelAckTicks`, which makers' guides have people write into the card's key | `reg add` in the new adapter's key | `reg query` |
+| A tick that was taken away in the connection's properties: File and Printer Sharing, Client for Microsoft Networks, IPv6 (Windows 8 / Server 2012 and later; named on older ones) | PowerShell, `Disable-NetAdapterBinding` | `Get-NetAdapterBinding` |
+| Firewall rules that hold for this card only, and "the firewall is off for this card" in one of the profiles (Windows 8 / Server 2012 and later; named on older ones) | PowerShell, `Set-NetFirewallRule -InterfaceAlias`, `Set-NetFirewallProfile -DisabledInterfaceAliases` | the same with `Get-` |
+| The connection's name ("Office", "SAN"), which scripts and programs may use (one that goes by the card's own name or by the id of its adapter: section 13.9). A name that Windows made itself ("Ethernet 2") is given back only to a card with settings of its own. The old adapter is renamed to "Office (before the move)" in the copy, because Windows refuses a name that another card has. A name with a comma or a sign that a script cannot hold stays as Windows made it, and the log says so | `netsh interface set interface name= newname=`, last of all | |
+| A card that somebody had switched off in Windows is switched off again, when another card stays on. It gets none of its settings; the record names them | `netsh interface set interface name= admin=disabled` | |
 
 It looks every 3 s for up to 30 s, sets them once more if one is missing, and then writes for each one
 `network: done: "<adapter>" has <setting>` or `network: FAILED: "<adapter>" has not got <setting>`. A
@@ -730,14 +876,22 @@ are settings of the whole system: they are in the copied registry and stay as th
 - **a VLAN id set in the old card's driver**: the new card is another device and does not carry it. Put
   the new VM's card on a network with that VLAN on the platform (on HCI the virtual network or port the
   card is connected to), or, only if that port passes tagged traffic, set the id in the new card's driver;
-- **a fixed IPv6 address**: Windows keeps addresses set by hand in its persistent store
-  (`Control\Nsi\{eb004a01-9b1a-11d4-9123-0050047759bc}\10`, one value per address named after the
-  interface and the address); the prefix length and an IPv6 gateway are in records whose layout is not
-  documented, so the address is **found and named** ("fixed IPv6 address(es) 2001:db8::10: not given
-  back ... type them on the new card"), never set. An address of an interface without fixed IPv4
-  settings is named in a line of its own. This reading has not been run against a real system yet:
-  where Windows keeps them otherwise, nothing is found and nothing is said. Addresses the source got
-  from the network (router advertisement, DHCPv6) need nothing: the new card gets them the same way.
+- on Windows before 8 / Server 2012, **a tick that was taken away and firewall rules for one card**: there is
+  no command for them there.
+
+**The shared addresses of a Network Load Balancing cluster** are not given back either, only the server's own. The new
+card is not in the cluster yet, and the other servers have these addresses. Add it in Network Load Balancing Manager
+(*Add Host To Cluster*), which sets them. The migration report has a line for it.
+
+**When the new card is on another network** (you gave the new VM another address, or a subnet of an SCP tenant did):
+it gets the new address with its gateway, and the DNS servers you gave, else the source's. Routes
+stay when their gateway is in the new network. The others, and the fixed IPv6 addresses, are named in one WARN
+line and not set.
+
+A network with another gateway is one that Windows does not know. Outside a domain it then counts as a public
+one, and Windows' firewall closes shared folders in it, and often Remote Desktop. hcimig does not change that; where a
+port of the source stays silent because of it, the check after the cutover says so, with the command
+([operations.md](operations.md) 8.7a).
 
 A **network team** (NIC teaming) stands for the cards under it, which have no address of their own. When an
 agent inside the source listed the team as a card, the new VM has one card for it, and the team's settings
@@ -747,12 +901,20 @@ team is not carried: put the new VM's card on a network with that VLAN. This hol
 card had an address. Settings on any other adapter that is not a card are never applied. Those of a program
 (a VPN, VMware Workstation, WSL, Docker: an adapter made by software, without a gateway) stay with the
 program, and there is nothing to do: the log has one plain line, and a machine whose cards use DHCP ends as
-"DHCP". With a gateway, or on a team that no agent listed, they are named as something to look at. The
-connection name ("Ethernet0") is not given to the new adapter: the hidden old adapter still holds it. Not looked at: an MTU set by hand (a per-interface value of the persistent
-store) and IPv6 routes.
+"DHCP". With a gateway, or on a team that no agent listed, they are named as something to look at.
+Everything that is not made by software counts as a card, since 2026-12-27 also one that its maker's own bus
+driver shows to Windows (the on-board cards of many servers; their device ids begin with `B06BDRV`, `EBDRV` or
+`MLX4`, those of NVIDIA's boards with a number in braces and `NVNET`) and a USB card whose address the source's
+agent saw. Before, these were taken for virtual adapters: a server with two of them got back only the settings of
+the one with the gateway.
+A Windows keeps the settings of cards that it no longer has. Those of a card that the machine cannot have now (a
+card behind such a bus driver in a VM that was a computer once; for a machine started from the boot image, a kind
+of card that the image does not see in it) are not given back. For the second there is one WARN line with the
+settings, because the card may have been replaced only now, or the image has no driver for it: where the server still
+uses that address, set it by hand.
 
 **What the record and the page show**: the line `RESULT network=scheduled (Ethernet0: 192.0.2.10/24 gw
-192.0.2.1 dns 192.0.2.53)`, `RESULT network=dhcp (nothing to restore)`, `RESULT network=platform (...)` (the new VM's network gives it the address and the source's does not fit there), `RESULT network=not-restored
+192.0.2.1 dns 192.0.2.53 routes 2; Office: DHCP dns 192.0.2.53)`, `RESULT network=dhcp (nothing to restore)`, `RESULT network=platform (...)` (the new VM's network gives it the address and the source's does not fit there), `RESULT network=not-restored
 (<why>)` or `RESULT network=off (switched off in Settings)` (or `(switched off for this machine)`, or, in a test VM, `(a test VM is not given the source's addresses)`). The machine's page adds "fixed IP settings:
 the new system sets them at its first start (...)" or "fixed IP settings: not given back (...). Set them on
 the new VM's console, the log lists them", and the log has those settings in the second case. A system that
@@ -760,17 +922,22 @@ cannot report to the manager is named as such there, and its row in the check af
 known": look at its cards on the console.
 
 **Inside the VM** the script's own log is `%SystemRoot%\Temp\hcimig-net.log`, ending with
-`network: RESULT set: N of N card(s) have their fixed settings` or `RESULT not all set: ...`.
+`network: RESULT set: N of N card(s) have their fixed settings` (`their settings` when one of them uses DHCP)
+or `RESULT not all set: ...`.
 
 **Run on the lab:** Windows Server 2022 with two cards (on e1000 and on VirtIO cards) got both fixed
 configurations back at the first start by itself, Windows 7 SP1 with one card; the IPv6 DNS server, WINS
-servers and the connection's DNS suffix were set and still there 40 minutes later. **Not yet run:**
-Windows Server 2008 R2, 2012 and 2012 R2, a Windows read without the agent with one card, and the reading
-of fixed IPv6 addresses.
+servers and the connection's DNS suffix were set and still there 40 minutes later. On Windows 10, Server 2025
+and Server 2008 R2 with two cards each, whose cards were exchanged for others, the script gave back what each
+had: between them addresses, routes, IPv6 addresses, MTU, metric, "skip as source", DNS servers on a card with
+DHCP, ticks, a firewall rule for one card, and the names of the connections; compared afterwards with what
+Windows itself shows. Their cards were known by MAC address or place, without an agent. A Server 2008 R2
+with two cards was then migrated whole, by its agent (2026-12-26): at the first start both had their addresses,
+routes, MTU and names. **Not yet run:** Windows Server 2012 and 2012 R2, Vista and Server 2008, XP and Server 2003.
 
 ## 5. HCI guest tools (vmTools): automatic install on and off
 
-The switch is in **Settings**: "Install the HCI tools (vmTools) in migrated systems". It is on by
+The switch is in **Settings**: "Install HCI tools (vmTools) after migration". It is on by
 default and applies to every cutover started after it is changed. (Through the API a job can also turn
 it off for itself with the parameter `guest_tools=off`.)
 
@@ -779,13 +946,13 @@ it off for itself with the parameter `guest_tools=off`.)
 | | Switched on (default) | Switched off |
 |---|---|---|
 | At the start of Cut over | the manager loads HCI's tools image into the new VM (`tools.load`) | the tools image is not loaded |
-| Placed in the system | `/var/lib/hcimig-tools/` (`install.sh`, `VMOptimizationToolsLinux.tar.gz`, the busybox files, `sangfor-uos-ca-certificates.deb` when the image has it, `VMOptimizationTools.deb` when the system has dpkg, `run-once.sh`), and either the unit `/etc/systemd/system/hcimig-vmtools.service` (enabled), or, without systemd, two marked lines in `/etc/rc.d/rc.local`, `/etc/rc.local` or `/etc/init.d/after.local` | nothing; the record says "guest tools: not asked for (switched off in Settings)" |
+| Placed in the system | `/var/lib/hcimig-tools/` (`install.sh`, `VMOptimizationToolsLinux.tar.gz`, the busybox files, `sangfor-uos-ca-certificates.deb` when the image has it, `VMOptimizationTools.deb` when the system has dpkg, `run-once.sh`, and `ramdisks` with `ramdisks.sh` where ramdisks wait for the first start, section 3.2), and either the unit `/etc/systemd/system/hcimig-vmtools.service` (enabled), or, without systemd, two marked lines in `/etc/rc.d/rc.local`, `/etc/rc.local` or `/etc/init.d/after.local` | the first-start script without the installer (`run-once.sh`, `report.*`, `hcimig-report`, about 4 MB) and what starts it; the record says "guest tools: not asked for (switched off, in Settings or for this migration)" |
 | Tools that are there already (the source ran on HCI) | stay as they are: the installer skips, and the step then tells HCI that the new VM has them, with the tools' own program (`/usr/local/VMOptimizationTools/<x64, x86 or aarch64>/vtp-sangfor-vmstools-install InstallSuccess`). Without that HCI shows them as not installed although they run | |
 | Not placed when | no tools image with a Linux installer, no systemd and an `rc.local` that is not executable (SUSE 11 and before use `/etc/init.d/after.local`, which they run whatever its mode), no systemd and no known `rc.local`, none of the system's kernels has the VirtIO serial driver the tools talk through (`virtio_console`: missing in RHEL/CentOS 3, 4 and early 5), or the installer does not fit into the system's `/var/lib` with 32 MB to spare (a warning in the record says so: make room, then install the tools by hand) | |
-| At the first start | after `multi-user.target`, `run-once.sh` runs `install.sh -scmtinstall` without a terminal, beside the start of the system (which does not wait for it) and with no time limit: how long it takes depends on the system. When the installer has ended well, the unit (or the `rc.local` lines) and the copies are removed. When it has not (it failed, or the system was switched off in the middle), it is tried again at the next start, three starts at most; after that the copies stay for a run by hand | nothing |
-| Removes itself | the unit (or the `rc.local` lines) and `/var/lib/hcimig-tools` are deleted when the installer has ended with status 0, or after the third start that tried; after a failure the copies stay so you can run `./install.sh` there by hand. A new VM that cannot reach the manager (started with its cards disconnected, for example) keeps the unit running for a day at most, to report how it ended as soon as it can; the unit can be stopped and disabled at any time | |
-| Its own log | `/var/log/hcimig-vmtools.log` | |
-| The manager reports | on the machine's page "guest tools: not reported yet", then "installed, seen at ...", or "their install failed in the new VM. Install them yourself; the log says why", or "this platform does not say whether they run"; step `tools.running` | nothing; HCI shows vmTools as not installed |
+| At the first start | after `multi-user.target`, `run-once.sh` first makes the ramdisks that wait (section 3.2), then runs `install.sh -scmtinstall` without a terminal, beside the start of the system (which does not wait for it) and with no time limit: how long it takes depends on the system. When the installer has ended well, the unit (or the `rc.local` lines) and the copies are removed. When it has not (it failed, or the system was switched off in the middle), it is tried again at the next start, three starts at most; after that the copies stay for a run by hand | `run-once.sh` makes the ramdisks that wait (section 3.2), says to the manager once that the system is up, with its addresses, tells the routers of its networks these addresses, and looks at its open ports where the manager asked. This takes about five minutes and changes nothing in the system |
+| Removes itself | the unit (or the `rc.local` lines) and `/var/lib/hcimig-tools` are deleted when the installer has ended with status 0, or after the third start that tried; after a failure the copies stay so you can run `./install.sh` there by hand. A new VM that cannot reach the manager (started with its cards disconnected, for example) keeps the unit running for a day at most, to report how it ended as soon as it can; the unit can be stopped and disabled at any time | the same, after those five minutes |
+| Its own log | `/var/log/hcimig-vmtools.log` | the same |
+| The manager reports | on the machine's page "guest tools: not reported yet", then "installed, seen at ...", or "their install failed in the new VM. Install them yourself; the log says why", or "this platform does not say whether they run"; step `tools.running`. Where they were not seen, the platform is asked again once a day and when somebody opens the report, so tools that you install by hand later are noted by themselves | nothing; HCI shows vmTools as not installed |
 | Lab (Ubuntu 22.04) | guest tools "installed, seen at ..." 3 min 33 s after the new VM's start; nobody signed in | |
 
 ### 5.2 Windows
@@ -800,6 +967,7 @@ it off for itself with the parameter `guest_tools=off`.)
 | Windows Vista / Server 2008 only | Windows is given the copied disk, network and memory drivers (`pnputil -i -a`) right before the installer: run by itself it fails there with "Failed to install FastIO disk driver" (a 32-bit program whose copy of the driver the 64-bit Windows does not find). Seen on Server 2008 SP2 on the lab, 2026-12-15; with the drivers there first, it installs. Windows needs **one restart** afterwards before its memory and serial-port devices (and so the tools' service) work, and Sangfor's installer may only end at that restart (seen once in two runs; hcimig then records "installed"). The machine's page says so | |
 | Windows Vista | HCI's installer (6.12) does not finish there: five tries on the lab, each ended within seconds without a reason, and its own list of systems does not name Vista. The VM runs without the tools on VirtIO disk and network; the machine's page says that the install failed | |
 | Windows may restart itself once | not ordered by hcimig: seconds into its first start on HCI, Windows Server 2016 and newer finish their own device set-up for the new hardware, and when the controller of the boot disk cannot take its driver while the disk is in use, Windows restarts (System log: event 1074 from `winlogon.exe`, reason "Operating System: Upgrade (Planned)"; `%SystemRoot%\INF\setupapi.dev.log`: section "Sysprep Respecialize", "Devices need reboot"). Seen on the lab on Windows Server 2022, 16 s after the start. The first-start steps count on it: a network setting that Windows refused because it was shutting down is set at the next start (mark `hcimig-net-setN.ok` only when every call went through), and the tools installer waits until Windows has finished starting | **the same** |
+| A source that had Sangfor's guest tools already | not done by hcimig: on a new VM with another board (a VM made for i440FX moved to Q35, which SCP always uses) the tools' service `sftoolservice` switches the Windows service *DHCP Client* off at the first start, sets up the new devices and switches it on again. Until then the new VM has no address and reports nothing: wait before you go back. Seen on Server 2008 R2 on the lab: 6 min 10 s, after that everything ran by itself | the same |
 | Removes itself | the service is disabled and deleted at every ending, and last the script's folder `%SystemRoot%\Temp\hcimig-firstboot`. A new VM that cannot reach the manager (started with its cards disconnected, for example) keeps both for a day at most, to report how it ended as soon as it can (`hcimig-report.exe` in Task Manager; it can be ended at any time). Windows' System log gets one Error 7009 from the Service Control Manager for `hcimig-vmtools` for each start the service saw ("A timeout was reached ... while waiting for the ... service to connect"): the service is a script, which does its work and does not answer Windows as a service program does. Usually there are two, because Windows restarts itself once for the new disk device right after the first start (System event 1074, "Operating System: Upgrade (Planned)"); the first-start logs then have their first lines twice. It is expected (seen on the lab, Windows Server 2022). After `RESULT installed` the copy `%SystemRoot%\Temp\hcimig-vmtools` (about the size of the tools image) is deleted too, unless a Windows `Run`/`RunOnce` entry points into it; after a failure it **stays**, for a run by hand | |
 | Its own log | `%SystemRoot%\Temp\hcimig-vmtools.log`, ending with a line `RESULT installed`, `RESULT failed after N attempts`, `RESULT unknown: Windows restarted while the installer ran` or `RESULT not installed: Windows ended five times ...` | |
 | The manager reports | as for Linux | nothing; HCI shows vmTools as not installed |
@@ -872,13 +1040,14 @@ So that nobody assumes it:
 - It does not change IP addresses, gateways, DNS servers or host names. On Linux it only replaces an old
   MAC address written in network files. On Windows it only sets the system's own fixed settings
   again on the new card, when that card is certain (section 4.4): IPv4, and from Vista / Server 2008 on
-  also the IPv6 DNS servers, WINS servers, the connection's DNS suffix, NetBIOS over TCP/IP and DNS
-  registration set by hand; it does not restore fixed IPv6 addresses (it names them) or VLAN ids set
-  inside Windows, does not build a NIC team again (its address goes to the one new card), and does not rename the new adapter to the old connection name.
+  also fixed routes, IPv6 addresses, MTU, DNS and WINS servers, what was ticked off or set on the card by hand,
+  and the connection's name; it does not restore VLAN ids set
+  inside Windows and does not build a NIC team again (its address goes to the one new card).
 - It does not touch application configuration, databases, users, services, scheduled tasks or firewall
   rules. One exception, on the source and only when a person asks for it: the services named under
   "Services to stop for the final copy" are stopped on a Windows source (section 7).
-- It does not change Windows activation or any licence. It names a Windows XP or Server 2003 whose licence is bound to its old machine, and the common licence services (section 13.6), before the cutover.
+- It does not change Windows activation or any licence. It names a Windows whose licence is bound to its old machine, and licence services (section 13.6), before the cutover. After it, it says when Windows is no longer activated.
+- It does not bring what hangs on the machine: a licence key, a card reader, a serial line, a special card. It names what it finds there, before the cutover (section 13.9).
 - It does not grow partitions or file systems on a larger disk.
 - It does not make Windows' partitions on a disk with 4096-byte sectors ("4K native") usable: NTFS is made for
   one size of sectors, and the disks of a new VM have 512. The check before starting names the disk, and the new
@@ -890,7 +1059,8 @@ So that nobody assumes it:
 - It does not reinstall the boot loader and does not create UEFI boot entries (only the fallback loader).
 - It does not copy what the source writes after the final copy has read it.
 - It does not delete the source, and does not shut it down unless asked.
-- It does not move network cards to different networks: all cards are on the destination's network.
+- It does not know which of the destination's networks belongs to which of the source's: a card for which none is
+  chosen is on the destination's network.
 - It does not keep the source's disk controller or network card model.
 - It does not open encrypted volumes (BitLocker, LUKS): see section 11.
 - It does not switch on nested virtualization for the new VM. **Credential Guard, memory integrity and hotpatching**
@@ -899,15 +1069,14 @@ So that nobody assumes it:
   Guard runs on the source. Where your rules ask for these functions, switch nested virtualization on for the new
   VM if its platform offers it, and look with `msinfo32`, "Virtualization-based security". A server that got its
   updates by hotpatching needs its monthly restart again.
-- It does not touch the iSCSI targets in a copied Windows. Its iSCSI Initiator keeps a list of favourite
-  targets and signs in to them again at every start, and the new VM has that list and the same name: once it is
-  on the network it opens the same disks as the old server, and two Windows on one volume damage it. With the
-  agent the check before starting and the Cut over dialog say so when Windows has such disks and its iSCSI
-  service (`MSiSCSI`) starts by itself. Read by the agent these disks are copied like local ones unless you leave
-  them out. Shut the old server down, or take it off the network, before the new VM starts. When the disks were
-  copied, then open the iSCSI Initiator on the new VM and take the targets out on the tab "Favorite Targets"
-  (or `sc config MSiSCSI start= demand`). A VM read through its platform: look in its iSCSI Initiator yourself,
-  such disks are not disks of the VM and are not copied.
+- It does not keep a copied Windows off iSCSI disks that were not copied. Its iSCSI Initiator keeps a list of
+  favourite targets and signs in to them again at every start, and the new VM has that list and the same name:
+  once it is on the network it opens the same disks as the old server, and two Windows on one volume damage it.
+  Shut the old server down, or take it off the network, before the new VM starts. The check before starting and
+  the Cut over dialog name the targets. A VM read through its platform: such disks are not disks of the VM and are
+  not copied. With the agent they are copied like local ones unless you leave them out, and a target whose disks
+  were all copied is taken off the new VM's list by itself: it has them as plain disks now. To use such a target
+  on the new VM all the same: iSCSI Initiator, tab "Targets", **Connect**.
 - It does not adapt a system that is neither Linux nor Windows (FreeBSD, pfSense, OPNsense, Solaris, a
   vendor's appliance). The disks are copied complete and nothing in them is changed; the new VM gets
   IDE disks and E1000 network cards. "Checked before starting" on the machine's page names such a
@@ -917,9 +1086,15 @@ So that nobody assumes it:
   in `/etc/rc.conf` (`ifconfig_em0_name="vmx0"`); on pfSense and OPNsense have the console open, they
   ask there which card is which. For a vendor's appliance ask the vendor for an image for KVM and take
   its saved configuration along.
+  Many routers and firewalls know their ports by the MAC address: with new addresses the ports come up under
+  other names and without their settings. "Keep the same MAC addresses" gives the new VM the old ones. The
+  check before starting and the Cut over dialog propose it for such a system. After the first copy the boot
+  image in the new VM also looks through the small text files of a system it does not recognise: when one of
+  them names the MAC address of a card of the source, the line says which card and which file. A test VM has
+  MAC addresses of its own, so there the ports of such a router can lack their settings for that reason alone.
 - It does not stop a database, a mail server or a directory service on the source by itself, and does not make
   them consistent beyond what the pause and the platform's snapshot give. It says when it found a
-  domain controller, SQL Server, Exchange or one of the common Linux databases, and what to do
+  domain controller, SQL Server, Exchange or one of the common databases, and what to do
   (section 13).
 
 ## 7. What stays on the source side, and how to remove it
@@ -936,7 +1111,7 @@ So that nobody assumes it:
 | Hyper-V host | `hcimig.exe` host agent, its startup task `hcimig-hyperv-host`, its identity file `hyperv-host.json` and its log spools | **Remove** on the host under Add a machine › Hyper-V VM; without the manager, `& 'C:\Program Files\hcimig\hcimig.exe' hyperv-host --uninstall` in PowerShell as Administrator on the host (`docs/changes.md`) |
 | Nutanix VM | per copy a snapshot and one temporary volume group per disk (read over iSCSI), or temporary disk images when iSCSI cannot be reached | removed after each copy |
 | Running VM on Sangfor SCP (run on SCP 6.12.0 only) | a temporary snapshot per copy; while a copy runs the VM shows as "Backing up"; changed-block tracking switched on in the VM | snapshot and lock removed after each copy; tracking stays on (switch it off in SCP if nothing else uses it) |
-| Source VM on HCI (run on HCI 6.12 only) | the hcimig image in its CD drive, CD first in its boot order, 2048 MB of memory if it has less than 1536 MB, powered on | put back when the migration is finished or deleted: powered off (only if hcimig started it), CD drive, boot order and memory as before. The image file stays on the datastore |
+| Source VM on HCI (run on HCI 6.12 only) | the hcimig image in its CD drive, CD first in its boot order, 2048 MB of memory if it has less than 1536 MB, powered on | put back when the migration is finished or deleted, or when you choose **Put back now** between two copies: powered off (only if hcimig started it), CD drive, boot order and memory as before. The image file stays on the datastore |
 | Physical machine started from the boot image | nothing installed; it runs the image from memory | shut it down, or choose "Shut it down" under "The source at cutover" |
 | HCI destination datastore | the hcimig boot image file | stays (new VMs start from it) |
 
@@ -944,8 +1119,9 @@ hcimig does nothing to the source itself unless you choose it: the source is a p
 source at cutover" has three choices, in the set-up form and again in the cutover dialog (and
 `hcimig ctl create --source-after keep|disconnect|shutdown`, `hcimig ctl source-after`):
 
-- **Leave it as it is** (the default). Nothing is done to the source. It keeps running, on the network:
-  take it off the network or shut it down yourself before the new VM is used. If the new VM is to be
+- **Leave it as it is** (the default). Nothing is done to the source: a VM that is off stays off, and a
+  source that runs keeps running, on the network: take it off the network or shut it down yourself before
+  the new VM is used. If the new VM is to be
   started as well, the cutover dialog says so, and the new VM first looks for the source's
   IPv4 address on its own network: when it answers (the source is still there, or another machine holds
   the address), the new VM is **not started** and the cutover waits for you, with nothing done to the
@@ -1019,11 +1195,15 @@ source at cutover" has three choices, in the set-up form and again in the cutove
   Nutanix VM and for machines with the agent it is tested against simulations only.
 - **Shut it down.** A machine with the agent shuts down 10 seconds after it is asked (a Linux without systemd, or with one
 too old for a 10-second timer, after 1 minute); a VMware VM gets a guest
-shutdown through VMware Tools, and is powered off if that fails within 10 minutes; a Hyper-V VM is shut down
+shutdown through VMware Tools, and if it was on the start list of its ESXi host (Autostart), it comes off that list
+and its notes say so; a Hyper-V VM is shut down
 through Hyper-V (`Stop-VM`: the guest's own shutdown through its integration services), and if it was set to
 start with its host also when it was off ("always start"), that setting becomes "nothing" and its notes say so; a VM read through SCP is
-asked to shut down through SCP; a Nutanix VM is asked to shut down through Prism and is powered off if it still
-runs after 10 minutes. **A VMware, Hyper-V, Nutanix or SCP VM
+asked to shut down through SCP, and a Nutanix VM through Prism. A VM that is still on after 10 minutes and whose
+system still works, one that installs updates for example, is waited for, and a person can switch it off
+([operations.md](operations.md), 8.4, "The source is still shutting down"). On VMware and Nutanix the power of a
+system that does nothing any more is cut then, and that of a VMware VM without running VMware Tools at once: the
+new VM starts as after a power cut, and the record and the report say so. **A VMware, Hyper-V, Nutanix or SCP VM
 is shut down before the final copy**, not after it: the final copy then reads the disks of a VM that is off, so nothing it
 wrote is missed (in the other order the VM runs on for about a minute after the final copy has
 read it). If the cutover then does not happen, hcimig starts the VM again and the record says so; the job
@@ -1058,14 +1238,15 @@ its cards and says nothing; the record then tells you to check that the source i
 | Start the new VM after cutover | on | off: the VM is switched to its disk and left powered off; the guest tools are then not watched |
 | The source machine at cutover | Leave it as it is | Leave it as it is: nothing is done to the source, and it must be taken off the network or shut down by hand before the new VM is used. Take it off the network: its network cards are disabled, it keeps running. Shut it down. See section 7 |
 | Remove the agent from the source after cutover | on | off: the agent stays on the source and its copy stays in the new VM |
-| Keep the same MAC addresses (Advanced options) | off | on HCI the new VM gets the source's MACs at cutover, in its own edit after the switch to its disk (until then it has HCI's own); run on the lab (a Linux VM); refused for an HCI source |
+| Keep the same MAC addresses (Advanced options) | off | on HCI the new VM gets the source's MACs at cutover, in its own edit after the switch to its disk (until then it has HCI's own); run on the lab (a Linux VM); refused for an HCI source. For licences that are bound to a MAC address (section 13.6), for a server that is to keep its address from DHCP ([operations.md](operations.md), section 8.4), and for routers and firewalls (section 6). Where hcimig finds a reason for it, the machine's page and the Cut over dialog say so, with a button that switches it on. The old machine and the new VM must then not be on one network at the same time |
+| Keep the same hardware id (Advanced options) | off | the new VM gets the source's BIOS UUID, for licences that are bound to it (section 13.6). On HCI it gets it at the cutover, and only when the source is shut down by then or was off already. SCP gives an id only to a VM that it is making: choose it before the new VM is made. The source has to stay off after the cutover. Where hcimig finds a licence that needs it, the machine's page and the Cut over dialog say so, with a button that switches it on. HCI and SCP 6.12 took such an id on the lab; a whole migration with it has not been run yet |
 | Start the new VM from a VirtIO disk (Advanced options) | on | off: this machine's new VM stays on an IDE disk after the cutover (slower); a Windows system still gets the VirtIO driver |
-| Settings: Install the HCI tools (vmTools) in migrated systems | on | section 5 |
-| Settings: Give a migrated Windows its fixed IP settings back | on | section 4.4; off: the record says `RESULT network=off` and the settings are typed by hand |
+| Settings: Install HCI tools (vmTools) after migration | on | section 5 |
+| Settings: Restore fixed IPs on migrated Windows | on | section 4.4; off: the record says `RESULT network=off` and the settings are typed by hand |
 | Settings: Look for the source's address before starting a new VM (for one machine: `--address-check hold\|warn\|off`) | on | nothing in the new VM. on: when the source's IPv4 address answers on the new VM's network the cutover waits with the new VM not started. `warn`: recorded, started all the same. off: not looked |
 | Settings: Turn on change tracking (CBT) on VMware and SCP VMs | on | changed-block tracking stays on on the VMware VM |
-| Settings: Do not read areas of VMware disks that VMware calls unused | off | on: a shorter first copy; if VMware's list is wrong, those areas are empty in the new VM (a sample is read to catch that) |
-| Settings: Copies at the same time from one host | automatic | nothing in the new VM; only how many machines of one host are copied at once |
+| Settings: Do not read disk areas that VMware lists as unused | off | on: a shorter first copy; if VMware's list is wrong, those areas are empty in the new VM (a sample is read to catch that) |
+| Settings: Copies at once per host | automatic | nothing in the new VM; only how many machines of one host are copied at once |
 | API or `hcimig ctl create --set KEY=VALUE` only: `firmware=uefi` or `firmware=bios` (a source that is a disk image file only: the new VM's firmware, where the file's partition table allows both), `disk_bus`, `nic_model`, `fix_linux=0`, `fix_windows=0`, `fix_names=0`, `fix_uefi=0`, `fix_linkdelay=0`, `fix_cloud_init=0`, `fix_rebuild_ramdisk=1`, `fix_disks_online=0`, `guest_tools=off`, `restore_ip=off`, `drop_dead_shadow_storage=off`, `shutdown_order=after`, `net_shut=on` or `net_shut=off` | | another disk bus or card model; skip one part of the adaptation; always rebuild ramdisks; no tools for this job; no fixed IP settings for this job; the unread stores of a Windows source's shadow copies are not deleted at the first start; a VMware source is shut down after the cutover instead of before the final copy; the network of a Windows source with the agent is shut for the final copy or stays open ([changes.md](changes.md), 2.5) |
 | Set-up form, More options: "Leave the copied system as it is" (any destination); API or `--set adapt=off` | off; on by itself when the destination reports that it is a physical machine and no RAID set was turned into a plain disk (`adapt=on` adapts it all the same) | nothing in this document's sections 2 to 4 is done to the copy: no driver, no ramdisk, no names, no network settings, no tools, no boot entry. Only hcimig's own agent is removed from the copy. Software RAID is copied as it is. See [hardware.md](hardware.md) |
 
@@ -1073,9 +1254,11 @@ its cards and says nothing; the record then tells you to check that the source i
 
 hcimig itself checks part of this after the start, and says "Migrated, checked", "not checked yet" or
 "needs a look" on the machine's page (docs/operations.md, 8.7a): that the VM was started, that its
-system is up, that it answers on its address, that its network cards got their settings, and what is
-known of its data disks. It changes nothing because of what it finds, and it does not check the
-application: the list below is still yours.
+system is up, that it answers on its address, that each of its web sites answers as before the cutover, that the UDP
+ports of a server are open again, that the machines which used it connect to it again, that it reaches the
+machines to which the source connected, that its network cards got their settings, and that the drives of the old
+machine are there. It changes nothing because of what it finds, and it does not check the application: the list below is
+still yours.
 
 1. On the machine's page: the state says the new VM boots from its own disk, "VirtIO disk" or "IDE
    disk". Read every WARN line of the adaptation ("finished with N warning(s)").
@@ -1086,16 +1269,21 @@ application: the list below is still yours.
    adapter has them (and read `%SystemRoot%\Temp\hcimig-net.log` if not); if it says "not given back",
    set what the log lists. Move cards to the right networks in HCI if the source had several.
 5. DHCP reservations, firewall rules and switch port security that use the old MAC: update them (unless
-   the MAC was kept).
+   the MAC was kept). Better before the cutover: the sheet "Network cards" of the report's Excel file has the
+   old and the new MAC addresses side by side as soon as the new VMs exist. In a network that admits only
+   registered MAC addresses a new VM is otherwise cut off while everything in its console is right; the
+   check after the cutover then names both addresses.
 6. Guest tools of HCI: the page shows them as running. If it says that their install failed, follow section 5.4.
 7. Windows: read the row "Guest tools of the old platform" on the machine's page (section 5.5): VMware Tools is
    uninstalled by hcimig at the first start; uninstall yourself what the row names as left for you.
-   Check activation. Check that no disk
+   When Windows is no longer activated, the check after the cutover says so, with what to do (section 13.6).
+   Office is not looked at: open one of its programs. Check that no disk
    check is asked for; if it is, let it run and note it. Windows may show "You must restart your
    computer to apply these changes" to whoever signs in first (seen on Windows 7: the new hardware's
    drivers were installed); restart when it suits. Restore points and "previous versions" of the source
    do not come along (their storage is not copied, and Windows drops the shadow copies of a copied volume
-   at its first start); the source keeps its own, and Windows makes new ones.
+   at its first start); the source keeps its own, and Windows makes new ones. Where the source kept some for its
+   users, the report says how far back they go: fetch what is still needed before the old machine is deleted.
    Events seen at the first start that need no action from hcimig's side: Service Control Manager
    7009 for `hcimig-vmtools` (section 5.2). Seen once on a Windows Server 2022 from Hyper-V (lab)
    and not yet explained: VSS 22 and 12292, "Error creating the Shadow Copy Provider COM
@@ -1107,14 +1295,18 @@ application: the list below is still yours.
    the vendor whose name the provider's key carries before deleting it.
 8. Linux: open-vm-tools is removed by hcimig (section 5.5; the row "Guest tools of the old platform" says so).
    Optionally remove Hyper-V daemons.
-9. Applications: start and test them; check licences tied to hardware or MAC; check the time and NTP.
+9. Applications: start and test them; check licences tied to hardware or MAC (section 13.6), and what hung on the old
+   machine by a cable (section 13.9). Where the new system sends no report, check the time too.
 10. Disk space: grow partitions if the new disk is larger and you need it.
 11. Clean up: on the machine's page, "Clean up" shows the agent removed from the source and its copy
     removed from the new VM. Windows: `%SystemRoot%\Temp\hcimig-vmtools` goes by itself after a good
     tools install; delete it if it is still there and the tools run. Once the VM runs well, delete
     `Windows\System32\config\SYSTEM.hcimig-bak`.
-12. Only when you are satisfied, and the new VM has a full backup of its own: delete the source, and on VMware switch changed-block tracking off if
-    the VM stays.
+12. Only when you are satisfied, and the new VM has a full backup of its own (and a second copy elsewhere, where the
+    old machine had one): delete the source, and on VMware switch changed-block tracking off if
+    the VM stays. Of a physical server wipe or destroy the disks before you give it away: all its data is still on
+    them. Test VMs and new VMs that were made again are whole copies too; the report names those that may still be in
+    the recycle bin of HCI or SCP (operations.md, 8.10).
 13. A domain controller, SQL Server or Exchange server: the checks of section 13 (replication,
     the database's own recovery), before users are let back.
 
@@ -1150,12 +1342,28 @@ Hyper-V host on Windows Server 2022, Sangfor HCI 6.12, SCP 6.12).
 - Linux families not named above (SUSE 10 and older, Arch, Alpine); several
   network cards with `ifcfg`, NetworkManager, ifupdown or networkd; `by-id`/`by-path` names.
 - Windows Server 2012; the agent inside Server 2012 R2.
+- Another address on the new VM (sections 3.5 and 4.4): tried on network files of many ages and on Windows' registry
+  hives in containers. No machine has been cut over to another address in the lab yet.
 - `netkvm` put in from the tools image and installed at the first start, on its own (section 4.2).
 - The report that the guest tools were not seen after 20 minutes (never seen yet).
 - Whether HCI's tools CD is still attached to the new VM after cutover.
 - A new VM given a TPM because the source has one (the read of the source's TPM has run on Hyper-V only).
-- Exchange, cluster nodes and Linux databases (section 13): found from made-up registry hives and file
-  systems only.
+- Devices on a cable, cards and licences (sections 13.6 and 13.9): the rules were tried on public listings of the
+  devices of several thousand servers and PCs and on public registry files. Not run yet: a real licence key or serial
+  adapter on a source, and one mapped to a new VM on HCI.
+- The activation of Windows (section 13.6): the kinds of keys were read from public registry files, the rest was tested
+  with made-up answers. Not run yet: a moved Windows of each kind, and an activation server (KMS).
+- How far a new VM is from its source (section 13.10): tested with made-up distances. Not run yet over a real link
+  between two sites, with a program that asks its database over it.
+- Servers that stand in for each other (section 13.11): with which servers a database works was read correctly from real
+  servers in containers (MySQL 5.7, 8.0 and 8.4, MariaDB 10.11 and 11.4, PostgreSQL 13 and 17, MongoDB 7). Clusters,
+  shared addresses, DRBD, Oracle and everything on Windows were tried only on settings files and registry hives written
+  for the tests. No pair and no cluster has been cut over in the lab.
+- Exchange, cluster nodes and the databases other than SQL Server on Windows (section 13): found from made-up
+  registry hives only.
+- A MySQL, MariaDB or PostgreSQL that replicates (section 13.7): real servers in containers were recognised as
+  what they are (alone, main server, standby, node, subscriber; MySQL 5.7, 8.0 and 8.4, MariaDB 10.11 and
+  11.4, PostgreSQL 13 and 17). No such pair has been cut over on the lab yet.
 
 ## 11. Encrypted disks (BitLocker, LUKS)
 
@@ -1232,7 +1440,7 @@ to the manager, and the pre-check gets the line at that moment. A later change (
 word found again is not. The migration report names the encrypted volumes too
 ("Encrypted on the source").
 
-When nothing could be adapted, the machine is not shown as plainly finished: its page says "On HCI, but not adapted" with what to do, the list marks it "On HCI, not adapted", and the migration report puts it first under "Left to do". The same happens when no Linux or Windows system is recognized on the copied disks.
+When nothing could be adapted, the machine is not shown as plainly finished: its page says "On the new VM, but not adapted" with what to do, the list marks it "On HCI, not adapted", and the migration report puts it first under "Left to do". The same happens when no Linux or Windows system is recognized on the copied disks.
 
 ## 12. Software RAID and volume managers (md, LVM, dynamic disks, Storage Spaces)
 
@@ -1253,17 +1461,16 @@ to copy the sets as described in the rest of this section. Sets the system start
 Windows dynamic volumes, and every source not read by an agent in the running Linux are still copied as
 they are. On the new VM the file system or LVM volume of such a set lies directly on a disk: `fstab`
 entries by `/dev/mdN` or by the set's name (`/dev/md/NAME`) have become `UUID=`, the set's `ARRAY` line in `mdadm.conf` is commented out, and
-`cat /proc/mdstat` no longer lists it. Later copies read what was written to the set since the copy before
-(kernel 3.10 and later; on an older kernel every copy compares the whole disk, so plan the cutover window
-by its size). What exactly is read and changed:
+`cat /proc/mdstat` no longer lists it. Later copies read what was written to the set since the copy before.
+What exactly is read and changed:
 `docs/changes.md`, section 1.3a.
 
 | Source read by | Linux md RAID / LVM | Windows dynamic disks (spanned, striped, mirrored, RAID-5), Storage Spaces |
 |---|---|---|
 | **Agentless** (VMware, Hyper-V, HCI/SCP, Nutanix): a snapshot of all the VM's disks | One point in time for all disks: consistent whatever is on them | The same |
 | **Source boot image** (machine powered off) | Nothing writes: consistent | The same |
-| **Agent in a running Linux** | The pre-check names every md RAID set with its level, its members and the disks they lie on, and says when a set is degraded or not started on the source now; a copy that leaves out one of a set's disks warns every time (run on the lab with CentOS 6.6). The file systems are frozen for the cutover copy, also those on md and LVM. On kernel 3.10 and later, writes are recorded per physical disk, so md's and LVM's own writes are seen too. **On an older kernel (Red Hat / CentOS 6 and before) there is no write record**: every copy compares the whole disks, and the cutover copy does so while the file systems are frozen, so writes stand still for as long as that compare takes (lab, CentOS 6.6 with three md sets on 32 GiB: 76 s). Plan the cutover window by the time a copy takes, or use the boot image with the machine off. Proven on the lab (CentOS 6.6: RAID 1 with a bitmap, RAID 5 under LVM, RAID 1 with 0.90 metadata, writers running): on the new VM every set was whole with no resync, a check found the halves and the parity equal, and no file was damaged | does not apply |
-| **Agent in a running Windows** | does not apply | Every NTFS volume is read from its shadow copy, and the shadow copies of all volumes of a copy are one set taken at one moment, with the applications' writers (run on the lab; when Windows cannot make the set, each volume has a shadow copy of its own moment, seconds apart, and the record warns). For a volume made of several pieces (extended, spanned, mirrored, striped) the agent asks Windows where single bytes of each piece lie in the volume, checks a few hundred places per piece against the rule it found, and then compares data on the disk with the shadow copy at the places named; only then are the pieces read from the shadow copy (both halves of a mirror get the same data). Free space, page files and the shadow copy storage of such a volume are treated as on any other volume: not read, zeros on the new VM. **A RAID-5 volume, and any volume where one of these checks fails, is read while Windows runs**: the pre-check and every copy say so, with the volume, its disks and the reason. Its writes are recorded like all others, so the copies still converge, but the cutover copy of that volume is not from one point in time: stop what writes to it before the cutover, or use the boot image or an agentless source. **Run on the lab (Windows Server 2022, three writers running on every volume):** a mirrored, a spanned, a striped and an extended volume arrived from one point in time: `chkdsk` found nothing on any of them, the static files had the same SHA-256, each volume's counter file ended at the same count with no torn line, the two halves of the mirror were equal byte for byte, and Windows put all of them together by itself at the first start. The RAID-5 volume, read while Windows ran as the pre-check had said, arrived damaged (index errors, a file mixed from three rounds of writing): take that warning at its word. Free space is not taken from the shadow copies of these volumes (there it changes from one shadow copy to the next with nothing written; tested against made-up layouts). **A mirrored system volume** (C: mirrored onto a second dynamic disk): copied, adapted through the mirror, and Windows started by itself on the new VM with `chkdsk C:` clean; Windows resynchronised the mirror at that first start. The write record's self-test asks Windows where its file lies on the disks, so it works when that file is on a mirrored volume (built, not yet run on the lab). |
+| **Agent in a running Linux** | The pre-check names every md RAID set with its level, its members and the disks they lie on, and says when a set is degraded or not started on the source now; a copy that leaves out one of a set's disks warns every time (run on the lab with CentOS 6.6). The file systems are frozen for the cutover copy, also those on md and LVM. On kernel 3.10 and later, writes are recorded per physical disk, so md's and LVM's own writes are seen too. **On an older kernel (Red Hat / CentOS 6, SLES 11) there is no write record unless you switch it on** ([operations.md](operations.md), 8.3, which also says for which kernels; so far it has run in an emulator only): every copy compares the whole disks, and the cutover copy does so while the file systems are frozen, so writes stand still for as long as that compare takes (lab, CentOS 6.6 with three md sets on 32 GiB: 76 s). Plan the cutover window by the time a copy takes, or use the boot image with the machine off. Proven on the lab (CentOS 6.6: RAID 1 with a bitmap, RAID 5 under LVM, RAID 1 with 0.90 metadata, writers running): on the new VM every set was whole with no resync, a check found the halves and the parity equal, and no file was damaged | does not apply |
+| **Agent in a running Windows** | does not apply | Every NTFS volume is read from its shadow copy (an admin can have ordinary copies of NTFS volumes do without, [operations.md](operations.md) 8.5; the final copy never does), and the shadow copies of all volumes of a copy are one set taken at one moment, with the applications' writers (run on the lab; when Windows cannot make the set, each volume has a shadow copy of its own moment, seconds apart, and the record warns). For a volume made of several pieces (extended, spanned, mirrored, striped) the agent asks Windows where single bytes of each piece lie in the volume, checks a few hundred places per piece against the rule it found, and then compares data on the disk with the shadow copy at the places named; only then are the pieces read from the shadow copy (both halves of a mirror get the same data). Free space, page files and the shadow copy storage of such a volume are treated as on any other volume: not read, zeros on the new VM. **A RAID-5 volume, and any volume where one of these checks fails, is read while Windows runs**: the pre-check and every copy say so, with the volume, its disks and the reason. Its writes are recorded like all others. Since 2026-12-26 the end of the final copy reads again what was written to it meanwhile, until the whole volume is from one point in time (not yet run on a real Windows). Where that is not possible the copies say so and the cutover asks first: then stop what writes to the volume before the cutover, or use the boot image or an agentless source. **Run on the lab (Windows Server 2022, three writers running on every volume):** a mirrored, a spanned, a striped and an extended volume arrived from one point in time: `chkdsk` found nothing on any of them, the static files had the same SHA-256, each volume's counter file ended at the same count with no torn line, the two halves of the mirror were equal byte for byte, and Windows put all of them together by itself at the first start. The RAID-5 volume, read while Windows ran as the pre-check had said, arrived damaged (index errors, a file mixed from three rounds of writing; nothing was read again at the end then): take a warning about such a volume at its word. Free space is not taken from the shadow copies of these volumes (there it changes from one shadow copy to the next with nothing written; tested against made-up layouts). **A mirrored system volume** (C: mirrored onto a second dynamic disk): copied, adapted through the mirror, and Windows started by itself on the new VM with `chkdsk C:` clean; Windows resynchronised the mirror at that first start. The write record's self-test asks Windows where its file lies on the disks, so it works when that file is on a mirrored volume (built, not yet run on the lab). |
 
 **LVM's list of disks and its filter.** Newer systems keep a list of the disks LVM may use
 (`/etc/lvm/devices/system.devices`), and some have a `filter` in `lvm.conf`. Both can name the old
@@ -1302,8 +1509,8 @@ the system's administrator to plan.
 
 Run on the lab: a Windows Server 2022 domain controller with SQL Server Express (a named instance), as
 an agent source and read through Hyper-V, cut over with its source shut down first. Exchange, cluster
-nodes and the Linux databases are what the code does, tested with made-up registry hives and file
-systems only (section 10).
+nodes and the other databases are what the code does, tested with made-up registry hives and file
+systems, and with real servers in containers (section 10).
 
 hcimig copies disks and does not know applications. For a few kinds of machine the way the last copy
 is made decides whether the application is whole afterwards. hcimig looks for those, says what it
@@ -1319,15 +1526,22 @@ otherwise.
 | Exchange server | the service `MSExchangeIS` (mailbox store), or only `MSExchangeTransport` |
 | DFS Replication | the service `DFSR`, not disabled, on a machine that is no domain controller |
 | DHCP server, certificate authority, WINS server, AD LDS (one line per instance) | the service `DHCPServer`, `CertSvc`, `WINS` or `ADAM_<instance>`, not disabled and, with an agent, not stopped |
-| File server | with an agent: folders that somebody shared (`HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Shares`) and the service `LanmanServer`, not disabled; not on a domain controller or a cluster node. Printers, their drivers and a PC's own share of `C:\Users` do not count |
-| Windows failover cluster node | the service `ClusSvc`, not disabled |
-| Licence service (Sentinel, FlexNet, CodeMeter) | the service `hasplms`, `lmadmin` or `CodeMeter.exe`, not disabled and, with an agent, not stopped; with an agent on Windows also `lmgrd` under whatever service name, when it takes connections; on Linux a unit the system starts (`hasplmd`, `lmadmin`, `lmgrd`, `flexlm*`, `flexnet*`, `codemeter`) or, with an agent, the running program |
-| PostgreSQL, MySQL / MariaDB, MongoDB, Oracle Database | a unit or init script the system starts (`postgresql*`, `mysql`, `mysqld`, `mariadb`, `mongod`, `oracle*`, `dbora`); with an agent also a process running under the database's name; `/etc/oratab` naming a database |
-| Redis / Valkey | the same way (`redis`, `redis-server`, `valkey`, `valkey-server`, and their instances) |
-| iSCSI client | on copied disks: its list of targets to sign in to at every start (`node.startup = automatic` under `/var/lib/iscsi/nodes` or `/etc/iscsi/nodes`); with an agent the storage it is signed in to (section 3.4), on Windows its disks that come over iSCSI while its iSCSI service starts by itself (section 6) |
+| File server | folders that somebody shared (`HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Shares`) and the service `LanmanServer`, not disabled; not on a domain controller or a cluster node. Printers, their drivers and a PC's own share of `C:\Users` do not count |
+| Windows failover cluster node | the service `ClusSvc`, not disabled. Its name, its nodes, its addresses and whether the nodes share disks: from the cluster's part of the registry (`HKLM\Cluster`, on copied disks `Windows\Cluster\CLUSDB`) |
+| Another server that takes over | section 13.11 |
+| Licence service | a service, not disabled, with one of the usual words in its name, in the name that Windows shows for it or in the name of its program: `licens`, `licenc`, `dongle`, `hasp`, `hardlock`, `codemeter`, `wibu`, `flexlm`, `flexnet`, or `sentinel` with a word of the licence maker behind it. FlexNet also by its program (`lmgrd`, `lmadmin`), whatever the service is called. One of FlexNet, Sentinel or CodeMeter that an agent sees stopped does not count. Services of Windows itself, of a chipset and of a sound card do not count either. On Linux the same words in the units and init scripts that start with the system, or, with an agent, the running program of FlexNet, Sentinel or CodeMeter |
+| What a FlexNet licence is bound to | the `SERVER` lines of its licence file, where the service, the settings of FlexNet's own service manager or `LM_LICENSE_FILE` name that file |
+| Devices, ports and cards that do not come along | section 13.9 |
+| A database or shared folders whose new VM is at another site | section 13.10 |
+| Two machines of one computer name whose new VMs come into one network | section 13.12 |
+| PostgreSQL, MySQL / MariaDB, MongoDB, Oracle Database, Firebird, SQL Anywhere, Db2, Actian Zen (Pervasive PSQL), Informix | on Windows a service, not disabled, that starts the program of one (`mysqld.exe`, `postgres.exe`, `pg_ctl.exe`, `mongod.exe`, `oracle.exe`, `firebird.exe`, `fbserver.exe`, `dbsrv17.exe`, `db2syscs.exe`, `ntdbsmgr.exe` and their like), whatever the service is called; with an agent also such a program that runs without a service. On Linux a unit or init script the system starts (`postgresql*`, `mysql`, `mysqld`, `mariadb`, `mongod`, `oracle*`, `dbora`, `firebird*`); with an agent also a process of that name, whatever its unit is called; `/etc/oratab` naming a database |
+| Redis / Valkey | the same way (`redis`, `redis-server`, `valkey`, `valkey-server`, and their instances; on Windows `redis-server.exe`, `memurai.exe`) |
+| iSCSI client | on copied disks: its list of targets to sign in to at every start (Linux: `node.startup = automatic` under `/var/lib/iscsi/nodes` or `/etc/iscsi/nodes`; Windows: the favourite targets of its iSCSI Initiator, when its service `MSiSCSI` starts by itself); with an agent the storage it is signed in to (section 3.4, for Windows section 6) |
 | SAP | the folder `/usr/sap/<ID>/SYS` of a system; on copied disks also the user `<id>adm` with the group `sapsys` |
 | etcd | a unit `etcd`, or (an agent) a process of that name, also one in a container |
-| A database that replicates | with an agent: a PostgreSQL process that sends or receives changes (`walsender`, `walreceiver`), a replica set named in `/etc/mongod.conf` |
+| A database that replicates | with an agent on Linux: a PostgreSQL process that sends or receives changes or works for a subscription; the files a MySQL or MariaDB has open (its own log once more for each server that follows it, a relay log, `galera.cache`); a replica set named in `/etc/mongod.conf`; the processes of an Oracle that send its changes or apply those of another server. With an agent on Windows: a MySQL or MongoDB that is connected with another server, and a SQL Server that is connected with one at a port that it does not have for clients (mirroring, an availability group). With which server: from the same connections |
+| Disks mirrored with DRBD | `/etc/drbd.conf` and what it includes; with an agent only while such a disk is there |
+| Tables that do not recover by themselves | MyISAM tables (`*.MYI`, `*.MYD`) in the data directory of a MySQL or MariaDB that were written within the last day, without the server's own; on copied disks only where that directory is on the system's own volume |
 
 **SAP.** The licence belongs to the machine's hardware key, which changes with the VM. Without a new licence a
 Java system stops 30 minutes after its start and an ABAP system after 28 days. Have somebody ready who reads
@@ -1340,18 +1554,20 @@ when little changes. What is not written yet is on no copy, and pausing the writ
 clean stop writes it all, so stop the service for the final copy, or have the source shut down before it.
 Where it is only a cache, nothing of value is lost.
 
-It is a list of names. A database under another name, in a container, or of another make is not
-found; nor is Samba run as a domain controller. So a machine with an agent gets one more line, "hcimig has
-no advice of its own for these programs, which other machines use": the programs that take connections and
-are on no list, with their ports, without those of the system itself. Ask their owners before the cutover;
-after it hcimig checks that the ports answer again. A source read through its platform has no such line.
+It is a list of names. A database of another make is not found; nor is one whose program has another name,
+one in a container when only the disks are looked at, or Samba run as a domain controller. So a machine with
+an agent gets one more line, "hcimig has no advice of its own for these programs, which other machines use":
+the programs that take connections and that no role tells of, with their ports, without those of the system
+itself. Ask their owners before the cutover whether a licence is bound to the hardware, or to the IP address if the
+new VM gets another one; after it hcimig checks that the ports answer again. A source read through its platform has no such line.
 **No line does not mean no database.**
 
 Who reads, always read-only (the reads are listed in [changes.md](changes.md)):
 
-- **An agent in the running system** reads the service keys of the registry (Windows) or the links
-  under `/etc/systemd/system/*.wants`, the `rc?.d` start links, the process names in `/proc`,
-  `/etc/oratab` and `/etc/mongod.conf` (Linux), and sends the result with what it reports of its machine.
+- **An agent in the running system** reads the service keys of the registry and the names of the programs
+  that run (Windows), or the links under `/etc/systemd/system/*.wants`, the `rc?.d` start links, the process
+  names in `/proc`, `/etc/oratab` and `/etc/mongod.conf` (Linux), and sends the result with what it reports
+  of its machine. No question is put to a database, and none of its files is opened.
 - **The boot image on a powered-off source** reads the same from the disks.
 - **A source read through its platform** (VMware, Hyper-V, Nutanix, HCI, SCP): nothing runs in it,
   so nothing is read on it. After a copy the boot image in the new VM looks at the disks it has just
@@ -1382,29 +1598,45 @@ What keeps it safe is that the source does not replicate after the final copy ha
 | VM on VMware, Hyper-V, Nutanix or SCP, "Shut it down" or "Take it off the network" chosen for the cutover | The source is shut down, or its cards disconnected, **before** the final copy (the order hcimig uses on these platforms anyway). The cutover is taken. Shut down is the better choice for a domain controller: a disconnected one keeps running and goes on changing its own database |
 | Powered off, read from the boot image | Nothing runs. The cutover is taken |
 | The same VM with "Leave it as it is", or with the job setting `shutdown_order=after` | Refused, with the reason and the choices |
-| An agent in the running Windows, its directory service stopped for the final copy (below) **and** "Shut it down" or "Take it off the network" chosen | The agent sends the final copy itself, so the machine cannot be off for it, but its directory is closed. The cutover is taken |
+| An agent in the running Windows, its directory service stopped for the final copy (below) **and** "Shut it down" or "Take it off the network" chosen | The agent sends the final copy itself, so the machine cannot be off for it. Its network is shut for the copy, or its directory service is stopped before it. The cutover is taken |
 | An agent in the running Windows, set up in any other way | Refused, with the reason and the choices |
 
 **With its directory service stopped.** On the page of a domain controller with the agent, `NTDS`
 (Active Directory Domain Services) is offered under "Services to stop for the final copy" when
 Windows says that this service can be stopped. It is never chosen for you. What happens then:
 
-1. The connection to the new VM stands first. Then the services you named are stopped, the directory last,
-   each after what depends on it (the agent asks Windows for that: as a rule the Kerberos service, and the
-   DNS service where it runs). From that moment this server answers no sign-in, and as a rule no name
-   lookup, until the new VM is up: its clients need a second domain controller and a second DNS server in
+1. The connection to the new VM stands first. Then the other services you named are stopped, and with them
+   what depends on the directory service (as a rule the replication of SYSVOL, `DFSR`). Kerberos and DNS run
+   on: the server itself asks them.
+2. The network of the server is shut for everything but hcimig (its setting `net_shut`,
+   [changes.md](changes.md), 2.5). From that moment nothing leaves the directory, so the other domain
+   controllers cannot get a change that the new VM does not have. This server answers no sign-in and no name
+   lookup until the new VM is up: its clients need a second domain controller and a second DNS server in
    their settings.
-2. The final copy is made. Nothing leaves the directory any more, so the other domain controllers cannot
-   get a change that the new VM does not have. While the directory service is stopped, Windows makes no
-   shadow copy set and asks no application's writer: each volume is read from a shadow copy of its own,
-   seconds apart. The directory itself is closed. **Every other database on this server** (SQL Server, DHCP,
-   a certificate authority) has to be among the services to stop as well: left running, it is on the new VM
-   as after a power cut, and one with files on two volumes may not fit together. The Cut over dialog and the
-   machine's page name the ones that hcimig found and you have not named yet.
-3. At the end of that copy the agent looks again. Did the directory service run in between, there is no
-   cutover from this copy, and everything that was stopped is started again, the directory first. The same
-   happens when the copy fails or you stop it.
-4. The source is shut down, or taken off the network, and the new VM is started.
+3. The final copy is made while the directory service runs. Only then does Windows make one shadow copy set
+   of all volumes, with the applications' writers.
+4. When every disk is on the new VM, the directory service is stopped, with Kerberos and DNS. The new VM
+   prepares its system meanwhile, so nobody waits for that stop.
+5. The source is shut down, or taken off the network, and the new VM is started.
+
+**There is no cutover from this copy** when the directory service cannot be stopped or runs again, or when the
+network was not shut all the time while it ran. hcimig looks every few seconds, and ends a copy that still runs
+at once. Everything that was stopped is then started again, the directory first. The same happens when the copy
+fails or you stop it.
+
+**Leave the directory service running until the cutover.** hcimig stops it itself at the right time. One that
+you have stopped before is not started for the copy, and Windows makes no shadow copy set then (next
+paragraph). The Cut over dialog says so; `net start NTDS` starts it again.
+
+**Where the network cannot be shut** (the setting is off, or the machine needs its network to run), or
+Windows makes no shadow copy set, the directory service is stopped before anything is read, last of the
+services you named. A copy during which it runs again is ended here too. While it is stopped, Windows makes no
+set and asks no application's writer: each volume is read from a shadow copy of its own, seconds apart. The
+directory itself is closed. **Every other database on this server** (SQL Server, DHCP, a certificate
+authority) has to be among the services to stop as well: left running, it is on the new VM as after a power
+cut, and one with files on two volumes may not fit together. The Cut over dialog says which of the two ways is
+planned and names the programs that hcimig found and you have not named yet; the step `source.vss` of the
+final copy says which it was.
 
 While the directory service is stopped, signing in on the server itself needs another domain controller, or
 the password for Directory Services Restore Mode.
@@ -1433,6 +1665,9 @@ takes a new identity for its changes. Sangfor HCI gives the new VM no such devic
 `msDS-GenerationId`, the generation counter device unknown), so a copied domain controller cannot notice
 that it is a copy. hcimig's rule does not count on it.
 
+**Two domain controllers of one domain** are not off at the same time: the second one's cutover starts when the first is
+checked on its new VM ([operations.md](operations.md), section 6.2). Somebody can always sign in.
+
 **The usual alternative**, and what Microsoft describes for moving a domain controller: do not
 migrate it. Create a new Windows VM on the destination, make it a domain controller of the same
 domain, let it replicate, move the operations master (FSMO) roles and what else lives on the old
@@ -1448,8 +1683,10 @@ caught); the time source (`w32tm /query /status`); DNS registration.
 The new VM holds the databases as they were at the moment the final copy read them: for a source
 read through its platform, one moment for all disks; with an agent in Windows, one set of shadow
 copies of all volumes, taken at one moment with the applications' writers (when Windows cannot make
-the set, each volume has its own moment, seconds apart, and the record warns). The server repairs that at its first start as after a power cut. What it committed
-after that moment is on the source only.
+the set, each volume has its own moment, seconds apart, and the record warns; a volume without a
+shadow copy is of a later moment than the others, the end of the final copy). The server repairs
+that at its first start as after a power cut. What it committed after that moment is on the source
+only.
 
 For a copy of databases that were closed properly:
 
@@ -1470,8 +1707,10 @@ that the volumes were read from separate shadow copies, their moments differ. St
 of the two ways above, and copy again before you use the databases.
 
 After the first start: read the SQL Server error log (recovery of each database completed), run
-`DBCC CHECKDB` when time allows; on Exchange `Get-MailboxDatabase -Status`. Availability groups
-and database availability groups are failover clusters: see 13.4.
+`DBCC CHECKDB` when time allows; on Exchange `Get-MailboxDatabase -Status`.
+
+**Availability groups** of SQL Server and database availability groups of Exchange have a copy of the databases
+on each node and share no disk. They are cut over one node after the other: section 13.11.
 
 **Oracle Database on Windows.** Oracle's own shadow copy writer (service `OracleVssWriter<SID>`) puts the data
 files into backup mode while a shadow copy is made, and counts on being called at a restore. hcimig's agent
@@ -1499,9 +1738,18 @@ not a cluster. The line in the pre-check says so and nothing is refused. Plan th
 usually a new cluster or a single server on the destination, and the data moved with the application's own
 tools.
 
-### 13.5 Linux databases
+This is about clusters whose nodes share disks. One whose nodes share none is migrated node by node, and the
+pre-check says nothing about it: section 13.11. hcimig tells the two apart by the cluster's own settings (a disk that
+only casts a vote does not count). Where it cannot read them, the line stays.
 
-The final copy of a running Linux machine shows all its disks at one moment: what was written while it
+### 13.5 Other databases
+
+**Windows, and any VM read through its platform.** The final copy reads its disks as they were at one moment (a
+shadow copy set, or a snapshot), and the database recovers from that as after a power cut. These databases
+do not take part in a shadow copy as SQL Server does, so for data that was closed cleanly the service has to
+stop (below).
+
+**Linux with an agent.** The final copy of a running Linux machine shows all its disks at one moment: what was written while it
 was read is read again until that is so. The new VM gets a state the database recovers from as after a
 power cut. "Also pause writes at the end of the final copy" makes sure that a machine that writes all
 the time gets there too: programs that write wait for the last moment. With "Keep writes paused until
@@ -1510,32 +1758,149 @@ after that moment either; what the applications do meanwhile was measured on the
 and MariaDB ([changes.md](changes.md), "What the source's applications do while their writes are
 paused").
 
-For a database that was closed properly, on a machine with the agent: name its service in the cutover
+**For a database that was closed properly**, on a machine with the agent: name its service in the cutover
 dialog under "Services to stop for the final copy" (job setting `stop_services`). hcimig stops it when
 all else is done and starts it again if the cutover does not happen. The dialog offers the services that
-write to the disks. Do not stop it yourself before you confirm: a cutover whose last copy is over 10
+write to the disks and those of the databases it found. Do not stop it yourself before you confirm: a cutover whose last copy is over 10
 minutes old brings over the rest first, and the database is down for all of it. For a VM on VMware,
 Hyper-V or SCP "Shut it down" does the same.
 
+hcimig can stop services only. A database that somebody starts by hand you stop yourself: copy once more,
+stop it, and cut over within 10 minutes. For one in a Docker container the service offered is
+`docker.service`, and stopping it stops all containers of the machine; where Docker is set to leave them
+running (`live-restore`), and under Podman or Kubernetes, stop the container yourself in the same way.
+
+**MyISAM tables** of a MySQL or MariaDB have no log to recover from. Each one that was in use when the final
+copy read it arrives as not closed. MariaDB checks and repairs such a table when it is first opened, and
+whoever asks for it waits meanwhile. MySQL as shipped opens it as it is, with whatever is wrong in it. hcimig
+says how many were written within the last day, before the first copy, in the Cut over dialog and in the
+report's "Left to do". Stop the service for the final copy, which closes them. Where that is not possible, put
+`myisam-recover-options=BACKUP,FORCE` under `[mysqld]` in the settings on the new VM and restart the service:
+MySQL then does as MariaDB does. `mysqlcheck --auto-repair --all-databases` repairs all of them at once.
+
 ### 13.6 Licence services
 
-A licence service keeps a licence for its own machine or hands licences out to others (Sentinel,
-FlexNet, CodeMeter). Most of these licences are bound to the hardware: the BIOS UUID, the CPU, the
-serial number of the disk, the MAC addresses. The new VM has a new UUID, new serial numbers and often
-another CPU type, so the licence may be refused there, on the first working day after the cutover.
+A licence service keeps a licence for its own machine or hands licences out to others (FlexNet, Sentinel,
+CodeMeter, and those that many makers bring with their programs). Most of these licences are bound to the
+machine: to a MAC address, the BIOS UUID, the CPU, the serial number of the disk, or a key on USB. The new VM
+has new serial numbers, another UUID and other MAC addresses unless you keep them, and often another CPU type. A
+licence may be refused there: at once, or after some days in which the program runs on without it.
 
-hcimig names the service in "Checked before starting" and in the Cut over dialog. It holds nothing
-up and changes nothing. Before the source is switched off:
+hcimig names the service in "Checked before starting" and in the Cut over dialog, holds nothing up and changes
+nothing. A service whose name has none of the usual words (section 13.1) is not found. What else it says
+depends on what is known of the licence. The licence file of a FlexNet server says what the licence is bound to;
+hcimig reads only its `SERVER` lines and the names of the makers' programs, no line with a key.
 
-- Ask the maker of the program how a licence is moved. Some want it released on the old machine
-  first, which works only while that machine runs.
-- A licence that is bound to the MAC addresses alone goes on when the new VM gets the same ones:
-  "Keep the same MAC addresses" at set-up, or the machine's setting `keep_mac` before the cutover. It
-  does not help a licence that also looks at the UUID, the CPU or the disk.
-- When the licence has to be released after the cutover, start the old machine with its network
-  cards disconnected.
+| The licence is bound to | What the dialog says | What to do |
+|---|---|---|
+| the MAC address of a network card of this machine | which card, with the button **Keep the same MAC addresses** | press it. Nothing is left to do after the cutover |
+| the hardware id (BIOS UUID) of this machine | that the new VM needs the same one, with the button **Keep the same hardware id** | press it, and have the source shut down at the cutover. Nothing is left to do after it |
+| a MAC address that none of the copied cards has | which address | ask the maker for a licence file for the new VM before the cutover |
+| another number of a machine, or its platform (a VM of VMware or Hyper-V, a physical machine) | that the new VM cannot use it | the same |
+| a licence key that is plugged in | the key by its name (section 13.9), or that the licence needs one | map it to the new VM, or ask the maker for a licence without a key. For a key on a parallel port, ask for one on USB |
+| the machine's name or IP address, the number of its volume C:, or nothing at all | nothing: the new VM has the same | nothing. If you give the new VM another IP address, a licence that is bound to the old one needs a new file |
+| something else, or it is not known: every other licence service | that such licences are usually bound to the machine | ask the maker how they move to the new VM |
 
-A licence service under another name is not found.
+**A licence that knows the machine by its IP address**, such as that of a web hosting panel, goes on as long as the new
+VM has the same address. Where it gets another one ([operations.md](operations.md) 5.7), have the maker change the
+address of the licence before the cutover. hcimig does not find such a licence by itself.
+
+**A licence that has to be released first.** Some makers want a licence released on the old machine before
+another one gets it. When that is done depends on what the cutover does with the source:
+
+- it is shut down or taken off the network: release the licence before the cutover, or choose "Leave it as it is"
+  for the source and take the old machine off the network yourself later;
+- it is left as it is: release the licence after the final copy, before you take the old machine off the network.
+  Where both are in one network, the new VM waits until the source is off it, and the machine's page says at that
+  moment that this is the time for it.
+
+Once the new VM runs, start the old machine only without its network: the two have the same name and addresses.
+It can then release a licence only in a way that needs no network, where the maker has one.
+
+**"Keep the same MAC addresses"** helps a licence that is bound to a MAC address alone. It does not help one that
+also looks at the UUID, the CPU or the disk. Where hcimig cannot set the addresses (a new VM that you made
+yourself, a source on HCI), the line says to set them on the platform.
+
+**"Keep the same hardware id"** gives the new VM the BIOS UUID of the source, the number that a program gets when
+it asks the system for that of the machine (`wmic csproduct get uuid` on Windows,
+`/sys/class/dmi/id/product_uuid` on Linux). It is off until somebody chooses it. When the maker of a program says
+that its licence hangs on this id, switch it on under **Change settings** on the machine's page, or when you set the machine
+up. It does not help a licence that also looks at the CPU or the maker of the machine.
+
+- Two running machines must not have the same id. The source is shut down at the cutover and stays off. On HCI the
+  new VM gets the id only then. When the source is left running, the new VM keeps its own, and the machine's page
+  and the report say so.
+- SCP gives an id only to a VM that it is making. The new VM has it from then on, also while it copies. When the
+  new VM exists already, remove the migration together with that VM and set the machine up again.
+- On HCI the disks of the new VM get the serial numbers of the source's disks with it (`wmic diskdrive get
+  serialnumber` on Windows, `lsblk -o NAME,SERIAL` on Linux), at the cutover. A disk can show 20 characters at most, and
+  only letters, digits, `-`, `_` and `.` are taken: the longer numbers of a SAN or of VMware cannot be kept. The
+  machine's record names the numbers that were given. SCP has no setting for it. What a licence often calls the disk's number is
+  that of the volume (`vol C:`): it is part of what is copied, and always the same.
+- A platform that refuses the id stops nothing: the new VM has one of its own, and hcimig says so.
+- For a new VM that you make yourself, set the id on the platform.
+- On a Linux with a kernel before 3.8, `dmidecode` may show the first half of the id in another order than before.
+  `product_uuid` shows it as on the source.
+
+**A test VM is another machine.** It has a UUID and MAC addresses of its own, also when the new VM is to get those
+of the source. A licence that is refused in a test start may work on the new VM. Do not activate or release a
+licence on a test VM: it would be bound to a machine that is deleted again.
+
+**A program that PCs start from a shared folder of this machine.** The accounting program of a small office often lies in
+a folder of its server, and no service shows it there. The agent finds it by its use: two PCs have it open over the share
+at the same time, or one PC for an hour or longer. When nobody works, it looks once a day for a program beside the files
+of its database (`.dbf`, `.mdb`, `.accdb`, `.tps`, `.btr`), not deeper than one folder below the shared one. It reads names
+of files and what the program says of itself, not who has a file open. On Linux only the second way exists, and a machine
+that is read through its platform is not looked at.
+
+Such a program is often registered to its machine. Before the cutover, ask its maker whether it may run on a virtual
+machine and how it is registered there. Choose a cutover after which the maker can be reached. For that talk:
+
+| The new VM has the same | The new VM has another |
+|---|---|
+| computer name, users and groups, IP address (unless you choose another) | board and serial number; BIOS UUID, unless "Keep the same hardware id" is chosen |
+| drive letters, names of the shared folders, paths | processor type, as a rule |
+| serial numbers of the volumes (`vol C:`) | serial numbers and model names of the disks |
+| Windows' own machine identity (SID, MachineGuid) | MAC addresses, unless "Keep the same MAC addresses" is chosen |
+
+**The licence of Windows itself** (since 2026-12-26). A Windows that a maker sold with a server or a PC (an OEM
+licence) stays with that machine by Microsoft's terms, also when it runs in a VM on it. hcimig sees this in the product
+id on the copied disks and says it once in "Checked before starting". The report says it again, and its CSV has `oem`
+in the column `windows_licence`: that is the list of licences to plan. Nothing stops for it. From Server 2008 and
+Vista on such a Windows starts on the new VM and may say that it is not activated. The new VM needs a licence of its
+own; Windows Server licences that were bought for the hosts of the new platform cover its servers. Of volume and boxed
+copies nothing is said. A Windows XP or Server 2003 lets nobody sign in without activation: section 4.3. hcimig does not
+read the product key.
+
+**The activation of Windows** (since 2026-12-26). To the licence of a Windows the new VM is another machine. The system runs on without
+activation and tells only somebody who signs in, which on a server can take months. So the new system asks Windows'
+own licence service and tells the manager what it says (Windows 7, Server 2008 R2 and newer, where the new VM reaches
+the manager). The check after the cutover has a row **Activation of Windows** only when somebody has something to do,
+and the row closes by itself within half an hour of that. hcimig activates nothing. Of the product key it reads only the kind,
+which `slmgr /dlv` shows as "Product Key Channel".
+
+| Kind of key | What comes of the move | What to do on the new VM, in a command prompt opened as administrator |
+|---|---|---|
+| `Volume:GVLK`: a server of the site (KMS) or the domain activates it | it asks again by itself, every two hours. The row comes only when it has had no answer for three hours | `slmgr /ato`. The answer says what is in the way: often port 1688 of that server, or its entry in DNS |
+| `Volume:MAK` (one key for many machines), `Retail` | it is no longer activated | `slmgr /ato`. A MAK is good for a number of activations, and this is one of them |
+| `OEM:...`: it came with the old machine | it is no longer activated, and its licence stays with that machine | put in the key of another licence with `slmgr /ipk`, then `slmgr /ato` |
+| `VT:IA`: its Hyper-V host activates it (AVMA) | named before the cutover: nothing but a Hyper-V host can do that | the same |
+
+When Windows gives another reason than the new hardware, it was not activated on the source either, and there is no row.
+Office has an activation of its own, which is not looked at.
+
+**A Windows that activates others (KMS).** hcimig knows it by the program that serves its port 1688, by the kind of its
+key, or by what such a Windows notes in its registry (`KeyManagementServiceVersion`), and names it before
+the cutover. Its own activation is bound to the hardware as well, and without it the new VM activates nobody. No PC
+shows that at first: each stays activated for 180 days after its last answer.
+
+- After the cutover run `slmgr /ato` on the new VM. For that it needs a way to Microsoft. One key is good for six such
+  servers, and each of them can be activated ten times.
+- `slmgr /dlv` shows whether it is activated, and how many machines have asked it: it activates servers from 5 machines on,
+  and PCs from 25. Where it activates Office too, `slmgr /dlv all` lists that key as well; its "Activation ID" goes behind
+  `slmgr /ato`.
+- Let the new VM keep the name and the IP address: PCs may have them typed in.
+- The other way is a new server of this kind, set up beside the old one before the cutover.
 
 ### 13.7 Machines that replicate with others, or hand something out
 
@@ -1543,8 +1908,8 @@ DFS Replication, etcd and replicating databases have the trouble of 13.2 as well
 its changes, and the others remember the numbers. When the source goes on after its final copy, the
 others have seen numbers that the new VM does not know and gives out again for something else: files
 made on the new file server look fine there and never reach the others, an etcd member breaks what its
-cluster agreed on, a MySQL replica that goes by GTIDs skips changes without a word, a PostgreSQL standby
-that is ahead stops following.
+cluster agreed on, the standby of a MySQL stops with an error or skips changes without a word, a PostgreSQL
+standby that is ahead stops following.
 
 The same holds for what hands something out. A DHCP server that goes on gives out addresses that the new VM
 does not know and gives to other machines as well. The certificates that a certificate authority issues
@@ -1561,36 +1926,289 @@ One of these prevents it:
 - writes stay paused until the source is off the network (a Linux machine with an agent that is shut down
   or disconnected at the cutover). hcimig preselects it for a machine with a database or etcd.
 
+Some databases ask for less, or for something else:
+
+- **A standby** (a MySQL, MariaDB or PostgreSQL that only takes the changes of another server) asks that
+  server for all since its last one. It catches up by itself after the cutover, as long as the other still
+  keeps its log since the final copy. A MySQL of version 5.7 or older that does not go by GTIDs keeps its
+  place in that log in a file of its own, which can be behind after a power cut: stop its service for the
+  final copy.
+- **A node of a Galera cluster** takes what it lacks from the other nodes. Cut over one node at a time, the
+  next one when this one is in step again. The same holds for a PostgreSQL under Patroni, pg_auto_failover or
+  Stolon, which settle by themselves which server is in charge.
+- **Disks mirrored with DRBD**: what the source writes after the final copy is on the other machine and not on the
+  new VM, and DRBD does not notice the difference. It takes both for the same, and the old blocks stay. So one of the
+  three ways above is needed. The service to stop is the cluster software (`pacemaker`), or what uses the disk. If it
+  was not stopped, have the new VM take the whole disk again from the other machine: `drbdadm invalidate <resource>`
+  on the new VM, while the other one is in charge.
+- **A PostgreSQL with a subscription**: the server it subscribes to does not send again what the source has
+  confirmed. What the source takes after the final copy, the new VM never gets, so one of the three ways
+  above is needed.
+
+Look after the cutover whether it goes on (the report's "Left to do" has the line that fits): MySQL and
+MariaDB `SHOW REPLICA STATUS` on the standby (older versions `SHOW SLAVE STATUS`), Galera
+`SHOW STATUS LIKE 'wsrep_local_state_comment'` (`Synced`), PostgreSQL the view `pg_stat_replication` on the
+main server or `pg_stat_subscription` on the one that subscribes, MongoDB `rs.status()`, SQL Server
+"Always On High Availability" in Management Studio, Oracle the view `V$ARCHIVE_DEST_STATUS` on the main server,
+DRBD `drbdadm status`.
+
 And do not start the source again once the new VM runs. hcimig says this in the pre-check and in the
 cutover dialog, and leaves the decision to you: unlike a domain controller, such a machine is not held.
-Not recognized: a MySQL or MariaDB with replicas, a SQL Server availability group (its nodes are found
-as failover cluster nodes), and for a source read through its platform a replicating PostgreSQL. What
+Not recognized: a database with partners on a source read through its platform (its cluster and DRBD are, by their
+settings on the copied disks), and one whose partner was not connected when the agent looked. What
 DFS Replication does on a new VM was not run on the lab; the rule follows what Microsoft says about
 members that were restored from a snapshot.
 
 ### 13.8 What runs now and does not start by itself
 
 A migration is a restart. What somebody once started by hand on the old machine is not there on the new
-VM. The agent looks for that while the machine runs. hcimig names it in "Checked before starting", as it was
-when the machine was set up, and in the Cut over dialog, as it is by then, each with what to do about it:
+VM. The agent looks for that while the machine runs.
+
+**Services are started on the new VM by hcimig.** The Cut over dialog names them in one ticked line: "Also start
+on the new VM: Tomcat9". Untick it if another server takes over that work. There is nothing else to do.
+
+- Which ones: a service of the machine's own programs that runs, and that nothing starts with the system. On Windows
+  its start type is manual, no event starts it, and no service that starts with Windows depends on it. On Linux it is
+  not enabled, and no other unit, socket or timer brings it. It serves a port, or it has run for an hour. Not meant
+  are the parts of the system itself, and what looks after the old hardware or the old platform.
+- When: at the first start of the new VM, once the services that start with the system are up, or after 3 minutes. They
+  come one after the other, in the order in which they were started on the source. One that fails is tried again after 2
+  minutes, and once more after another 5. One that ended without an error, or that somebody stopped, is left alone.
+- A restart in the first hour of the new VM starts them again. After that it is as it was on the old machine: how a
+  service starts is not changed. To have one after every restart, set its start type to automatic (Windows) or
+  enable it (`systemctl enable <name>`).
+- Not started are those of a machine that shares its address with another one (section 13.11): the other may do that
+  work by then. Nor does a boot image do it that is older than this function. They are named then, as below.
+
+**What the new VM does not start is named** in "Checked before starting", as it was when the machine was set up, and in
+the Cut over dialog, as it is by then, each with what to do about it:
 
 | What | When it is named | What to do |
 |---|---|---|
-| A service that serves a port (Linux) | systemd does not start it: it is not enabled, and no other unit, socket or timer brings it | `systemctl enable <name>` |
+| A service that serves a port or has run for an hour | nothing starts it with the system, and the new VM does not either (see above) | set its start type to automatic (Windows), `systemctl enable <name>` (Linux) |
 | A program that serves a port (Linux) | it was started in somebody's login, or with `systemd-run` | give it a service of its own |
-| A service that serves a port (Windows), itself or by a program that it started (PostgreSQL, a program under NSSM) | its start type is manual, no event starts it, and no service that starts with Windows depends on it | set its start type to automatic |
-| A program that serves a port (Windows Server) | it runs in somebody's session | give it a service of its own, or have that person sign in after each start |
+| A program in somebody's session (Windows): the screen of a control room, the program at a scale, one that prints labels | it serves a port (on Windows 10 and 11: one that another machine uses); or it has worked for a day without a stop, with the processor or together with another machine of the site; or a file in a Startup folder starts it, and it has run for a day | give it a service of its own, or have that person sign in after each start |
 | A Docker container (Linux) | it has run for an hour, has no restart policy (Docker's default), and no unit, init script or cron file names it or its compose project. Not those of Kubernetes, a swarm, Nomad or ECS | `docker update --restart unless-stopped <name>` |
 | A mounted disk or share (Linux) | neither `/etc/fstab` nor a unit nor the automounter names it | a line in `/etc/fstab` |
+| An IP address on a network card (Linux) | it is in effect, did not come from a DHCP server, and none of the files names it in which a Linux keeps its network or starts something | add it to the network settings of that card |
+| A route through a network card (Linux) | somebody or a script set it (`ip route` shows it with `proto boot`), and none of those files names that network | add it to the network settings |
+| A route through a network card (Windows) | it was set without `-p`, so Windows does not keep it (`netsh interface ipv4 show route store=persistent`) | the command that is shown with it: `route -p add ...` |
+| The reverse: a line of `/etc/fstab` (Linux) | it mounts something at every start, and nothing is mounted there now: a mistake in the line, a disk that was taken away. Linux stops its start at a line that fails | nothing: on the new VM the line gets the option `nofail`. If you need what belongs there, mount it before the final copy |
 
-On a node of a cluster (corosync, or a Windows failover cluster) nothing is named: there the cluster starts
-and mounts.
+On a node of a cluster (corosync, or a Windows failover cluster) nothing is started or named: there the cluster starts
+and mounts. Of a card that has its address from a DHCP server no route is named, because that server may have
+sent it.
 
 Set it up on the source before the final copy: it is then copied with the rest, and the line in the Cut over
 dialog goes away with the agent's next look (5 minutes, not while a copy runs). Or start it by hand on the
-new VM. hcimig enables and starts nothing by itself.
+new VM.
 
-Not looked for: services without a port, Podman, a Docker that runs without root, services of a user
-(`systemctl --user`), routes and firewall rules that are in no file, services on a Linux without systemd
-(containers and mounts are looked at there), and sources read through their platform. After the cutover
+**After the start hcimig looks whether they run**, and with them the services that start with the system: "Its services
+run as before", in the check after the cutover ([operations.md](operations.md), section 8.7a).
+
+**Programs in somebody's session.** People have many programs open, and few of them matter to anybody else.
+So these are not named: what belongs to Windows or comes from Microsoft; a browser, a chat, and whatever is
+connected with the internet most of the time; a program that runs in the sessions of several people; and one
+that lies beside the program of a service, because it is only that service's window. Nothing is named where
+Windows signs somebody in by itself after each start (`AutoAdminLogon`): there the program comes back as on
+the old machine. A day of work is known when the agent has run for a day.
+
+A new VM stands at its sign-in screen after the cutover, and such a program is not there until somebody signs
+in. So the check after the cutover asks the new system for it by its name, and the machine needs a look until
+it runs ([operations.md](operations.md), section 8.7a, "Programs that need somebody signed in").
+
+Not looked for: programs without a port that somebody left running on a Linux, Podman, a Docker that runs without
+root, services of a user (`systemctl --user`), firewall rules that are in no file, services on a Linux without
+systemd (containers and mounts are looked at there), and sources read through their platform. After the cutover
 hcimig asks the ports that the source served, and says which do not answer.
+
+### 13.9 What hangs on the machine and does not come along
+
+A copy of the disks has every file, and nothing of what is plugged into the machine. The new VM starts, and a
+program on it does not, because its licence key, its serial line or its card stayed behind. hcimig looks for
+such things on the source and names each one it finds, with what to do about it:
+
+| Found | What to do |
+|---|---|
+| A licence key on USB | At the cutover, plug it into a node of the new platform and map it to the new VM (Sangfor HCI: USB Mapping). Or ask the maker before that for a licence without a key |
+| Another USB device that is worked with: a card reader, a token, an instrument | The same, if a program on this machine needs it. Or use a box that brings USB over the network |
+| A serial or parallel port in use | For a device on it, map a USB adapter with such a port to the new VM, or use a box that brings serial lines over the network. Try it before the cutover |
+| A card that a VM does not have: for capturing pictures or signals, a fieldbus, telephone lines, many serial ports, a graphics card that computes | If a program needs it, put it into a node of the new platform and map it to the new VM (Sangfor HCI: PCIe Mapping). Or leave this machine where it is, and move only its database or its files |
+| A tape drive or a tape library | Move the backup job that writes to it to a machine that keeps the drive |
+| A printer on a cable that others print on through this machine | Connect it to the network or to a PC, and share it there |
+| A UPS that reports by cable | When this machine tells others to shut down at a power cut, another machine has to do that |
+| A program on a Windows with several network cards that is set to one of them | Nothing before the cutover. On the new VM, open the program's settings and choose the new card. The line names the connection that was chosen |
+| A program on a Windows Server that can encrypt files | Ask the person who looks after it how the new VM gets the key. Below |
+| A PC that somebody works at, whose Remote Desktop is switched off, or whose edition of Windows has none | Nobody reaches the desktop of the new VM without it. Switch it on, or upgrade to Windows Pro. When that PC has a licence key, try first whether its program starts in a Remote Desktop session: some keys do not allow it |
+
+**Where it is said.** The machine's page has one line, "Does not come along to the new VM: …", and says under
+"Checked before starting" what to do about each. The Cut over dialog names it again. In the list of machines such
+a machine has a quiet word ("Stays behind: USB licence key"), and the filter **Stays behind** shows only those; the
+page of a wave or an application group has one line for all of its machines. After the cutover each is an open
+point of the migration report, until somebody marks it as done ([operations.md](operations.md), section 8.13);
+a UPS and Remote Desktop are only a note there. No cutover waits for any of it. A program that is set to one network
+card has nothing to be arranged before the cutover: it is said under "Checked before starting" and in the report only.
+One that can encrypt files is said there once, and again only when a service of the new VM does not answer.
+
+**A program that can encrypt files** keeps them closed for whoever has no key. Many get the key from a server, for the
+machine that they were registered on, and some refuse it to a copy of that machine: the new VM starts, its files are
+there and its database cannot read them. The person who can register it, or switch that binding off beforehand, is then
+hard to find at night. hcimig knows such a program by the group in which Windows keeps its driver (`FSFilter
+Encryption`), not by a list of products. It cannot see whether any file is encrypted, so ask even when nobody knows of
+one. Not looked for on a PC, where many security suites bring such a driver along, and not on Linux. Whole disks that
+are encrypted are another matter (section 11). No such program has been moved on the lab.
+
+**A program that is set to one network card** is silent on the new VM although every address answers a ping: the
+control software, call recorder or backup agent looks for a card that is gone. Windows lets a program keep that
+choice by what the card is called ("vmxnet3 Ethernet Adapter #2") or by the id of its adapter, and the new card has
+another name and another id. The connection's name and its addresses do come back (section 4.4), so programs that go by
+these need nothing. hcimig searches the settings that programs keep in the registry (`SOFTWARE`, without what Windows
+itself keeps there) for the cards of the old machine. It names a program that knows some of the cards and not all that
+have an address: one that lists them all has chosen none. A name that hcimig gives is the first two levels of the
+program's settings there, mostly the maker and the program. What was tried: made registries, and fifteen
+public ones of ordinary systems (Windows 7 to 11, Server 2008 to 2022), where only VMware Tools keep a card; those are
+left out. No program that is set to a card has been moved on the lab yet.
+
+**A mapped device stays in one node.** Write down which one: when that node is down, the device is gone too. On
+Sangfor HCI a USB device can stay in its node while the new VM runs on another node of the same cluster, and it is
+mapped again by itself after a failure; it may have to be allowed on HCI's management page before a VM can have it
+(by Sangfor's documentation for HCI 6.11; not run on the lab yet). A card is different: with it, the new VM runs
+only on the node that the card is in. On a platform that a provider runs, ask the provider first whether a device of
+yours can be plugged in there. If not, a box that brings USB or serial lines over the network is left, or a licence
+without a key.
+
+**Which source says what:**
+
+| How the source is read | What is seen |
+|---|---|
+| The agent on Windows | What is plugged in now: USB devices, cards, tape drives, the serial ports of adapters and cards, shared printers on a cable. On a server also a driver that can encrypt files. A serial port of the main board only on a physical machine and once a program had it open; Windows does not say which program |
+| The agent on Linux | The same. Of ports only those that a program had open since the agent started, with the program's name; printers from the list of CUPS |
+| The boot image on a machine that is switched off | Windows: what was plugged in when it last ran, unless nothing of that maker is in the machine any more. Linux: what is in the machine now |
+| VMware, Hyper-V, Nutanix | What the platform hands to the VM: a USB device, a card or a tape drive of the host, a part of a graphics card, a serial port that leads to one of the host, to a terminal server or to a named pipe. After the first copy also what the copied disks say |
+| HCI, SCP, a disk image | What the copied disks say after the first copy: of a Windows the devices it had when it last ran, and on a server a driver that can encrypt files; of a Linux its printers on a cable |
+| Every Windows, however it is read | From the copied disks, at most once a day: the programs that are set to one network card. The agent does not search for them on the running system |
+
+An agent looks again every few minutes, except while a copy runs: what was unplugged is then gone from the line.
+
+**Never named**, since most machines have it: keyboards, mice, hubs, sound, cameras, phones, disks on USB (they have
+a note of their own), network and storage cards, a graphics card for a screen, what a server's management
+controller shows (a virtual keyboard, a CD drive, a network card), what is built into a laptop, a platform's own
+virtual devices, a serial port that is only a console.
+
+**Not found:** what was not plugged in when hcimig looked; what hangs on the parallel port of a Windows machine's
+main board, except a shared printer; a licence key that has neither a number known for such keys nor a driver of
+its own while no program is seen to use it; and the choice of a network card that a program keeps in a file of its own,
+in a project or for one user. **No line does not mean that nothing hangs on the machine:** those who
+work with it know.
+
+### 13.10 When the new VM is at another site than its source
+
+A program that stays at the source's site works with the new VM over the link from then on. For one page it can ask
+a database, or a file in a shared folder, hundreds of small questions, one after the other, and each of them waits
+for the way there and back. 300 questions take 0.2 seconds within a building and 6 seconds at 20 ms. The link is
+not full then and the new VM has nothing to do, but the program is slow.
+
+**What hcimig says.** For a machine with a database that others use, or with shared folders, "Checked before
+starting" on its page says how long a ping from the source's site to the new VM takes, when that is 5 ms or more.
+The Cut over dialog says it again. No cutover waits for it.
+
+**Try it before the cutover.** Start the program on a computer at the new VM's site and let it work with the source.
+The way is as long as it will be after the cutover, so the program is as slow as it will be then.
+
+**When it is too slow:**
+
+- Cut over the servers that use the database together with it: put them into one application group
+  ([operations.md](operations.md), section 6.1).
+- Let the people at the old site work with the program by Remote Desktop, on a server at the new VM's site. Then only
+  pictures and keys go over the link.
+- Ask the maker of the program for a way to work from another site.
+- Or leave this machine where it is.
+
+A program in a browser hardly feels the way when the web server is at the same site as its database.
+
+**When nothing is said although the way is long:** hcimig sees how far each of the two is from the manager. So it
+knows the way between them only when the manager is at the site of one of them. It does not know it either for a VM
+that a manager at the new VM's site reads through its platform; with a collector at the source's site it does.
+A database that takes nobody from another machine is not mentioned (a PostgreSQL or MySQL as many web servers have
+it): with the agent hcimig sees that.
+
+### 13.11 Servers that stand in for each other
+
+Many services run on two or more servers: when one is gone, another one goes on with its work. A cutover switches
+one of them off for some minutes, so the other one does take over. For most of them that is what they are made for.
+hcimig recognises it, says in the Cut over dialog who does the work meanwhile, and holds no cutover for it. A service
+that goes on running on the other server afterwards is not missing on the new VM: the check says where it runs
+([operations.md](operations.md), section 8.7a).
+
+| What there is | From what hcimig knows it | What the dialog says | What to do |
+|---|---|---|---|
+| Cluster software, and each node has its own disks: an availability group, Pacemaker | the settings of the cluster (Windows: `HKLM\Cluster`; Linux: `/etc/corosync/corosync.conf`, `/var/lib/pacemaker/cib/cib.xml`, `/etc/cluster/cluster.conf`) | to which node the work moves, and that the new VM catches up by itself | if the source is in charge now, move its roles to another node before the cutover: an availability group with *Failover* in SQL Server Management Studio, other roles with *Pause*, *Drain Roles* in Failover Cluster Manager, Pacemaker with `pcs node standby <node>` |
+| Cluster software, and the nodes share disks | the same | that these disks are not copied | section 13.4 |
+| An address that moves between servers | keepalived's settings; on Windows an address that a card has now and that is in none of its settings | to which server it moves | nothing |
+| Network Load Balancing in Windows | its settings in the registry | that all users go to the other servers | nothing before the cutover. After it, add the new VM to the cluster with its new network card (section 4.4) |
+| A database, or a disk mirrored with DRBD, that another server has as well, and no cluster software | section 13.1 | that an automatic take-over has to be off | below |
+
+**Why an automatic take-over has to be off.** A standby that takes over while the source is off becomes the main server
+and takes in data. The new VM then starts as the main server too, as it was at its final copy. Two servers take in
+data, and what one of them took in is lost. So switch the take-over off before the cutover, and on again when
+both are in step: `repmgr service pause` and `unpause` for PostgreSQL with repmgr, `ALTER DATABASE <name> SET WITNESS
+OFF` for a mirrored SQL Server, `DISABLE FAST_START FAILOVER` in Oracle's `DGMGRL`. Or move the work to the other
+server yourself, wait until the source follows it, and cut over the source as the standby. With cluster software none of
+this is needed: it settles who is in charge when the new VM comes back.
+
+**When the other server has taken over all the same.** Before the new VM starts, hcimig looks for the addresses of the
+source on its network ([operations.md](operations.md), section 8.4). Another server that has a shared address then is
+expected, and the new VM starts. It waits only when all of this is so: the source had that address when its cutover
+began, another server has the same data, and no cluster software settles who is in charge. The page then says who took
+over. If nothing was saved there, make that server the standby again and press **Look again and start**. Otherwise leave
+it in charge: start the new VM without its network, set it up as the standby of that server, and connect its network.
+The migration report has an open point for each such database: whether the servers are in step again, and that the
+take-over is to be switched on again.
+hcimig sees this only by a shared address. Where programs know both servers by name, look yourself which one is in
+charge before you start the new VM.
+
+**One at a time, and the one that is not in charge first.** Then each service has one break of seconds, or none.
+hcimig sees to that by itself when both are in hcimig, also in one wave or application group: the second one starts
+when the first is checked on its new VM ([operations.md](operations.md), section 6.2). That check does not see whether a
+database is in step again (section 13.7 says how to look). Where that has to be certain before the second one goes off,
+give the second one a later time.
+
+**"Shut it down" or "Take it off the network".** A node that is shut down leaves its cluster in order. One that only
+disappears can take a cluster of two with it, when no witness is there to vote. So choose "Shut it down" for a cluster node.
+
+**The log since the final copy.** A standby and a node catch up from what the server in charge kept since then. The time
+between the final copy and the start of the new VM is a few minutes. A log backup in these minutes can cut the log of an
+availability group shorter than the new VM needs. It then has to be seeded again. So make no log backup during the
+cutover.
+
+**What hcimig does not see:** servers behind a load balancer or a name in DNS that spreads the users, and pairs that only
+their programs know. It says nothing about them. Two names that end in 1 and 2 are no proof, and it does not go by names.
+
+### 13.12 Two machines of one computer name in one network
+
+The servers of several sites are often set up by one recipe, and each of them is called `SERVER`. While each stands
+alone, nobody notices. In one network Windows gives a name to one machine only. When both new VMs come into one
+network, both start and both look in order. But whoever opens `\\SERVER` finds one of the two, not always the same
+one, and a program that looks for its server by that name can end up at the wrong one.
+
+**What hcimig says.** It compares the computer names of the machines whose new VMs come into the same network: of a
+Windows, and of a Linux that shares folders. The machine's page names the others with the same name, and so do the
+pages of its wave and of its application group and `hcimig ctl job <job>`. No cutover waits for it, and hcimig
+renames nothing: people and programs know a machine by its name.
+
+After the cutover the machine that came later has an open point in the migration report. It goes by itself when the
+name of its new VM is changed. For that hcimig's program in the new VM says its name for a day at most; after that,
+tick the point.
+
+**What to do.** Let the machine keep the name that more people and programs use, and rename the other one on its new
+VM, before the second of the two starts there where that can be done. In Windows: **System Properties**
+(`sysdm.cpl`), **Change…**, then restart. Then give the new name to those who used the old one: shortcuts and
+connected drives (`\\SERVER\…`), the settings of programs that work with this server. SQL Server also keeps its own
+record of the name: `sp_dropserver '<old>'`, `sp_addserver '<new>', 'local'`, and restart its service.
+
+A domain controller, a certificate authority, an Exchange server and a node of a cluster are not renamed like that.
+Rename the other machine, or give one of the two a network of its own.
+
+**When nothing is said although two machines have one name:** they are in one network already, before the migration;
+their new VMs come into different networks; or it is not known into which network a new VM comes (a destination where
+VMs are made by hand). Of a VM that is read through its platform the computer name is known after its first copy.

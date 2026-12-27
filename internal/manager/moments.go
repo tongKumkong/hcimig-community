@@ -85,8 +85,8 @@ func ranOnRoles(j *Job, src *Node) string {
 	var names []string
 	for _, r := range roles {
 		switch r.Kind {
-		case inventory.RoleDC, inventory.RoleSQL, inventory.RoleExchange, inventory.RolePostgres, inventory.RoleMySQL, inventory.RoleOracle, inventory.RoleMongo,
-			inventory.RoleRedis, inventory.RoleSAP, inventory.RoleDFSR, inventory.RoleEtcd, inventory.RoleDHCP, inventory.RoleCA, inventory.RoleWINS, inventory.RoleLDS, inventory.RoleFiles:
+		case inventory.RoleDC, inventory.RoleSQL, inventory.RoleExchange, inventory.RolePostgres, inventory.RoleMySQL, inventory.RoleOracle, inventory.RoleMongo, inventory.RoleDatabase,
+			inventory.RoleRedis, inventory.RoleSAP, inventory.RoleDFSR, inventory.RoleMirror, inventory.RoleEtcd, inventory.RoleDHCP, inventory.RoleCA, inventory.RoleWINS, inventory.RoleLDS, inventory.RoleFiles, inventory.RoleVMHost:
 		default:
 			continue
 		}
@@ -166,8 +166,8 @@ func (m *Manager) sourceMoment(j *Job, e *trace.Event) bool {
 		return m.groupTurnSaid(j, e.Ph)
 	case e.Step == "source.services" && e.Ph == trace.PhStart && e.F["stop"] != nil && j.final:
 		// (Its word that they are stopped can be faster than this.)
-		if !j.SrcSvcHeard {
-			j.servicesStopping()
+		if !j.SrcSvcHeard || directoryNamed(j) && !containsFold(j.SrcSvcStopped, inventory.DirectoryService) {
+			j.servicesStopping() // (a domain controller's directory service comes later than the others)
 		}
 		if j.SvcDownAt != nil && e.F["still"] != nil {
 			return false // they have been since an earlier try
@@ -178,9 +178,7 @@ func (m *Manager) sourceMoment(j *Job, e *trace.Event) bool {
 		changed := false
 		if j.WritesPaused != nil {
 			j.WritesPaused = nil
-			if strings.HasPrefix(j.Detail, finalRunning+"; ") {
-				j.Detail = finalRunning
-			}
+			j.finalAlone()
 			changed = true
 		}
 		if j.final && j.FinalMoment != nil && j.FinalLetGo == nil {
@@ -188,16 +186,30 @@ func (m *Manager) sourceMoment(j *Job, e *trace.Event) bool {
 			changed = true
 		}
 		return changed
-	case e.Ph == trace.PhOK && momentSteps[e.Step] != "" && j.final:
+	case e.Ph == trace.PhOK && momentSteps[e.Step] != "" && !j.final:
+		return openSaid(j, e.DurMS)
+	case e.Ph == trace.PhOK && momentSteps[e.Step] != "":
 		late, _ := e.F["late"].(bool)
 		switch {
-		case e.Step == "source.open" && comesLate(e):
+		case comesLate(e):
 			m.groupMomentLate(j)
-			return false
+			if of, _ := e.F["late_of"].(string); of == "" || j.FinalMoment != nil {
+				return false
+			}
+			// A Windows machine: its shadow copies are of now, and only the
+			// volumes without one (late_of) come later. It ran on from the first;
+			// what stands behind it in a group waits for the last.
+			at = madeAt(e, at)
+			j.FinalMoment = &at
+			return true
 		case e.Step == "source.moment":
 			mm := momentOf(e)
 			if mm == nil {
 				return false
+			}
+			if mm.Of != "" {
+				m.groupMoment(j, mm.At.UTC(), momentSteps[e.Step])
+				return true
 			}
 			if at = mm.At.UTC(); j.FinalMoment != nil && (j.WritesPaused != nil || j.FinalLetGo != nil && !at.After(*j.FinalLetGo)) {
 				return false // within a pause, which is the moment
@@ -208,9 +220,7 @@ func (m *Manager) sourceMoment(j *Job, e *trace.Event) bool {
 		case j.FinalMoment != nil:
 			return false
 		}
-		if ago, _ := e.F["made_s_ago"].(float64); ago > 0 && ago < 24*3600 {
-			at = at.Add(-time.Duration(ago * float64(time.Second))) // its shadow copies were made then
-		}
+		at = madeAt(e, at)
 		j.FinalMoment = &at
 		if e.Step == "source.freeze" {
 			j.WritesPaused = &at
@@ -222,6 +232,15 @@ func (m *Manager) sourceMoment(j *Job, e *trace.Event) bool {
 		return true
 	}
 	return false
+}
+
+// madeAt: when the shadow copies were made that a step says it made some time
+// before it ended at at.
+func madeAt(e *trace.Event, at time.Time) time.Time {
+	if ago, _ := e.F["made_s_ago"].(float64); ago > 0 && ago < 24*3600 {
+		return at.Add(-time.Duration(ago * float64(time.Second)))
+	}
+	return at
 }
 
 // pausedSinceText: what the job and its group say while the source's writes
@@ -248,7 +267,7 @@ func finalMomentsReset(j *Job, final bool) {
 // running (offAt zero, "keep"), how long it ran on after its final copy.
 // held: its writes stayed paused until then. m.mu held.
 func (m *Manager) recordRanOn(j *Job, offAt time.Time, held bool) {
-	if j.RanOn != nil || j.FinalMoment == nil || j.SrcOffFirst || j.SrcNetOffFirst || j.OffBeforeFinal != "" {
+	if j.RanOn != nil || j.FinalMoment == nil || j.SrcOffFirst || j.SrcNetOffFirst || j.OffBeforeFinal != "" || j.CutSrc == "was-off" {
 		return
 	}
 	src := m.Nodes[j.SourceNode]
@@ -258,18 +277,22 @@ func (m *Manager) recordRanOn(j *Job, offAt time.Time, held bool) {
 	how := j.after()
 	r := &RanOn{How: how, DB: ranOnRoles(j, src), Advice: ranOnAdvice(src)}
 	if j.SrcNetKeep && j.SrcNetShut != nil && !offAt.IsZero() {
+		but := ""
+		if inventory.HasRole(rolesOf(j), inventory.RoleVMHost) {
+			but = ", except through the virtual machines that it runs itself"
+		}
 		r.Kept, r.Net, r.From, r.To = true, true, *j.SrcNetShut, offAt
 		r.Seconds = offAt.Sub(r.From).Seconds()
 		j.RanOn = r
 		if netEnds(j) {
 			r.Open = true
-			j.logStep(trace.Warn, "source.ran-on", trace.PhOK, fmt.Sprintf("the source served nobody after its final copy from %s until it began to shut down at %s (%s): its network was shut for everything but hcimig. "+
+			j.logStep(trace.Warn, "source.ran-on", trace.PhOK, fmt.Sprintf("the source served nobody after its final copy"+but+" from %s until it began to shut down at %s (%s): its network was shut for everything but hcimig. "+
 				"Windows opens it some seconds before its services and shares end: what they confirmed to a client in these seconds is not on the new VM", clockAt(r.From), clockAt(offAt), durWords(r.Seconds, nil)),
 				trace.F{"from": r.From, "to": offAt, "net_shut_s": int64(r.Seconds), "how": how, "net_ends": true})
 			return
 		}
-		j.logStep(trace.Info, "source.ran-on", trace.PhOK, fmt.Sprintf("the source served nobody after its final copy: its network was shut for everything but hcimig from %s until it was %s at %s (%s)",
-			clockAt(r.From), offWord(how), clockAt(offAt), durWords(r.Seconds, nil)), trace.F{"from": r.From, "to": offAt, "net_shut_s": int64(r.Seconds), "how": how})
+		j.logStep(trace.Info, "source.ran-on", trace.PhOK, fmt.Sprintf("the source served nobody after its final copy"+but+": its network was shut for everything but hcimig from %s until it was %s at %s (%s)",
+			clockAt(r.From), j.offWord(how), clockAt(offAt), durWords(r.Seconds, nil)), trace.F{"from": r.From, "to": offAt, "net_shut_s": int64(r.Seconds), "how": how})
 		return
 	}
 	if held {
@@ -279,7 +302,7 @@ func (m *Manager) recordRanOn(j *Job, offAt time.Time, held bool) {
 		r.Seconds = offAt.Sub(r.From).Seconds()
 		j.RanOn = r
 		j.logStep(trace.Info, "source.ran-on", trace.PhOK, fmt.Sprintf("the source did not run on after its final copy: its writes stayed paused from %s until it was %s at %s (%s)",
-			clockAt(r.From), offWord(how), clockAt(offAt), durWords(r.Seconds, nil)), trace.F{"from": r.From, "to": offAt, "paused_s": int64(r.Seconds), "how": how})
+			clockAt(r.From), j.offWord(how), clockAt(offAt), durWords(r.Seconds, nil)), trace.F{"from": r.From, "to": offAt, "paused_s": int64(r.Seconds), "how": how})
 		return
 	}
 	r.From = *j.FinalMoment
@@ -300,7 +323,7 @@ func (m *Manager) recordRanOn(j *Job, offAt time.Time, held bool) {
 	r.Seconds = offAt.Sub(r.From).Seconds()
 	r.Said = how == "shutdown" && agentInside(src) && !(j.offWatch.useful() && j.offWatch.misses > 0)
 	j.RanOn = r
-	text := fmt.Sprintf("the source went on running for about %s after its final copy (from about %s to about %s, when it was %s)", durWords(r.Seconds, nil), clockAt(r.From), clockAt(notBefore(offAt)), offWord(how))
+	text := fmt.Sprintf("the source went on running for about %s after its final copy (from about %s to about %s, when it was %s)", durWords(r.Seconds, nil), clockAt(r.From), clockAt(notBefore(offAt)), j.offWord(how))
 	if r.Said {
 		text = fmt.Sprintf("the source went on running for at least %s after its final copy (from about %s until it had shut down, some time after %s)", durWords(r.Seconds, nil), clockAt(r.From), clockAt(offAt))
 	}
@@ -339,9 +362,9 @@ func (m *Manager) ranOnUntilOff(j *Job) {
 	m.recordRanOn(j, off.UTC(), j.srcOffHeld)
 }
 
-func offWord(how string) string {
+func (j *Job) offWord(how string) string {
 	if how == "disconnect" {
 		return "off the network"
 	}
-	return "shut down"
+	return j.switchedOff()
 }

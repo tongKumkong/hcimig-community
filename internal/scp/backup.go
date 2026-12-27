@@ -35,6 +35,9 @@ type BackupSupport struct {
 	Versions   []string // kit versions the platform speaks, e.g. "6.10.0", "6.12.0"
 }
 
+// ErrClearOnly: the disks are to be read encrypted only, and this SCP cannot.
+var ErrClearOnly = errors.New("this SCP offers its VMs' disks only without encryption, and this connection is read encrypted only. Install hcimig's agent inside the VMs, which always encrypts, or switch off \"Read disks encrypted only\" at the connection")
+
 // Encrypted reports whether the disk port can be opened with TLS.
 func (b BackupSupport) Encrypted() bool {
 	for _, t := range b.Transports {

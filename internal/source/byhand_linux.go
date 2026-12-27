@@ -10,8 +10,21 @@ import (
 )
 
 func localByHand(listens []inventory.Listen) []inventory.ByHand {
-	return runsByHand("/", listens, systemdShow(), time.Now())
+	return runsByHand("/", listens, systemdShow(), time.Now(), UpFor())
 }
+
+// OwnServices: the services of this machine's own programs that run now: auto start
+// with the system, hand were started by somebody, in that order. stopped: those that
+// hcimig itself stopped for this final copy.
+func OwnServices(stopped []string) (auto, hand []string) {
+	show := systemdShow()
+	if show == nil {
+		return nil, nil
+	}
+	return parted(unitsRun("/", show, UpFor(), stopped), ofCluster("/"))
+}
+
+func localNotMounted() []string { return notMounted("/") }
 
 // systemdShow asks this machine's systemd, nil where there is none.
 func systemdShow() func(args ...string) string {

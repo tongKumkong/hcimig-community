@@ -112,17 +112,95 @@ func (cp *createPace) observe(took time.Duration, failed bool, ceil int) {
 	}
 }
 
-// autoStartTick starts the creation of the new VMs of machines saved with
-// "Save and start", in their line per platform. m.mu held.
+// ordered: j's new VM is to be made without another word of a person: saved
+// with "Save and start", or its creation was ordered and has not ended.
+func (j *Job) ordered() bool { return j.State == "new" && (j.AutoStart || j.Creating != nil) }
+
+// mayProvision: whether j's new VM can be made. A second one is never made beside
+// it, nor beside what a creation that failed may have left. One that somebody
+// deleted on the platform before it ever reported in counts no more. m.mu held;
+// released while the platform is asked.
+func (m *Manager) mayProvision(j *Job) error {
+	if j.State != "new" && j.State != "failed" {
+		return fmt.Errorf("no new VM can be created now: this machine is %s", stateWords(j.State))
+	}
+	if j.HalfMadeVM != "" && j.VM == nil {
+		return fmt.Errorf("the last try may have left a half-made VM (id %s, named %q) on %s. Delete it first (Delete the half-made VM, on the machine's page), then create the VM again",
+			j.HalfMadeVM, specName(j), platformWord(m.driverName(j)))
+	}
+	if j.State == "new" || j.VM == nil || m.manualDest(j) {
+		return nil // new: a VM it has was made and not started before the manager ended
+	}
+	vm := *j.VM
+	if drv, err := m.driverFor(j); err == nil && j.Receiver == "" && len(j.Passes) == 0 && m.newVMGone(j, drv) {
+		return nil
+	}
+	// Until 2026-12-26 another one was made beside it, and the first
+	// with all that was copied stayed on the platform unnoticed.
+	return fmt.Errorf("this machine has its new VM already (%s, id %s). To have it report in again, start it from the boot image again. For another VM, remove the machine together with this one and set it up anew", orText(vm.Name, j.Name), vm.ID)
+}
+
+// provisionNow carries out a person's order to make j's new VM: at once, not in
+// the line. The order stands (Creating) until the VM is made or its creation has
+// failed: one that only has to wait is no error, and goes on by itself
+// (autoStartTick), also after a restart of the manager. m.mu held.
+func (m *Manager) provisionNow(j *Job) error {
+	at := time.Now().UTC()
+	j.Creating, j.autoRunning = &at, true
+	defer func() { j.autoRunning = false }()
+	if j.State == "failed" && j.VM == nil {
+		j.State, j.Detail, j.FailedStep = "new", "", ""
+	}
+	m.save()
+	err := m.provision(j)
+	if err == nil || m.notCreated(j, m.createPaceOf(m.createKey(j)), err) {
+		return nil
+	}
+	return err
+}
+
+// notCreated writes down why j's new VM is not there yet. waits: the machine has
+// not failed, and it goes on by itself: the platform is still making the VM, does
+// not answer, or has no room for it. m.mu held.
+func (m *Manager) notCreated(j *Job, cp *createPace, err error) (waits bool) {
+	var making errMaking
+	var room errNoRoom
+	switch {
+	case errors.As(err, &making):
+		j.Detail = making.msg
+	case errors.Is(err, dest.ErrNoAnswer) && j.State == "new":
+		m.destSilent(j, cp, err)
+	case errors.As(err, &room):
+		j.capHeldUntil = time.Now().Add(capacityRecheck)
+		if j.Detail != room.Error() {
+			j.Detail = room.Error()
+			j.logStep(trace.Warn, "provision.check", trace.PhSkip, room.Error(), nil)
+		}
+	default:
+		j.Creating = nil
+		m.provisionFailed(j, err)
+		m.save()
+		return false
+	}
+	m.save()
+	return true
+}
+
+// autoStartTick starts the creation of the new VMs that are to be made without
+// another word (ordered), in their line per platform. One that was asked for
+// already is looked for meanwhile, without a place in that line. m.mu held.
 func (m *Manager) autoStartTick() {
 	now := time.Now()
 	var line []*Job
 	for _, j := range m.Jobs {
-		if !j.AutoStart || j.State != "new" || j.autoRunning || j.busy != "" || j.Paused {
+		if !j.ordered() || j.autoRunning || j.busy != "" || j.Paused || j.Creating == nil && m.srcPutBack(j) {
 			continue
 		}
 		if d := m.Dests[j.Destination]; d == nil || d.Driver == "manual" {
 			continue // a person creates that VM
+		}
+		if j.AskedVM != nil && now.Before(j.AskedVM.next) {
+			continue // looked for a moment ago
 		}
 		line = append(line, j)
 	}
@@ -140,17 +218,20 @@ func (m *Manager) autoStartTick() {
 	for _, j := range line {
 		k := m.createKey(j)
 		cp := m.createPaceOf(k)
-		if now.Before(j.capHeldUntil) || now.Before(j.lookAgain) || now.Before(cp.silentUntil) || cp.running >= cp.at(m.createCeil()) {
+		look := j.AskedVM != nil && j.VM == nil && cp.silentUntil.IsZero()
+		if !look && (now.Before(j.capHeldUntil) || now.Before(cp.silentUntil) || cp.running >= cp.at(m.createCeil())) {
 			if _, ok := waiting[k]; !ok {
 				order = append(order, k)
 			}
 			waiting[k] = append(waiting[k], j)
 			continue
 		}
-		cp.running++
+		if !look {
+			cp.running++
+		}
 		j.autoRunning = true
 		j.QueueFor, j.QueuePos, j.QueueLen, j.queueKey = "", 0, 0, ""
-		go m.autoProvision(j.ID, k)
+		go m.autoProvision(j.ID, k, !look)
 	}
 	for _, k := range order {
 		js := waiting[k]
@@ -166,7 +247,7 @@ func (m *Manager) autoStartTick() {
 			}
 			j.QueueFor, j.QueuePos, j.QueueLen, j.queueKey = what, i+1, len(js), k
 			switch {
-			case strings.HasPrefix(j.Detail, silentWaits) && (silent || now.Before(j.lookAgain)):
+			case strings.HasPrefix(j.Detail, silentWaits) && silent:
 				// says it itself, with the platform's words
 			case silent:
 				j.Detail = fmt.Sprintf("waits for its new VM to be created: place %d of %d in the line for %s, which does not answer at the moment. Nothing has failed: it goes on by itself", i+1, len(js), j.Destination)
@@ -178,7 +259,9 @@ func (m *Manager) autoStartTick() {
 	}
 }
 
-func (m *Manager) autoProvision(id, key string) {
+// autoProvision makes the new VM of job id, or goes on with one that was asked
+// for or made before. placed: it has a place among those created at once.
+func (m *Manager) autoProvision(id, key string, placed bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cp := m.createPaceOf(key)
@@ -186,7 +269,9 @@ func (m *Manager) autoProvision(id, key string) {
 	started := time.Now()
 	failed, counted := false, true
 	defer func() {
-		cp.running--
+		if placed {
+			cp.running--
+		}
 		if counted {
 			cp.observe(time.Since(started), failed, m.createCeil())
 		}
@@ -208,43 +293,30 @@ func (m *Manager) autoProvision(id, key string) {
 		counted = false
 		return
 	}
-	j.logStep(trace.Info, "job.auto-start", trace.PhStart, "Save and start: the new VM is created now, and the first copy starts when it reports in", nil)
+	taken := j.AskedVM != nil || j.VM != nil
+	switch {
+	case taken:
+		// It goes on with that VM: findAsked and provision say so.
+	case j.AutoStart:
+		j.logStep(trace.Info, "job.auto-start", trace.PhStart, "Save and start: the new VM is created now, and the first copy starts when it reports in", nil)
+	case j.Creating != nil:
+		j.logStep(trace.Info, "provision.create", trace.PhStart, "the new VM that was ordered at "+clockAt(*j.Creating)+" is created now", nil)
+	}
 	err := m.provision(j)
-	if errors.Is(err, dest.ErrNoAnswer) && m.Jobs[id] == j && j.State == "new" {
-		counted = false
-		m.destSilent(j, cp, err)
-		m.save()
+	if !errors.Is(err, dest.ErrNoAnswer) || m.Jobs[id] != j || j.State != "new" {
+		cp.silentUntil = time.Time{} // it answers
+	}
+	if err == nil {
+		counted = !taken // how long a creation takes is not known from it
 		return
 	}
-	cp.silentUntil = time.Time{} // it answers
-	if err != nil {
-		if m.Jobs[id] != j {
-			counted = false
-			return // removed meanwhile
-		}
-		var late errNotShown
-		if errors.As(err, &late) {
-			counted = false
-			m.notShown(j, late)
-			m.save()
-			return
-		}
-		var room errNoRoom
-		if errors.As(err, &room) {
-			// Not a failure of the platform: the machine waits for room.
-			counted = false
-			j.capHeldUntil = time.Now().Add(capacityRecheck)
-			if j.Detail != room.Error() {
-				j.Detail = room.Error()
-				j.logStep(trace.Warn, "provision.check", trace.PhSkip, room.Error(), nil)
-			}
-			m.save()
-			return
-		}
-		failed = true
-		m.provisionFailed(j, err)
-		m.save()
+	if m.Jobs[id] != j {
+		counted = false
+		return // removed meanwhile
 	}
+	// Waiting says nothing of the platform's pace.
+	waits := m.notCreated(j, cp, err)
+	counted, failed = !waits, !waits
 }
 
 // errNoRoom: the datastore has no room for one more new VM now.
@@ -314,7 +386,7 @@ func (m *Manager) committedOn(same func(*Job) bool, j *Job) (mb int64, n int) {
 		if copied {
 			continue // its data is on the datastore already: in the free space
 		}
-		mb += (leftToWrite(o) + 1<<20 - 1) >> 20
+		mb += (m.leftToWrite(o) + 1<<20 - 1) >> 20
 		n++
 	}
 	return mb, n
@@ -325,9 +397,10 @@ func (m *Manager) committedOn(same func(*Job) bool, j *Job) (mb int64, n int) {
 // (and so no longer in its free space): counting the full size until the
 // copy ended counted it twice. Where the source's platform says which areas
 // were never written (ReadLeft), only the rest can still come. Without a
-// running pass it is the full size: the safe side. m.mu held.
-func leftToWrite(j *Job) int64 {
-	full := diskOf(j.Spec) << 20
+// running pass it is the full size: the safe side. No copy writes on the
+// disks that are to be new and empty. m.mu held.
+func (m *Manager) leftToWrite(j *Job) int64 {
+	full := diskOf(j.Spec)<<20 - m.emptySize(j)
 	p := j.Progress
 	if p == nil || j.State != "syncing" || p.TotalSize <= 0 || p.TotalDone < 0 {
 		return full
@@ -381,7 +454,7 @@ func (m *Manager) planned(j *Job) []*Job {
 			passed = append(passed, o)
 		case o.autoRunning || o.busy != "" || o == j:
 			run = append(run, o)
-		case o.AutoStart:
+		case o.ordered():
 			line = append(line, o)
 		}
 	}

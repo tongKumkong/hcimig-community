@@ -75,6 +75,7 @@ func TestTheCopiedAgentIsNotTheSource(t *testing.T) {
 func TestTheNewSecretComesBeforeTheOrderToGoOff(t *testing.T) {
 	m, src, j := copiedWorld(t)
 	m.mu.Lock()
+	j.Destination = "manual" // a person starts the new VM: hcimig need not be able to
 	j.State, j.SourceAfter, j.Passes = "cutover", "disconnect", []Pass{{Final: true, Start: time.Now().Add(-time.Minute)}}
 	j.VM = &dest.VM{ID: "vm-new", MACs: []string{"fe:fc:fe:00:00:51"}}
 	id, secret, from := src.ID, src.Secret, len(src.queue)
@@ -140,7 +141,9 @@ func TestASourceSetBackAfterACutoverIsNotItsNewVM(t *testing.T) {
 		{"the source, by its hardware", "dmi=1111;mid=1", []string{newMAC}, true, machine("dmi=1111;mid=1", srcMAC), "this machine is the source app01 as it was", "set-back", true},
 		{"the source, by its card", "", []string{newMAC}, true, machine("", srcMAC), "this machine is the source app01 as it was", "set-back", true},
 		{"a source that was kept, with nothing under way", "dmi=1111;mid=1", []string{newMAC}, false, machine("dmi=1111;mid=1", srcMAC), "this machine is the source app01 as it was", "set-back", true},
-		{"the new VM, whose cards are not known", "dmi=1111;mid=1", nil, true, machine("dmi=2222;mid=1", newMAC), "this is the migrated copy of", "copied-agent", false},
+		{"the new VM, by its card", "dmi=1111;mid=1", []string{newMAC}, true, machine("dmi=2222;mid=1", newMAC), "this is the migrated copy of", "copied-agent", false},
+		{"the new VM, whose cards are not known", "dmi=1111;mid=1", nil, true, machine("dmi=2222;mid=1", newMAC), "or a clone of the old machine", "copied-agent", false},
+		{"a clone of the source", "dmi=1111;mid=1", []string{newMAC}, true, machine("dmi=3333;mid=1", "fe:fc:fe:00:00:99"), "or a clone of the old machine", "copied-agent", false},
 		{"one that has the address of both", "", []string{srcMAC}, true, machine("", srcMAC), "this machine is either the source app01 as it was", "set-back", true},
 		{"one that has the address of both, with nothing under way", "", []string{srcMAC}, false, machine("", srcMAC), "this machine is either the source app01 as it was", "copied-agent", false},
 	} {

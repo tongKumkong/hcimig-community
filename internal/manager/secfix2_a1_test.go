@@ -381,8 +381,8 @@ func TestSecfixA1ReleaseHoldNeedsTheWholeWave(t *testing.T) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		j.State = "done"
-		j.Check = &AfterCheck{State: checkLook, Why: "network not given back"}
-		m.waveHoldBy(j, "network not given back")
+		j.Check = &AfterCheck{State: checkPending}
+		m.checkRow(j, rowCards, rowLook, "network not given back")
 		if m.Waves["wave-alpha"].Hold == nil {
 			t.Fatalf("no hold")
 		}
@@ -435,6 +435,14 @@ func TestSecfixA1ReleaseHoldNeedsTheWholeWave(t *testing.T) {
 	if !held() {
 		t.Errorf("released")
 	}
+
+	// It does not hold the wave, and would once the one that does is put right.
+	code, _ = w.call("POST", "/api/waves/wave-alpha/release-hold", m.Admin, "{}")
+	a1Status(t, "admin release", code, 200)
+	hold(jA)
+	hold(jB)
+	code, _ = w.call("POST", "/api/waves/wave-alpha/release-hold", w.opA, "{}")
+	a1Status(t, "operator release while a machine outside its scope needs a look too", code, 403)
 }
 
 // A wave's detail, the list of waves and the summary count and name only

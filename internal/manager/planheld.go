@@ -17,7 +17,8 @@ const causePlanHeld = "plan-held"
 
 // planHold: why the cutover planned for j, its own or its application group's,
 // would not start as the machine is now, by what only a person settles ("":
-// nothing is planned, or nothing is in the way). m.mu held.
+// nothing is planned, or nothing is in the way): on the machine's page, or on the
+// card of its destination's connection (platLocked). m.mu held.
 func (m *Manager) planHold(j *Job) string {
 	if j.State == "done" || j.State == "cutover" || j.ThenCutover || j.Paused || j.Claimed != nil {
 		return ""
@@ -25,7 +26,18 @@ func (m *Manager) planHold(j *Job) string {
 	if at := m.plannedAt(j); at == nil || at.IsZero() {
 		return ""
 	}
-	return m.toDecide(j)
+	if why := m.toDecide(j); why != "" {
+		return why
+	}
+	return m.platLocked(j)
+}
+
+// decides: j is copied, no cutover is planned for it, and one ordered now would be
+// refused until a person has decided something on its page. The list calls it ready,
+// and says this beside it: known before the evening of the cutover, not then. Where one
+// is planned the row says that this one will not start (planHeld). m.mu held.
+func (m *Manager) decides(j *Job) bool {
+	return j.State == "synced" && j.PlanHeld == "" && m.toDecide(j) != ""
 }
 
 // planHeldLook keeps Job.PlanHeld and says in the record when that begins and
@@ -36,7 +48,10 @@ func (m *Manager) planHeldLook(j *Job) {
 	if why == was {
 		return
 	}
-	j.PlanHeld = why
+	j.PlanHeld, j.PlanHeldCard = why, ""
+	if why != "" && why == m.platLocked(j) {
+		j.PlanHeldCard = m.connOf(j).Name
+	}
 	if at := m.plannedAt(j); at != nil && !sameWait(why, was) {
 		when, all := at.Format("2006-01-02 15:04 MST"), ""
 		if j.CutoverPlan == nil {

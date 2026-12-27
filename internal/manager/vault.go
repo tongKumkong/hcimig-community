@@ -60,10 +60,15 @@ func (m *Manager) keepSignins() bool { return !m.Options.ForgetSignins && !m.cfg
 
 func (m *Manager) vaultKey(create bool) ([]byte, error) {
 	kp, _ := m.vaultPaths()
-	b, err := os.ReadFile(kp)
+	return keyFile(kp, create)
+}
+
+// keyFile reads a key of 32 bytes, and makes it where there is none yet.
+func keyFile(path string, create bool) ([]byte, error) {
+	b, err := os.ReadFile(path)
 	if err == nil {
 		if len(b) != 32 {
-			return nil, fmt.Errorf("%s is not a sign-in key (%d bytes)", filepath.Base(kp), len(b))
+			return nil, fmt.Errorf("%s is not a key (%d bytes)", filepath.Base(path), len(b))
 		}
 		return b, nil
 	}
@@ -74,11 +79,11 @@ func (m *Manager) vaultKey(create bool) ([]byte, error) {
 	if _, err := io.ReadFull(rand.Reader, b); err != nil {
 		return nil, err
 	}
-	tmp := kp + ".tmp"
+	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b, 0o600); err != nil {
 		return nil, err
 	}
-	return b, os.Rename(tmp, kp)
+	return b, os.Rename(tmp, path)
 }
 
 // vaultAAD ties a kept password to the place and account it is for: an

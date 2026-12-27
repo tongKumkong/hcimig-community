@@ -298,7 +298,7 @@ func planRowSame(a, b *planlist.Row) bool {
 		return t.Unix()
 	}
 	if a.Name != b.Name || a.Wave != b.Wave || a.Group != b.Group || a.Order != b.Order || a.Destination != b.Destination || a.Datastore != b.Datastore ||
-		a.Owner != b.Owner || a.Note != b.Note || ta(a.WindowStart) != ta(b.WindowStart) || ta(a.WindowEnd) != ta(b.WindowEnd) || len(a.NetworkMap) != len(b.NetworkMap) ||
+		a.Owner != b.Owner || a.Note != b.Note || a.NewAddress != b.NewAddress || a.NewGateway != b.NewGateway || a.NewDNS != b.NewDNS || ta(a.WindowStart) != ta(b.WindowStart) || ta(a.WindowEnd) != ta(b.WindowEnd) || len(a.NetworkMap) != len(b.NetworkMap) ||
 		a.OS != b.OS || a.Power != b.Power || a.Disks != b.Disks || a.ProvisionedMB != b.ProvisionedMB || a.Cluster != b.Cluster || a.Folder != b.Folder ||
 		strings.Join(a.Flags, ",") != strings.Join(b.Flags, ",") {
 		return false
@@ -567,14 +567,18 @@ type planItem struct {
 	Decided     string            `json:"decided,omitempty"`
 	Datastore   string            `json:"datastore,omitempty"`
 	Networks    map[string]string `json:"networks,omitempty"`
+	Addresses   []CardChoice      `json:"addresses,omitempty"` // of the new VM of a machine to be added
 	Group       string            `json:"group,omitempty"`
 	Order       int               `json:"order,omitempty"`
 	Verdict     string            `json:"verdict,omitempty"`
+	Off         bool              `json:"off,omitempty"` // to be added, and switched off now
 	Changes     []string          `json:"changes,omitempty"`
 	Reason      string            `json:"reason,omitempty"`
 	Notes       []string          `json:"notes,omitempty"`
 	own         *batchOwn
 	jobPlan     *JobPlan
+	addrs       []CardChoice // the addresses of its new VM, where the list changes them
+	addrsErr    error
 }
 
 // planWave is a wave the list names.
@@ -613,6 +617,7 @@ type planOutcome struct {
 	Counts     map[string]int `json:"counts"`
 	Waves      []planWave     `json:"waves"`
 	Adds       []planDest     `json:"destinations"`
+	Off        int            `json:"off"`   // of those to be added: switched off now
 	Total      int            `json:"total"` // items after the filter
 	Page       int            `json:"page"`
 	PageSize   int            `json:"page_size"`
@@ -690,12 +695,25 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 	}
 	waves := map[string]*planWaveAcc{}
 	dests := map[string]*planDest{}
-	taken := map[int]string{} // VM -> the row that names it
+	taken := map[int]string{}    // VM -> the row that names it
+	gives := map[string]string{} // a new address at a destination -> the row that gives it
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.keepGiven()()
 	added := m.addedOf(c.Name)
 	rulesAny := m.Mappings.any()
+	moves := map[*Job]bool{} // their new address changes with this list, so another may get it
+	for i := range rows {
+		if given, _ := listAddresses(&rows[i]); len(given) > 0 && (len(only) == 0 || only[rows[i].Wave]) {
+			if idx, _, _ := x.match(&rows[i]); idx >= 0 {
+				if j := m.Jobs[added[l.Rows[idx].Ref]]; j != nil {
+					left, _ := m.listChanges(j, given)
+					moves[j] = len(left) > 0
+				}
+			}
+		}
+	}
 	for i := range rows {
 		r := &rows[i]
 		if len(only) > 0 && !only[r.Wave] {
@@ -738,6 +756,18 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 		}
 		if len(r.Problems) > 0 {
 			it.Notes = append(it.Notes, "not read from the list: "+strings.Join(r.Problems, "; "))
+		}
+		given, err := listAddresses(r)
+		if err != nil {
+			it.Notes = append(it.Notes, listAddressNo+err.Error())
+		}
+		for _, g := range given {
+			ip, _, _ := strings.Cut(g.Address, "/")
+			if at := r.Destination + " " + ip; ip != "" && gives[at] != "" {
+				it.Notes = append(it.Notes, fmt.Sprintf("the row %q of the list has the same new address, %s", gives[at], ip))
+			} else {
+				gives[at] = r.Name
+			}
 		}
 		wantPlan := &JobPlan{List: p.ID, Key: r.Key, Group: r.Group, Order: r.Order, Owner: r.Owner, Note: r.Note}
 		if g := strings.TrimSpace(r.Group); limited && g != "" {
@@ -788,6 +818,15 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 					}
 				}
 			}
+			if left, words := m.listChanges(j, given); len(left) > 0 {
+				var ns *needSCP // asked when it is applied
+				var twice *givenTwice
+				if _, _, err := m.checkAddresses(j, left); err != nil && !errors.As(err, &ns) && !(errors.As(err, &twice) && moves[twice.by]) {
+					it.Notes = append(it.Notes, listAddressNo+m.givenFor(a, err).Error())
+				} else {
+					it.Changes, it.addrs = append(it.Changes, words...), left
+				}
+			}
 			if it.own != nil {
 				m.planWaveCount(waves, r, limited)
 			}
@@ -823,7 +862,7 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 				waveT = w.Target
 			}
 		}
-		own := &batchOwn{wave: r.Wave, plan: wantPlan}
+		own := &batchOwn{wave: r.Wave, plan: wantPlan, addrs: given}
 		if !planSays {
 			own.plan = &JobPlan{List: p.ID, Key: r.Key}
 		}
@@ -895,7 +934,10 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 		if v.ManagedBy != "" {
 			it.Notes = append(it.Notes, managedNote(v.ManagedBy))
 		}
-		it.own = own
+		it.own, it.Addresses = own, given
+		if it.Off = c.Kind != "hci" && powerSays(v.Power) == "off"; it.Off {
+			out.Off++
+		}
 		m.planWaveCount(waves, r, limited)
 		d := dests[it.Destination]
 		if d == nil {
@@ -918,6 +960,81 @@ func (m *Manager) planOutcomeOf(p *PlanList, rows []planlist.Row, req planReq, a
 	sort.Slice(out.Adds, func(i, j int) bool { return out.Adds[i].Destination < out.Adds[j].Destination })
 	return out, nil
 }
+
+// listAddresses: what a row of a list says of the new VM's addresses, checked as far as
+// that is possible without the machine.
+func listAddresses(r *planlist.Row) (out []CardChoice, err error) {
+	l, err := r.NewAddrs()
+	for _, a := range l {
+		c := CardChoice{Card: a.Card, CardAddress: CardAddress{Address: a.Address, Gateway: a.Gateway, DNS: a.DNS}}
+		if _, err := cleanAddress(c.CardAddress); err != nil {
+			return nil, fmt.Errorf("card %d: %v", a.Card, err)
+		}
+		out = append(out, c)
+	}
+	return out, err
+}
+
+// listChanges: the cards for which a list says something else than the new VM of j gets
+// now, and the changes in the words of its columns. A gateway or DNS servers that the
+// list leaves out stay. m.mu held.
+func (m *Manager) listChanges(j *Job, given []CardChoice) (left []CardChoice, words []string) {
+	all := m.chosenAddrs(j)
+	over := j.State == "cutover" || j.State == "done"
+	for _, g := range given {
+		of := ""
+		if m.newCards(j) > 1 {
+			of = fmt.Sprintf(" (card %d)", g.Card)
+		}
+		say := func(col, was, now string) {
+			words = append(words, fmt.Sprintf("%s%s: %s -> %s", col, of, orText(was, "none"), now))
+		}
+		var c chosen
+		had := g.Card >= 1 && g.Card <= len(all) && all[g.Card-1] != nil
+		if had {
+			c = *all[g.Card-1]
+		}
+		was := ""
+		if had {
+			was = c.text()
+		} else if j.NewAddrs != nil {
+			was = planlist.AsSource
+		}
+		if g.Address == "" {
+			if had || was == "" && !over {
+				say("new_address", was, planlist.AsSource)
+				left = append(left, g)
+			}
+			continue
+		}
+		want, err := cleanAddress(g.CardAddress)
+		if err != nil {
+			continue // listAddresses has said it
+		}
+		n := len(words)
+		if want.Address != was {
+			say("new_address", was, want.Address)
+		} else {
+			want.Gateway = orText(want.Gateway, c.gw)
+			if len(want.DNS) == 0 {
+				want.DNS = c.dns
+			}
+		}
+		if want.Gateway != "" && want.Gateway != c.gw {
+			say("new_gateway", c.gw, want.Gateway)
+		}
+		if d := strings.Join(want.DNS, " "); d != "" && d != strings.Join(c.dns, " ") {
+			say("new_dns", strings.Join(c.dns, " "), d)
+		}
+		if len(words) > n {
+			left = append(left, CardChoice{Card: g.Card, CardAddress: want})
+		}
+	}
+	return left, words
+}
+
+// listAddressNo begins the note on a new address that cannot be taken as the list has it.
+const listAddressNo = "the new address in the list is not used: "
 
 // planWords: what a list says about a machine, for its record.
 func planWords(p *JobPlan, wave string) string {
@@ -1031,8 +1148,8 @@ func (o *planOutcome) page(req planReq) {
 // planSetup is the set-up of a machine added from a list when the apply
 // names none: added and not started (a person, or its wave, starts it),
 // no schedule, the source left as it is at cutover, the system quiesced for
-// a copy, the new VM started at cutover.
-var planSetup = BatchSetup{Freeze: true, StartDest: true, Path: "auto"}
+// a copy, the new VM started at cutover unless the machine is switched off.
+var planSetup = BatchSetup{Freeze: true, StartDest: true, OffStaysOff: true, Path: "auto"}
 
 // planApply does what the preview said: makes the waves the list names
 // that are not there (an admin only), moves and updates the machines
@@ -1097,10 +1214,29 @@ func (m *Manager) planApply(r *http.Request, p *PlanList, rows []planlist.Row, r
 		m.save()
 	}
 	m.mu.Unlock()
+	// 3. Their new addresses: one that another machine of the list gives up is free
+	// after that one's turn.
+	for again := true; again; {
+		again = false
+		for i := range out.all {
+			it := &out.all[i]
+			if it.addrs == nil {
+				continue
+			}
+			if _, it.addrsErr = m.SetAddresses(it.Job, it.addrs, a); it.addrsErr == nil {
+				it.addrs, again = nil, true
+			}
+		}
+	}
+	for i := range out.all {
+		if it := &out.all[i]; it.addrsErr != nil {
+			it.Notes = append(it.Notes, listAddressNo+it.addrsErr.Error())
+		}
+	}
 	for _, w := range out.WavesMade {
 		m.audit(r, "wave.create", w, trace.F{"from_list": p.ID})
 	}
-	// 3. The machines to add: one batch, each VM with what the list says
+	// 4. The machines to add: one batch, each VM with what the list says
 	// for it.
 	if len(refs) > 0 {
 		setup := planSetup

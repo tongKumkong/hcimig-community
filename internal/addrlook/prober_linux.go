@@ -3,6 +3,7 @@
 package addrlook
 
 import (
+	"encoding/binary"
 	"errors"
 	"net"
 	"os"
@@ -58,6 +59,45 @@ func (sysProber) Cards() ([]Card, error) {
 	return out, nil
 }
 
+// packetAuxdata: PACKET_AUXDATA, which says of each frame what was taken out of it.
+const packetAuxdata = 8
+
+// inVLANs makes a socket on the card take the ARP frames of all VLANs and say of each which one
+// it is from. A socket for ARP alone gets them too, without that: it has to be one for all
+// frames, of which a filter leaves the ARP.
+func inVLANs(fd, card int) error {
+	arp := []syscall.SockFilter{
+		*syscall.LsfStmt(syscall.BPF_LD|syscall.BPF_H|syscall.BPF_ABS, 12),
+		*syscall.LsfJump(syscall.BPF_JMP|syscall.BPF_JEQ|syscall.BPF_K, etherARP, 0, 1),
+		*syscall.LsfStmt(syscall.BPF_RET|syscall.BPF_K, 1600),
+		*syscall.LsfStmt(syscall.BPF_RET|syscall.BPF_K, 0),
+	}
+	if err := syscall.AttachLsf(fd, arp); err != nil {
+		return err
+	}
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_PACKET, packetAuxdata, 1); err != nil {
+		return err
+	}
+	// A card drops the frames of a VLAN that nobody told it of; this lets them in for as long as
+	// the socket is open. struct packet_mreq: the card, what is asked, no address.
+	mr := make([]byte, 16)
+	binary.LittleEndian.PutUint32(mr, uint32(card))
+	binary.LittleEndian.PutUint16(mr[4:], syscall.PACKET_MR_PROMISC)
+	return syscall.SetsockoptString(fd, syscall.SOL_PACKET, syscall.PACKET_ADD_MEMBERSHIP, string(mr))
+}
+
+// vlanIn: the VLAN whose number a received frame had. The kernel takes it out of the frame and
+// says it beside it (struct tpacket_auxdata). 0: none.
+func vlanIn(aux []byte) int {
+	l, _ := syscall.ParseSocketControlMessage(aux)
+	for _, m := range l {
+		if d := m.Data; m.Header.Level == syscall.SOL_PACKET && m.Header.Type == packetAuxdata && len(d) >= 18 && d[0]&0x10 != 0 { // TP_STATUS_VLAN_VALID
+			return int(binary.LittleEndian.Uint16(d[16:])) & 0xfff
+		}
+	}
+	return 0
+}
+
 func carrier(name string) string {
 	b, err := os.ReadFile("/sys/class/net/" + name + "/carrier")
 	if err != nil {
@@ -68,20 +108,34 @@ func carrier(name string) string {
 
 // Ask sends the probe for every address tries times, spread over wait, and
 // collects the answers until wait has passed.
-func (sysProber) Ask(c Card, ips []net.IP, tries int, wait time.Duration) (map[string]net.HardwareAddr, error) {
+func (p sysProber) Ask(c Card, ips []net.IP, tries int, wait time.Duration) (map[string]net.HardwareAddr, error) {
+	out, _, err := p.Listen(c, ips, tries, wait)
+	return out, err
+}
+
+// Listen (Listener).
+func (sysProber) Listen(c Card, ips []net.IP, tries int, wait time.Duration) (out, wanted map[string]net.HardwareAddr, err error) {
 	ifi, err := net.InterfaceByName(c.Name)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	proto := htons(syscall.ETH_P_ARP)
-	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, int(proto))
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_RAW, 0) // it receives from Bind on
 	if err != nil {
-		return nil, errors.New("no raw socket for ARP: " + err.Error())
+		return nil, nil, errors.New("no raw socket for ARP: " + err.Error())
 	}
 	defer syscall.Close(fd)
-	if err := syscall.Bind(fd, &syscall.SockaddrLinklayer{Protocol: proto, Ifindex: ifi.Index}); err != nil {
-		return nil, errors.New("cannot use the card for ARP: " + err.Error())
+	takes := proto
+	if len(c.Tags) > 0 {
+		takes = htons(syscall.ETH_P_ALL)
+		if err := inVLANs(fd, ifi.Index); err != nil {
+			return nil, nil, errors.New("cannot ask in a VLAN: " + err.Error())
+		}
 	}
+	if err := syscall.Bind(fd, &syscall.SockaddrLinklayer{Protocol: takes, Ifindex: ifi.Index}); err != nil {
+		return nil, nil, errors.New("cannot use the card for ARP: " + err.Error())
+	}
+	defer hold(c.Name, ips)()
 	to := &syscall.SockaddrLinklayer{Protocol: proto, Ifindex: ifi.Index, Halen: 6}
 	copy(to.Addr[:], etherBroadcast)
 	if tries < 1 {
@@ -90,8 +144,8 @@ func (sysProber) Ask(c Card, ips []net.IP, tries int, wait time.Duration) (map[s
 	gap := wait / time.Duration(tries+1)
 	end := time.Now().Add(wait)
 	next, sent := time.Now(), 0
-	out := map[string]net.HardwareAddr{}
-	buf := make([]byte, 1600)
+	out, wanted = map[string]net.HardwareAddr{}, map[string]net.HardwareAddr{}
+	buf, aux := make([]byte, 1600), make([]byte, 128)
 	var sendErr error
 	for time.Now().Before(end) && len(out) < len(ips) {
 		if sent < tries && !time.Now().Before(next) {
@@ -99,7 +153,7 @@ func (sysProber) Ask(c Card, ips []net.IP, tries int, wait time.Duration) (map[s
 				if _, ok := out[ip.To4().String()]; ok {
 					continue
 				}
-				if f := Probe(c.MAC, ip); f != nil {
+				if f := inVLAN(Probe(c.MAC, ip), c.Tags[ip.To4().String()]); f != nil {
 					if err := syscall.Sendto(fd, f, 0, to); err != nil {
 						sendErr = err
 					}
@@ -118,21 +172,25 @@ func (sysProber) Ask(c Card, ips []net.IP, tries int, wait time.Duration) (map[s
 		}
 		tv := syscall.NsecToTimeval(d.Nanoseconds())
 		if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
-			return out, err
+			return out, wanted, err
 		}
-		n, _, err := syscall.Recvfrom(fd, buf, 0)
+		n, auxn, _, _, err := syscall.Recvmsg(fd, buf, aux, 0)
 		if err != nil {
 			if err == syscall.EAGAIN || err == syscall.EWOULDBLOCK || err == syscall.EINTR {
 				continue
 			}
-			return out, err
+			return out, wanted, err
 		}
-		if ip, mac, ok := Answer(buf[:n], c.MAC, ips); ok {
+		// The same address can be on a machine of another VLAN, which is not the one meant.
+		vlan := vlanIn(aux[:auxn])
+		if ip, mac, ok := Answer(buf[:n], c.MAC, ips); ok && vlan == c.Tags[ip.String()] {
 			out[ip.String()] = mac
+		} else if ip, mac, ok := wantedBy(buf[:n], c.MAC, ips); ok && vlan == c.Tags[ip.String()] {
+			lowest(wanted, ip, mac)
 		}
 	}
 	if len(out) == 0 && sendErr != nil {
-		return out, errors.New("the question could not be sent: " + sendErr.Error())
+		return out, wanted, errors.New("the question could not be sent: " + sendErr.Error())
 	}
-	return out, nil
+	return out, wanted, nil
 }

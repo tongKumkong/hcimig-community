@@ -179,6 +179,7 @@ type fakeKernel struct {
 	noRemap error
 	looks   [][]bool // the CPUs that each look at the buffers named
 	onLook  func()   // runs before one
+	isOld   bool     // a kernel without instances (perf_linux.go)
 }
 
 func newFake() *fakeKernel {
@@ -188,15 +189,26 @@ func newFake() *fakeKernel {
 
 func (k *fakeKernel) pipe() io.Reader { return k.pr }
 
+func (k *fakeKernel) old() bool { return k.isOld }
+
 // emit writes lines into the pipe as one chunk (the reader gets them in one
 // read, as long as they fit its buffer).
 func (k *fakeKernel) emit(lines ...string) {
 	k.pw.Write([]byte(strings.Join(lines, "\n") + "\n"))
 }
 
-func (k *fakeKernel) mark(msg string) error {
+func (k *fakeKernel) mark(msgs ...string) error {
+	for _, m := range msgs {
+		if err := k.markOne(m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (k *fakeKernel) markOne(msg string) error {
 	k.mu.Lock()
-	err, swallow, before, after := k.markErr, k.swallow, k.before, k.extra[msg]
+	err, before, after := k.markErr, k.before, k.extra[msg]
 	k.marks = append(k.marks, msg)
 	k.mu.Unlock()
 	if err != nil {
@@ -205,6 +217,9 @@ func (k *fakeKernel) mark(msg string) error {
 	if before != nil {
 		before(msg)
 	}
+	k.mu.Lock()
+	swallow := k.swallow
+	k.mu.Unlock()
 	if swallow {
 		return nil
 	}
@@ -761,6 +776,9 @@ func TestCommandsThatProgramsMakeThemselves(t *testing.T) {
 		t.Fatalf("small ones: %+v, can have written: %v", s, tr.OwnWrites("sda"))
 	}
 	k.emit(rq("8,0", "N", noPlace, 128))
+	for i := 0; i < 5000 && !tr.OwnWrites("sda"); i++ { // what is read during a cut counts for both sides of it
+		time.Sleep(time.Millisecond)
+	}
 	c = mustCut(t, tr)
 	if _, err := tr.Since("sda", s.Token); err == nil || !strings.Contains(err.Error(), "command of its own") || !tr.OwnWrites("sda") {
 		t.Fatalf("64 KiB at once: %v", err)
@@ -1182,4 +1200,72 @@ func TestAReplacedDeviceIsTrackedAnew(t *testing.T) {
 		t.Fatal("a disk the trace misses writes of was taken back")
 	}
 	_ = t5
+}
+
+// A kernel without instances names the moment of a cut by two marks. What it gives
+// before the first belongs to the generation that ends and to no other, so that no
+// pass reads again what the one before it has read; what it gives between them, to
+// both; and what it gives after the second, to the one that begins.
+func TestTheTwoMarksOfACut(t *testing.T) {
+	const mib = 1 << 20
+	for _, lose := range []bool{false, true} { // the first mark
+		tr, k, sys := startFake(t)
+		k.mu.Lock()
+		k.isOld = true
+		k.mu.Unlock()
+		t0 := mustCut(t, tr)
+		n := 0
+		k.mu.Lock()
+		k.before = func(m string) {
+			k.emit(bio("8,0", "W", uint64(n)*mib/512, 8), rq("8,0", "W", uint64(n)*mib/512, 8))
+			if n++; n == 2 != strings.HasPrefix(m, "hcimig-cut ") {
+				t.Errorf("mark %d of a cut: %q", n, m)
+			}
+			k.mu.Lock()
+			k.swallow = lose && n == 2
+			k.mu.Unlock()
+		}
+		k.mu.Unlock()
+		sys.counters(24, 0)
+		t1 := mustCut(t, tr)
+		k.mu.Lock()
+		k.before = nil
+		k.mu.Unlock()
+		k.emit(bio("8,0", "W", 3*mib/512, 8), rq("8,0", "W", 3*mib/512, 8))
+		sys.counters(32, 0)
+		mustCut(t, tr)
+		if n != 3 {
+			t.Errorf("%d marks for a cut, want 3", n)
+		}
+		want := []transfer.Extent{ext(0, 4096), ext(mib, 4096), ext(2*mib, 4096), ext(3*mib, 4096)}
+		if got, err := tr.Since("sda", t0); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("up to the second cut: %v (%v), want %v", got, err, want)
+		}
+		if want = want[2:]; lose { // the second has to do for both
+			want = want[1:]
+		}
+		if got, err := tr.Since("sda", t1); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("since the first cut: %v (%v), want %v", got, err, want)
+		}
+	}
+}
+
+// Volumes and RAID sets of a kernel without instances count what is written to
+// them, whatever queue/iostats says; another disk with a 0 there does not.
+func TestCountersOfOldVolumes(t *testing.T) {
+	for _, c := range []struct {
+		kind string
+		old  bool
+		ok   bool
+	}{{"dm", true, true}, {"md", true, true}, {"device", true, false}, {"dm", false, false}} {
+		k, sys := newFake(), newFakeSys(t)
+		k.isOld = c.old
+		sys.file("sda/queue/iostats", "0")
+		sys.file("sda/"+c.kind+"/x", "")
+		tr := newTracker(Config{SysBlock: sys.dir, DrainTimeout: 2 * time.Second, Settle: time.Millisecond}.withDefaults(), k, "boot-1")
+		if err := tr.Add("sda"); (err == nil) != c.ok {
+			t.Errorf("%+v: %v", c, err)
+		}
+		tr.Close()
+	}
 }

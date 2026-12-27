@@ -156,6 +156,9 @@ func TestStopTakesBackWhateverWaits(t *testing.T) {
 		{"the first copy of a new VM that has not reported in", rig(func(m *Manager, j *Job, src *Node) {
 			j.State, j.Passes, j.Receiver, j.AutoStart = "provisioned", nil, "", true
 		}), "[first-copy]", []string{"the first copy does not start by itself any more when the new VM reports in"}},
+		{"a new VM that was ordered and has no room yet", rig(func(m *Manager, j *Job, src *Node) {
+			j.State, j.Passes, j.Receiver, j.VM, j.Creating = "new", nil, "", nil, &since
+		}), "[creation]", []string{"the new VM is not created by itself any more"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m, j := c.rig(t)
@@ -256,6 +259,61 @@ func TestAPlannedCutoverStaysAndStopSaysSo(t *testing.T) {
 	later(m, j, 11*time.Minute)
 	if m.cutoverPlanTick(); j.State != "syncing" || !j.ThenCutover {
 		t.Fatalf("at its time: %s, the cutover follows %v\n%s", j.State, j.ThenCutover, logOf(j))
+	}
+}
+
+// "Cancel the planned cutover" that comes when its time has just come: the copy before the
+// final one goes on, or waits or is tried again, and no cutover follows it. Once the final
+// copy has begun it is refused: it was answered "cancelled", and the source went off.
+func TestAPlannedCutoverThatHasBegunIsTakenBack(t *testing.T) {
+	for _, copies := range []string{"runs", "waits", "is tried again"} {
+		m, j, _ := lateRig(t)
+		m.mu.Lock()
+		if copies == "waits" {
+			at := time.Now()
+			j.CutoverPlan, j.SourceWait, j.ThenCutover = nil, &at, true
+		} else if m.cutoverPlanTick(); copies == "is tried again" {
+			m.passDone(j, nil, "read tcp 192.0.2.1:7443: connection reset by peer")
+		}
+		if !j.ThenCutover || j.CutoverPlan != nil || (j.RetryAt != nil) != (copies == "is tried again") {
+			t.Errorf("%s: not the case that is meant: %s, follows %v, planned %v, tried at %v", copies, j.State, j.ThenCutover, j.CutoverPlan, j.RetryAt)
+		}
+		state := j.State
+		m.mu.Unlock()
+		if code, a := asked(t, m, "POST", "/api/jobs/j1/cutover-at?arg=off", ""); code != 200 {
+			t.Errorf("%s: %d %v", copies, code, a)
+		}
+		m.mu.Lock()
+		if j.ThenCutover || j.State != state || !has(logOf(j), "the planned cutover was cancelled") {
+			t.Errorf("%s: %s, the cutover follows %v\n%s", copies, j.State, j.ThenCutover, logOf(j))
+		}
+		m.mu.Unlock()
+	}
+	for _, at := range []string{"its final copy runs", "that is tried again", "it waits for a person"} {
+		m, j, _ := lateRig(t)
+		m.mu.Lock()
+		again := time.Now().Add(time.Minute)
+		switch j.CutoverPlan = nil; at {
+		case "its final copy runs":
+			j.State, j.final = "cutover", true
+		case "that is tried again":
+			j.State, j.RetryAt, j.RetryFinal, j.RetryNo = "failed", &again, true, 1
+		default:
+			j.State, j.SourceHold = "failed", &SourceHold{}
+		}
+		m.mu.Unlock()
+		if code, a := asked(t, m, "POST", "/api/jobs/j1/cutover-at?arg=off", ""); code != 400 || !has(a["error"], "the cutover has begun", "hcimig ctl stop erp") {
+			t.Errorf("%s: %d %v", at, code, a)
+		}
+	}
+	// The same with the plan of an application group.
+	f := newGroupFix(t)
+	f.add("a", "shop", 1, "keep", "linux", "")
+	f.with(func(m *Manager) {
+		m.AppGroups["shop"].Cut = &GroupCut{Phase: "copies-before", Asked: time.Now(), By: "anna", Tiers: 1, Members: map[string]*GroupMember{"a": {Tier: 1}}}
+	})
+	if code, out := f.post("/api/app-groups/shop/plan", `{}`); code != 400 || !has(out["error"], "this group is cutting over already") {
+		t.Errorf("a group that is cutting over: %d %v", code, out)
 	}
 }
 

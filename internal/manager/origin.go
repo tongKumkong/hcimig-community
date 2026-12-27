@@ -27,7 +27,10 @@ type Origin struct {
 	Host       string   `json:"host,omitempty"`
 	Folder     string   `json:"folder,omitempty"`   // "Finance/Web"
 	Networks   []string `json:"networks,omitempty"` // per network card, in card order
-	Datastores []string `json:"datastores,omitempty"`
+	// Carries: what each of those hands to its card beside its name; null: the
+	// platform does not say. Never changed in place.
+	Carries    []*inventory.Carries `json:"carries,omitempty"`
+	Datastores []string             `json:"datastores,omitempty"`
 	// Reports: for an agent inside a machine, what it can say about where
 	// it is (it does not see its platform's cluster, host or datastores).
 	Reports []string `json:"reports,omitempty"`
@@ -72,6 +75,7 @@ func (o *Origin) clone() *Origin {
 	}
 	c := *o
 	c.Networks = append([]string(nil), o.Networks...)
+	c.Carries = append([]*inventory.Carries(nil), o.Carries...)
 	c.Datastores = append([]string(nil), o.Datastores...)
 	c.Reports = append([]string(nil), o.Reports...)
 	c.Tags = append([]string(nil), o.Tags...)
@@ -276,6 +280,9 @@ func (m *Manager) nodeOrigin(n *Node) {
 		case "vmware", "hyperv", "nutanix", "scp":
 			o.Platform = n.Machine.Platform
 		}
+		// Nobody names its networks: the subnets of its cards stand for them,
+		// so that each card can get a network of its own.
+		o.Networks = inventory.CardNets(n.Machine.NICs)
 	}
 	n.Origin = o
 }
@@ -330,11 +337,20 @@ func (m *Manager) listedPowerAt(conn, ref string) (string, time.Time) {
 // seen, marked Gone. m.mu held.
 func (m *Manager) refreshOrigins(conn string, l *listing) {
 	for _, n := range m.Nodes {
-		if n.Conn != conn || n.VMRef == "" {
+		if n.VMRef == "" {
 			continue
 		}
-		if i, ok := l.byRef[n.VMRef]; ok {
+		i, ok := l.byRef[n.VMRef]
+		if n.Conn != conn && (!ok || m.movedHere(n, m.Conns[conn]) == nil) {
+			continue
+		}
+		if ok {
 			n.Origin = l.Rows[i].Origin.clone()
+			if n.Conn != conn && n.Origin != nil {
+				n.Origin.Connection = n.Conn // read through that one still: who may see it stays as it was (jobKeys)
+			}
+		} else if _, to := m.movedTo(n); to != nil {
+			continue // on another host of its cluster: its place is in that one's list
 		} else if n.Origin != nil && !n.Origin.Gone {
 			n.Origin = n.Origin.clone()
 			n.Origin.Gone = true

@@ -67,17 +67,23 @@ func (m *Manager) agentOlder(n *Node) bool {
 }
 
 // agentPassBusy: a copy runs from this agent, or one is about to start, or
-// one that was stopped still ends there.
-// m.mu held.
+// one that was stopped still ends there. Or services that were stopped on its
+// machine for a final copy are not back: to start them can take minutes, and
+// an agent that ended for its update in the middle of that left the rest of
+// them stopped until the new one had asked (a manager that was updated while
+// a cutover did not happen, 2026-12-25). m.mu held.
 func (m *Manager) agentPassBusy(n *Node) bool {
-	if n.ordered("sync", "uninstall") {
+	if n.ordered("sync", "uninstall", "start-services") {
 		return true
+	}
+	if o := n.svcOrder; o.cmd == "start-services" && m.now().Sub(o.at) < svcAskMost {
+		return true // for a migration that is not in hcimig any more
 	}
 	for _, j := range m.Jobs {
 		if j.SourceNode == n.ID && (j.State == "syncing" || j.State == "cutover") {
 			return true
 		}
-		if j.SourceNode == n.ID && j.State == "failed" && j.LostPass != 0 && j.RetryAt != nil {
+		if j.SourceNode == n.ID && j.State == "failed" && j.LostPass != 0 && (j.RetryAt != nil && !j.notThrough() || m.mayGoOn(j)) {
 			// A copy the manager lost sight of (its own restart, a link
 			// that was down) may still run on the agent: its report takes
 			// it up again in a moment, or the try that is planned starts
@@ -85,8 +91,8 @@ func (m *Manager) agentPassBusy(n *Node) bool {
 			// a first copy was asked to update itself.
 			return true
 		}
-		if j.SourceNode == n.ID && j.CutoverPlan != nil && j.CutoverPlan.Before(time.Now().Add(cutoverSoonWindow)) {
-			return true // its cutover waits or is near: that goes first
+		if j.SourceNode == n.ID && (m.cutoverSoon(j) != nil || len(j.SrcServices) > 0 && j.State != "done") {
+			return true // its cutover waits or is near, or its services come back: that goes first
 		}
 	}
 	// It may still end a copy that was stopped: asked now, it says "not
@@ -124,7 +130,7 @@ func (m *Manager) updateWaits(n *Node, j *Job) {
 	if u != nil && u.To == m.cfg.Version && (u.PutOff != "" || u.Tries > 0) {
 		return // said already, or a try was made (a person ordered it): how that went stays shown
 	}
-	dur := compareTime(j)
+	dur := m.compareNow(j)
 	n.Updating = &AgentUpdate{At: time.Now(), From: n.Version, To: m.cfg.Version, CostS: int64(dur.Seconds()),
 		PutOff: "the copies of " + j.Name + " go by the record of what was written that this agent holds in its memory: a new program starts without it"}
 	m.tr.Event(trace.Info, "agent.update", fmt.Sprintf("the agent %s runs %s, the manager %s: its update waits, because %s, and the next copy would read and compare every disk (about %s). It is made for a copy that reads everything anyway, or after the cutover, or when a person orders it",
@@ -153,14 +159,14 @@ func (m *Manager) updateAgentNow(j *Job) error {
 	case !n.online():
 		return fmt.Errorf("the agent on %s does not report now: it can be updated when it does", n.Name)
 	case m.agentPassBusy(n):
-		return errors.New("not now: a copy runs from this agent or is about to start, or the cutover of its machine runs or is near. Nothing was changed")
+		return errors.New("not now: a copy runs from this agent or is about to start, the cutover of its machine runs or is near, or services on it are being started again. Nothing was changed")
 	}
 	if why, _ := m.agentUpdateGate(n); why != "" {
 		return errors.New(why)
 	}
 	line := "a person ordered the update of the agent from " + n.Version + " to " + m.cfg.Version
 	if m.recordInAgent(n) != nil {
-		line += ": its record of what was written ends with it, so the next copy reads and compares every disk (about " + roundMin(compareTime(j)) + "; what is on the new VM already is not sent again), and so does a cutover before that copy, with the source running"
+		line += ": its record of what was written ends with it, so the next copy reads and compares every disk (about " + roundMin(m.compareNow(j)) + "; what is on the new VM already is not sent again), and so does a cutover before that copy, with the source running"
 	}
 	m.askAgentUpdate(n, true)
 	j.logStep(trace.Info, "agent.update", trace.PhStart, line, trace.F{"from": n.Version, "to": m.cfg.Version})

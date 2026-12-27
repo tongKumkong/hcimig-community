@@ -7,7 +7,9 @@
   function fail(msg, status) { var e = new Error(msg); e.status = status || 400; return e; }
   function iso(t) { return new Date(t).toISOString(); }
   function arr(v) { return v == null ? [] : Array.isArray(v) ? v : [v]; }
-  var FACETS = ['group', 'site', 'platform', 'connection', 'cluster', 'host', 'destination', 'pool', 'tenant', 'wave', 'rule', 'plan', 'cause'];
+  var FACETS = ['group', 'site', 'platform', 'connection', 'cluster', 'host', 'destination', 'pool', 'tenant', 'wave', 'rule', 'plan', 'old', 'cause', 'attached', 'left_off', 'other_network', 'address_taken', 'to_decide', 'yours'];
+  // The value of a row in a facet; attached, left_off, other_network, address_taken and to_decide are yes or no there.
+  function valueOf(r, f) { return f === 'yours' ? (r.turn === 'you' ? 'yes' : 'no') : f === 'attached' || f === 'left_off' || f === 'other_network' || f === 'address_taken' || f === 'to_decide' ? (r[f] ? 'yes' : 'no') : r[f] || ''; }
   W.MANAGER_ID = '3f9c0a12';
   W.OTHER_MANAGER = { id: 'aaaa1111', name: 'Chiang Mai DR' };
 
@@ -17,7 +19,7 @@
     if (it.kind === 'source') return it.status === 'setup' ? 'to-start' : 'problem';
     if (j.paused) return 'to-start';
     if (it.status === 'done') return 'done';
-    if (it.status === 'src-down' || it.planHeld || (it.status === 'failed' && !it.retrying) || it.status === 'src-offline' || it.status === 'rcv-offline' || it.status === 'handover-failed') return 'problem';
+    if (it.status === 'src-down' || it.status === 'src-elsewhere' || it.planHeld || it.notThrough || (it.status === 'failed' && !it.retrying) || it.status === 'src-offline' || it.status === 'rcv-offline' || it.status === 'handover-failed') return 'problem';
     if (it.turn === 'auto') return 'moving';
     if (it.status === 'synced') return 'ready';
     return 'to-start';
@@ -35,11 +37,13 @@
       if (via && (!col || !col.online)) return 'collector-offline:' + via;
       return 'source-offline:' + (o.site || 'local');
     }
+    if (it.status === 'src-put-back') return 'source-put-back';
     if (it.status === 'rcv-offline') return 'receiver-offline:' + j.destination;
     // As the manager: cut over, and the check after it found something.
     if (it.status === 'done' && j.check && j.check.state === 'look') return 'check-look';
     if (C.wentBack(j)) return 'went-back';
     if (it.status === 'src-down') return 'source-off';
+    if (it.status === 'src-elsewhere' || it.notThrough) return C.causeOf(it);
     if (it.status === 'failed') {
       if (blocked[j.destination]) return 'destination-blocked:' + j.destination;
       return (it.retrying ? 'retrying:' : 'failed:') + (j.failed_step || 'unknown');
@@ -50,8 +54,11 @@
   W.causeText = function (k) {
     if (k === 'check-look') return 'Migrated, needs a look';
     if (k === 'went-back') return 'Went back after the cutover: decide what is next';
+    if (/^source-elsewhere:/.test(k)) return 'The source seems to have another address now (' + k.slice(17) + '): say whether it is the same machine';
     if (k === 'source-off') return 'The source is still off after a cutover that did not happen';
+    if (k === 'source-put-back') return 'Its source VM was put back: add it again to go on';
     if (k === 'plan-held') return 'The planned cutover will not start as the machine is now';
+    if (k === 'not-through') return 'The copy breaks off in every try; tried again by itself';
     if (k === 'retrying:source.space') return 'Waits for free space on the source datastore; tried again by itself';
     if (k === 'retrying:source.held') return 'Waits for another program to finish with the source; tried again by itself';
     if (k === 'retrying:source.gone') return 'The source could not be read any further; tried again by itself';
@@ -66,6 +73,7 @@
     return ({
       'other-manager': 'Another manager (' + v + ') is copying these VMs',
       'collector-offline': 'The collector or Hyper-V host ' + v + ' is not reporting in',
+      'manager-moved': 'Silent since this manager\'s address changed (it was ' + v + ')', 'sites-offline': v + ' other sites fell silent together',
       'source-offline': v === 'local' ? 'The source is not reporting in' : 'The source at ' + v + ' is not reporting in',
       'receiver-offline': 'The new VM on ' + v + ' is not reporting in',
       'connection-locked': 'The connection ' + v + ' needs its sign-in',
@@ -77,7 +85,7 @@
   };
   // causeWords: a cause as a text key and its parameters (round 7).
   W.causeWords = function (k) {
-    if (k === 'check-look' || k === 'went-back' || k === 'source-off' || k === 'plan-held' || k === 'source-set-back') return { key: 'cause.' + k };
+    if (k === 'check-look' || k === 'went-back' || k === 'source-off' || k === 'source-put-back' || k === 'plan-held' || k === 'not-through' || k === 'source-set-back') return { key: 'cause.' + k };
     if (k === 'retrying:source.space') return { key: 'cause.wait.space' };
     if (k === 'retrying:source.held') return { key: 'cause.wait.held' };
     if (k === 'retrying:source.gone') return { key: 'cause.wait.gone' };
@@ -88,7 +96,7 @@
     var held = { 'failed:address.look': 'address', 'failed:finalize.starts': 'adapt', 'failed:hook.before-start': 'hook', 'failed:power.source-off': 'source', 'failed:source.services-stay': 'services', 'failed:source.clock': 'clock' }[k];
     if (held) return { key: 'cause.held.' + held };
     var i = k.indexOf(':'), kind = k.slice(0, i), v = k.slice(i + 1);
-    var arg = { 'other-manager': 'manager', 'collector-offline': 'collector', 'source-offline': 'where', 'receiver-offline': 'destination', 'connection-locked': 'connection',
+    var arg = { 'other-manager': 'manager', 'collector-offline': 'collector', 'manager-moved': 'was', 'sites-offline': 'n', 'source-offline': 'where', 'receiver-offline': 'destination', 'connection-locked': 'connection',
       'destination-blocked': 'destination', 'destination-full': 'destination', handover: 'tenant', retrying: 'step', failed: 'step' }[kind];
     if (!arg) return null;
     if (kind === 'handover' && v === 'admin') return { key: 'cause.handover.admin' };
@@ -100,10 +108,21 @@
   // As the manager (reason.go): what stopped a machine, in one line, and the
   // reason the machines of one cause share.
   function reasonOf(cause, detail) {
+    var merge = cause === 'retrying:source.held' && /^waits: (Hyper-V is still merging a checkpoint of this VM)/.exec(detail);
+    if (merge) return merge[1];
     if (!/^failed:/.test(cause) || /^failed:(address\.look|finalize\.starts|hook\.before-start|power\.source-off|source\.services-stay|source\.clock)$/.test(cause)) return undefined;
     return firstSentence(detail) || undefined;
   }
   function firstSentence(s) { return String(s || '').split('\n')[0].replace(/([^.].)\. (?=[A-Z(]).*$/, '$1').replace(/\.$/, ''); }
+  // As the manager (server.go jobNodeRow): what goes with one machine of its source and its new VM, and no more.
+  var JOB_NODE = ['id', 'kind', 'name', 'online', 'remote', 'version', 'last_seen', 'job_id', 'via', 'connection', 'vm_ref', 'platform', 'os', 'disk_mb', 'usb_disks', 'origin', 'hardware', 'physical', 'ips', 'macs', 'migrated', 'machine', 'status',
+    'disk_data', 'wan', 'service', 'knows', 'agent_files', 'updating', 'removal', 'uninstall_command', 'set_back', 'signed_in', 'open_files', 'power', 'off', 'reader_ended', 'clock_off_ms', 'clock_at'];
+  function jobNode(n) {
+    var x = {}, all = Object.assign({ platform: (n.machine || {}).platform, os: (n.machine || {}).os }, n);
+    JOB_NODE.forEach(function (k) { if (all[k] != null) x[k] = all[k]; });
+    return x;
+  }
+  W.JOB_NODE = JOB_NODE;
   // As the manager (machines.go slimOf): a row for a list.
   function slimOf(r) {
     var s = Object.assign({}, r), c = r.short_cutover;
@@ -121,6 +140,7 @@
     if (c) return { site: n.via || 'local', connection: c.name, platform: c.kind, host: c.kind === 'vsphere' && !/^vcenter/.test(c.name) ? c.name : undefined };
     return { site: n && n.remote ? n.remote : 'local', platform: plat === 'linux' || plat === 'windows' || !plat ? 'agent' : plat };
   }
+  W.originOf = originOf;
   // The rows of /api/machines, rebuilt at most once a second (every 3 s
   // past 5,000 machines: the demo builds them in the browser).
   W.machineRows = function () {
@@ -139,13 +159,21 @@
       var j = it.job || null, n = it.src || {}, o = (j && j.origin) || originOf(n, self.conns), p = j && j.progress;
       var ps = j ? j.passes || [] : [], lp = ps[ps.length - 1];
       var row = { id: it.id, kind: it.kind, name: it.name, source: n.name || '', source_id: n.id || '',
-        state: j ? j.state : '', status: j && j.paused ? 'paused' : it.status === 'plan-held' ? 'synced' : it.status, group: groupOf(it), turn: it.turn, cause: self.causeFor(it, conns, blocked), detail: j ? (it.planHeld ? (j.cutover_plan ? 'planned for ' + iso(j.cutover_plan).slice(0, 16).replace('T', ' ') + ' UTC: ' : '') + j.plan_held : j.detail) || '' : '',
+        state: j ? j.state : '', status: j && j.paused ? 'paused' : it.status === 'plan-held' ? 'synced' : it.status === 'src-elsewhere' ? 'src-offline' : it.status, group: groupOf(it), turn: it.turn, cause: self.causeFor(it, conns, blocked), detail: j ? (it.planHeld ? (j.cutover_plan ? 'planned for ' + iso(j.cutover_plan).slice(0, 16).replace('T', ' ') + ' UTC: ' : '') + j.plan_held : j.detail) || '' : '',
         site: o.site || '', platform: o.platform || '', connection: o.connection || '', datacenter: o.datacenter || '', cluster: o.cluster || '', host: o.host || '', folder: o.folder || '',
-        destination: j ? j.destination : '', wave: '', os: it.os || '', ips: n.ips || [], disk_bytes: ((n.machine && n.machine.disks) || []).reduce(function (a, d) { return a + (d.size || 0); }, 0),
+        destination: j ? j.destination : '', wave: '', os: it.os || '', ips: (n.ips || []).concat(n.remote || []), disk_bytes: ((n.machine && n.machine.disks) || []).reduce(function (a, d) { return a + (d.size || 0); }, 0),
         percent: p && p.total_size ? Math.floor(p.total_done * 100 / p.total_size) : 0, left_s: p && j.left_s || undefined, source_online: !!n.online, created: j ? j.created : '',
-        test: j && j.test ? j.test.state : undefined, unseen: C.unseen(j, self.now) || undefined, check: j && j.state === 'done' && j.check ? j.check.state : undefined, cutover_plan: j && j.cutover_plan || null, plan: j ? self.planState(j) || undefined : undefined, cutover_waits: j && j.cutover_waits || undefined, cutover_ordered: j && j.cutover_ordered || undefined, retry_at: j && j.retry_at || null, last_pass: lp ? lp.start : null, paused: !!(j && j.paused), short_cutover: j ? self.shortCutover(j) || undefined : undefined };
+        test: j && j.test ? j.test.state : undefined, unseen: C.unseen(j, self.now) || undefined, check: j && j.state === 'done' && j.check ? j.check.state : undefined, not_adapted: j && j.state === 'done' && j.not_adapted || undefined, cutover_plan: j && (j.cutover_plan || j.group_plan) || null, plan: j ? self.planState(j) || undefined : undefined, cutover_waits: j && j.cutover_waits || undefined, cutover_ordered: j && j.cutover_ordered || undefined, retry_at: j && j.retry_at || null, queue_until: j && j.queue_until || undefined, speed_now: j && j.state === 'syncing' ? self.speedNow(j) : undefined, last_pass: lp ? lp.start : null, paused: !!(j && j.paused), short_cutover: j ? self.shortCutover(j) || undefined : undefined };
       if (o.gone) row.origin_gone = true;
+      var old = j && self.oldNow(j);
+      if (old && old.state) { row.old = old.state; if (old.can_shut) row.old_off = true; }
+      row.attached = self.hangsOn(j, n.machine || {});
+      if (j && (j.state === 'done' ? C.leftOff(j) : j.source_found_off)) row.left_off = true;
+      if (j && j.moves && !j.new_addrs && j.state !== 'done') row.other_network = true;
+      if (j && ((j.addr_ahead || {}).taken || []).length && !j.addr_ahead.accepted_at && j.state !== 'done' && j.state !== 'cutover') row.address_taken = true;
+      if (j && j.state === 'synced' && !j.plan_held && (j.unreadable && !j.unreadable.accepted || self.cutoverHold(j))) row.to_decide = true;
       row.why = it.planHeld ? firstSentence(j.plan_held) : reasonOf(row.cause, row.detail);
+      if (row.check === 'look' && j.check.why) row.note = j.check.why.slice(0, 200); // as the manager (machines.go)
       if (j && it.status === 'failed' && C.clockAsk(j)) row.actions = ['accept-clock'];
       return row;
     });
@@ -155,12 +183,13 @@
   var baseChanged = W.changed;
   W.changed = function () { this._rowsClean = false; return baseChanged.apply(this, arguments); };
 
-  function matchQ(r, q) {
+  function matchQ(r, q, jobs) {
     if (!q) return true;
-    return [r.name, r.source, r.connection, r.destination, r.id, r.source_id].concat(r.ips).some(function (x) { return String(x || '').toLowerCase().indexOf(q) >= 0; });
+    var j = jobs[r.id];
+    return [r.name, r.source, r.connection, r.destination, r.id, r.source_id, j && j.plan && j.plan.owner].concat(r.ips).some(function (x) { return String(x || '').toLowerCase().indexOf(q) >= 0; });
   }
   W.machines = function (q) {
-    var rows = this.machineRows(), want = {}, query = String(q.q || '').trim().toLowerCase();
+    var rows = this.machineRows(), jobs = this.jobs, want = {}, query = String(q.q || '').trim().toLowerCase();
     // As the manager's yes/no filter "test": machines with a test VM.
     if (q.test === 'yes' || q.test === 'no') rows = rows.filter(function (r) { return !!r.test === (q.test === 'yes'); });
     if (q.unseen === 'yes' || q.unseen === 'no') rows = rows.filter(function (r) { return !!r.unseen === (q.unseen === 'yes'); });
@@ -171,11 +200,11 @@
     FACETS.forEach(function (f) { facets[f] = {}; });
     var out = [];
     rows.forEach(function (r) {
-      if (!matchQ(r, query)) return;
+      if (!matchQ(r, query, jobs)) return;
       var miss = null, n = 0;
-      for (var f in want) { if (want[f].indexOf(r[f] || '') < 0) { miss = f; if (++n > 1) return; } }
-      if (!n) { out.push(r); FACETS.forEach(function (g) { var v = r[g] || ''; facets[g][v] = (facets[g][v] || 0) + 1; }); }
-      else { var v = r[miss] || ''; facets[miss][v] = (facets[miss][v] || 0) + 1; }
+      for (var f in want) { if (want[f].indexOf(valueOf(r, f)) < 0) { miss = f; if (++n > 1) return; } }
+      if (!n) { out.push(r); FACETS.forEach(function (g) { var v = valueOf(r, g); facets[g][v] = (facets[g][v] || 0) + 1; }); }
+      else { var v = valueOf(r, miss); facets[miss][v] = (facets[miss][v] || 0) + 1; }
     });
     var sort = String(q.sort || 'name'), desc = sort.charAt(0) === '-', key = desc ? sort.slice(1) : sort;
     var RANK = { problem: 0, moving: 1, ready: 2, 'to-start': 3, done: 5 }, rank = function (r) { return RANK[r.group] == null ? 4 : RANK[r.group]; };
@@ -206,8 +235,8 @@
   W.planState = function (j) {
     if (j.state === 'done' || j.state === 'cutover') return '';
     if (j.plan_held) return 'held';
-    if (j.cutover_ordered || j.cutover_plan && j.plan_wait) return 'waiting';
-    if (j.cutover_plan) return 'planned';
+    if (j.cutover_ordered || j.cutover_plan && j.plan_wait || j.group_plan && j.group_plan_wait) return 'waiting';
+    if (j.cutover_plan || j.group_plan) return 'planned';
     return j.plan_missed ? 'missed' : '';
   };
   W.summary = function () {
@@ -232,7 +261,7 @@
     });
     return { total: rows.length, groups: groups, turns: turns, copying: copying, paused: paused, test_vms: tests, unseen_vms: unseenN, checks: checks || undefined, notices: this.notices || undefined,
       problems: Object.keys(causes).map(function (k) { return causes[k]; }).sort(function (a, b) { return b.count - a.count; }),
-      connections_signin: { count: locked.length, names: locked }, capacity: cap, plans: plans, waves: [], built_at: iso(this._rowsAt), took_ms: 1, record_missed: this.recordMissed(), version: W.VERSION };
+      connections_signin: { count: locked.length, names: locked }, capacity: cap, licences: this.licences(), plans: plans, waves: [], built_at: iso(this._rowsAt), took_ms: 1, record_missed: this.recordMissed(), version: W.VERSION };
   };
 
   W.recordMissed = function () {
@@ -243,11 +272,12 @@
   // C3: a connection's VMs, filtered and paged; its tree.
   W.allVMs = function (conn) {
     if (conn._vmsCache) return conn._vmsCache;
-    var list;
+    var list, self = this;
     if (conn.scale && conn.kind !== 'hci') { list = []; for (var i = 0; i < conn.scale.vms; i++) { var v = this.scaleVM(conn, i); delete v.os; list.push(v); } }
     else list = conn.kind === 'hyperv' ? this.hvVMs() : conn.kind === 'hci' ? this.hciVMs() : conn.kind === 'nutanix' ? this.nxVMs() : conn.kind === 'scp' ? this.scpVMs() : this.vmList();
     list.forEach(function (v) {
       if (!v.origin) v.origin = { site: 'local', connection: conn.name, platform: conn.kind, datacenter: conn.kind === 'vsphere' ? 'Datacenter' : undefined, cluster: conn.kind === 'vsphere' && /vcenter/.test(conn.name) ? 'Cluster-A' : '', host: conn.kind === 'hyperv' ? conn.name : conn.kind === 'vsphere' && !/vcenter/.test(conn.name) ? conn.name : 'esx-01', folder: conn.kind === 'vsphere' ? 'Production' : undefined };
+      if (v.networks) { self.onNets(v.origin, v.networks); delete v.networks; }
       if (v.snapshots == null) v.snapshots = false;
       // What a vCenter says about its VM beyond where it is: its ids, and
       // what people wrote about it (the hand-off record). Not at scale.
@@ -318,7 +348,7 @@
     var vms = b.refs ? this.vmsOf(conn, {}).vms.filter(function (v) { return b.refs.indexOf(v.ref) >= 0; }) : this.vmsOf(conn, b.select || {}).vms;
     if (!vms.length) throw fail('no VM matches');
     var batch = { id: this.id('b'), key: b.key || '', wave: b.wave || '', connection: conn.name, created: iso(Date.now()), finished: null, state: 'running', total: vms.length, added: 0, skipped: 0, refused: 0, parallel: 4, setup: setup,
-      items: vms.map(function (v) { return v.added ? { ref: v.ref, name: v.name, state: 'skipped' } : { ref: v.ref, name: v.name, state: 'waiting' }; }) };
+      items: vms.map(function (v) { return v.added ? { ref: v.ref, name: v.name, state: 'skipped', job: v.added, reason: 'already added' } : { ref: v.ref, name: v.name, state: 'waiting' }; }) };
     batch.skipped = batch.items.filter(function (x) { return x.state === 'skipped'; }).length;
     this.batches.unshift(batch);
     this.batchProgress(batch);
@@ -351,12 +381,17 @@
     var gb = Math.round((v.disk_bytes || 40 * 1073741824) / 1073741824);
     var src = this.agent(v.name, v.os || v.guest || 'Linux', conn.kind === 'hyperv' ? 'hyperv' : conn.kind === 'nutanix' ? 'nutanix' : conn.kind === 'scp' ? 'scp' : 'vmware', 'bios', v.cpus || 2, (v.memory_mb || 4096) / 1024, [gb]);
     src.origin = Object.assign({}, v.origin, { at: iso(Date.now()) });
+    (v.origin.networks || []).slice(1).forEach(function (n, i) { src.machine.nics.push({ name: 'Network adapter ' + (i + 2), mac: src.machine.nics[0].mac.slice(0, -2) + 'f' + i, addrs: [] }); });
     var via = conn.kind === 'hyperv' ? conn.name : conn.collector ? conn.collector.name : '';
     if (via) src.via = via; else delete src.via;
     conn.sources.push({ vm: v.ref, name: v.name, running: true, error: '', via: via || undefined, added: true, node: src.id });
-    var s = b.setup, j = this.job(src, { state: 'new', dest: s.destination, interval: s.interval_min || 0, after: s.source_after || '', freeze: s.freeze, start: s.start_destination !== false, ageMin: 0 });
+    var s = b.setup, j = this.job(src, { state: 'new', dest: s.destination, interval: s.interval_min || 0, after: s.source_after || '', freeze: s.freeze, start: s.start_destination !== false, times: s.times, ageMin: 0 });
+    src.power = v.power === 'poweredOff' ? 'off' : 'on';
+    if (this.offToo(j, s.off_stays_off)) b.left_off = (b.left_off || 0) + 1;
     j.created = iso(Date.now()); j.origin = src.origin; j.source_ref = v.ref; j.connection = conn.name;
+    if (Date.parse(s.first_copy_at || '') > Date.now()) j.first_copy_at = s.first_copy_at;
     if (s.auto_start && !this.isManual(j)) { j.auto_start = true; j._autoAt = Date.now() + 1500; }
+    if ((this.listAddrs || {})[v.ref]) this.setAddresses(j, this.listAddrs[v.ref]);
     it.state = 'added'; it.job = j.id; it.node = src.id; b.added++;
     conn._vmsAdded = true;
   };
@@ -400,15 +435,20 @@
     if (a === 'start') {
       if (over) throw fail('the cutover has started or is over');
       delete j.paused;
-      if (j.state === 'new') { if (this.isManual(j)) throw fail('create this VM yourself first: its destination is manual'); j.auto_start = true; j._autoAt = Date.now() + 1500; return; }
-      if (j.state === 'syncing') throw fail('a copy is already running');
+      if (j.state === 'new' || j.state === 'failed' && !j.vm && !j.receiver) { if (this.isManual(j)) throw fail('create this VM yourself first: its destination is manual'); j.state = 'new'; j.auto_start = true; j._autoAt = Date.now() + 1500; return; }
       return this.action(j.id, 'sync');
     }
     if (a === 'plan-cutover') { if (over) throw fail('the cutover has started or is over'); if (arg === 'off') delete j.cutover_plan; else j.cutover_plan = arg; delete j.plan_wait; delete j.plan_missed; this._rowsClean = false; return; }
     if (a === 'source-after') { if (j.state === 'done') throw fail('the cutover is over'); j.source_after = arg; j.shutdown_source = arg === 'shutdown'; j.wave_gave = (j.wave_gave || []).filter(function (x) { return x !== 'source_after'; }); return; }
     if (a === 'verify' || a === 'accept-clock') return this.action(j.id, a);
+    if (a === 'mark-checked' || a === 'start-from-copy') return this.action(j.id, a, arg);
+    if (a === 'old-off') { try { this.action(j.id, a); return; } catch (e) { if (!e.nothing) throw e; return 'unchanged'; } }
     if (a === 'settings') return this.action(j.id, 'settings', arg);
-    if (a === 'remove') { if (j.state === 'cutover') throw fail('the cutover has started'); return this.action(j.id, 'delete', arg === 'with-vm' ? 'with-vm' : undefined); }
+    if (a === 'remove') {
+      if (j.state === 'cutover') throw fail('the cutover has started');
+      if (arg === 'with-vm' && C.wentBack(j)) throw fail('a person went back after its cutover, and what was written on its new VM in between is only there: delete that VM with this machine alone, on its own page');
+      return this.action(j.id, 'delete', arg === 'with-vm' ? 'with-vm' : undefined);
+    }
     throw fail('unknown action "' + a + '"');
   };
 
@@ -424,6 +464,7 @@
       if (k in q) q[k] = arr(q[k]).concat([v]); else q[k] = v;
     });
     if (!this.auth.signedIn) return baseHandle.call(this, path, o);
+    if ((m = /^\/api\/jobs\/([^/]+)\/cutover-time$/.exec(p))) { var tj = this.jobs[decodeURIComponent(m[1])]; if (!tj) throw fail('no such job', 404); return this.cutoverTime([tj], q); }
     if (p === '/api/machines' && method === 'GET') return this.machines(q);
     if (p === '/api/summary') return this.summary();
     if (p === '/api/machines/act' && method === 'POST') return this.act(body);
@@ -451,13 +492,19 @@
         { name: 'hcimig-site-2c41f0a9b3.iso', datastore: 'datastore-a', destination: 'HCI Bangkok', at: iso(Date.now() - 864e5), current: true, removable: false }],
         image_delete: 'not supported by the HCI driver: removable images are listed, not deleted',
         new_vm_key: { gen: this.keyGen || 3, created: iso(this.keyAt || Date.now() - 864e5 * 12), renews: iso((this.keyAt || Date.now() - 864e5 * 12) + 864e5 * 30), why: this.keyGen ? 'admin' : 'renewed' },
-        unreadable: this.unreadable || undefined, unreadable_note: this.unreadable ? 'the file was kept as jobs/a1b2c3d4e5.json.unreadable; the manager runs with the rest' : undefined };
+        unreadable: this.unreadable || undefined, unreadable_note: this.unreadable ? 'Not read at the last start (see the manager\'s log): ' + this.unreadable.join(', ') : undefined };
     }
     if (p === '/api/jobs/batch' && method === 'POST') { var r = this.startBatch(body); return r.batch; }
     if (p === '/api/jobs/batch' && method === 'GET') return { batches: (this.batches || []).map(function (b) { var x = Object.assign({}, b); delete x.items; return x; }) };
     if ((m = /^\/api\/jobs\/batch\/([^/]+)(\/cancel)?$/.exec(p))) {
       var bt = (this.batches || []).filter(function (x) { return x.id === m[1]; })[0];
       if (!bt) throw fail('no such batch', 404);
+      if (bt.also && bt.also.length && !m[2]) { // the batches of one list, as the one that the manager makes of it
+        var parts = [bt].concat(bt.also), all = Object.assign({}, bt, { also: undefined, items: [].concat.apply([], parts.map(function (x) { return x.items; })) });
+        ['total', 'added', 'skipped', 'refused'].forEach(function (k) { all[k] = parts.reduce(function (n, x) { return n + x[k]; }, 0); });
+        all.state = parts.some(function (x) { return x.state === 'running'; }) ? 'running' : 'done'; this.batchProgress(all);
+        return all;
+      }
       if (m[2] && method === 'POST') {
         bt.items.forEach(function (it) { if (it.state === 'waiting') { it.state = 'refused'; it.reason = 'adding was stopped before this VM was added'; bt.refused++; } });
         bt.state = 'cancelled'; bt.finished = iso(Date.now()); this.batchProgress(bt); this.changed();
@@ -479,7 +526,10 @@
       this.actOne(aj, m[2]); this.changed(); return { ok: true };
     }
     if ((m = /^\/api\/jobs\/([^/]+)$/.exec(p)) && method === 'GET' && this.jobs[m[1]]) {
-      var one = this.state().jobs.filter(function (x) { return x.id === m[1]; })[0];
+      // As the manager: the machine with its source and its new VM, which a lean console has from nowhere else.
+      var now = this.state(), one = now.jobs.filter(function (x) { return x.id === m[1]; })[0];
+      one.nodes = now.nodes.filter(function (n) { return n.id === one.source_node || n.id === one.receiver; }).map(jobNode);
+      one.addresses = this.addressesOf(this.jobs[m[1]]);
       return one;
     }
     // As the manager: free=1 leaves out nodes with a job, and a listed node
@@ -488,7 +538,8 @@
       var kind = q.kind, free = q.free === '1';
       var rows = this.state().nodes.filter(function (n) { return (!kind || n.kind === kind) && !(free && n.job_id); }).map(function (n) {
         var r = { id: n.id, kind: n.kind, name: n.name, online: n.online, remote: n.remote, version: n.version, last_seen: n.last_seen, job_id: n.job_id, via: n.via,
-          connection: n.connection, vm_ref: n.vm_ref, platform: n.machine && n.machine.platform, os: n.machine && n.machine.os, disk_mb: n.disk_mb, origin: n.origin };
+          connection: n.connection, vm_ref: n.vm_ref, platform: n.machine && n.machine.platform, os: n.machine && n.machine.os, disk_mb: n.disk_mb, origin: n.origin, off: n.off };
+        if (n.kind === 'receiver') { r.ips = n.ips; r.disk_data = n.disk_data; r.usb_disks = n.usb_disks; }
         Object.keys(r).forEach(function (k) { if (r[k] == null) delete r[k]; });
         return r;
       });

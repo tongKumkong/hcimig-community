@@ -16,8 +16,12 @@ package manager
 //     that the manager does not count any more still runs there, or still
 //     releases what it held (a Hyper-V merge can take an hour).
 //   - The agent is updating itself (agentupdate.go).
+//   - The program that reads the source ended a moment ago, or lost its line
+//     (left).
 //   - The source is still off for a cutover that did not happen
 //     (sourceComesBack).
+//   - What an earlier migration of the same Nutanix VM kept on the cluster is
+//     being removed (keptGate).
 //
 // In all of these the copy waits, says for what, and starts by itself when the
 // source is free: at once when the source says so (the end of that copy, or
@@ -99,7 +103,29 @@ func (m *Manager) sourceGate(src *Node) (why, then string) {
 		}
 		return fmt.Sprintf("the source %s is still ending the copy that was stopped at %s (making or removing a shadow copy, snapshot or checkpoint can take minutes)", src.Name, clockAt(e.since)), then
 	}
+	if why := m.keptGate(src); why != "" {
+		return why, "this copy starts by itself after that"
+	}
 	return m.agentUpdateGate(src)
+}
+
+// left: the program that reads n ended, or its line did; "" when nothing says
+// so. It asks for work without a pause, so that is known at once by a call that
+// is cut and has none after it. A copy ordered then stood as running with
+// nothing read, until the source had been silent for three minutes, and
+// failed. Not for a PC (away.go), nor for a VM read from outside, whose reader
+// hcimig starts again (readerback.go).
+func (n *Node) left() string {
+	at := n.cutAt
+	if !n.stopped.IsZero() && !n.online() {
+		at = n.stopped // it said so
+	} else if n.LastSeen.After(at) {
+		return ""
+	}
+	if at.IsZero() || aPC(n) || n.VMRef != "" {
+		return ""
+	}
+	return fmt.Sprintf("the hcimig that reads %s was ended, or lost its connection, at %s", n.Name, clockAt(at))
 }
 
 // sourceComesBack: a copy of j that belongs to no cutover is to start while
@@ -122,6 +148,8 @@ func (m *Manager) sourceComesBack(j *Job) (why string) {
 		return ""
 	case a.Net:
 		return "the network cards of the source are being connected again after the cutover that did not happen"
+	case j.SrcShutting != nil:
+		return "the source is still shutting down for the cutover that did not happen, and is started again as soon as it is off"
 	}
 	return "the source is being started again after the cutover that did not happen"
 }
@@ -181,6 +209,20 @@ func (m *Manager) sourceWaitTick() {
 	}
 }
 
+// startWaited starts the copy of j that waited for its source, its reader or its collector. Where not
+// enough time is left for it before its planned cutover, it waits for that as one from a line does
+// (cutoverTurn): the cutover would wait for it, and be given up an hour later. m.mu held.
+func (m *Manager) startWaited(j *Job) error {
+	if m.copyTooLate(j, m.now()) == nil {
+		return m.startPass(j, false)
+	}
+	if j.QueuedAt == nil {
+		j.intoLine(m.now())
+	}
+	m.cutoverTurn(j)
+	return nil
+}
+
 func (m *Manager) sourceWaitLook(j *Job) {
 	// A copy that also waits its turn, or whose automatic try is due, is
 	// started there (queueTick, runRetry).
@@ -200,17 +242,20 @@ func (m *Manager) sourceWaitLook(j *Job) {
 			return
 		}
 	}
+	if m.waitsOn(j) || m.mayGoOn(j) {
+		return
+	}
 	since := *j.SourceWait
-	if m.now().Sub(since) < sourceEndingMax {
+	if !m.notThere(j) && (m.now().Sub(since) < sourceEndingMax || src != nil && src.left() != "" || firstWaits(j)) {
 		if src == nil || !src.online() {
 			return // its program may be starting again
 		}
 		if rcv := m.Nodes[j.Receiver]; rcv != nil && !rcv.online() {
-			m.waitForSource(j, "the new VM is not reporting in", "this copy starts by itself when it does")
+			m.waitForSource(j, vmSilent, startsBack)
 			return
 		}
 	}
-	if err := m.startPass(j, false); err != nil {
+	if err := m.startWaited(j); err != nil {
 		j.SourceWait = nil
 		j.noCutoverAfter()
 		j.Detail = "the copy that waited for its source could not start: " + err.Error()
@@ -222,6 +267,11 @@ func (m *Manager) sourceWaitLook(j *Job) {
 		m.jt(j).Log(trace.Event{Level: trace.Info, Step: "copy.wait-source", Ph: trace.PhOK, Msg: fmt.Sprintf("the source is free after %s: the copy that waited for it starts", m.now().Sub(since).Round(time.Second))})
 	}
 }
+
+// firstWaits: j was told with its set-up to start by itself ("Save and start") and has
+// copied nothing yet. Its first copy waits for a source that is away as long as it takes:
+// nobody comes back only to press a button. m.mu held.
+func firstWaits(j *Job) bool { return j.AutoStart && len(j.Passes) == 0 }
 
 // sourceWord: what a report says about an earlier copy the source still
 // ended. Called when the rest of the report is dealt with. m.mu held.
@@ -285,11 +335,7 @@ func (m *Manager) sourceRefused(j *Job, n *Node, r *Report) bool {
 		n.ending = &srcEnding{job: j.ID, since: now}
 	}
 	n.ending.asked, n.ending.busy, n.ending.said = now, true, said
-	j.backBeforePass()
-	j.Passes = j.Passes[:len(j.Passes)-1]
-	j.PassNo--
-	j.final, j.Progress, j.LinkTrouble = false, nil, nil
-	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = 0, 0, nil, false, ""
+	j.unstart()
 	m.jt(j).Log(trace.Event{Level: trace.Info, Step: "pass.start", Ph: trace.PhSkip, Msg: "the source could not take this copy yet: " + r.Error + ". Nothing was read or changed for it", F: trace.F{"final": final}})
 	why, then := m.sourceGate(n)
 	if !final {
@@ -303,6 +349,16 @@ func (m *Manager) sourceRefused(j *Job, n *Node, r *Report) bool {
 	j.Detail = cutoverNotNow(why)
 	j.logStep(trace.Warn, "cutover.wait-source", trace.PhSkip, j.Detail, nil)
 	return true
+}
+
+// unstart: nobody has begun the copy of j that counts as running: j is what it was
+// before that copy was ordered. m.mu held.
+func (j *Job) unstart() {
+	j.backBeforePass()
+	j.Passes = j.Passes[:len(j.Passes)-1]
+	j.PassNo--
+	j.final, j.Progress, j.LinkTrouble, j.Detail = false, nil, nil, ""
+	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = 0, 0, nil, false, ""
 }
 
 // cutoverWaits: the cutover that was asked for starts by itself when its

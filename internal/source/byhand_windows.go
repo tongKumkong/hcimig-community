@@ -1,8 +1,10 @@
 package source
 
 import (
+	"os"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"hcimig/internal/inventory"
@@ -17,16 +19,46 @@ var (
 // started. A failover cluster starts its services itself, and they are set to
 // manual on purpose: nothing is said on one of its nodes.
 func localByHand(listens []inventory.Listen) []inventory.ByHand {
-	const services = `SYSTEM\CurrentControlSet\Services`
-	if st, ok := regDword(services+`\ClusSvc`, "Start"); inventory.ServiceCounts(st, ok) {
+	if clusterNode() {
 		return nil
 	}
-	look := func(name string) (uint32, bool) {
+	server, alone := regString(`SYSTEM\CurrentControlSet\Control\ProductOptions`, "ProductType") != "WinNT", signsInByItself()
+	localDesk.watch(deskHere)
+	desk := func(program string) bool { return !alone && (server || localDesk.asked(program)) }
+	w := servicesNow()
+	out := servicesByHand(listens, w.look, w.needed, desk, w.list(fileTime(time.Now()), UpFor(), nil))
+	if alone {
+		return out
+	}
+	named := map[string]bool{} // by its port
+	for _, h := range out {
+		named[strings.ToLower(h.Desk)] = true
+	}
+	for _, h := range localDesk.list(time.Now()) {
+		if !named[strings.ToLower(h.Desk)] {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// OwnServices: the services of this machine's own programs that run now: auto start
+// with the system, hand were started by somebody, in that order. stopped: those that
+// hcimig itself stopped for this final copy.
+func OwnServices(stopped []string) (auto, hand []string) {
+	return parted(servicesNow().list(fileTime(time.Now()), UpFor(), stopped), clusterNode())
+}
+
+// servicesNow looks at the services of this Windows.
+func servicesNow() winRan {
+	const services = `SYSTEM\CurrentControlSet\Services`
+	w := winRan{services: servicesByPID(), started: startedAt}
+	w.look = func(name string) (uint32, bool) {
 		start, _ := regDword(services+`\`+name, "Start")
 		return start, len(regSubKeys(services+`\`+name+`\TriggerInfo`)) > 0
 	}
 	var needed map[string]bool // in capitals; read when it is first asked for
-	return servicesByHand(listens, look, func(name string) bool {
+	w.needed = func(name string) bool {
 		if needed == nil {
 			needed = map[string]bool{}
 			for _, s := range regSubKeys(services) {
@@ -38,12 +70,27 @@ func localByHand(listens []inventory.Listen) []inventory.ByHand {
 			}
 		}
 		return needed[strings.ToUpper(name)]
-	}, regString(`SYSTEM\CurrentControlSet\Control\ProductOptions`, "ProductType") != "WinNT")
+	}
+	maker := func(file string) string { _, m := versionOf(file); return m }
+	w.own = func(pid uint32) bool {
+		f := programFile(pid)
+		return !ofWindows(f, os.Getenv("SystemRoot"), maker) && !makesDevices(maker(f))
+	}
+	return w
+}
+
+// fileTime: t in units of 100 ns, as Windows says when a process was started.
+func fileTime(t time.Time) int64 {
+	f := syscall.NsecToFiletime(t.UnixNano())
+	return int64(f.HighDateTime)<<32 | int64(f.LowDateTime)
 }
 
 // servicePIDs: the service that runs in each process, "" for a process with
 // more than one.
-func servicePIDs() map[uint32]string {
+func servicePIDs() map[uint32]string { return onlyService(servicesByPID()) }
+
+// servicesByPID: the services that run, by their process.
+func servicesByPID() map[uint32][]string {
 	const connect, enumerate, win32Services, active, moreData = 0x0001, 0x0004, 0x30, 1, syscall.Errno(234)
 	for _, p := range []*syscall.LazyProc{procOpenSCManagerW, procEnumServicesStatusEx, procCloseServiceHandle} {
 		if p.Find() != nil {
@@ -59,7 +106,7 @@ func servicePIDs() map[uint32]string {
 		name, display *uint16
 		status        [9]uint32 // SERVICE_STATUS_PROCESS: [7] is the process id
 	}
-	out := map[uint32]string{}
+	out := map[uint32][]string{}
 	buf := make([]byte, 256<<10) // the most that Windows fills in one call
 	var resume uint32
 	for {
@@ -71,12 +118,7 @@ func servicePIDs() map[uint32]string {
 		}
 		for i := uintptr(0); i < uintptr(n); i++ {
 			s := (*row)(unsafe.Pointer(&buf[i*unsafe.Sizeof(row{})]))
-			pid := s.status[7]
-			if _, more := out[pid]; more {
-				out[pid] = ""
-			} else {
-				out[pid] = wideString(unsafe.Pointer(s.name))
-			}
+			out[s.status[7]] = append(out[s.status[7]], wideString(unsafe.Pointer(s.name)))
 		}
 		if r != 0 || n == 0 {
 			return out
@@ -91,3 +133,6 @@ func sessionOf(pid uint32) (s uint32) {
 	}
 	return s
 }
+
+// localNotMounted: a Windows has no file of what it mounts.
+func localNotMounted() []string { return nil }

@@ -371,6 +371,7 @@ func TestSCPConnectionAndPools(t *testing.T) {
 	if code != 200 || !strings.Contains(string(b), "Sangfor SCP 6.12.0") {
 		t.Fatalf("add: %d %s", code, b)
 	}
+	waitChecked(t, m, "scp2") // the check that follows by itself asks SCP too, and throws away what was read
 	m.mu.Lock()
 	c := m.Conns["scp2"]
 	state := string(m.encodeState())
@@ -424,7 +425,7 @@ func TestSCPConnectionAndPools(t *testing.T) {
 	before = len(f.Calls(""))
 	_, b = apiDo(t, m, "GET", srv.URL+"/api/connections/scp2/scp/tenants?q=ONE&pool="+scptest.PoolA, "")
 	if !strings.Contains(string(b), `"cores_left":8`) || !strings.Contains(string(b), `"quota_at"`) || len(f.Calls("")) != before {
-		t.Fatalf("tenants with quota: %s", b)
+		t.Fatalf("tenants with quota: %s, calls since: %q", b, f.Calls("")[before:])
 	}
 }
 

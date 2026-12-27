@@ -123,22 +123,31 @@ func (m *Manager) collectorKeep(col *Collector, interrupt bool) string {
 	if u := col.Update; u != nil && u.putOff != "" {
 		return u.putOff
 	}
-	now := time.Now()
 	for _, j := range m.Jobs {
 		s := m.Nodes[j.SourceNode]
 		if s == nil || s.Via != col.Name || j.State == "done" {
 			continue
 		}
+		soon := m.cutoverSoon(j)
 		switch {
 		case j.State == "cutover" || m.forCutover(j): // also a machine of a group that waits for its tier
 			return "the cutover of " + j.Name + " runs"
 		case j.State == "syncing" && !interrupt:
 			return "a copy of " + j.Name + " runs through it"
-		case j.CutoverPlan != nil && j.CutoverPlan.Before(now.Add(cutoverSoonWindow)):
-			return fmt.Sprintf("the cutover of %s is planned for %s", j.Name, clockAt(*j.CutoverPlan))
+		case soon != nil:
+			return fmt.Sprintf("the cutover of %s is planned for %s", j.Name, clockAt(*soon))
 		}
 	}
 	return ""
+}
+
+// cutoverSoon: the time of the planned cutover of j, its own or that of its application
+// group, when it is near or past: what can wait then waits (nil: none is). m.mu held.
+func (m *Manager) cutoverSoon(j *Job) *time.Time {
+	if at := m.plannedAt(j); at != nil && j.State != "done" && at.Before(time.Now().Add(cutoverSoonWindow)) {
+		return at
+	}
+	return nil
 }
 
 // collectorWaitTick starts the copies that waited for an update once it is
@@ -164,7 +173,7 @@ func (m *Manager) collectorWaitTick() {
 				continue
 			}
 		}
-		if err := m.startPass(j, false); err != nil {
+		if err := m.startWaited(j); err != nil && !m.waitsOn(j) {
 			j.noCutoverAfter()
 			j.Detail = "the copy that waited for the collector could not start: " + err.Error()
 			j.logStep(trace.Warn, "copy.wait-collector", trace.PhFail, j.Detail, nil)

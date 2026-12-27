@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"sort"
@@ -16,6 +17,7 @@ import (
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
 	"hcimig/internal/nutanix"
+	"hcimig/internal/platform"
 	"hcimig/internal/scp"
 	"hcimig/internal/source"
 	"hcimig/internal/spaceguard"
@@ -49,6 +51,22 @@ func (ps *passSource) powerReport(r *manager.Report) {
 		return
 	}
 	r.SourcePowerAt = time.Unix(0, ps.powerAt.Load()).UTC()
+}
+
+// wayReport: how the disks came from the platform, with this reader's address on that way.
+func (ps *passSource) wayReport() *platform.Way {
+	if ps.way == nil {
+		return nil
+	}
+	w := ps.way()
+	if from := strings.Split(w.From, ", ")[0]; from != "" {
+		// Nothing is sent: the system says which of its addresses it would take.
+		if c, err := net.Dial("udp", net.JoinHostPort(from, "9")); err == nil {
+			w.To, _, _ = net.SplitHostPort(c.LocalAddr().String())
+			c.Close()
+		}
+	}
+	return &w
 }
 
 // finalAsk is the question whether a final copy could begin now.
@@ -98,9 +116,31 @@ type passSource struct {
 	// (manager.Report.SourcePower), so the manager knows a source that is
 	// off without a listing of its platform.
 	power, powerAt atomic.Int64
-	shutdown       func() error
+	// wasOff: set by open, when its platform said that the source is off before a
+	// disk of it was opened (closedFree).
+	wasOff bool
+	// shutdown has the source VM shut down through its platform and returns when
+	// it is off. A guest that had its time and still runs is still's to judge
+	// (offwait.go). cut: its power was cut, and why (platform.CutLate,
+	// CutUnasked). nil: this reader runs in the source, or cannot.
+	shutdown func(still stillFunc) (cut string, err error)
 	// isOff: the source VM is powered off right now. nil: cannot tell.
 	isOff func() (bool, error)
+	// load: what its platform shows of its work now; cut: its power is cut, as a
+	// person ordered (false: it had gone off by itself). nil: cannot.
+	load func() (platform.Load, error)
+	cut  func() (bool, error)
+	// wait: the wait for the source to be off that goes on now. report: set by a
+	// managed reader, tells the manager of it.
+	wait   atomic.Pointer[offWait]
+	report func(manager.Report)
+	// freeLater: set before open from the manager's order
+	// (manager.Command.FreeLater). looked: set by a final copy that goes by it, for
+	// the closing of what open opened; one that never tells it is waited for.
+	// removal: what went on after the last copy (freelater.go).
+	freeLater bool
+	looked    lookedFunc
+	removal   atomic.Pointer[removal]
 	// off: what this program did to the source before the final copy of a
 	// cutover, and whether the manager has heard it (offword.go).
 	off offWord
@@ -114,12 +154,21 @@ type passSource struct {
 	// returns what stays; nil: this reader leaves nothing on a VM.
 	left atomic.Pointer[manager.LeftWord]
 	tidy func(sp *trace.Span, left []inventory.Left) ([]inventory.Left, error)
+	// stood: how long the source VM stood still for the last copy, until its report
+	// says so; nil: not known.
+	stood atomic.Pointer[platform.Stood]
 	// again: what the last copy's source is to be looked at for once more
 	// (manager.LeftWord.Again).
 	again []inventory.Left
 	// start powers the source VM on again: after a cutover that did not
 	// happen although the source had been shut down for it. nil: cannot.
 	start func() error
+	// staysOff takes away what would start the source with its host although it is
+	// off (the start list of an ESXi host, Hyper-V's "always start"): shutdown does
+	// it for a source that it switches off, this is for one that is found off later
+	// (holdOff). worksAgain gives it back, as start does, to a source that somebody
+	// else started. nil: its platform has nothing of the kind.
+	staysOff, worksAgain func()
 	// disconnect takes the source off the network without stopping it and
 	// without changing where its network cards are connected; it returns
 	// what it did, in words for the log. nil: this computer's own cards
@@ -133,14 +182,21 @@ type passSource struct {
 	// held: set by open when the source is held by something that can run
 	// out by itself (frozen file systems); see source.Session.Held.
 	held func() error
-	// settle: set by open on a running Linux machine for its final copy:
-	// what the end of that copy needs to come to one moment
-	// (transfer/settle.go). latePause: the pause is not made by open but at
-	// that end. lateMoment: set before open: whoever ordered the copy knows
-	// that its moment can come there (manager.Command.Moment).
+	// settle: set by open on a running machine for its final copy: what the
+	// end of that copy needs to come to one moment (transfer/settle.go), and
+	// settleOf with it. latePause: the pause is not made by open but at that
+	// end. lateMoment: set before open: whoever ordered the copy knows that
+	// its moment can come there (manager.Command.Moment). liveRounds,
+	// needMoment: the same (manager.Command.LiveRounds, NeedMoment).
 	settle     transfer.Settler
+	settleOf   string
 	latePause  bool
 	lateMoment bool
+	// byHand: the copy was started at this machine with --target. It says which
+	// disks it leaves out, as the manager does of the others.
+	byHand     bool
+	liveRounds bool
+	needMoment []string
 	turn       func() error // set before open: a pause for the whole copy waits for it (settling.go)
 	lostRecord string       // the job whose last final copy ended because the record of writes failed
 	// unrecorded: source.Session.Unrecorded, for the manager (nil: not a
@@ -163,9 +219,19 @@ type passSource struct {
 	stopLate     bool
 	stopLeft     bool
 	// shutNet shuts the network of this Windows for a final copy, after
-	// stopServices and right before open (netshut.go). nil: it stays open.
-	// netReady waits, before stopServices, for what will shut it.
-	netReady, shutNet func()
+	// stopServices and right before open (netshut.go). nil: it stays open. An
+	// error ends the copy: a domain controller's directory service that could
+	// not be stopped instead (directory.go). netReady waits, before
+	// stopServices, for what will shut it.
+	netReady func()
+	shutNet  func() error
+	// apart is called by open on such a controller when not all volumes come
+	// from one shadow copy set (source.Options.Apart). nil: nothing to do.
+	apart func() error
+	// stored is called, beside the adaptation, when every disk of a final copy
+	// is on the new VM and the source was let go: the stop of that service, when
+	// it ran on until then. nil: nothing to do.
+	stored func()
 	// storesLeft: set by open when stores of shadow copies were not read
 	// ("31 file(s), 4.1 GiB"): the adaptation is told, and has Windows
 	// remove them at its first start.
@@ -173,14 +239,22 @@ type passSource struct {
 	// shadow: set by open on a Windows machine read by its own agent: how
 	// its volumes were held for this pass (source.ShadowNote). nil elsewhere.
 	shadow *source.ShadowNote
+	// versions: set by open as well: what this Windows keeps for its users of
+	// earlier states of its files (nil: not asked at this pass).
+	versions *inventory.Versions
 	// noShadowSet: set before open from the manager's order
 	// (manager.Command.NoShadowSet).
 	noShadowSet bool
-	// readOnlySet: the same (manager.Command.ReadOnlySet).
-	readOnlySet bool
+	// perfEvents: the same (manager.Command.PerfEvents).
+	perfEvents bool
+	// readOnlySet, readLive: the same (manager.Command.ReadOnlySet, ReadLive).
+	readOnlySet, readLive bool
 	// hostCopies: set before open from the manager's order
 	// (manager.Command.HostCopies).
 	hostCopies int
+	// full: set before open: whether this copy gives way to nobody just now
+	// (copySpeed.full). nil: it gives way.
+	full func() bool
 	// needShadow: the same (manager.Command.NeedShadow). stopped: whether
 	// this pass was stopped by a person; opening may wait for minutes.
 	needShadow []string
@@ -211,10 +285,19 @@ type passSource struct {
 	// readBefore: the disks this migration's earlier copies read
 	// (manager.Command.Expect), by name.
 	readBefore []string
+	// empty: the disks that the new VM gets new and empty (manager.Command.EmptyDisks),
+	// set before open. describes: open takes them apart by itself, and none of their
+	// writes are held; for the others that is done once open has them (runPassCtl).
+	empty     []string
+	describes bool
 	// pd: set before open from the manager's word on reading a Nutanix VM
 	// through a protection domain (manager.Command.ProtectionDomain:
 	// auto | existing | off; "" from a manager that does not say).
 	pd string
+	// encryptedOnly: set before open (manager.Command.EncryptedOnly). way: set by an open
+	// that can read with and without encryption: how it did.
+	encryptedOnly bool
+	way           func() platform.Way
 	// The free space kept on the platform's storage while a snapshot or
 	// checkpoint of the source is held (space.go). spaceCfg: the floor,
 	// set before open (the manager's order, or this reader's own).
@@ -238,6 +321,9 @@ type passSource struct {
 	// VM's description: the disk set is checked against it before a
 	// snapshot or checkpoint is asked for (diskSetFirst).
 	checkFirst bool
+	// disksSeen: that look was made for the copy that begins now, before the source was
+	// shut down for it.
+	disksSeen bool
 	// encSeen: what the last copy found encrypted on each disk it opened
 	// (inventory.Disk.Encrypted, by the disk's name), for a reader through
 	// the platform (checkFirst): its look at the VM reads the VM's
@@ -316,20 +402,39 @@ func (ps *passSource) recordSaid() *manager.SourceMoment {
 	return &manager.SourceMoment{Unrecorded: *ps.unrecorded, PauseMax: ps.pauseMax}
 }
 
+// shadowSaid: how a Windows machine's volumes were held for this copy, for the
+// manager (nil: another source, or nothing was opened).
+func (ps *passSource) shadowSaid() *manager.ShadowNote {
+	n := ps.shadow
+	if n == nil {
+		return nil
+	}
+	return &manager.ShadowNote{Mode: n.Mode, Volumes: n.Volumes, Apart: n.Apart, Writers: n.Writers, Failed: n.Failed, LeftOut: n.LeftOut, Why: n.Why, Live: n.Live, Later: n.Later, ByRecord: n.ByRecord, Settles: n.Settles}
+}
+
+// sayUSB names the disks on USB that a copy leaves out.
+func sayUSB(l []inventory.Disk, say func(string, ...interface{})) {
+	for _, d := range l {
+		say("disk %s (%s) is on USB: it is not copied. To copy it too, name every disk to copy with --disk", d.Name, transfer.Human(d.Size))
+	}
+}
+
 func localSource(so source.Options) *passSource {
 	var ps *passSource
 	ps = &passSource{
 		pauseMax:  so.FreezeMaxMinutes,
+		describes: true,
 		inventory: func() (*inventory.Machine, error) { return source.Inventory(so) },
 		open: func(tl *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			o := so
 			o.Freeze, o.Places, o.LeftPlaces = so.Freeze || quiesce, ps.places, ps.leftPlaces
-			o.NoShadowSet, o.ReadOnlySet = so.NoShadowSet || ps.noShadowSet, ps.readOnlySet
+			o.NoShadowSet, o.ReadOnlySet, o.ReadLive = so.NoShadowSet || ps.noShadowSet, ps.readOnlySet, ps.readLive
 			o.Final, o.NeedShadow, o.Stopped = ps.final, ps.needShadow, ps.stopped
-			o.Audit, o.NoRecord = ps.audit, ps.noRecord
+			o.Audit, o.NoRecord, o.PerfEvents = ps.audit, ps.noRecord, ps.perfEvents
 			o.LatePause, o.Turn = ps.lateMoment, ps.turn
-			ps.shadow, ps.settle, ps.latePause, ps.stopLeft, ps.unrecorded = nil, nil, false, false, nil
-			o.ReadBefore = ps.readBefore
+			o.LiveRounds, o.NeedMoment = ps.liveRounds, ps.needMoment
+			ps.shadow, ps.versions, ps.settle, ps.settleOf, ps.latePause, ps.stopLeft, ps.unrecorded = nil, nil, nil, "", false, false, nil
+			o.ReadBefore, o.Empty = ps.readBefore, ps.empty
 			if ps.plain {
 				o.Plain, o.PlainPick, o.PlainIDs = true, disks, ps.plainIDs
 			} else if len(disks) > 0 {
@@ -340,7 +445,7 @@ func localSource(so source.Options) *passSource {
 			case len(o.Images) > 0:
 			case runtime.GOOS == "linux" && o.Freeze && !(o.Final && o.LatePause):
 				step, closeStep = "source.freeze", "source.thaw"
-			case runtime.GOOS == "windows" && !o.NoSnapshot:
+			case runtime.GOOS == "windows" && !o.NoSnapshot && !o.ReadLive:
 				step, closeStep = "source.vss", "source.vss"
 			}
 			sp := tl.Step(step, trace.F{"images": o.Images, "disks": o.Disks, "plain_disks": o.Plain, "plain_pick": o.PlainPick, "exclude": o.Exclude, "freeze": o.Freeze, "freeze_max_min": o.FreezeMaxMinutes, "os": runtime.GOOS})
@@ -350,6 +455,14 @@ func localSource(so source.Options) *passSource {
 				o.Stop = func() error {
 					sp.Infof("the chosen services are stopped now, for as long as the copy reads: the writes to this machine's disks are not all recorded, so that cannot wait until little is left to read")
 					if err := ps.stopServices(); err != nil {
+						return notStopped{err}
+					}
+					return nil
+				}
+			}
+			if ps.apart != nil {
+				o.Apart = func() error {
+					if err := ps.apart(); err != nil {
 						return notStopped{err}
 					}
 					return nil
@@ -369,20 +482,23 @@ func localSource(so source.Options) *passSource {
 				names = append(names, fmt.Sprintf("%s(%s,%s)", d.Name, transfer.Human(d.Size), d.Table))
 			}
 			ps.held = s.Held
-			ps.settle, ps.latePause, ps.stopLeft = s.Settle, s.LatePause, s.LateStop
+			ps.settle, ps.settleOf, ps.latePause, ps.stopLeft = s.Settle, s.SettleOf, s.LatePause, s.LateStop
 			if s.Live {
 				ps.unrecorded = &s.Unrecorded
 			}
-			if step == "source.open" && s.Settle != nil {
+			if step != "source.freeze" && s.Settle != nil {
 				if s.Held != nil && !s.LatePause {
 					// Asked for at the end of the copy, and not possible there.
 					tl.Done("source.freeze", "this machine's writes are paused now, for as long as the copy reads: the writes to its disks are not all recorded, so the pause cannot wait until little is left to read", nil)
 					closeStep = "source.thaw"
 				} else if o.LatePause {
 					sp.Set("late_moment", true) // not this step: source.moment, or source.freeze before it
+					if s.SettleOf != "" {
+						sp.Set("late_of", s.SettleOf) // these volumes; the others are of this step
+					}
 				}
 			}
-			ps.shadow = s.Shadow
+			ps.shadow, ps.versions = s.Shadow, s.Versions
 			if s.Shadow != nil {
 				sp.Set("shadow", s.Shadow)
 				if at := s.Shadow.At; !at.IsZero() {
@@ -391,6 +507,12 @@ func localSource(so source.Options) *passSource {
 				}
 			}
 			sp.Set("opened", names)
+			if l := s.Machine.USBDisks; len(l) > 0 {
+				sp.Set("usb_disks", transfer.DiskRefs(l))
+				if ps.byHand {
+					sayUSB(l, logf)
+				}
+			}
 			sp.Set("notes", s.Machine.Notes)
 			if len(s.Volumes) > 0 {
 				// Per volume: in use, free, and the free bytes not read.
@@ -447,6 +569,9 @@ func localSource(so source.Options) *passSource {
 			return source.ShadowBusy(o, q.most)
 		},
 	}
+	if len(so.Images) > 0 {
+		ps.name = source.ImageName(so.Images[0])
+	}
 	return ps
 }
 
@@ -494,6 +619,16 @@ func refusedMark(err error) string {
 	return ""
 }
 
+// endMark is put before the last words of a reader that did not find its VM:
+// refusedMark, or that the platform does not have the VM (collector.GoneMark).
+func endMark(err error) string {
+	var gone platform.NoVM
+	if errors.As(err, &gone) {
+		return collector.GoneMark + ": "
+	}
+	return refusedMark(err)
+}
+
 func listVMs(a *agentFlags) {
 	c := vsphereConnect(a)
 	defer c.Close()
@@ -528,6 +663,26 @@ func wrongClock(err error) *manager.HostClock {
 	return &manager.HostClock{Host: e.Clock.Host, HostTime: e.Clock.Says.UTC(), OurTime: e.Clock.Own.UTC()}
 }
 
+// offListSaid: the record's words on a VM that went off for its cutover, and what became of its
+// place on the list of what its host starts; empty when it was on none.
+func offListSaid(vm string, a vmware.AutoStart) (level, said string, f trace.F) {
+	f = trace.F{"vm": vm, "host": a.Host, "was": a.Place}
+	switch {
+	case a.Changed && a.Err == "":
+		f["automatic_start"] = "nothing"
+		return trace.Info, fmt.Sprintf("VM %q was on the start list of its host %s (%s), which starts it also when it was off: it is off that list now, so that it does not come back beside the new VM. It is written in the VM's notes in vSphere, and put back when hcimig starts the VM again", vm, a.Host, a.Place), f
+	case a.Changed:
+		f["automatic_start"] = "nothing"
+		return trace.Warn, fmt.Sprintf("VM %q was on the start list of its host %s (%s) and is off it now, so that it does not come back beside the new VM; %s. When it goes back to work, put it on the list again yourself", vm, a.Host, a.Place, a.Err), f
+	case a.Err != "":
+		f["starts_with_host"] = a.Host // (manager: OldMachine.StartsWith)
+		return trace.Warn, fmt.Sprintf("VM %q is on the start list of its host %s, which starts it also when it was off, and hcimig could not take it off (%s): do it in vSphere, or it comes back beside the new VM when that host restarts", vm, a.Host, a.Err), f
+	case a.Unseen != "":
+		return trace.Info, fmt.Sprintf("the start list of the host of VM %q could not be read (%s). A VM on it comes back when its host restarts, also one that was shut down: look in vSphere, in the host's settings under Autostart", vm, a.Unseen), f
+	}
+	return "", "", nil
+}
+
 // vsphereSource reads a VM from outside: nothing is installed in the guest.
 // A running VM is read from a temporary snapshot that is always removed.
 func vsphereSource(a *agentFlags) *passSource {
@@ -540,7 +695,7 @@ func vsphereSource(a *agentFlags) *passSource {
 	}
 	vm, err := c.FindVM(ref, a.name)
 	if err != nil {
-		fatal("%v", err)
+		fatal("%s%v", endMark(err), err)
 	}
 	switch power {
 	case "on":
@@ -567,6 +722,23 @@ func vsphereSource(a *agentFlags) *passSource {
 		}
 		return err
 	}
+	// The start list of its host (vmware.OffStartList).
+	offList := func() {
+		if level, said, f := offListSaid(vm.Name, c.OffStartList(vm.Ref)); said != "" {
+			tl().Event(level, "power.source-off", said, f)
+		}
+	}
+	backOnList := func() {
+		a := c.BackOnStartList(vm.Ref)
+		f := trace.F{"vm": vm.Name, "host": a.Host, "was": a.Place}
+		if a.Changed {
+			f["automatic_start"] = "host list"
+			tl().Event(trace.Info, "power.source-on", fmt.Sprintf("VM %q is on the start list of its host %s again (%s)", vm.Name, a.Host, a.Place), f)
+		}
+		if a.Err != "" {
+			tl().Event(trace.Warn, "power.source-on", fmt.Sprintf("VM %q was on the start list of its host before the cutover (%s), and not all of that could be put back (%s): look at the list, and at the VM's notes in vSphere", vm.Name, a.Place, a.Err), f)
+		}
+	}
 	ps = &passSource{
 		checkFirst: true,
 		name:       vm.Name,
@@ -578,6 +750,7 @@ func vsphereSource(a *agentFlags) *passSource {
 			c.SetSpace(&cfg)
 			return c.Inventory(vm.Ref)
 		},
+		lightLook:  func() (*inventory.Machine, error) { return c.LookAgain(vm.Ref) },
 		spaceCheck: func() error { return c.CheckSpace(vm.Ref, ps.spaceCfg, true) },
 		refuses: func(q finalAsk) error {
 			owner, ownerName, adopt := getReaderOwner()
@@ -585,19 +758,21 @@ func vsphereSource(a *agentFlags) *passSource {
 		},
 		open: func(tl *trace.Logger, quiesce bool, disks []string) (*inventory.Machine, []transfer.SourceDisk, func() error, error) {
 			ps.space, ps.spaceBefore, ps.spaceWord = nil, nil, "snapshot"
+			ps.stood.Store(nil)
 			// A reader lives for days: the VM may have been started or stopped
 			// since it was found (the lab's trail said poweredOff for a VM
 			// that was running, 2026-12-03).
 			if st, err := c.PowerState(vm.Ref); err == nil {
 				vm.PowerState = st
-				ps.notePower(strings.EqualFold(st, "poweredOff"))
+				ps.wasOff = strings.EqualFold(st, "poweredOff")
+				ps.notePower(ps.wasOff)
 			}
 			sp := tl.Step("source.snapshot", trace.F{"vm": vm.Name, "vm_ref": vm.Ref, "power": vm.PowerState, "quiesce": quiesce || a.freeze,
 				"cbt": vm.ChangeTracking, "server": c.About().FullName})
 			owner, ownerName, adopt := getReaderOwner()
 			cfg := ps.spaceCfg
 			s, err := c.Open(vm.Ref, vmware.Options{Quiesce: quiesce || a.freeze, EnableCBT: a.vsEnableCBT, IgnoreCBT: a.vsNoCBT || atomic.LoadInt32(&allocDistrust) == 1, SkipUnused: a.vsSkipUnused, Logf: sp.Logf, ResetCBT: ps.resetTracking && !a.vsNoCBT, ResetSaid: func(how string) { ps.trackingReset = how },
-				Consolidate: unmerged.Load(), Owner: owner, OwnerName: ownerName, Adopt: adopt, Space: &cfg, HostCopies: ps.hostCopies, Final: ps.final, AskClock: ps.askClock,
+				Consolidate: unmerged.Load(), Owner: owner, OwnerName: ownerName, Adopt: adopt, Space: &cfg, HostCopies: ps.hostCopies, Final: ps.final, AskClock: ps.askClock, Full: ps.full,
 				Felt: func(warn bool, msg string, f map[string]interface{}) {
 					lvl := trace.Info
 					if warn {
@@ -637,6 +812,7 @@ func vsphereSource(a *agentFlags) *passSource {
 			} else {
 				sp.End(nil)
 			}
+			looked := ps.looked
 			cleanup := func() error {
 				if s.SnapshotName() == "" {
 					return s.Close()
@@ -645,7 +821,14 @@ func vsphereSource(a *agentFlags) *passSource {
 				if w := s.Waited(); w != "" {
 					rs.Infof("%s", w)
 				}
+				looked.tell(s.Sound(), []inventory.Left{{Kind: "snapshot", Name: s.SnapshotName()}})
 				err := owes(s.Close())
+				if st := s.Stood(); st.Longest() > 0 {
+					rs.Infof("%s", st)
+					rs.Set("made_ms", st.Made)
+					rs.Set("gone_ms", st.Gone)
+					ps.stood.Store(&st)
+				}
 				if !ps.final && errors.Is(err, vmware.ErrSnapshotDeleted) {
 					// No loss for a copy that is not the last one (passInvalid).
 					rs.Warnf("somebody else deleted hcimig's snapshot while the copy read it: what this copy read after that may be newer than the rest. The next copy brings every block written since the snapshot was taken")
@@ -664,10 +847,16 @@ func vsphereSource(a *agentFlags) *passSource {
 			}
 			return m, sd, cleanup, nil
 		},
-		shutdown: func() error {
+		shutdown: func(still stillFunc) (string, error) {
 			logf("shutting down source VM %q", vm.Name)
-			return c.Shutdown(vm.Ref, 10*time.Minute, 5*time.Minute)
+			cut, err := c.Shutdown(vm.Ref, offUsual, 5*time.Minute, still)
+			if err == nil {
+				offList()
+			}
+			return cut, err
 		},
+		load: func() (platform.Load, error) { return c.Load(vm.Ref) },
+		cut:  func() (bool, error) { return c.CutPower(vm.Ref, 5*time.Minute) },
 		isOff: func() (bool, error) {
 			st, err := c.PowerState(vm.Ref)
 			return st == "poweredOff", err
@@ -688,8 +877,11 @@ func vsphereSource(a *agentFlags) *passSource {
 		},
 		start: func() error {
 			logf("starting source VM %q again", vm.Name)
+			backOnList()
 			return c.PowerOn(vm.Ref, 5*time.Minute)
 		},
+		staysOff:   offList,
+		worksAgain: backOnList,
 		// "Connected" and "Connect at power on" are switched off on every
 		// network card; each card stays on its port group.
 		disconnect: func() (string, []manager.NetCard, error) {

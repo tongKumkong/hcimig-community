@@ -2,6 +2,7 @@ package manager
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -161,5 +162,92 @@ func TestGroupCopyStuckThenFailedStaysHeld(t *testing.T) {
 	f.tick()
 	if got := f.phase("shop"); got != "copies-before held:copy-failed" {
 		t.Fatalf("after the copy gave up: %s", got)
+	}
+}
+
+// The line from a source to its new VM breaks in the middle of a copy, and the source goes on trying.
+// That is said, with where it wants to go, also where the new VM has ended its session over it: until
+// 2026-12-27 the page said to look at the storage, or only "Starting", and a mail went out after two
+// minutes: "db01 needs you. pass-session-ended". Nobody is told before an hour is over, then once; of
+// a cutover, whose source stands still meanwhile, after ten minutes.
+func TestALineThatIsDownIsSaidAndToldOnce(t *testing.T) {
+	const target = "192.0.2.9:7443"
+	for _, c := range []struct {
+		name  string
+		final bool
+		told  time.Duration
+	}{{"an ordinary copy", false, time.Hour}, {"the final copy of a cutover", true, 10 * time.Minute}} {
+		h := newHookSrv(t)
+		m, _, _ := notifyTestManager(t, h, nil)
+		w := &paceWorld{t: t, m: m, now: time.Now()}
+		do := func(f func()) {
+			m.mu.Lock()
+			f()
+			m.save()
+			m.mu.Unlock()
+			m.testRound()
+		}
+		var j *Job
+		row := func() *machineRow { return m.jobRow(j, m.rowContext()) }
+		do(func() {
+			m.now = func() time.Time { return w.now }
+			j = w.job("db01", "")
+			if err := m.startPass(j, c.final); err != nil {
+				t.Fatal(err)
+			}
+			m.dataSeen(j, w.now)
+			j.progAt = w.now
+		})
+		down := w.now.Add(20 * time.Second)
+		for min, n := 1, 1; min <= 130; min++ {
+			w.now = down.Add(time.Duration(min) * time.Minute)
+			do(func() {
+				j.Passes[len(j.Passes)-1].Start = down.Add(-time.Hour)
+				m.Nodes["r-db01"].Status = nil
+				rcvSays(m.Nodes["r-db01"], "failed", "read tcp 192.0.2.9:7443->192.0.2.4:52108: i/o timeout")
+				at := w.now.Add(-5 * time.Second)
+				if min == 1 {
+					at = down
+				}
+				m.linkTroubleEvent(j, &trace.Event{T: at, RT: at, Role: "source", Step: "connect", Level: trace.Warn, Pass: j.PassNo, Msg: "connection to " + target + " lost or refused; retrying in 1m0s",
+					F: trace.F{"target": target, "attempt": n, "of": 20, "wait_s": 60, "error": "dial tcp " + target + ": i/o timeout"}})
+				m.passWatchTick()
+				says := fmt.Sprintf("the source has not reached %s, where its data goes, since %s; it tries again by itself (attempt %d of 20 at ", target, clockAt(down), n)
+				if g := j.Heard; g == nil || g.LineDown == nil || !g.LineDown.Equal(down.UTC()) || g.LineTo != target || g.SessionOver || !strings.HasPrefix(g.Text, says) {
+					t.Fatalf("%s, minute %d: %+v", c.name, min, j.Heard)
+				}
+				group, cause := "moving", "retrying:connect"
+				if w.now.Sub(down) >= c.told {
+					group, cause = "problem", causeNotThrough
+				}
+				if r := row(); r.Group != group || r.Cause != cause || r.Turn != "auto" {
+					t.Fatalf("%s, minute %d: %s, %s, turn %s, not %s, %s", c.name, min, r.Group, r.Cause, r.Turn, group, cause)
+				}
+			})
+			if n++; n > 20 && !c.final { // its attempts are spent: the next try of the manager begins
+				n = 1
+				do(func() {
+					m.passDone(j, nil, "giving up after 21 attempts in a row that brought nothing new: dial tcp "+target+": i/o timeout")
+				})
+				do(func() {
+					w.now = j.RetryAt.Add(time.Second)
+					if m.runRetry(j); j.State != "syncing" {
+						t.Fatalf("minute %d: %s: %s", min, j.State, j.Detail)
+					}
+				})
+			}
+			if got, want := len(h.calls()), map[bool]int{true: 1}[w.now.Sub(down) >= c.told]; got != want {
+				t.Fatalf("%s, minute %d: %d messages, want %d", c.name, min, got, want)
+			}
+		}
+		if msg := h.msgs(t)[0]; !strings.HasPrefix(msg.Text, "db01: The copy breaks off in every try; tried again by itself. The source has not reached "+target) {
+			t.Errorf("%s: told: %s", c.name, msg.Text)
+		}
+	}
+	// The new VM has ended its session, and the reader says nothing: it is ended and tried again within
+	// two minutes, and nobody is told. The list says it in words.
+	r := &machineRow{Group: "problem", Cause: "pass-session-ended", Status: "copying"}
+	if kind, _ := notifyKind(r); kind != "" || causeText(r.Cause) == r.Cause {
+		t.Errorf("told as %q: %s", kind, causeText(r.Cause))
 	}
 }

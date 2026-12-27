@@ -100,7 +100,8 @@ type hostPace struct {
 	Limit int // copies at once (0 = not found out yet: one)
 	nodes int // a cluster's (queue.go)
 
-	set    string // ids of the copies running, to notice a change
+	set    string         // ids of the copies running, to notice a change
+	own    map[string]int // the Mbit/s of each by a limit of its own (speedChanged)
 	since  time.Time
 	base   map[string][2]int64 // per copy: bytes read and ms taken at the start of the window
 	baseAt time.Time
@@ -163,13 +164,14 @@ func (m *Manager) hostLimit(key string) int {
 // paceFeed adds what a copy says to the job's running totals: what it read
 // and how long the source took (hosts), what it compared and how long the
 // destination and the way to it took (datastores, sites). The sender counts
-// per disk and per pass; the totals only ever grow.
+// since the disk it names is that one, and what it compared (TotalDone) per
+// pass; the totals only ever grow.
 func (j *Job) paceFeed(p *transfer.Progress) {
 	if p == nil {
 		return
 	}
 	if p.Disk != j.paceDisk {
-		j.paceDisk, j.paceLastB, j.paceLastMS, j.paceLastScan, j.paceLastWait, j.paceLastSend, j.paceLastWork = p.Disk, 0, 0, 0, 0, 0, 0
+		j.paceDisk, j.paceLastB, j.paceLastMS, j.paceLastWait, j.paceLastSend, j.paceLastWork = p.Disk, 0, 0, 0, 0, 0
 	}
 	if p.ReadBytes > 0 { // an older reader says nothing of its reads
 		if p.ReadBytes < j.paceLastB || p.ReadMS < j.paceLastMS {
@@ -179,16 +181,18 @@ func (j *Job) paceFeed(p *transfer.Progress) {
 		j.paceMS += p.ReadMS - j.paceLastMS
 		j.paceLastB, j.paceLastMS = p.ReadBytes, p.ReadMS
 	}
-	if p.Scanned > 0 {
-		if p.Scanned < j.paceLastScan || p.WaitMS < j.paceLastWait || p.SendMS < j.paceLastSend || p.WorkMS() < j.paceLastWork {
-			j.paceLastScan, j.paceLastWait, j.paceLastSend, j.paceLastWork = 0, 0, 0, 0
+	if p.TotalDone > 0 {
+		if p.WaitMS < j.paceLastWait || p.SendMS < j.paceLastSend || p.WorkMS() < j.paceLastWork {
+			j.paceLastWait, j.paceLastSend, j.paceLastWork = 0, 0, 0
 		}
 		j.paceWorkMS += p.WorkMS() - j.paceLastWork
 		j.paceLastWork = p.WorkMS()
-		j.paceScan += p.Scanned - j.paceLastScan
 		j.paceDestMS += (p.WaitMS - j.paceLastWait) + (p.SendMS - j.paceLastSend)
 		j.paceSiteMS += p.SendMS - j.paceLastSend
-		j.paceLastScan, j.paceLastWait, j.paceLastSend = p.Scanned, p.WaitMS, p.SendMS
+		if p.TotalDone > j.paceLastScan { // else it began again, or some of it is compared once more
+			j.paceScan += p.TotalDone - j.paceLastScan
+		}
+		j.paceLastScan, j.paceLastWait, j.paceLastSend = p.TotalDone, p.WaitMS, p.SendMS
 	}
 }
 
@@ -243,8 +247,8 @@ func (m *Manager) paceTry(j *Job, full []string, busy map[string][]*Job) bool {
 	for _, key := range full {
 		hp, n := m.paceOf(key), len(busy[key])
 		hp.probe = &paceProbe{from: n, job: j.ID, before: *hp.last, at: now}
-		msg := fmt.Sprintf("one more copy at once is tried on %s: its %d running %s did %.0f MB/s together. This copy stays when it then delivers clearly more in total and does not answer slower; "+
-			"otherwise it is paused after about two minutes and waits its turn (what it wrote is kept)", gateLabel(key), n, plural(n, "copy", "copies"), hp.last.Rate)
+		msg := fmt.Sprintf("one more copy at once is tried on %s: its %d running %s did %s MB/s together. This copy stays when it then delivers clearly more in total and does not answer slower; "+
+			"otherwise it is paused after about two minutes and waits its turn (what it wrote is kept)", gateLabel(key), n, plural(n, "copy", "copies"), trace.Num(hp.last.Rate, 0))
 		j.logStep(trace.Info, "copy.pace", trace.PhStart, msg, trace.F{"host": paceHost(key), "from": n, "mb_s": round1(hp.last.Rate), "ms_per_mib": round1(hp.last.Cost)})
 	}
 	return true
@@ -253,7 +257,7 @@ func (m *Manager) paceTry(j *Job, full []string, busy map[string][]*Job) bool {
 // paceDue: the time has come to try j as one more copy at once through a gate
 // that is full. m.mu held.
 func (m *Manager) paceDue(j *Job, key string, busy []*Job) bool {
-	if gateKind(key) == gateTotal || perHost(key) && !m.paceAuto() {
+	if fixedGate(key) || perHost(key) && !m.paceAuto() {
 		return false
 	}
 	hp, now := m.paceOf(key), m.now()
@@ -279,7 +283,7 @@ func plural(n int, one, many string) string {
 	return many
 }
 
-func round1(f float64) float64 { return float64(int64(f*10+0.5)) / 10 }
+func round1(f float64) float64 { return trace.Round(f, 1) }
 
 // paceTick measures the gates copies run through (hosts, datastores,
 // sites) and decides. m.mu held.
@@ -287,11 +291,11 @@ func (m *Manager) paceTick() {
 	now := m.now()
 	run := map[string][]*Job{}
 	for _, j := range m.Jobs {
-		if !running(j) {
+		if !running(j) || m.standsStill(j) {
 			continue
 		}
 		for _, k := range m.gatesOf(j, m.Nodes[j.SourceNode]) {
-			if gateKind(k) == gateTotal || perHost(k) && !m.paceAuto() {
+			if fixedGate(k) || perHost(k) && !m.paceAuto() {
 				continue
 			}
 			run[k] = append(run[k], j)
@@ -307,15 +311,40 @@ func (m *Manager) paceTick() {
 	}
 	for k, js := range run {
 		hp := m.paceOf(k)
+		if m.heldBySpeed(js) {
+			// They go as fast as somebody lets them (timeshare.go), not as fast as this
+			// host, datastore or link takes them. What was found before stays.
+			hp.set, hp.base, hp.last, hp.slow, hp.flows = "", nil, nil, 0, nil
+			if p := hp.probe; p != nil {
+				m.paceUndecided(k, hp, "a speed limit holds the copies")
+			}
+			continue
+		}
+		if m.speedChanged(hp, js) {
+			if hp.set = ""; hp.probe != nil {
+				m.paceUndecided(k, hp, "the speed of a copy was changed meanwhile")
+			}
+		}
 		m.flowTick(k, hp, js, now)
 		sort.Slice(js, func(a, b int) bool { return js[a].ID < js[b].ID })
-		ids := make([]string, len(js))
+		ids, several := make([]string, len(js)), false
 		for i, j := range js {
 			ids[i] = j.ID
+			if n := j.severalDisks(); n > 0 {
+				ids[i], several = fmt.Sprintf("%s*%d", j.ID, n), true
+			}
 		}
 		if set := strings.Join(ids, ","); set != hp.set {
 			m.paceSetChanged(k, hp, js, now)
 			hp.set, hp.since, hp.base, hp.last, hp.slow = set, now, nil, nil, 0
+			continue
+		}
+		if several {
+			// What they do together says nothing of so many copies of one disk each.
+			// They read one each as soon as that is asked (diskpace.go).
+			if p := hp.probe; p != nil && now.Sub(p.at) > 5*paceWindow {
+				m.paceUndecided(k, hp, "a copy reads several disks at once")
+			}
 			continue
 		}
 		if hp.base == nil {
@@ -400,8 +429,8 @@ func (m *Manager) paceUndecided(key string, hp *hostPace, why string) {
 		gateLabel(key), why, m.paceLimit(key)), trace.F{"host": paceHost(key), "why": why})
 }
 
-// runningAt: the copies running through gate key now, other than j.
-// m.mu held.
+// runningAt: the copies running through gate key now that take a place there from j
+// (takesPlace). m.mu held.
 func (m *Manager) runningAt(key string, j *Job) []*Job {
 	var out []*Job
 	for _, o := range m.Jobs {
@@ -415,7 +444,7 @@ func (m *Manager) runningAt(key string, j *Job) []*Job {
 			}
 		}
 	}
-	return out
+	return m.takesPlace(out, key, j)
 }
 
 // paceDecide acts on a measurement.
@@ -432,8 +461,8 @@ func (m *Manager) paceDecide(key string, hp *hostPace, mm paceMeasure) {
 		if mm.Rate >= p.before.Rate*(1+paceGain/float64(p.from)) && slower <= paceCostRise || mm.Idle {
 			hp.Limit, hp.kept, hp.slow, hp.backoff, hp.next = mm.N, &mm, 0, 0, now.Add(paceAgain)
 			hp.note = &paceNote{Kind: "kept", N: mm.N, Tried: mm.N, Rate: round1(mm.Rate), Before: round1(p.before.Rate), Slower: round1(slower), At: now}
-			msg := fmt.Sprintf("%s takes %d copies at once: together they did %.0f MB/s (%.0f MB/s with %d), and it answers %s. That number is used from now on",
-				label, mm.N, mm.Rate, p.before.Rate, p.from, slowerWords(slower))
+			msg := fmt.Sprintf("%s takes %d copies at once: together they did %s MB/s (%s MB/s with %d), and it answers %s. That number is used from now on",
+				label, mm.N, trace.Num(mm.Rate, 0), trace.Num(p.before.Rate, 0), p.from, slowerWords(slower))
 			m.tr.Event(trace.Info, "copy.pace", msg, f)
 			if pj != nil {
 				pj.logStep(trace.Info, "copy.pace", trace.PhOK, msg, f)
@@ -447,7 +476,7 @@ func (m *Manager) paceDecide(key string, hp *hostPace, mm paceMeasure) {
 		}
 		hp.Limit, hp.next = p.from, now.Add(hp.backoff)
 		hp.note = &paceNote{Kind: "back", N: p.from, Tried: mm.N, Rate: round1(mm.Rate), Before: round1(p.before.Rate), Slower: round1(slower), At: now}
-		why := fmt.Sprintf("with %d copies at once %s delivered %.0f MB/s in total (%.0f MB/s with %d) and answered %s", mm.N, label, mm.Rate, p.before.Rate, p.from, slowerWords(slower))
+		why := fmt.Sprintf("with %d copies at once %s delivered %s MB/s in total (%s MB/s with %d) and answered %s", mm.N, label, trace.Num(mm.Rate, 0), trace.Num(p.before.Rate, 0), p.from, slowerWords(slower))
 		m.tr.Event(trace.Info, "copy.pace", why+": back to "+fmt.Sprint(p.from)+" at once; the next try is in "+hp.backoff.String(), f)
 		if pj != nil {
 			if m.pacePause(pj, why) {
@@ -523,12 +552,12 @@ func (m *Manager) paceView() []map[string]interface{} {
 	if !m.paceAuto() {
 		return out
 	}
-	running := map[string]int{}
+	copies := map[string]int{}
 	for _, j := range m.Jobs {
-		if (j.State == "syncing" || j.State == "cutover") && j.GroupWait == nil {
+		if running(j) {
 			for _, k := range []string{turnKey(m.Nodes[j.SourceNode]), clusterKey(m.Nodes[j.SourceNode])} {
 				if k != "" {
-					running[k]++
+					copies[k]++
 				}
 			}
 		}
@@ -538,14 +567,14 @@ func (m *Manager) paceView() []map[string]interface{} {
 		if !perHost(k) {
 			continue // datastores and sites: shown with the machines that wait for them
 		}
-		if hp.Limit > 0 || hp.note != nil || hp.probe != nil || running[k] > 0 {
+		if hp.Limit > 0 || hp.note != nil || hp.probe != nil || copies[k] > 0 {
 			keys = append(keys, k)
 		}
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
 		hp := m.pace[k]
-		v := map[string]interface{}{"host": paceHost(k), "at_once": m.hostLimit(k), "running": running[k], "trying": hp.probe != nil}
+		v := map[string]interface{}{"host": paceHost(k), "at_once": m.hostLimit(k), "running": copies[k], "trying": hp.probe != nil}
 		if hp.note != nil {
 			v["last"] = hp.note
 		}

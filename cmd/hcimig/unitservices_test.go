@@ -18,6 +18,7 @@ type unitHost struct {
 	units map[string]map[string]string
 	calls []string
 	fail  map[string]string // command -> what it says when it fails
+	old   bool              // it does not know a property that it is asked for, says the others and ends with 1
 }
 
 func (u *unitHost) add(name, state string, props ...string) {
@@ -43,6 +44,9 @@ func (u *unitHost) run(limit time.Duration, name string, args ...string) (string
 		var b strings.Builder
 		for k, v := range p {
 			fmt.Fprintf(&b, "%s=%s\n", k, v)
+		}
+		if u.old {
+			return b.String(), 1, errors.New("exit status 1")
 		}
 		return b.String(), 0, nil
 	}
@@ -135,6 +139,37 @@ func TestUnitsStoppedAndStarted(t *testing.T) {
 	}
 	if st.rec != nil || len(note) != 0 {
 		t.Fatalf("record %+v, notes %v", st.rec, note)
+	}
+}
+
+// The systemctl of RHEL 7 ends with 1 for a property that came later, and has said all the
+// others: the services are stopped, and come back. One that says nothing of the unit is
+// still a failure.
+func TestUnitsOfASystemdThatDoesNotKnowAll(t *testing.T) {
+	var note []string
+	u := &unitHost{old: true}
+	u.add("system", "running")
+	u.add("db.service", "active", "RequiredBy=erp.service", "TriggeredBy=db.socket")
+	u.add("erp.service", "active")
+	u.add("db.socket", "active")
+	ctl, st := u.control(t, &note), &memStore{}
+	got, err := stopServicesFor(svcLog(), ctl, st, "job1", []string{"db"}, time.Minute, nil)
+	if want := []string{"db.socket", "erp.service", "db.service"}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("stopped %v, want %v (%v)", got, want, err)
+	}
+	if word := startServicesBack(svcLog(), ctl, st, "job1", "the cutover did not happen"); word == nil || len(word.Failed) != 0 || len(u.up()) != 2 {
+		t.Errorf("runs now %v, word %+v", u.up(), word)
+	}
+	for _, c := range []struct {
+		say  string
+		code int
+	}{{"Failed to get D-Bus connection: Operation not permitted", 1}, {"Id=db.service\nActiveState=active\n", -1}} {
+		ctl.run = func(time.Duration, string, ...string) (string, int, error) {
+			return c.say, c.code, errors.New("no answer")
+		}
+		if s, err := ctl.Look("db"); err == nil || !strings.Contains(err.Error(), "systemctl show: no answer") {
+			t.Errorf("%q, %d: %+v, %v", c.say, c.code, s, err)
+		}
 	}
 }
 

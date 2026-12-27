@@ -1,6 +1,8 @@
 package transfer
 
 import (
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -169,5 +171,47 @@ func TestAnotherDiskInTheSamePlaceStopsTheCopy(t *testing.T) {
 	}
 	if err := CheckDiskSet(DiskRefs(nx("u1", "u2")), nx("u1", "u3"), false); err == nil || !strings.Contains(err.Error(), "scsi.1 was u2, is u3 now") {
 		t.Fatalf("Nutanix, another vmdisk: %v", err)
+	}
+}
+
+// Each disk goes to its place, or, where one does not fit there, the largest to the
+// largest. A disk that grew beyond what is left for it is named, with what can be done.
+func TestWhereEachDiskGoes(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		need, have []int64
+		to         string
+		bySize     bool
+		none       int
+	}{
+		{"each in its place", []int64{40, 100}, []int64{40, 120, 5}, "[0 1]", false, -1},
+		{"by their size", []int64{100, 40}, []int64{40, 120}, "[1 0]", true, -1},
+		{"one grew", []int64{40, 130}, []int64{40, 120}, "[]", true, 1},
+		{"the smaller one grew", []int64{50, 100}, []int64{40, 100}, "[]", true, 0},
+	} {
+		if to, bySize, none := PlaceDisks(c.need, c.have); fmt.Sprint(to) != c.to || bySize != c.bySize || none != c.none {
+			t.Errorf("%s: %v, by size %v, none for %d", c.name, to, bySize, none)
+		}
+	}
+	size := func(sizes ...int64) (l []inventory.Disk) {
+		for i, n := range sizes {
+			l = append(l, inventory.Disk{Name: fmt.Sprintf("sd%c", 'a'+i), Size: n})
+		}
+		return l
+	}
+	have := []TargetDisk{&memTarget{name: "/dev/vda", data: make([]byte, 10)}}
+	_, _, grew := mapDisks(size(20), have)
+	_, _, more := mapDisks(size(5, 5), have)
+	for _, c := range []struct {
+		err  error
+		says string // "": nothing, or the refusal says it itself
+	}{
+		{grew, "make its disk for it at least as large"}, {more, "Take that disk away again"},
+		{fmt.Errorf("%v. %s", more, NotOnUSB([]DiskRef{{Name: "sdb", Size: 1 << 30}})), ""},
+		{errors.New(OtherSectors + ": source disk sda has sectors of 4096 bytes"), ""}, {errors.New("connection reset by peer"), ""},
+	} {
+		if how := DiskAdvice(c.err); (how == "") != (c.says == "") || !strings.Contains(how, c.says) {
+			t.Errorf("%v: %q", c.err, how)
+		}
 	}
 }

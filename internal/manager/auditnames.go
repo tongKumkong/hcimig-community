@@ -1,7 +1,6 @@
 package manager
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -85,6 +84,8 @@ func auditName(method, path string) (action, target string, ok bool) {
 		}
 	case "options":
 		return "settings.change", "", true
+	case "times":
+		return "times.set", "", true
 	case "wan":
 		switch {
 		case len(p) == 1:
@@ -101,6 +102,8 @@ func auditName(method, path string) (action, target string, ok bool) {
 		return "manager.certificate.set", "", true
 	case "report-settings":
 		return "report.settings", "", true
+	case "migration-report":
+		return "report.mark", "", true // (of an order that was refused; each machine has its own line: reportmarks.go)
 	case "manager":
 		if len(p) == 1 {
 			return "manager.change", "", true
@@ -117,26 +120,32 @@ func auditName(method, path string) (action, target string, ok bool) {
 		}
 	case "waves":
 		if len(p) == 3 {
-			return "wave." + seg(2), seg(1), true
+			return auditOnMembers("wave", seg(2)), seg(1), true
 		}
 	case "app-groups":
 		if len(p) == 3 {
-			return "app-group." + seg(2), seg(1), true
+			return auditOnMembers("app-group", seg(2)), seg(1), true
 		}
 	}
 	return "", "", false
+}
+
+// auditOnMembers names an order on a wave or application group. Machines taken
+// out of one is another thing than the end of it: until 2026-12-26 both were
+// "wave.remove".
+func auditOnMembers(kind, action string) string {
+	if action == "remove" {
+		return kind + ".remove-machines"
+	}
+	return kind + "." + action
 }
 
 // auditFallback writes the entry of a change whose handler wrote none.
 func (m *Manager) auditFallback(r *http.Request, ri *reqInfo, sw *statusWriter) {
 	res := ""
 	if sw.code >= 400 {
-		res = fmt.Sprintf("HTTP %d", sw.code)
-		var e struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(sw.errBody, &e) == nil && e.Error != "" {
-			res = truncRunes(e.Error, 400)
+		if res = sw.why(); res == "" {
+			res = fmt.Sprintf("HTTP %d", sw.code)
 		}
 	}
 	if ri != nil && ri.as != nil {

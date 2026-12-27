@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -122,6 +123,37 @@ func TestDisksThatIDEDoesNotShow(t *testing.T) {
 	}
 }
 
+// The adaptation hears that the disks become VirtIO disks: a ramdisk made for a KVM host's
+// VM needs nothing more then. Not where they stay on IDE, nor of a machine that a person
+// runs, whose disks may be moved. A test VM gets the same ramdisks.
+func TestAdaptationHearsWhereTheDisksGo(t *testing.T) {
+	var got dest.BootOptions
+	dest.Register("after-test", func(map[string]string) (dest.Driver, error) { return ideDriver{&got}, nil })
+	m, _ := testManager(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Dests["hci"], m.Dests["hand"] = &Destination{Name: "hci", Driver: "after-test"}, &Destination{Name: "hand", Driver: "manual"}
+	for _, c := range []struct {
+		dest, bus string
+		params    map[string]string
+		want      string
+	}{
+		{"hci", "", nil, "virtio"},
+		{"hci", "", map[string]string{"virtio": "off"}, ""},
+		{"hci", "ide", nil, ""},
+		{"hand", "", nil, ""},
+		{"gone", "", nil, ""},
+	} {
+		for _, test := range []bool{false, true} {
+			o := map[string]string{}
+			m.adaptOptions(&Job{ID: "j", Destination: c.dest, Params: c.params, Spec: &dest.VMSpec{DiskBus: c.bus}}, nil, nil, o, test)
+			if o["disk_after"] != c.want {
+				t.Errorf("%s %q %v (test %v): disk_after=%q, want %q", c.dest, c.bus, c.params, test, o["disk_after"], c.want)
+			}
+		}
+	}
+}
+
 // A UEFI machine with one CPU copies in a VM with two cores (the boot image
 // does not start on HCI with UEFI and one core, lab 2026-12-06): the switch
 // to its own disk is told the source's number. Any other machine: nothing
@@ -162,6 +194,71 @@ func TestSwitchGivesTheSourceItsCores(t *testing.T) {
 		m.mu.Unlock()
 		if got.CPUs != c.want {
 			t.Errorf("%s (%s, %d CPU): the switch to disk was told %d core(s), want %d", c.name, c.fw, c.cpus, got.CPUs, c.want)
+		}
+	}
+}
+
+// HCI and SCP make no VM with 3 or 5 cores: its machine gets one more, in what is
+// planned, shown and asked for, and the record says so. Elsewhere it stays as it is.
+func TestAnOddNumberOfCoresIsRoundedUp(t *testing.T) {
+	m, _ := testManager(t)
+	m.mu.Lock()
+	m.Dests["h"] = &Destination{Name: "h", Driver: "hci"}
+	m.Dests["s"] = &Destination{Name: "s", Driver: "scp"}
+	m.mu.Unlock()
+	said := func(j *Job) string { return strings.Join(j.Log, "\n") }
+	for i, c := range []struct {
+		dest       string
+		cpus, want int
+		word       string
+	}{{"h", 3, 4, "HCI"}, {"h", 1, 1, ""}, {"h", 8, 8, ""}, {"manual", 3, 3, ""}} {
+		n, err := m.register(&RegisterReq{Kind: "agent", Name: fmt.Sprint("odd-", i), Version: "test", Machine: &inventory.Machine{
+			Hostname: fmt.Sprint("odd-", i), OS: "Debian GNU/Linux 12", Platform: "linux", Firmware: "bios", CPUs: c.cpus, MemoryMB: 4096,
+			Disks: []inventory.Disk{{Index: 0, Name: "sda", Size: 1 << 30, Bus: "scsi", Boot: true, Bootable: true}},
+			NICs:  []inventory.NIC{{Name: "eth0", MAC: fmt.Sprintf("00:50:56:00:07:%02x", i)}}}}, "127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err := m.CreateJob(&Job{SourceNode: n.ID, Destination: c.dest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		line := fmt.Sprintf("the new VM gets %d CPU instead of %d: %s takes only 1 or an even number", c.want, c.cpus, c.word)
+		if j.Spec.CPUs != c.want || strings.Contains(said(j), line) != (c.word != "") {
+			t.Errorf("%s, %d: planned with %d, want %d; record:\n%s", c.dest, c.cpus, j.Spec.CPUs, c.want, said(j))
+		}
+		m.mu.Unlock()
+		if i > 0 {
+			continue
+		}
+		// A person's own number, of a machine that goes to SCP now.
+		m.mu.Lock()
+		j.Destination = "s"
+		m.mu.Unlock()
+		if err := m.Action(j.ID, "settings", `{"cpus": 5}`); err != nil {
+			t.Fatal(err)
+		}
+		m.mu.Lock()
+		if j.Spec.CPUs != 6 || !strings.Contains(said(j), "the new VM is made with 6 CPU: SCP takes only 1 or an even number") {
+			t.Errorf("5 asked for: %d; record:\n%s", j.Spec.CPUs, said(j))
+		}
+		// One that was made before this was known: it copies with 4 and keeps them.
+		j.Spec.CPUs, j.VM = 3, &dest.VM{ID: "1", Name: j.Name, Cores: 4, Sockets: 1}
+		if line := m.evenCores(j); line == "" || dest.OtherCores(j.VM, j.Spec) {
+			t.Errorf("made before: %q, %d planned", line, j.Spec.CPUs)
+		}
+		if line := m.evenCores(j); line != "" {
+			t.Errorf("said twice: %q", line)
+		}
+		m.mu.Unlock()
+	}
+	for _, c := range []struct {
+		dest    string
+		n, want int
+	}{{"h", 5, 6}, {"s", 7, 8}, {"s", 1, 1}, {"manual", 5, 5}, {"none", 3, 3}} {
+		if got := m.takesCores(c.dest, c.n); got != c.want {
+			t.Errorf("%s takes %d for %d, want %d", c.dest, got, c.n, c.want)
 		}
 	}
 }

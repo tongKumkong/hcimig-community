@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -118,6 +119,9 @@ func TestSourceTwoPasses(t *testing.T) {
 	if m.Hostname != "web01" || m.Platform != "scp" || m.CPUs != 2 || m.MemoryMB != 4096 || m.Firmware != "uefi" || len(m.Disks) != 1 ||
 		m.Disks[0].Size != diskBytes || !m.Disks[0].Boot || len(m.NICs) != 1 || m.NICs[0].MAC != "fe:fc:fe:00:00:01" {
 		t.Fatalf("machine: %+v", m)
+	}
+	if m.NICs[0].Seat != "pci:0000:00:12.0 1af4:" {
+		t.Fatalf("where the system finds the card: %q", m.NICs[0].Seat)
 	}
 	for _, n := range m.Notes {
 		if strings.Contains(n, "powered off") {
@@ -422,7 +426,29 @@ func TestSourceEncryption(t *testing.T) {
 	if s.Encrypted || r.tls[len(r.tls)-1] != nil {
 		t.Fatal("Plain was asked for")
 	}
+	if w := s.Way(); !w.Clear || w.How != "NBD" || w.From == "" || !strings.HasPrefix(r.dials[len(r.dials)-1], w.From) {
+		t.Errorf("how it was read: %+v (dialled %v)", w, r.dials)
+	}
 	s.Close()
+
+	// Encrypted only: whatever else is asked for, and not at all where SCP has no such port.
+	s, err = r.c.OpenSource(context.Background(), r.vm, r.opts(scp.SourceOptions{Plain: true, EncryptedOnly: true}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := s.Way(); w.Clear || r.tls[len(r.tls)-1] == nil {
+		t.Errorf("encrypted only, and read in the clear: %+v", w)
+	}
+	s.Close()
+	r.f.SetCA(ca, "nbd")
+	before := len(r.dials)
+	_, err = r.c.OpenSource(context.Background(), r.vm, r.opts(scp.SourceOptions{EncryptedOnly: true}))
+	if err == nil || !transfer.IsFinal(err) || !strings.Contains(err.Error(), "only without encryption") {
+		t.Fatalf("SCP offers the disks only in the clear: %v", err)
+	}
+	if st := r.f.Backup(r.vm); len(r.dials) != before || len(st.Snapshots) != 0 {
+		t.Errorf("a disk was opened, or a snapshot left: %v %+v", r.dials[before:], st)
+	}
 }
 
 // A VM with several disks: every disk gets its own port and its own
@@ -487,5 +513,65 @@ func TestSourceSeveralDisks(t *testing.T) {
 	}
 	if st := f.Backup(vm); st.Ports != 0 || st.Locked || len(st.Snapshots) != 0 {
 		t.Fatalf("after Close: %+v", st)
+	}
+}
+
+// With the source off, every question that waits for the one before it is a second or more of
+// the interruption: a final copy asks three at a time, and any other copy one, so that many
+// machines that are copied by day do not load SCP. Both ask the same.
+func TestAFinalCopyAsksAtOnce(t *testing.T) {
+	asked := map[bool]string{}
+	for _, final := range []bool{false, true} {
+		r := newRig(t)
+		var mu sync.Mutex
+		under, most, open := 0, 0, true
+		three := make(chan struct{})
+		r.f.Under = func(m, p string) {
+			mu.Lock()
+			if open = open && m == "GET"; !open { // up to the order for the snapshot
+				mu.Unlock()
+				return
+			}
+			if under++; under > most {
+				most = under
+			}
+			if under == 3 && final {
+				close(three)
+			}
+			mu.Unlock()
+			if final {
+				select {
+				case <-three:
+				case <-time.After(2 * time.Second):
+				}
+			}
+			mu.Lock()
+			under--
+			mu.Unlock()
+		}
+		s, err := r.c.OpenSource(context.Background(), r.vm, r.opts(scp.SourceOptions{EnableTracking: false, Final: final}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		if want := map[bool]int{false: 1, true: 3}[final]; most != want {
+			t.Errorf("final %v: %d questions at a time, want %d", final, most, want)
+		}
+		mu.Unlock()
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+		var calls []string
+		for _, c := range r.f.Calls("") {
+			if !strings.HasPrefix(c, "GET ") {
+				break // the order for the snapshot
+			}
+			calls = append(calls, strings.ReplaceAll(c, r.vm, "VM"))
+		}
+		sort.Strings(calls)
+		asked[final] = strings.Join(calls, "\n")
+	}
+	if asked[true] != asked[false] || strings.Count(asked[true], "\n") != 3 {
+		t.Errorf("asked before the snapshot of a final copy:\n%s\nand of another:\n%s", asked[true], asked[false])
 	}
 }

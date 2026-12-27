@@ -339,6 +339,18 @@ func TestSettingsAfterSetUp(t *testing.T) {
 	if err := m.Action("b", "settings", `{"keep_mac": true}`); err == nil || !strings.Contains(err.Error(), "made by hand") {
 		t.Fatalf("manual: %v", err)
 	}
+	// A VM on HCI and its new VM are told apart by these addresses: refused here as when
+	// the migration is set up. Whoever has them on can switch them off.
+	m.mu.Lock()
+	m.HCISources = map[string]*HCISource{"h1": {ID: "h1", Name: "erp-01", MACs: []string{"00:50:56:aa:bb:01"}, State: hsRestored}}
+	m.mu.Unlock()
+	if err := m.Action("a", "settings", `{"keep_mac": true}`); err == nil || !strings.Contains(err.Error(), "set the addresses in HCI after the cutover") || j.KeepMAC {
+		t.Fatalf("a source on HCI: %v", err)
+	}
+	j.KeepMAC, j.Spec.NICs[0].MAC = true, "00:50:56:aa:bb:01"
+	if err := m.Action("a", "settings", `{"keep_mac": false}`); err != nil || j.KeepMAC || j.Spec.NICs[0].MAC != "" {
+		t.Fatalf("a source on HCI, switched off: %v %+v", err, j.Spec.NICs[0])
+	}
 	// Once the cutover has started: no more.
 	m.mu.Lock()
 	j.State = "cutover"
@@ -503,11 +515,13 @@ func TestBulkRemoveWithTheNewVMs(t *testing.T) {
 		m.Jobs[x[0]] = &Job{ID: x[0], Name: x[0], Destination: "r", State: x[1], VM: &dest.VM{ID: "7", Name: "hcimig-" + x[0]}, Spec: &dest.VMSpec{Name: x[0]}}
 	}
 	m.Jobs["novm"] = &Job{ID: "novm", Name: "novm", Destination: "r", State: "new"}
+	// A person went back from this one: what was written after its cutover is on its new VM only.
+	m.Jobs["back"] = &Job{ID: "back", Name: "back", Destination: "r", State: "failed", FailedStep: stepGoBack, Back: &WentBack{}, VM: &dest.VM{ID: "8", Name: "hcimig-back"}, Spec: &dest.VMSpec{Name: "back"}}
 	m.mu.Unlock()
-	code, body := apiPost(t, m, srv.URL+"/api/machines/act", `{"action":"remove","arg":"with-vm","ids":["a","b","fin","novm","nope"]}`)
+	code, body := apiPost(t, m, srv.URL+"/api/machines/act", `{"action":"remove","arg":"with-vm","ids":["a","b","fin","novm","nope","back"]}`)
 	var op ActOp
 	json.Unmarshal(body, &op)
-	if code != 202 || op.ID == "" || op.Matched != 5 {
+	if code != 202 || op.ID == "" || op.Matched != 6 {
 		t.Fatalf("start: %d %s", code, body)
 	}
 	hdr := map[string]string{"Authorization": "Bearer " + m.Admin}
@@ -516,14 +530,14 @@ func TestBulkRemoveWithTheNewVMs(t *testing.T) {
 		_, s := get(t, srv.URL+"/api/machines/act/"+op.ID, hdr)
 		json.Unmarshal([]byte(s), &op)
 	}
-	if op.State != "done" || len(op.Done) != 3 || len(op.Refused) != 2 {
+	if op.State != "done" || len(op.Done) != 3 || len(op.Refused) != 3 {
 		t.Fatalf("end: %+v", op)
 	}
 	why := map[string]string{}
 	for _, it := range op.Refused {
 		why[it.ID] = it.Reason
 	}
-	if !strings.Contains(why["fin"], "the machine in use now") || why["nope"] != "no such machine" {
+	if !strings.Contains(why["fin"], "the machine in use now") || why["nope"] != "no such machine" || why["back"] != onlyThere {
 		t.Fatalf("reasons: %v", why)
 	}
 	sort.Strings(removed)
@@ -532,7 +546,7 @@ func TestBulkRemoveWithTheNewVMs(t *testing.T) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.Jobs["fin"] == nil || m.Jobs["a"] != nil || m.Jobs["b"] != nil || m.Jobs["novm"] != nil {
+	if m.Jobs["fin"] == nil || m.Jobs["back"] == nil || m.Jobs["a"] != nil || m.Jobs["b"] != nil || m.Jobs["novm"] != nil {
 		t.Fatalf("jobs left: %d", len(m.Jobs))
 	}
 	// Without the word it stays one request, and no VM is touched.

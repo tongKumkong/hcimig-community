@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,12 +112,13 @@ func localFirmware() string {
 // down to their cards (nicstack.go).
 func localNICs() ([]inventory.NIC, []string, []cardFacts) {
 	var ifs []netIf
+	routers, leased := DefaultRouters(), leasedAddrs()
 	l, _ := net.Interfaces()
 	for _, i := range l {
 		if len(i.HardwareAddr) != 6 || i.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		n := netIf{name: i.Name, mac: i.HardwareAddr.String()}
+		n := netIf{name: i.Name, mac: i.HardwareAddr.String(), gw: routers[i.Name], leased: leased[i.Index], down: i.Flags&net.FlagUp == 0}
 		if addrs, err := i.Addrs(); err == nil {
 			for _, a := range addrs {
 				n.addrs = append(n.addrs, a.String())
@@ -130,6 +132,42 @@ func localNICs() ([]inventory.NIC, []string, []cardFacts) {
 		facts[i] = sysCard("/sys/class/net", n.Name)
 	}
 	return nics, notes, facts
+}
+
+// leasedAddrs: by interface index, the first IPv4 address that is there for a time only. A DHCP
+// client sets the time of its lease with the address, and the kernel does not call it
+// permanent then. Clients that set none (busybox, those of the time before Linux 3.9) are not
+// seen here.
+func leasedAddrs() map[int]string {
+	const permanent = 0x80 // IFA_F_PERMANENT
+	rib, err := syscall.NetlinkRIB(syscall.RTM_GETADDR, syscall.AF_INET)
+	if err != nil {
+		return nil
+	}
+	msgs, err := syscall.ParseNetlinkMessage(rib)
+	if err != nil {
+		return nil
+	}
+	out := map[int]string{}
+	for i := range msgs {
+		if msgs[i].Header.Type != syscall.RTM_NEWADDR || len(msgs[i].Data) < syscall.SizeofIfAddrmsg {
+			continue
+		}
+		a := (*syscall.IfAddrmsg)(unsafe.Pointer(&msgs[i].Data[0]))
+		if a.Family != syscall.AF_INET || a.Flags&permanent != 0 || out[int(a.Index)] != "" {
+			continue
+		}
+		attrs, err := syscall.ParseNetlinkRouteAttr(&msgs[i])
+		if err != nil {
+			continue
+		}
+		for _, x := range attrs {
+			if x.Attr.Type == syscall.IFA_LOCAL && len(x.Value) == 4 {
+				out[int(a.Index)] = net.IP(x.Value).String()
+			}
+		}
+	}
+	return out
 }
 
 // permMAC asks a card's driver for the address the card was built with
@@ -168,7 +206,7 @@ func permMAC(card string) string {
 	return mac
 }
 
-func localPhysical(m *inventory.Machine) bool { return m.Hardware != nil && m.Hardware.Physical }
+func localHardware() *inventory.Hardware { return inventory.ReadHardware("") }
 
 var skipPrefixes = []string{"loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd", "zd", "pmem", "mtdblock", "rbd"}
 
@@ -195,7 +233,60 @@ func localDisks(o *Options) ([]inventory.Disk, error) {
 			break
 		}
 	}
+	var starts map[string]bool
+	if runs := systemDisks(); len(runs) > 0 {
+		starts = map[string]bool{}
+		for _, d := range out {
+			starts[d.Name] = runs[sysDev(sysBlock, d.Name)]
+		}
+	}
+	asideUSB(out, starts, joined(sysBlock, out), o)
 	return out, nil
+}
+
+// localShares: the folders that this machine shares through Samba.
+func localShares() []sharedFolder { return sambaShares("/") }
+
+// folderDisks: the disks that a folder lies on, by their names. The folder itself is
+// not looked at: one on a network share whose server is gone would never answer.
+func folderDisks(path string) (out []string) {
+	for _, n := range wholeDisks(mountOf(readTrim(mountInfo), path), 0) {
+		out = append(out, strings.ReplaceAll(n, "!", "/"))
+	}
+	return out
+}
+
+// mountOf: what is mounted where the folder path lies, by the list of mounts info.
+// Of several at one place the last one covers the others.
+func mountOf(info, path string) (what string) {
+	path = filepath.Clean(path)
+	at := 0
+	for _, l := range strings.Split(info, "\n") {
+		where, fs, _ := strings.Cut(l, " - ") // "47 28 8:17 / /mnt/usb rw,relatime shared:1", "ext4 /dev/sdb1 rw"
+		w, f := strings.Fields(where), strings.Fields(fs)
+		if len(w) < 5 || len(f) < 2 {
+			continue
+		}
+		p := unescapeMount(w[4])
+		if (p == path || strings.HasPrefix(path, strings.TrimSuffix(p, "/")+"/")) && len(p) >= at {
+			at, what = len(p), unescapeMount(f[1])
+		}
+	}
+	return what
+}
+
+// systemDisks: the disks, by their names in /sys/block, under the file systems
+// that the running system starts from.
+func systemDisks() map[string]bool {
+	out := map[string]bool{}
+	for _, mp := range []string{"/", "/usr", "/boot", "/boot/efi", "/efi"} {
+		if dev := mountSource(mp); dev != "" {
+			for _, w := range wholeDisks(dev, 0) {
+				out[w] = true
+			}
+		}
+	}
+	return out
 }
 
 // listDisks: the disks among the block devices in sysBlock, and the views of
@@ -239,7 +330,7 @@ func listDisks(sysBlock, dev, mountinfo string, o *Options) ([]inventory.Disk, e
 		}
 		d.Model = strings.TrimSpace(readTrim(hw+"/device/vendor") + " " + readTrim(hw+"/device/model"))
 		d.Path = dev + "/" + d.Name
-		d.Place = diskPlace(sys, d.Name)
+		d.Place, d.Serial = diskPlace(sys, d.Name), diskSerial(hw)
 		d.SectorSize, _ = strconv.Atoi(readTrim(sys + "/queue/logical_block_size"))
 		if d.SectorSize == 0 {
 			d.SectorSize = 512
@@ -255,6 +346,9 @@ func listDisks(sysBlock, dev, mountinfo string, o *Options) ([]inventory.Disk, e
 			d.Bus = "ide"
 		default:
 			d.Bus = "scsi"
+		}
+		if inventory.OnUSB(hw) {
+			d.Bus = "usb"
 		}
 		if f, err := os.Open(d.Path); err == nil {
 			// The stick or virtual disk this machine was started from (a
@@ -275,6 +369,28 @@ func listDisks(sysBlock, dev, mountinfo string, o *Options) ([]inventory.Disk, e
 	markViews(sysBlock, dev, mountinfo, out)
 	ownSerials(sysBlock, out)
 	return followPlaces(out, o, natLess)
+}
+
+// diskSerial is the serial number the disk behind sys gives, "" for none: a VirtIO or
+// NVMe disk as the kernel shows it, a SCSI or SATA disk in its page 80h (Linux 3.15).
+func diskSerial(sys string) string {
+	for _, f := range []string{"/serial", "/device/serial"} {
+		if s := readTrim(sys + f); s != "" {
+			return s
+		}
+	}
+	b, err := os.ReadFile(sys + "/device/vpd_pg80")
+	if err != nil || len(b) < 4 {
+		return ""
+	}
+	if n := 4 + int(b[2])<<8 + int(b[3]); n < len(b) {
+		b = b[:n]
+	}
+	s := strings.Trim(string(b[4:]), " \x00")
+	if strings.IndexFunc(s, func(r rune) bool { return r < ' ' || r > '~' }) >= 0 {
+		return ""
+	}
+	return s
 }
 
 // ownSerials: a VirtIO disk is known by its serial number where its platform
@@ -364,7 +480,7 @@ func localNotes(disks []inventory.Disk) []string {
 		if softDev(sys) {
 			notes = append(notes, "disk "+d.Name+" ("+transfer.Human(d.Size)+"): the system names no hardware behind it. If it is another way to what lies on the disks listed here (DRBD, PowerPath), leave it out when you add this machine: its data arrives with them")
 		}
-		how := "; without the system's multipath service a LUN seen through several paths shows up as several disks: then leave out all but one"
+		how := ". Without the system's multipath service a LUN with several paths shows up as several disks: then leave out all but one"
 		if paths := mpathPaths(sys); len(paths) > 0 {
 			how = ". It is read through the system's multipath service (" + strconv.Itoa(len(paths)) + " paths: " + strings.Join(paths, ", ") + ")"
 			sys = filepath.Join(sysBlock, paths[0])
@@ -374,17 +490,30 @@ func localNotes(disks []inventory.Disk) []string {
 			if strings.Contains(tgt, "/rport-") {
 				kind = "Fibre Channel"
 			}
-			l := "disk " + d.Name + " (" + transfer.Human(d.Size) + ") is a " + kind + " SAN LUN: it is copied like a local disk unless you leave it out" + how
+			l := "disk " + d.Name + " (" + transfer.Human(d.Size) + ") lies on a SAN (" + kind + "). It is copied like a local disk. If the new VM is to use the SAN itself, leave this disk out when you add this machine" + how
 			if kind == "iSCSI" {
 				l += ". Copied, the new VM no longer signs in to its target by itself"
 			}
 			notes = append(notes, l)
 		}
 	}
-	if p := clusterHere(); p != "" {
+	if p := clusterHere(); p != "" && !ownDisksCluster() {
 		notes = append(notes, "cluster software is configured here ("+p+"): shared disks and the other nodes need a migration plan of their own. What another node writes to a shared disk is in no record of this machine: when such a disk was with another node, make a copy after it is mounted here again, before the cutover")
 	}
-	notes = append(notes, mdNotes(mdSets("/sys"))...)
+	have := map[string]bool{}
+	for _, d := range disks {
+		have[d.Name] = true
+	}
+	var sets []mdSet
+	for _, s := range mdSets("/sys") {
+		for _, d := range s.Disks {
+			if have[d] {
+				sets = append(sets, s) // one on disks on USB that stay aside is not copied
+				break
+			}
+		}
+	}
+	notes = append(notes, mdNotes(sets)...)
 	notes = append(notes, hardwareBoundNotes()...)
 	notes = append(notes, lowSpaceNotes(freeBytes)...)
 	return notes
@@ -505,18 +634,46 @@ func hardwareBoundNotes() []string {
 	}
 	if hit := grepAny([]string{"/etc/fstab", "/etc/crypttab", "/etc/default/grub", "/boot/grub/menu.lst", "/boot/grub2/grub.cfg", "/boot/grub/grub.cfg"},
 		"/dev/disk/by-id/", "/dev/disk/by-path/"); len(hit) > 0 {
-		notes = append(notes, "disks are named by serial number or controller position in "+strings.Join(hit, ", ")+
-			": these names change on HCI and are rewritten to UUID= at cutover")
+		notes = append(notes, strings.Join(hit, ", ")+" names disks by serial number or by their place on the controller. The new VM's disks have other names: hcimig writes UUID= there at the cutover")
 	}
 	rules, _ := filepath.Glob("/etc/udev/rules.d/*.rules")
-	if hit := grepAny(rules, "ID_SERIAL", "ID_WWN", "ATTRS{serial}", "ATTRS{wwid}", "scsi_id", "oracleasm", "ENV{DM_UUID}"); len(hit) > 0 {
-		notes = append(notes, "udev rules match disks by serial number or WWN ("+strings.Join(hit, ", ")+
-			"), typical for Oracle ASM and raw devices. The disks get new serial numbers on HCI: rules for partitions are written anew at the cutover, those for whole disks have to be changed on the new VM")
+	var hit []string
+	for _, f := range rules {
+		if b, err := os.ReadFile(f); err == nil && len(b) <= 4<<20 && diskRules(string(b)) {
+			hit = append(hit, f)
+		}
+	}
+	if len(hit) > 0 {
+		notes = append(notes, "rules of udev give disks their names or owners by serial number here ("+strings.Join(hit, ", ")+
+			"), as Oracle ASM and raw devices often have it. For partitions hcimig adds rules that fit the new VM. Those for whole disks: check them on the new VM after the cutover")
 	}
 	if _, err := os.Stat("/etc/sysconfig/oracleasm"); err == nil {
-		notes = append(notes, "Oracle ASMLib is configured: ASM disks are found by their own labels and normally survive, but verify the disk groups after cutover")
+		notes = append(notes, "Oracle ASMLib finds its disks by labels that are on the disks, so they come along. After the cutover, check on the new VM that all disk groups are mounted")
 	}
 	return notes
+}
+
+var (
+	udevDisk   = regexp.MustCompile(`SUBSYSTEMS?=="block"|KERNELS?=="[^"]*(\bsd|\bhd|\bvd|\bxvd|\bdm-|\bnvme|\bemcpower|\bcciss)`)
+	udevSerial = regexp.MustCompile(`ID_(SCSI_)?SERIAL|ID_WWN|ATTRS?\{(serial|wwid|wwn)\}`)
+)
+
+// diskRules: does this file of udev rules know a disk by its number? Many rules know a USB
+// device so (a modem, a serial converter), and snapd writes one of those on every Ubuntu.
+func diskRules(file string) bool {
+	onlyDisks := false // rules after SUBSYSTEM!="block", GOTO="end"
+	for _, l := range strings.Split(strings.ReplaceAll(file, "\\\n", " "), "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || strings.HasPrefix(l, "#") {
+			continue
+		}
+		onlyDisks = onlyDisks || strings.Contains(l, `SUBSYSTEM!="block"`)
+		if strings.Contains(l, "scsi_id") || strings.Contains(l, "oracleasm") || strings.Contains(l, "ENV{DM_UUID}") ||
+			udevSerial.MatchString(l) && (onlyDisks || udevDisk.MatchString(l)) {
+			return true
+		}
+	}
+	return false
 }
 
 // mountSource returns the device mounted at mp.
@@ -805,8 +962,10 @@ func openLocal(s *Session, o *Options) error {
 	}
 	if settles {
 		z := &settler{step: tr.Step, flush: syncFor, late: late, allHeld: paused && len(unheld()) == 0,
-			room:   func() int64 { return roomFor(memAvailable(readTrim("/proc/meminfo"))) },
-			whole:  func() error { return flushDisks(readTrim(mountInfo), s.Disks, flushOne, syncAll) },
+			room: func() int64 { return roomFor(memAvailable(readTrim("/proc/meminfo"))) },
+			whole: func() error {
+				return flushDisks(readTrim(mountInfo), s.Disks, besides(sysBlock, s.Disks), flushOne, syncAll)
+			},
 			freeze: func() (func(), func() error, error) { return freezeAll(o) }}
 		for _, sd := range s.Disks {
 			d := sd.(*localDisk)
@@ -1160,6 +1319,7 @@ var tracking struct {
 	sync.Mutex
 	ended  bool // StopTracking: never started again in this process
 	t      *track.Tracker
+	old    bool // t was begun with Options.PerfEvents
 	said   map[string]bool
 	whyNot string
 }
@@ -1185,8 +1345,8 @@ func trackingWhyNot() string {
 // trackerNow is tracking.t for RecordSession, without the lock.
 var trackerNow atomic.Pointer[track.Tracker]
 
-// startTrack is replaced in tests.
-var startTrack = track.Start
+// startTrack and closeTrack are replaced in tests.
+var startTrack, closeTrack = track.Start, (*track.Tracker).Close
 
 // localTracker returns the process's write tracker, starting it at the
 // first call; nil when tracking is not possible in this pass.
@@ -1196,8 +1356,11 @@ func localTracker(o *Options) *track.Tracker {
 	trackingLog.Lock()
 	trackingLog.logf = o.Logf // the tracker's own messages go to the current pass's log
 	trackingLog.Unlock()
+	if tracking.old && !o.PerfEvents {
+		endRecord() // switched off since the copy before
+	}
 	if tracking.t == nil && !tracking.ended {
-		t, err := startTrack(track.Config{Instance: o.TrackName, Mounted: mountedNow, Logf: func(f string, a ...interface{}) {
+		t, err := startTrack(track.Config{Instance: o.TrackName, PerfEvents: o.PerfEvents, Mounted: mountedNow, Logf: func(f string, a ...interface{}) {
 			trackingLog.Lock()
 			l := trackingLog.logf
 			trackingLog.Unlock()
@@ -1213,7 +1376,7 @@ func localTracker(o *Options) *track.Tracker {
 			o.logf("write tracking is not in use in this pass: %v. The next pass compares the whole disks, as before, and tries again.", err)
 			return nil
 		}
-		tracking.t, tracking.whyNot = t, ""
+		tracking.t, tracking.old, tracking.whyNot = t, o.PerfEvents, ""
 		trackerNow.Store(t)
 		o.logf("write tracking: later passes read only the areas written since the pass before (%s)", t.Describe())
 	}
@@ -1231,6 +1394,23 @@ func StopTracking() {
 	tracking.Unlock()
 	if t != nil {
 		t.Close()
+	}
+}
+
+// EndRecord ends the record of this machine's writes between two copies. A later copy
+// that may have one begins it anew.
+func EndRecord() {
+	tracking.Lock()
+	defer tracking.Unlock()
+	endRecord()
+}
+
+// endRecord: tracking held.
+func endRecord() {
+	if t := tracking.t; t != nil {
+		tracking.t, tracking.old = nil, false
+		trackerNow.Store(nil)
+		closeTrack(t)
 	}
 }
 

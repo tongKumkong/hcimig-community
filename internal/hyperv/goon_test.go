@@ -3,11 +3,13 @@ package hyperv
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
@@ -97,7 +99,7 @@ func TestRCTPausedCopyKeepsItsPointBesideTheGoodOnes(t *testing.T) {
 	if len(good) != 2 || len(un) != 1 || un[0].Unfinished != "paused" || un[0].Reach["SCSI 0:0"] != 1<<20 || good[0].ID != "Microsoft:rp-1" || good[1].ID != "Microsoft:rp-2" {
 		t.Fatalf("good %+v unfinished %+v", good, un)
 	}
-	if !strings.Contains(said.String(), "this copy was paused part way: its checkpoint is kept as reference point Microsoft:rp-3 for the next copy to go on from (compared up to disk SCSI 0:0 up to 1.0 MiB of 3.0 MiB, disk SCSI 0:1 not begun)") ||
+	if !strings.Contains(said.String(), "this copy was paused part way: its checkpoint is kept as reference point Microsoft:rp-3 for the next copy to go on from (last block compared: disk SCSI 0:0 at 1.0 MiB of 3.0 MiB, disk SCSI 0:1 none)") ||
 		!strings.Contains(said.String(), "the reference points of the last good copies stay as they were") {
 		t.Fatalf("record:\n%s", said.String())
 	}
@@ -108,7 +110,7 @@ func TestRCTPausedCopyKeepsItsPointBesideTheGoodOnes(t *testing.T) {
 	}
 	if d := ck["reference-points"]; !strings.Contains(d, "2 kept so that the next copy reads only what was written") ||
 		!strings.Contains(d, "1 of a copy that did not finish (paused, stopped or broken off), kept so that the next copy goes on from it (not a good copy: the next good copy removes it): erp-hv (job job-a,") ||
-		!strings.Contains(d, "a copy paused part way; compared disk SCSI 0:0 up to 1.0 MiB)") {
+		!strings.Contains(d, "a copy paused part way; last block compared: disk SCSI 0:0 at 1.0 MiB)") {
 		t.Fatalf("host check: %s", d)
 	}
 
@@ -356,8 +358,8 @@ func TestRCTPointRemovedByHandComparesWhole(t *testing.T) {
 			if n := strings.Count(said.String(), "is no longer on this host"); n != 1 || !strings.Contains(said.String(), "it is taken off this host's record of reference points") {
 				t.Fatalf("said %d times; record:\n%s", n, said.String())
 			}
-			if r.lists != 1 {
-				t.Fatalf("Hyper-V was asked %d times in one pass", r.lists)
+			if r.questions != 1 {
+				t.Fatalf("Hyper-V was asked %d times in one pass", r.questions)
 			}
 			rps, _ := c.RefPoints()
 			for _, p := range rps {
@@ -371,14 +373,53 @@ func TestRCTPointRemovedByHandComparesWhole(t *testing.T) {
 	r := newRCTFake(t, "Running")
 	c := rctClient(r, "")
 	t1, _, _ := rctPass(t, c, nil)
-	r.fail["rct-list"] = fmt.Errorf("Get-WmiObject : Access denied")
+	r.fail["rct-changes"] = fmt.Errorf("Get-WmiObject : Access denied")
 	_, _, errs := rctPass(t, c, t1)
 	for i, e := range errs {
-		if e == nil || !strings.Contains(e.Error(), "whether reference point Microsoft:rp-1 of the last good copy is still on this host could not be asked (") {
+		if e == nil || !strings.Contains(e.Error(), "Get-WmiObject : Access denied") {
 			t.Fatalf("disk %d: %v", i, e)
 		}
 	}
 	if rp, _ := c.RefPoints(); len(rp) == 0 {
 		t.Fatal("a point was taken off the record although Hyper-V could not be asked")
 	}
+}
+
+// A copy that could not open the disks after its checkpoint was taken left that
+// checkpoint behind as the reference point of a good copy: two of them, and the
+// last good copy's was gone, so the next copy compared every disk.
+func TestRCTFailedOpeningLeavesTheGoodPoints(t *testing.T) {
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, t.TempDir())
+	rctPass(t, c, nil)
+	last, _, _ := rctPass(t, c, nil)
+	r.write(bootBase, 4096, 512)
+	good := c.cfg.OpenDisk
+	c.cfg.OpenDisk = func(p string) (VirtualDisk, error) {
+		if p == dataBase {
+			return nil, errors.New("the file is in use")
+		}
+		return good(p)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := c.Open(context.Background(), vmID, Options{Job: "job-a"}); err == nil {
+			t.Fatal("opened")
+		}
+	}
+	c.cfg.OpenDisk = good
+	if kept, _ := unfinishedPoints(c); len(kept) != 2 || len(r.rps) != 2 || len(r.destroys) != 0 || len(r.fakeHV.checkpoints) != 0 {
+		t.Errorf("on record %+v, on the VM %v, destroyed %v, checkpoints %v", kept, r.rps, r.destroys, r.fakeHV.checkpoints)
+	}
+	_, ext, errs := rctPass(t, c, last)
+	if errs[0] != nil || errs[1] != nil || fmt.Sprint(ext[0]) != "[{4096 512}]" {
+		t.Errorf("the copy after two that could not open: %v %v", ext, errs)
+	}
+	// A final copy gives its source back at once, not after the merge.
+	r.fakeHV.mergePolls, c.cfg.MergeTimeout = 1<<30, time.Minute
+	c.cfg.OpenDisk = (&opener{fail: errors.New("the file is in use")}).open
+	t0 := time.Now()
+	if _, err := c.Open(context.Background(), vmID, Options{Job: "job-a", Final: true}); err == nil || time.Since(t0) > 10*time.Second || len(r.fakeHV.checkpoints) != 0 {
+		t.Errorf("a final copy that could not open: %v after %s, checkpoints %v", err, time.Since(t0), r.fakeHV.checkpoints)
+	}
+	c.endLater(vmID)
 }

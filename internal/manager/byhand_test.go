@@ -13,7 +13,7 @@ func TestWhatDoesNotStartByItselfIsSaid(t *testing.T) {
 	byHand := []inventory.ByHand{{What: "app.service (java, port 8080)", Fix: "systemctl enable app.service"}, {What: "container web (example/web:1)", Fix: "docker update --restart unless-stopped web"}}
 	line := func(mc *inventory.Machine) (out string) {
 		for _, l := range Preflight(mc) {
-			if strings.Contains(l, "it will not run on the new VM") {
+			if strings.Contains(l, "the new VM will not have it") {
 				out += l
 			}
 		}

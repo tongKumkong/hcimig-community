@@ -72,11 +72,22 @@ source copies, and not among the disks a destination writes to. **Secure Boot mu
 be off** while the image runs: its boot loader is not signed. A hardware RAID controller presents
 its logical drives as disks; hcimig copies those, not the physical drives behind them.
 
-**An older machine** (a 32-bit processor, or less memory) cannot start the image. Put its disk into a
-newer PC, or connect it there through a USB adapter, start that PC from the image and choose the old
-machine's disk under "Disks to copy". Or make a raw image of the disk and send it from any computer
+**Disks on USB.** A disk in a USB case or on a USB adapter is usually somebody's backup, so hcimig leaves it
+alone until you choose it. On a source it is listed under "Disks to copy", marked "on USB", and is copied only
+when you tick it; the machine's checks name the folders that Windows or Samba shares from it. On a new machine
+nothing is written to it unless you choose it on that machine's own screen (key **7**; it holds until the
+machine is restarted). When nothing else in a source looks as if the machine could start from it, the first
+disk on USB that does is taken for the machine's own.
+
+**An older machine** (a 32-bit processor, or less memory) cannot start the image. Disconnect the disk of a
+newer PC, put the old machine's disk in or connect it through a USB adapter, and start that PC from the image:
+hcimig then finds the old machine's name and system. (With the PC's own disk still connected it finds those of
+the PC: tick the old disk under "Disks to copy", untick the other one, and name the new VM yourself.) Or make a
+raw image of the disk and send it from any computer
 that reaches the manager: run the command of **Linux** or **Windows** there with `--image old.raw` put
-before `--manager`, and leave its window open until the cutover. A running Windows XP or Server 2003
+before `--manager`, and leave its window open until the cutover. The machine is called like the file in
+hcimig (`web01.raw`: web01), or like its folder when the file is only called `disk0.raw` or the like; `--name`
+gives it another name. A running Windows XP or Server 2003
 can make the image itself with Microsoft's Disk2vhd. A VHD file is made raw with
 `qemu-img convert -f vpc -O raw old.vhd old.raw` (`-f vhdx`, `-f vmdk` or `-f qcow2` for those); hcimig
 refuses it as it is, because the file would be copied and not the disk in it.
@@ -122,7 +133,11 @@ Add a machine).
 - **Virtual media** of the server's remote console (iDRAC, iLO, XClarity, a BMC): attach the ISO as
   a virtual CD and start from it.
 - **USB stick:** write the ISO to the stick byte for byte (`dd if=hcimig-source.iso of=/dev/sdX
-  bs=4M`, or a writing tool's "DD image" mode); it starts from a stick under BIOS and UEFI.
+  bs=4M`, or a writing tool's "DD image" mode); it starts from a stick under BIOS and UEFI. A PC's
+  boot menu often shows the stick twice, with "UEFI" and without: either will do. The new VM gets
+  the one (BIOS or UEFI) that the system on the PC's disks starts with. Where the disks do not show it
+  (they can be started both ways, or nothing on them says so), it gets the one that the stick was started
+  with, and the check before starting names what to look at: the boot mode in the PC's setup.
 - **Network boot (PXE, iPXE):** the folder `network-boot/` of `hcimig-other-files.zip` has `vmlinuz`,
   `initrd.img` and `hardware.img`. Load `vmlinuz` with `initrd.img` and, on a physical server,
   `hardware.img` as a second initrd: on this path nothing loads it by itself. Give the kernel what
@@ -141,17 +156,42 @@ for example over a slow line, do it on two evenings:
 1. Start the machine from the image, set it up and let the first copy end. Do not cut over.
 2. Start the machine from its own disk again. It works as before; in the console it is offline.
 3. On the evening of the move start it from the image again. hcimig knows it by its network cards and
-   goes on with the same migration. Press **Copy changes now**, then cut over.
+   its disks and goes on with the same migration, also from another place: you can carry it to the site of
+   the new platform, where the last copy goes over the local network. Press **Copy changes now**, then cut over.
 
 The second copy reads all disks and sends only what changed since the first. The outage of that evening
 is about the time to read the disks once, not the time to send them.
+
+The first copy is also what you have when an old server dies before that evening: the new VM can be started from
+it (docs/operations.md, section 8.4, "The source is gone").
+
+### A VM on Proxmox VE or KVM
+
+hcimig has no sign-in for these platforms, nor for Xen or a cloud. Take the first way that fits:
+
+1. **Its system runs and takes the agent** (Linux with kernel 2.6.32 or newer, Windows 7 or Server 2008 R2 or
+   newer): choose **Linux** or **Windows** and run the line inside the VM. Not on its host: there it would copy
+   the host.
+2. **The VM can be off while it is copied:** give it `hcimig-source.iso` as its CD and start it from that, as
+   described above.
+3. **Neither:** shut the VM down and send its disks from its host. Run the line of **Linux** there, with
+   `--image` and the path of each disk put before `--manager`, and leave its window open until the cutover. The
+   VM stays off. A raw file is taken, and so is a volume of LVM or ZFS (`/dev/pve/vm-100-disk-0`,
+   `/dev/zvol/rpool/data/vm-100-disk-0`). On Proxmox VE `qm config 100` lists the disks and `pvesm path` says where
+   each one is; on KVM `virsh domblklist NAME` does. A qcow2 file is made raw first
+   (`qemu-img convert -O raw`). An LVM volume that is not there while the VM is off comes with
+   `lvchange -ay VG/VOLUME`.
+
+A container (LXC, Docker) has no disk and no kernel of its own and cannot be moved this way.
+
+Way 3 was run with a volume on a Linux machine, not yet on a Proxmox host.
 
 ## 2. How this is checked, and what was not run
 
 | Check | What it shows |
 |---|---|
 | The build (`bootimg/hardware/check.sh`) | every driver of the table above can be loaded in the image's kernel with all it depends on, and the firmware files are in the image |
-| The emulator matrix (`bootimg/test/matrix.sh`, QEMU) | the image starts and sees its disk and its network card on: LSI MegaRAID SAS 1078 and 2108 (`megaraid_sas`), LSI SAS 1068 (`mptsas`), NVMe, AHCI; Intel 82576 (`igb`), 82574L (`e1000e`), `vmxnet3`; BIOS and UEFI; started from CD (IDE, SATA, VirtIO-SCSI) and from a USB stick as a server's virtual media presents it (xHCI, EHCI); with 1024 MB of memory. LSI SAS 1068: the kernel writes a warning of its own (`mptsas.c`) while the driver starts; the disk is there all the same |
+| The emulator matrix (`bootimg/test/matrix.sh`, QEMU) | the image starts and sees its disk and its network card on: LSI MegaRAID SAS 1078 and 2108 (`megaraid_sas`), LSI SAS 1068 (`mptsas`), NVMe, AHCI; Intel 82576 (`igb`), 82574L (`e1000e`), `vmxnet3`; BIOS and UEFI; started from CD (IDE, SATA, VirtIO-SCSI) and from a USB stick as a server's virtual media presents it (xHCI, EHCI); with 1024 MB of memory. LSI SAS 1068: the kernel writes a warning of its own (`mptsas.c`) while the driver starts; the disk is there all the same. A disk in a USB case is left alone, with the older and with the faster protocol (UAS) of such cases |
 | The lab | VMs on Sangfor HCI and VMware ESXi only |
 | Network boot | not run |
 
@@ -197,13 +237,18 @@ the partition tables are re-read, a GPT's backup header is moved to the end of a
 table made for sectors of 4096 bytes is written for a disk with 512, and hcimig's own agent is
 removed from the copy when the source ran it and the migration does not keep it. The exact list is in [changes.md](changes.md), section 4.2a.
 
+**BIOS or UEFI:** a system that is set up for one of them does not start with the other. When the destination
+was started from the image with the other one, the machine's page says so before the first copy, with what to
+set in the destination's setup.
+
 One exception to "by itself": a migration that turned software RAID into plain disks is adapted
 also on a physical machine, because the system has to be told about its disks. To send RAID to
 hardware unchanged, choose "left as it is" (the sets are then copied as they are).
 
 **Which disk goes where.** The source's disks, its boot disk first, go to the machine's disks in the
 order of their places: the controller's place on the PCI bus, then the disk's place on the controller.
-Disks on USB come after the SATA and SAS disks, NVMe disks come last. When one of them is too small for
+A disk on USB is one of them only when you chose it on the machine's screen (key **7**), and comes after the
+SATA and SAS disks; NVMe disks come last. When one of them is too small for
 the source disk in its position, both sides are taken by size, the largest first. The names `sda` and
 `sdb` do not count: Linux can give them to other disks at every start. The log of each copy says which
 disk went where ("disk 0 (sda, 100.0 GiB) -> /dev/sdb (100.0 GiB)"). Read that line before the cutover,
@@ -249,7 +294,7 @@ settings. Nothing of this is needed on a VM.
    become one (`bond0`), then the mode. **LACP** (802.3ad) when the switch ports are one
    port-channel; **active-backup** when they are two ordinary ports (nothing is needed on the
    switch, one port carries the traffic and the other takes over).
-2. *VLAN tag* (1 to 4094, empty for none). When the switch announces itself (LLDP), the question
+2. *VLAN tag* (1 to 4094, empty for none). When the switch announces itself (LLDP or CDP), the question
    shows the VLAN the switch names for the port, as a hint.
 3. *IP address*. With a tag or a bond it may stay empty: the address is then asked by DHCP on that
    VLAN or bond. Gateway and DNS server as before.

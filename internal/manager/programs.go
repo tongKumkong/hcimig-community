@@ -19,7 +19,7 @@ func programsLine(mach *inventory.Machine) string {
 	more := 0
 	for _, p := range inventory.Programs(mach.Listens) {
 		switch {
-		case inventory.OwnProgram(p.By):
+		case inventory.OwnProgram(p.By, mach.Roles):
 		case len(l) == programsMost:
 			more++
 		case p.Unit != "" && !strings.HasPrefix(p.Unit, "session-"):
@@ -35,5 +35,5 @@ func programsLine(mach *inventory.Machine) string {
 		l = append(l, fmt.Sprintf("%d more", more))
 	}
 	return "hcimig has no advice of its own for these programs, which other machines use: " + strings.Join(l, "; ") +
-		". After the cutover it checks that their ports answer again. Ask their owners before it whether a licence is bound to this machine's hardware"
+		". After the cutover it checks that their ports answer again. Ask their owners before it whether a licence is bound to this machine's hardware, or to its IP address if the new VM gets another one"
 }

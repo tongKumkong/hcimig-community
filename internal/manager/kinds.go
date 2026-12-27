@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/collector"
 	"hcimig/internal/compat"
 	"hcimig/internal/platform"
 	"hcimig/internal/trace"
@@ -81,6 +82,7 @@ func (vsphereKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]inter
 	if err != nil {
 		return nil, nil, err
 	}
+	cl.ReadCarries(vms)
 	out := []vmRow{}
 	server := cl.About().InstanceUUID
 	for _, v := range vms {
@@ -97,7 +99,7 @@ func (vsphereKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]inter
 		out = append(out, vmRow{Ref: v.Ref, Name: v.Name, Power: v.PowerState, Guest: v.GuestFullName, Notes: notes, ManagedBy: v.ManagedBy,
 			CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks, Snapshots: v.HasSnapshots,
 			UUID: v.InstanceUUID, BIOSUUID: v.UUID,
-			Origin: &Origin{Datacenter: v.Datacenter, Cluster: v.Cluster, Host: v.Host, Folder: v.Folder, Networks: v.Networks, Datastores: v.Datastores,
+			Origin: &Origin{Datacenter: v.Datacenter, Cluster: v.Cluster, Host: v.Host, Folder: v.Folder, Networks: v.Networks, Carries: v.Carries, Datastores: v.Datastores,
 				ServerID: server, VMUUID: v.InstanceUUID, BIOSUUID: v.UUID, Notes: v.Notes, Attrs: v.Attrs, Tags: vmware.TagStrings(v.Tags)}})
 	}
 	// How the reading of the tags went, for the listing's answer; nothing
@@ -110,7 +112,7 @@ func (vsphereKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]inter
 }
 
 func (vsphereKind) agentArgs(m *Manager, c *Connection, ref, name string) ([]string, string, error) {
-	args := []string{"agent", "--vsphere", c.URL, "--vm", ref, "--vsphere-cred-stdin", "--manager", m.ManagerURL()}
+	args := []string{"agent", "--vsphere", c.URL, "--vm", ref, "--vsphere-cred-stdin", "--manager", m.localURL()}
 	if c.Thumbprint != "" {
 		args = append(args, "--vsphere-thumbprint", c.Thumbprint)
 	}
@@ -190,6 +192,12 @@ func (hypervKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interf
 	m.mu.Lock()
 	most := c.MemMost
 	m.mu.Unlock()
+	return hostRows(c.Name, h, most), map[string]interface{}{"listed_at": h.ListedAt, "list_error": h.ListError}, nil
+}
+
+// hostRows: the VMs of the Hyper-V host of connection conn as it sent them. most: the
+// most memory that each was seen with.
+func hostRows(conn string, h *collector.HostInfo, most map[string]int64) []vmRow {
 	out := []vmRow{}
 	for _, v := range h.VMs {
 		power := v.State
@@ -199,9 +207,9 @@ func (hypervKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interf
 		case "off":
 			power = "poweredOff"
 		}
-		o := &Origin{Host: h.Name}
+		o := &Origin{Host: h.Name, Networks: v.Networks, Carries: v.Carries}
 		if o.Host == "" {
-			o.Host = strings.TrimSuffix(c.Name, " (Hyper-V)")
+			o.Host = strings.TrimSuffix(conn, " (Hyper-V)")
 		}
 		row := vmRow{Ref: v.ID, Name: v.Name, Power: power, Guest: v.System, CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks, Snapshots: v.Checkpoints > 0, Notes: v.Notes,
 			Origin: o}
@@ -217,7 +225,7 @@ func (hypervKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]interf
 		}
 		out = append(out, row)
 	}
-	return out, map[string]interface{}{"listed_at": h.ListedAt, "list_error": h.ListError}, nil
+	return out
 }
 
 // hypervConnName: the name of the Hyper-V connection of the host called
@@ -385,13 +393,13 @@ func (nutanixKind) listVMs(m *Manager, c *Connection) ([]vmRow, map[string]inter
 		}
 		out = append(out, vmRow{Ref: v.UUID, Name: v.Name, Power: power, Guest: guest,
 			CPUs: v.CPUs, MemoryMB: v.MemoryMB, DiskBytes: v.DiskBytes, Disks: v.Disks,
-			Origin: &Origin{Cluster: v.Cluster, Host: v.Host, Networks: v.Networks, Datastores: v.Datastores, Notes: clipRunes(v.Description, notesMax)}})
+			Origin: &Origin{Cluster: v.Cluster, Host: v.Host, Networks: v.Networks, Carries: v.Carries, Datastores: v.Datastores, Notes: clipRunes(v.Description, notesMax)}})
 	}
 	return out, nil, nil
 }
 
 func (nutanixKind) agentArgs(m *Manager, c *Connection, ref, name string) ([]string, string, error) {
-	args := []string{"agent", "--nutanix", c.URL, "--vm", ref, "--nutanix-cred-stdin", "--manager", m.ManagerURL()}
+	args := []string{"agent", "--nutanix", c.URL, "--vm", ref, "--nutanix-cred-stdin", "--manager", m.localURL()}
 	if c.Thumbprint != "" {
 		args = append(args, "--nutanix-thumbprint", c.Thumbprint)
 	}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"hcimig/internal/addrlook"
+	"hcimig/internal/inventory"
 	"hcimig/internal/proto"
 	"hcimig/internal/receiver"
 	"hcimig/internal/trace"
@@ -15,7 +16,7 @@ import (
 
 type receiverFlags struct {
 	listen, job, token, relay string
-	disks                     multi
+	disks, usbDisks           multi
 	allDisks                  bool
 	finalizeCmd, afterFinal   string
 	lookCmd                   string
@@ -32,7 +33,8 @@ func receiverMain(args []string) {
 	fs.StringVar(&r.job, "job", "default", "job name, must match the sender")
 	fs.StringVar(&r.token, "token", envOr("HCIMIG_TOKEN", ""), "job token (or env HCIMIG_TOKEN; generated and printed if empty)")
 	fs.Var(&r.disks, "disk", "destination disk or image file, repeatable, in source disk order")
-	fs.BoolVar(&r.allDisks, "all-disks", false, "use every fixed disk of this machine as a destination (boot image only: ALL DATA ON THEM IS OVERWRITTEN)")
+	fs.BoolVar(&r.allDisks, "all-disks", false, "use every fixed disk of this machine as a destination, except those on USB (boot image only: ALL DATA ON THEM IS OVERWRITTEN)")
+	fs.Var(&r.usbDisks, "usb-disk", "with --all-disks: use this disk on USB as well (sdb, or the disk's own path under /sys/devices), repeatable")
 	fs.StringVar(&r.finalizeCmd, "finalize-cmd", "", "program that adapts the guest after the final pass (boot image: /usr/lib/hcimig/finalize.sh)")
 	fs.StringVar(&r.lookCmd, "look-cmd", "", "program that reads, without writing, what the copied system is used for when the manager asks (boot image: /usr/lib/hcimig/probe-guest)")
 	fs.StringVar(&r.afterFinal, "after-final", "", "what to do after a successful final pass: poweroff | reboot | nothing")
@@ -50,20 +52,24 @@ func receiverMain(args []string) {
 	r.loadConfig()
 	trace.Secret(r.token, r.enroll)
 
+	rc := &transfer.Receiver{Logf: logf}
 	paths := []string(r.disks)
-	if len(paths) == 0 {
+	whole := len(paths) == 0 // the machine is the destination, not the disks or files that were named
+	if whole {
 		if !r.allDisks {
 			fatal("receiver needs --disk (repeatable) or --all-disks")
 		}
 		var err error
-		if paths, err = receiver.ListAllDisks(); err != nil {
+		if paths, rc.OnUSB, err = receiver.ListAllDisks(r.usbDisks); err != nil {
 			fatal("%v", err)
+		}
+		if len(rc.OnUSB) > 0 {
+			logf("%s", transfer.NotOnUSB(rc.OnUSB))
 		}
 		if len(paths) == 0 {
 			fatal("no destination disks found on this machine")
 		}
 	}
-	rc := &transfer.Receiver{Logf: logf}
 	sp := tl().Step("disk.open", trace.F{"paths": paths, "all_disks": r.allDisks})
 	var opened []string
 	for _, p := range paths {
@@ -78,15 +84,23 @@ func receiverMain(args []string) {
 		rc.Disks = append(rc.Disks, t)
 	}
 	sp.Set("disks", opened)
+	if len(rc.OnUSB) > 0 {
+		sp.Set("on_usb", rc.OnUSB)
+	}
 	sp.EndMsg(nil, fmt.Sprintf("%d destination disk(s) ready", len(rc.Disks)))
 	if r.finalizeCmd != "" {
 		// With the look whether the source's addresses answer on this
 		// machine's network, made after an adaptation when the job asks
 		// (internal/receiver/addrlook.go).
-		rc.FinalizeT = receiver.WithAddrLook(receiver.FinalizeCommandT(r.finalizeCmd, logf), addrlook.System(), receiver.OwnIPs)
+		rc.FinalizeT = receiver.WithAddrLook(func(said func(string)) receiver.FinalizeT {
+			return receiver.FinalizeCommandT(r.finalizeCmd, logf, said)
+		}, addrlook.System(), receiver.OwnIPs)
 	}
 	if r.lookCmd != "" {
 		rc.Look = receiver.LookCommand(r.lookCmd, logf)
+	}
+	if whole {
+		hideFirst(rc, receiver.HideUSB)
 	}
 
 	if r.manager != "" {
@@ -109,6 +123,27 @@ func receiverMain(args []string) {
 	}
 	if err := srv.Listen(r.listen); err != nil {
 		fatal("%v", err)
+	}
+}
+
+// hideFirst puts hide before the adaptation and before the look at the copied
+// system: both go over every disk that the machine shows.
+func hideFirst(rc *transfer.Receiver, hide func(*trace.Logger, []transfer.TargetInfo) error) {
+	if adapt := rc.FinalizeT; adapt != nil {
+		rc.FinalizeT = func(tl *trace.Logger, m *inventory.Machine, targets []transfer.TargetInfo, opts map[string]string) (string, error) {
+			if err := hide(tl, targets); err != nil {
+				return "", err
+			}
+			return adapt(tl, m, targets, opts)
+		}
+	}
+	if look := rc.Look; look != nil {
+		rc.Look = func(tl *trace.Logger, targets []transfer.TargetInfo) (*inventory.GuestLook, error) {
+			if err := hide(tl, targets); err != nil {
+				return nil, err
+			}
+			return look(tl, targets)
+		}
 	}
 }
 

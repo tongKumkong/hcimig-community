@@ -71,18 +71,28 @@ func TestISCSITargetsOfADiskWithSeveralPaths(t *testing.T) {
 	}
 }
 
-// A Windows says of a disk that it comes over iSCSI, not from which target, and
-// its service starts by itself only where somebody set up such storage.
+// A Windows whose initiator does not answer says of a disk that it comes over iSCSI, not
+// from which target, and its service starts by itself only where somebody set up such storage.
 func TestISCSIDisksOfAWindows(t *testing.T) {
 	disks := []inventory.Disk{{Name: "PhysicalDrive0", Bus: "sas"}, {Name: "PhysicalDrive1", Bus: "iscsi"}, {Name: "PhysicalDrive2", Bus: "iscsi"}}
-	got := iscsiOfWindows(disks, 2)
+	got := iscsiOfWindows(disks, nil, nil, true)
 	if len(got) != 1 || !got[0].Auto || got[0].Target != "" || len(got[0].LUNs) != 2 || got[0].LUNs[1][0] != "PhysicalDrive2" {
 		t.Fatalf("%+v", got)
 	}
-	if got := iscsiOfWindows(disks, 3); len(got) != 1 || got[0].Auto {
+	if got := iscsiOfWindows(disks, nil, nil, false); len(got) != 1 || got[0].Auto {
 		t.Fatalf("a service somebody starts by hand: %+v", got)
 	}
-	if got := iscsiOfWindows(disks[:1], 2); got != nil {
+	if got := iscsiOfWindows(disks[:1], nil, nil, true); got != nil {
 		t.Fatalf("no such disk: %+v", got)
+	}
+	// Else by its targets. One that is no favourite was signed in to for that time only.
+	from := map[string]string{"PhysicalDrive1": "iqn.2020-01.test:Files", "PhysicalDrive2": "iqn.2020-01.test:other"}
+	want := []inventory.ISCSI{{Target: "iqn.2020-01.test:files", LUNs: [][]string{{"PhysicalDrive1"}}, Auto: true}, {Target: "iqn.2020-01.test:other", LUNs: [][]string{{"PhysicalDrive2"}}}}
+	if got := iscsiOfWindows(disks, from, []string{"iqn.2020-01.test:files", "iqn.2020-01.test:gone"}, true); !reflect.DeepEqual(got, want) {
+		t.Fatalf("by target: %+v", got)
+	}
+	want[0].Auto = false
+	if got := iscsiOfWindows(disks, from, []string{"iqn.2020-01.test:files"}, false); !reflect.DeepEqual(got, want) {
+		t.Fatalf("a service somebody starts by hand: %+v", got)
 	}
 }

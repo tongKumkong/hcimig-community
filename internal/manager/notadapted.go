@@ -8,6 +8,7 @@ import (
 	"hcimig/internal/inventory"
 	"hcimig/internal/planlist"
 	"hcimig/internal/platform"
+	"hcimig/internal/trace"
 )
 
 // notAdapted reads from the adaptation's log whether it found a system it
@@ -80,13 +81,26 @@ func notAdaptableOS(mc *inventory.Machine) string {
 // systems are named: they put the driver's name into the disk's and the
 // card's, and firewalls are built on them.
 const unadaptedHardware = "The new VM gets IDE disks and E1000 network cards, for which nearly every system has drivers, and the names of its disks and cards may change with them. " +
-	"FreeBSD, pfSense and OPNsense: a disk da0 or vtbd0 becomes ada0, a card vmx0 or vtnet0 becomes em0. Before the cutover let /etc/fstab name the disk by a label, and give the card its old name (in /etc/rc.conf: ifconfig_em0_name=\"vmx0\"); pfSense and OPNsense ask at the console which card is which. " +
-	"Make a test start first, and have the new VM's console open at the cutover"
+	"FreeBSD, pfSense and OPNsense: a disk da0 or vtbd0 becomes ada0, a card vmx0 or vtnet0 becomes em0. Before the cutover let /etc/fstab name the disk by a label, and give the card its old name (in /etc/rc.conf: ifconfig_em0_name=\"vmx0\"); pfSense and OPNsense ask at the console which card is which. "
+
+// unadaptedPorts: the same of the addresses of its cards. Many systems that are neither
+// are routers, and hcimig ties no old name to the new address in them.
+const unadaptedPorts = "Routers and firewalls often know their ports by the MAC address: with new ones the ports come up without their settings. The setting \"Keep the same MAC addresses\" of this machine gives the new VM the old ones. "
+
+// unadaptedFinds: all of it for one machine. named: its settings were seen to name a
+// card, which has a line of its own (macsFromLook).
+func unadaptedFinds(mc *inventory.Machine, named bool) string {
+	s := unadaptedHardware
+	if !named && hasCards(mc) {
+		s += unadaptedPorts
+	}
+	return s + "Make a test start first, and have the new VM's console open at the cutover"
+}
 
 // unadaptedAheadText: the pre-check's line for a system that is known, before
 // anything is copied, to be one hcimig does not adapt.
-func unadaptedAheadText(os string) string {
-	return "hcimig copies this system (" + os + ") as it is and cannot adapt it: it adapts Linux and Windows. " + unadaptedHardware
+func unadaptedAheadText(os string, mc *inventory.Machine) string {
+	return "hcimig copies this system (" + os + ") as it is and cannot adapt it: it adapts Linux and Windows. " + unadaptedFinds(mc, false)
 }
 
 // unadaptedDisksText: such a system with more disks than IDE shows it.
@@ -96,12 +110,12 @@ func unadaptedDisksText(disks, seen int) string {
 
 // unseenSystemText: the same when a look at the copied disks recognised no
 // system, whatever the platform calls it.
-func unseenSystemText(os string) string {
+func unseenSystemText(os string, mc *inventory.Machine, named bool) string {
 	said := ""
 	if os = strings.TrimSpace(os); os != "" {
 		said = " (the source's platform calls it " + os + ")"
 	}
-	return "no Linux or Windows was recognised on the copied disks" + said + ": it is another system, or a file system hcimig cannot read, and nothing in it will be adapted at the cutover. " + unadaptedHardware
+	return "no Linux or Windows was recognised on the copied disks" + said + ": it is another system, or a file system hcimig cannot read, and nothing in it will be adapted at the cutover. " + unadaptedFinds(mc, named)
 }
 
 // notAdaptedAhead: what is known before the cutover of a system that will
@@ -190,9 +204,27 @@ func (m *Manager) ideDisks(j *Job) int {
 		return 0
 	}
 	if l, ok := drv.(dest.IDELimiter); ok {
+		if j.VM != nil && j.VM.IDESeen > 0 {
+			return j.VM.IDESeen
+		}
 		return l.IDEDisks()
 	}
 	return 0
+}
+
+// endsOnIDE: it is known before the new VM is made that its system will run on emulated IDE
+// disks: asked for, or the system is left as it is and never had the VirtIO driver. m.mu held.
+func (m *Manager) endsOnIDE(j *Job) bool {
+	n := m.Nodes[j.SourceNode]
+	return j.Spec != nil && j.Spec.DiskBus == "ide" || j.Params["virtio"] == "off" || j.Params["adapt"] == "off" && n != nil && !sourceOnVirtio(n)
+}
+
+// idePlaces: why a system on IDE sees no more of its disks than seen.
+func idePlaces(seen int) string {
+	if seen == 2 {
+		return "IDE has four places and the CD drives take two"
+	}
+	return "IDE has four places and the CD drive takes one"
 }
 
 // ideKeepRefused: why j's new VM may not be kept on IDE disks ("" when it
@@ -202,7 +234,7 @@ func (m *Manager) ideKeepRefused(j *Job) error {
 		return nil
 	}
 	if lim := m.ideDisks(j); lim > 0 && len(j.Spec.DiskMB) > lim {
-		return fmt.Errorf("this machine has %d disks: on IDE disks the system of its new VM sees only %d of them (IDE has four places and the CD drive takes one), so the new VM cannot be kept on IDE", len(j.Spec.DiskMB), lim)
+		return fmt.Errorf("this machine has %d disks: on IDE disks the system of its new VM sees only %d of them (%s), so the new VM cannot be kept on IDE", len(j.Spec.DiskMB), lim, idePlaces(lim))
 	}
 	return nil
 }
@@ -210,10 +242,15 @@ func (m *Manager) ideKeepRefused(j *Job) error {
 // ideHiddenText: what a person has to know when a new VM ends on IDE disks
 // with more disks than its system can see there.
 func ideHiddenText(disks, seen int) string {
-	return fmt.Sprintf("the new VM has %d disks and runs on IDE disks, where its system sees only the first %d (IDE has four places and the CD drive takes one): %d disk(s) are not visible to the system. "+
+	return fmt.Sprintf("the new VM has %d disks and runs on IDE disks, where its system sees only the first %d (%s): %d disk(s) are not visible to the system. "+
 		"They were copied and are on the platform; they appear when the VM's disks are VirtIO (on HCI: \"Support VirtIO\"), which needs the VirtIO disk driver in the system. "+
 		"Until then file systems on them are missing and a software RAID set with a member there starts degraded: do not let the system write for long in that state",
-		disks, seen, disks-seen)
+		disks, seen, idePlaces(seen), disks-seen)
+}
+
+// ideHiddenNote: the same in the machine's own line.
+func ideHiddenNote(j *Job) string {
+	return fmt.Sprintf("; %d of its %d disks are not visible to its system on IDE", j.IDEHidden, len(j.Spec.DiskMB))
 }
 
 // hardware: what the node says its machine is: a destination machine says
@@ -226,4 +263,39 @@ func (n *Node) hardware() *inventory.Hardware {
 		return n.Machine.Hardware
 	}
 	return nil
+}
+
+// hasCards: the addresses of its cards are known: not those of a disk image.
+func hasCards(mc *inventory.Machine) bool {
+	return mc != nil && len(mc.NICs) > 0 && mc.NICs[0].MAC != ""
+}
+
+// portsBound: whose address the settings of a system that hcimig does not know name.
+// m.mu held.
+func (m *Manager) portsBound(j *Job) licenceBound {
+	if src := m.Nodes[j.SourceNode]; j.NamedMAC != nil && src != nil && src.Machine != nil {
+		return macBound(j.NamedMAC.MAC, jobMachine(j, src.Machine))
+	}
+	return licenceBound{}
+}
+
+// macsFromLook takes from a look at the copied disks that the settings of a system
+// which hcimig does not know name a card of the source by its address, and says it
+// once. m.mu held.
+func (m *Manager) macsFromLook(j *Job, src *Node, g *inventory.GuestLook) {
+	if j.NamedMAC != nil || src == nil || src.Machine == nil || g.Platform != "" || g.Facts == nil {
+		return
+	}
+	mc := jobMachine(j, src.Machine)
+	for i, n := range g.Facts.NamedMACs {
+		b := macBound(n.MAC, mc)
+		if b.To != boundCard {
+			continue
+		}
+		j.NamedMAC = &g.Facts.NamedMACs[i]
+		l := "preflight: the settings of this system name the MAC address of its network card " + b.Card + " (" + n.File + "). The new VM needs the same address, or its ports can come up without their settings" + keepMACHow(mc)
+		m.logEvent(j, l, trace.Event{Level: trace.Warn, Step: "preflight", Msg: l, F: trace.F{"named_mac": n, "from": "copied-disks"}})
+		m.save()
+		return
+	}
 }

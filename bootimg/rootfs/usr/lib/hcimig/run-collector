@@ -3,6 +3,11 @@
 # COLLECTOR: a helper at the VMware site. It reads no disk of its own and
 # writes nothing; it waits for the manager to tell it which VMs to read.
 cfg=/run/hcimig/config.json
+# The image of a manager with a name holds its IP too: the first of them that
+# answers from here is used.
+if [ -n "$(jq -r '.manager_ip // empty' "$cfg" 2>/dev/null)" ]; then
+  /usr/bin/hcimig role --config "$cfg" --reach
+fi
 mgr=$(jq -r '.manager // empty' "$cfg" 2>/dev/null)
 enr=$(jq -r '.enroll // empty' "$cfg" 2>/dev/null)
 if [ -z "$mgr" ]; then
@@ -10,6 +15,8 @@ if [ -z "$mgr" ]; then
   sleep 30; exit 1
 fi
 export HCIMIG_ENROLL="$enr"
+# The program writes the manager's present addresses there (cmd/hcimig/mgraddr.go).
+export HCIMIG_BOOT_CONFIG="$cfg"
 # --config gives it its name (set by the manager that built this ISO).
 # --node-file keeps its id and secret in memory (/run) while this machine
 # runs: started again by systemd it proves itself with them, not with the

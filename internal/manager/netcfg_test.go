@@ -2,6 +2,7 @@ package manager
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -57,6 +58,8 @@ func TestSignInEOFOnAddress(t *testing.T) {
 }
 
 func TestManagerNetwork(t *testing.T) {
+	defer func(d time.Duration) { netAnswer = d }(netAnswer)
+	netAnswer = 100 * time.Millisecond
 	m, srv := testManager(t)
 	dir := t.TempDir()
 	var mu sync.Mutex
@@ -99,8 +102,12 @@ func TestManagerNetwork(t *testing.T) {
 	if _, err := os.Stat(env.resolv); err == nil {
 		t.Fatal("resolv.conf did not exist before")
 	}
-	// Confirmed: kept, and saved for the next start.
+	// Confirmed: kept, and saved for the next start. Not before it is made.
 	apiDo(t, m, "PUT", srv.URL+"/api/manager/network", `{"dns":"192.0.2.53 192.0.2.54"}`)
+	if code, b := apiPost(t, m, srv.URL+"/api/manager/network/confirm", `{}`); code != 409 || !strings.Contains(string(b), "only now being changed") {
+		t.Fatalf("confirm before it is made: %d %s", code, b)
+	}
+	time.Sleep(2 * netAnswer)
 	if code, b := apiPost(t, m, srv.URL+"/api/manager/network/confirm", `{}`); code != 200 || !strings.Contains(string(b), `"kept":true`) {
 		t.Fatalf("confirm: %d %s", code, b)
 	}
@@ -114,6 +121,75 @@ func TestManagerNetwork(t *testing.T) {
 	defer mu.Unlock()
 	if applied != 3 {
 		t.Fatalf("applied %d times", applied)
+	}
+}
+
+// The answer to an order that takes the address away leaves before the address
+// goes: on the lab it never came, and with it the page's new address and the
+// command's confirmation were lost. A change that cannot be made is taken back
+// at once. One that leaves the address where it is, is made before the answer.
+func TestTheAnswerLeavesBeforeTheAddressGoes(t *testing.T) {
+	defer func(d time.Duration) { netAnswer = d }(netAnswer)
+	netAnswer = 100 * time.Millisecond
+	defer func(v bool) { nicMustExist = v }(nicMustExist)
+	nicMustExist = false
+	m, srv := testManager(t)
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var said []string
+	say := func(s string) { mu.Lock(); said = append(said, s); mu.Unlock() }
+	told := func() string { mu.Lock(); defer mu.Unlock(); return strings.Join(said, ", ") }
+	refuse := false
+	env := &netEnv{modeFile: filepath.Join(dir, "mode.manager"), static: filepath.Join(dir, "net", "10-hcimig-static.network"),
+		resolv: filepath.Join(dir, "resolv.conf"), route: filepath.Join(dir, "route"), wait: time.Second,
+		apply: func(string) error {
+			b, _ := os.ReadFile(filepath.Join(dir, "net", "10-hcimig-static.network"))
+			say("changed to " + strings.SplitN(strings.SplitN(string(b)+"Address=none/", "Address=", 2)[1], "/", 2)[0])
+			if refuse {
+				refuse = false
+				return errors.New("no such card")
+			}
+			return nil
+		}}
+	m.netst.env = env
+	os.WriteFile(env.modeFile, nil, 0o644)
+	os.MkdirAll(filepath.Dir(env.static), 0o755)
+	put := func(body string) {
+		t.Helper()
+		if code, b := apiDo(t, m, "PUT", srv.URL+"/api/manager/network", body); code != 200 {
+			t.Fatalf("%d %s", code, b)
+		}
+		say("answered")
+		time.Sleep(3 * netAnswer)
+	}
+	put(`{"ip":"192.0.2.60/24","gw":"192.0.2.1","nic":"eth0"}`)
+	if got := told(); got != "answered, changed to 192.0.2.60" {
+		t.Fatal(got)
+	}
+	if code, b := apiPost(t, m, srv.URL+"/api/manager/network/confirm", `{}`); code != 200 {
+		t.Fatalf("%d %s", code, b)
+	}
+	said, refuse = nil, true
+	put(`{"ip":"192.0.2.61/24"}`)
+	if got := told(); got != "answered, changed to 192.0.2.61, changed to 192.0.2.60" {
+		t.Fatal(got)
+	}
+	if code, _ := apiPost(t, m, srv.URL+"/api/manager/network/confirm", `{}`); code != 409 {
+		t.Fatal("a change that could not be made waits for nothing")
+	}
+	// The address stays: only its name server changes.
+	live := liveAddrs()
+	if len(live) == 0 {
+		t.Skip("no address here")
+	}
+	put(fmt.Sprintf(`{"net":"static","ip":%q,"gw":"%s","nic":%q}`, live[0].Addr, strings.SplitN(live[0].Addr, "/", 2)[0], live[0].NIC))
+	said = nil
+	if code, _ := apiPost(t, m, srv.URL+"/api/manager/network/confirm", `{}`); code != 200 {
+		t.Fatal("not confirmed")
+	}
+	put(`{"dns":"192.0.2.53"}`)
+	if got := told(); !strings.HasPrefix(got, "changed to ") || !strings.HasSuffix(got, ", answered") {
+		t.Fatal(got)
 	}
 }
 

@@ -8,7 +8,7 @@ import (
 	"hcimig/internal/transfer"
 )
 
-// The end of a final copy of a running Linux machine (transfer/settle.go), as
+// The end of a final copy of a running machine (transfer/settle.go), as
 // the agent runs it. The source's own part (source/settle.go) reads what was
 // written meanwhile and pauses the writes for the last of it, where a pause
 // was asked for; around it goes what the agent has to know of a pause:
@@ -45,7 +45,7 @@ type passSettler struct {
 // its tier's turn (Command.MomentWait), sends the disks and then only what is
 // written meanwhile, and takes its moment when the manager says so
 // (manager.CmdMomentGo). A stop ends the wait like everything else.
-const turnText = "it is this machine's turn in its application group: its final copy takes its moment now"
+const turnText = "it is this machine's turn in its application group: its final copy is brought to one point in time now"
 
 // turnMax: longer than people leave a group's cutover held. After it the copy
 // ends, and the group says so.
@@ -62,7 +62,7 @@ func (p *passCtl) awaitTurn(lt *trace.Logger, limit time.Duration) (more bool, e
 	p.mu.Lock()
 	if p.turnStep == nil {
 		p.turnSince, p.turnStep = time.Now(), lt.Step("source.turn", nil)
-		p.turnStep.Logf("the machines in front of this one in its application group have not taken their moments yet: this machine's final copy waits with its own")
+		p.turnStep.Logf("this machine's final copy waits for its turn: the machines before it in its application group have not reached the point in time of their final copies yet")
 	}
 	sp, since := p.turnStep, p.turnSince
 	p.mu.Unlock()
@@ -123,6 +123,16 @@ func (p *passCtl) turnFirst(lt *trace.Logger) func() error {
 			}
 		}
 	}
+}
+
+// The looks around a step's moment are the source's, where its steps need them.
+func (p *passSettler) Looks() bool {
+	l, ok := p.Settler.(transfer.Looker)
+	return ok && l.Looks()
+}
+
+func (p *passSettler) StepAround(before, after []func()) (at time.Time, areas []transfer.StepAreas, err error) {
+	return p.Settler.(transfer.Looker).StepAround(before, after)
 }
 
 func (p *passSettler) WillStop() bool { return p.stop != nil }

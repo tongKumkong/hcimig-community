@@ -164,7 +164,7 @@ func TestReplayOpenSessionCutHeldAtHoldTime(t *testing.T) {
 		if strings.Contains(strings.Join(r.b.Log, "\n"), "pass.lost") {
 			t.Fatalf("the pass was ended as lost:\n%s", strings.Join(r.b.Log, "\n"))
 		}
-		if h := r.b.Heard; h == nil || !strings.Contains(h.Text, "tries to reach it again by itself (attempt 20 of 20") {
+		if h := r.b.Heard; h == nil || !strings.Contains(h.Text, "it tries again by itself (attempt 20 of 20") {
 			t.Fatalf("what the job says it heard: %+v", h)
 		}
 	})

@@ -22,6 +22,9 @@ func TestDisksAreFollowedWhenARestartRenamesThem(t *testing.T) {
 	fc := func(port string) string {
 		return "pci0000:00/0000:00:12.0/host1/rport-1:0-" + port + "/target1:0:" + port + "/1:0:" + port + ":0/block"
 	}
+	usb := func(port string) string {
+		return "pci0000:00/0000:00:14.0/usb2/" + port + "/" + port + ":1.0/host6/target6:0:0/6:0:0:0/block"
+	}
 	virtio := func(place, n string) string { return "pci0000:00/0000:00:" + place + "/virtio" + n + "/block" }
 	const nvme = "pci0000:00/0000:00:1c.0/0000:03:00.0/nvme/nvme0"
 	for _, c := range []struct {
@@ -78,6 +81,26 @@ func TestDisksAreFollowedWhenARestartRenamesThem(t *testing.T) {
 			[]disk{{"sda", fc("0"), ""}, {"sdb", on(2, 1), ""}, {"sdc", on(2, 2), ""}},
 			[]disk{{"sda", fc("0"), ""}, {"sdc", on(2, 1), ""}, {"sdb", on(2, 2), ""}},
 			Options{Disks: []string{"sda", "sdb"}}, "refused: sdb is now the name of the disk that was sdc"},
+		{"a disk on USB was plugged in, and has the name of one that is there",
+			[]disk{{"sda", on(2, 0), ""}, {"sdb", on(2, 1), ""}},
+			[]disk{{"sda", on(2, 0), ""}, {"sdb", usb("2-1"), ""}, {"sdc", on(2, 1), ""}},
+			Options{Disks: []string{"sda", "sdb"}}, "sda sdc"},
+		{"one of them is gone, and a disk on USB that was plugged in since has its name",
+			[]disk{{"sda", on(2, 0), ""}, {"sdb", on(2, 1), ""}},
+			[]disk{{"sda", on(2, 0), ""}, {"sdb", usb("2-1"), ""}},
+			Options{Disks: []string{"sda", "sdb"}}, "refused: a disk on USB has this name now"},
+		{"nothing is known of one, and a disk on USB has its name",
+			[]disk{{"sda", on(2, 0), ""}, {"sdb", fc("1"), ""}},
+			[]disk{{"sda", on(2, 0), ""}, {"sdb", usb("2-1"), ""}, {"sdc", fc("1"), ""}},
+			Options{Disks: []string{"sda", "sdb"}}, "refused: a disk on USB has this name now"},
+		{"a disk on USB that was chosen is in another port",
+			[]disk{{"sda", on(2, 0), ""}, {"sdb", usb("2-1"), ""}},
+			[]disk{{"sda", on(2, 0), ""}, {"sdb", usb("2-2"), ""}},
+			Options{Disks: []string{"sda", "sdb"}}, "refused: Put the missing disk back as it was, a disk on USB into the same port"},
+		{"a disk on USB that was chosen is in its port",
+			[]disk{{"sda", on(2, 0), ""}, {"sdb", usb("2-1"), ""}},
+			[]disk{{"sdb", on(2, 0), ""}, {"sda", usb("2-1"), ""}},
+			Options{Disks: []string{"sda", "sdb"}}, "sdb sda"},
 		{"nothing is known to stay: by name",
 			[]disk{{"sda", fc("0"), ""}, {"sdb", fc("1"), ""}},
 			[]disk{{"sdb", fc("0"), ""}, {"sda", fc("1"), ""}},
@@ -128,6 +151,29 @@ func TestDisksAreFollowedWhenARestartRenamesThem(t *testing.T) {
 		}
 		if s := strings.Join(got, " "); err != nil || s != c.want {
 			t.Errorf("%s: %s is read (%v), want %s", c.what, s, err, c.want)
+		}
+	}
+}
+
+// The serial number a disk gives is what a program on the machine reads of it.
+func TestTheSerialNumberOfALinuxDisk(t *testing.T) {
+	page := func(s string) string { return "\x00\x80" + string([]byte{byte(len(s) >> 8), byte(len(s))}) + s }
+	for name, c := range map[string]struct{ file, has, want string }{
+		"VirtIO":              {"serial", "8268304405126-0\n", "8268304405126-0"},
+		"VirtIO without one":  {"serial", "", ""},
+		"NVMe":                {"device/serial", "S4EWNX0R123456      \n", "S4EWNX0R123456"},
+		"SATA":                {"device/vpd_pg80", page("     WD-WCC4E0123456"), "WD-WCC4E0123456"},
+		"SCSI, more behind":   {"device/vpd_pg80", page("ABC123") + "\x00\x00rest", "ABC123"},
+		"cut short":           {"device/vpd_pg80", "\x00\x80\x00\x20ABC", "ABC"},
+		"no text":             {"device/vpd_pg80", page("\x01\x02\x03"), ""},
+		"too short to be one": {"device/vpd_pg80", "\x00", ""},
+		"none":                {"size", "1", ""},
+	} {
+		dir := t.TempDir()
+		os.MkdirAll(filepath.Join(dir, "device"), 0o700)
+		os.WriteFile(filepath.Join(dir, c.file), []byte(c.has), 0o600)
+		if got := diskSerial(dir); got != c.want {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
 		}
 	}
 }

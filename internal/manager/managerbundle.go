@@ -51,8 +51,8 @@ the manager's own log and the copy log of every machine.
                      on its data disk; only when the manager runs from the
                      hcimig boot image with a data disk
   state.json         nodes, a summary of each job, destinations, connections
-                     (without logins) and the settings for other sites (without
-                     join codes)
+                     (without logins), the settings for other sites (without
+                     join codes) and the room on the manager's data disk
   checks.txt         the last check of each connection and HCI destination: what
                      was tried, what failed, what it blocks and what to do
   versions.txt       hcimig, Go and platform versions of the manager and nodes
@@ -265,6 +265,12 @@ func (m *Manager) prepareManagerBundle(tmp string) ([]string, error) {
 	m.pubMu.Lock()
 	running, perr := m.pub != nil, m.pubErr
 	m.pubMu.Unlock()
+	disk := map[string]interface{}{"in_memory": m.cfg.DataInMemory}
+	if free, size, err := freeRoom(m.cfg.DataDir); err != nil {
+		disk["error"] = err.Error()
+	} else {
+		disk["free_bytes"], disk["size_bytes"] = free, size
+	}
 	m.mu.Lock()
 	var vb strings.Builder
 	fmt.Fprintf(&vb, "manager  hcimig %s  %s  %s/%s\n", m.cfg.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
@@ -296,7 +302,7 @@ func (m *Manager) prepareManagerBundle(tmp string) ([]string, error) {
 	}
 	wan := map[string]interface{}{"enabled": m.WAN.Enabled, "listen": m.WAN.Listen, "public_address": m.WAN.PublicAddress, "allow": m.WAN.Allow, "new_vms": m.WAN.NewVMs,
 		"last_remote": m.WAN.LastRemote, "running": running, "error": perr, "join_codes_by_state": codes, "refused": m.wanRefused}
-	st := map[string]interface{}{"nodes": ns, "jobs": js, "destinations": dests, "connections": conns, "wan": wan,
+	st := map[string]interface{}{"nodes": ns, "jobs": js, "destinations": dests, "connections": conns, "wan": wan, "data_disk": disk,
 		"advertise": m.advertise(), "http_port": m.cfg.HTTPPort, "relay_port": m.cfg.RelayPort, "certificate_sha256": m.fp, "now": time.Now()}
 	stateJSON, err := json.MarshalIndent(st, "", " ")
 	// Every source record caught wrong, whole: what to learn from (trust.go).
@@ -338,7 +344,7 @@ func (m *Manager) prepareManagerBundle(tmp string) ([]string, error) {
 		"records.json": trace.RedactJSON(missJSON),
 	}
 	if len(osLines) > 0 {
-		files["os-results.jsonl"] = bytes.TrimRight([]byte(trace.Redact(string(osLines))), "\n")
+		files["os-results.jsonl"] = bytes.TrimRight(trace.RedactLines(osLines), "\n")
 	}
 	for name, b := range files {
 		if err := os.WriteFile(filepath.Join(tmp, name), append(b, '\n'), 0o600); err != nil {
@@ -423,5 +429,5 @@ func systemLogTail(dir string, max int64) []byte {
 	if len(out) == 0 {
 		return nil
 	}
-	return []byte(trace.Redact(string(out)))
+	return trace.RedactLines(out)
 }

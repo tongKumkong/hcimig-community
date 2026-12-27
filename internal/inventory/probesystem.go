@@ -112,6 +112,57 @@ func fsAt(r io.ReaderAt, off int64) string {
 	return ""
 }
 
+// An LVMPart is a part of a disk that was given to an LVM volume group: the
+// group's id, and the part's own.
+type LVMPart struct{ Group, ID string }
+
+// LVMParts: what a disk, whole or by its partitions, gives to volume groups, as
+// its own labels say. That is known without the group being in use.
+func LVMParts(r io.ReaderAt, sectorSize int) (parts []LVMPart) {
+	if sectorSize <= 0 {
+		sectorSize = 512
+	}
+	for _, off := range append(partStarts(r, sectorSize), 0) {
+		b := make([]byte, 4096)
+		if n, _ := r.ReadAt(b, off); n < len(b) {
+			continue
+		}
+		at := 0
+		for at < 2048 && (string(b[at:at+8]) != "LABELONE" || string(b[at+24:at+32]) != "LVM2 001") {
+			at += 512
+		}
+		if at == 2048 {
+			continue
+		}
+		num := func(b []byte) int64 { return int64(binary.LittleEndian.Uint64(b)) }
+		// The label's header: the id, a size, then where the data and where the
+		// descriptions of the group are: two lists of places, each ends with zeros.
+		h := at + int(binary.LittleEndian.Uint32(b[at+20:]))
+		if h < 0 || h > 2560 {
+			continue
+		}
+		p := LVMPart{ID: string(b[h : h+32])}
+		l := h + 40
+		for l < 4000 && num(b[l:]) != 0 {
+			l += 16
+		}
+		if l += 16; l > 4000 {
+			continue
+		}
+		// A description is text, and begins with the group's name and its id.
+		area, text := off+num(b[l:]), make([]byte, 4096)
+		if n, _ := r.ReadAt(text[:512], area); n < 512 || string(text[4:20]) != " LVM2 x[5A%r0N*>" {
+			continue
+		}
+		n, _ := r.ReadAt(text, area+num(text[40:]))
+		if _, id, ok := strings.Cut(string(text[:n]), "id = \""); ok {
+			p.Group, _, _ = strings.Cut(id, "\"")
+			parts = append(parts, p)
+		}
+	}
+	return parts
+}
+
 // partStarts: the byte offsets of the partitions of a GPT or MBR disk, in
 // table order, without the empty entries; nil when it has no table.
 func partStarts(r io.ReaderAt, sectorSize int) []int64 {

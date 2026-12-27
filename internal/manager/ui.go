@@ -9,6 +9,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // The web console is a set of static files in web/, built into the binary.
@@ -16,7 +17,7 @@ import (
 // inserts everything that comes from the API as text, never as HTML: machine
 // names and logs are supplied by the machines being migrated.
 //
-//go:embed web/index.html web/*.css web/*.js web/*.svg
+//go:embed web/index.html web/*.css web/*.js web/*.svg web/*.csv
 var webFiles embed.FS
 
 // uiCSP allows scripts and styles from this manager only: no inline code, no
@@ -30,6 +31,7 @@ var webTypes = map[string]string{
 	".css":  "text/css; charset=utf-8",
 	".js":   "text/javascript; charset=utf-8",
 	".svg":  "image/svg+xml",
+	".csv":  "text/csv; charset=utf-8",
 }
 
 type webAsset struct {
@@ -38,7 +40,16 @@ type webAsset struct {
 	etag  string
 }
 
-var webAssets = loadWebAssets()
+// webAssets: the console's files, made once, when the first browser asks.
+var webAssets = struct {
+	once sync.Once
+	of   map[string]webAsset
+}{}
+
+func webAssetsAll() map[string]webAsset {
+	webAssets.once.Do(func() { webAssets.of = loadWebAssets() })
+	return webAssets.of
+}
 
 func loadWebAssets() map[string]webAsset {
 	out := map[string]webAsset{}
@@ -94,7 +105,7 @@ func (m *Manager) hUI(w http.ResponseWriter, r *http.Request) {
 			name = ""
 		}
 	}
-	a, ok := webAssets[name]
+	a, ok := webAssetsAll()[name]
 	if !ok || name == "" || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
 		http.NotFound(w, r)
 		return

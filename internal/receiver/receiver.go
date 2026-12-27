@@ -35,7 +35,7 @@ type FinalizeJob struct {
 // file. Keeping the guest fixes in a script lets a field engineer read and
 // adjust them on site.
 func FinalizeCommand(command string, logf func(string, ...interface{})) transfer.FinalizeFunc {
-	f := FinalizeCommandT(command, logf)
+	f := FinalizeCommandT(command, logf, nil)
 	return func(m *inventory.Machine, targets []transfer.TargetInfo, opts map[string]string) (string, error) {
 		return f(nil, m, targets, opts)
 	}
@@ -84,7 +84,7 @@ func ParseMarker(line string) (step, status, key, msg string, ok bool) {
 // sub-step, a warning, or a fact the script found) and every output line is
 // also kept as a debug finalize.output event. The text returned (the human
 // log) is the output without the marker lines.
-func FinalizeCommandT(command string, logf func(string, ...interface{})) func(tl *trace.Logger, m *inventory.Machine, targets []transfer.TargetInfo, opts map[string]string) (string, error) {
+func FinalizeCommandT(command string, logf func(string, ...interface{}), said func(line string)) func(tl *trace.Logger, m *inventory.Machine, targets []transfer.TargetInfo, opts map[string]string) (string, error) {
 	return func(tl *trace.Logger, m *inventory.Machine, targets []transfer.TargetInfo, opts map[string]string) (string, error) {
 		dir, err := os.MkdirTemp("", "hcimig-finalize")
 		if err != nil {
@@ -137,6 +137,9 @@ func FinalizeCommandT(command string, logf func(string, ...interface{})) func(tl
 			lines++
 			lmu.Unlock()
 			tl.Event(trace.Debug, "finalize.output", line, nil)
+			if said != nil {
+				said(line)
+			}
 			name, status, key, msg, ok := ParseMarker(line)
 			if !ok {
 				human.WriteString(line + "\n")

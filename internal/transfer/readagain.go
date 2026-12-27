@@ -66,21 +66,30 @@ type SourceGoneError struct {
 	PartAnswer
 }
 
+// diskSaid is a disk as a person reads it: by its name on the source, which nobody
+// takes for another one. Without a name it is the number that the record has, from 0.
+func diskSaid(idx int, name string) string {
+	if name != "" {
+		return name
+	}
+	return fmt.Sprintf("disk %d", idx)
+}
+
 const sourceGoneText = "the source disk stopped answering during the copy"
 
 func (e *SourceGoneError) Error() string {
-	where := "places that were read moments before can no longer be read"
-	why := "A snapshot, shadow copy or checkpoint that was removed while the copy ran, or a device that is gone"
+	where := "what was read moments before can no longer be read"
+	why := "The disk is gone, or a program removed the snapshot or shadow copy that it was read from"
 	if e.What != "" {
 		where = e.What + " can no longer be read"
 	}
 	if e.Err != nil {
-		where += ": " + e.Err.Error()
+		where += ": " + strings.TrimRight(e.Err.Error(), ". ")
 	}
 	if e.Why != "" {
 		why = e.Why
 	}
-	return fmt.Sprintf("%s (disk %d, at offset %d: %s). %s. Nothing was replaced by zeros and what was delivered is kept: the next copy opens the source anew", sourceGoneText, e.Disk, e.Offset, where, why)
+	return fmt.Sprintf("%s (at %s: %s). %s. Nothing was replaced by zeros, and what was copied is kept", sourceGoneText, human(e.Offset), where, why)
 }
 
 // IsSourceGone reports whether err is (or carries the text of) a

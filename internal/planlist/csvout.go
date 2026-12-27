@@ -15,7 +15,8 @@ import (
 var Columns = []string{"name", "ref", "uuid", "bios_uuid", "platform", "datacenter", "cluster", "host", "folder", "power", "os",
 	"cpus", "memory_mb", "disks", "provisioned_mb", "used_mb", "guest_used_mb", "networks", "firmware", "flags",
 	"system", "verdict", "route", "why",
-	"wave", "group", "order", "destination", "datastore", "network_map", "window_start", "window_end", "owner", "note", "problems"}
+	"wave", "group", "order", "destination", "datastore", "network_map", "window_start", "window_end", "owner", "note",
+	"new_address", "new_gateway", "new_dns", "problems"}
 
 // WriteCSV writes rows in hcimig's own columns: the assessment to read,
 // and the plan columns to fill in and import again. Times are written in
@@ -59,7 +60,7 @@ func WriteCSV(w io.Writer, rows []Row, loc *time.Location) error {
 			strings.Join(r.Networks, ";"), r.Firmware, strings.Join(r.Flags, ";"),
 			r.System, r.Verdict, r.Route, strings.Join(r.Why, " | "),
 			r.Wave, r.Group, pos(int64(r.Order)), r.Destination, r.Datastore, strings.Join(nm, ";"), tm(r.WindowStart), tm(r.WindowEnd),
-			r.Owner, r.Note, strings.Join(r.Problems, " | ")}
+			r.Owner, r.Note, r.NewAddress, r.NewGateway, r.NewDNS, strings.Join(r.Problems, " | ")}
 		for k, v := range vals {
 			rec[k] = CSVSafe(v)
 		}

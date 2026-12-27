@@ -122,13 +122,57 @@ func cardNets(j *Job, n *Node, o *Origin) *Origin {
 		return o
 	}
 	c := o.clone()
-	c.Networks = nil
+	c.Networks, c.Carries = nil, nil
 	for i, k := range n.Machine.NICs {
-		if !contains(left, k.Key()) {
-			c.Networks = append(c.Networks, o.Networks[i])
+		if contains(left, k.Key()) {
+			continue
+		}
+		c.Networks = append(c.Networks, o.Networks[i])
+		if len(o.Carries) == len(o.Networks) {
+			c.Carries = append(c.Carries, o.Carries[i])
 		}
 	}
 	return c
+}
+
+// cardsTogether: cards that are in different networks on the source and get one and
+// the same on the new VM, "" when there are none. Where that one does not carry them
+// all, a card comes up with an address nobody reaches it by, and what hcimig looks at
+// after the cutover does not show it. m.mu held.
+func (m *Manager) cardsTogether(j *Job, mach *inventory.Machine) string {
+	d := m.Dests[j.Destination]
+	if d == nil || d.Driver == "manual" {
+		return ""
+	}
+	type group struct {
+		cards []string
+		from  map[string]bool
+	}
+	in := map[string]*group{} // by the new VM's network
+	for i, n := range mach.NICs {
+		to := ""
+		if j.Target != nil && i < len(j.Target.Cards) {
+			to = m.netName(j, j.Target.Cards[i].Network)
+		}
+		to = firstOf(to, d.Params["network_name"], d.Params["network"])
+		from := firstOf(n.Network, n.Subnet())
+		if to == "" || from == "" {
+			continue // a card without an address: nobody knows where it is
+		}
+		g := in[to]
+		if g == nil {
+			g = &group{from: map[string]bool{}}
+			in[to] = g
+		}
+		g.cards = append(g.cards, n.Name+": "+from)
+		g.from[strings.ToLower(from)] = true
+	}
+	for to, g := range in { // two such groups need four cards: one is enough to look at them
+		if len(g.from) > 1 {
+			return togetherSaid + strings.Join(g.cards, ", ") + `. On the new VM all of them get the network "` + to + `". If that one does not reach them all, choose a network for each card under "Change where it goes"`
+		}
+	}
+	return ""
 }
 
 // cardsRule: what Sangfor says of Windows after a migration to its platform:

@@ -34,6 +34,8 @@
       scpConns().forEach(function (c) { if (!c.unlocked) return; var x = info(c.name); ((x.data || {}).pools || []).forEach(function (p) { if (p.state === 'ready') out.push({ scp: c.name, pool: p }); }); });
       return out;
     }
+    // poolsOn: those that are a destination's own.
+    function poolsOn(dest) { return readyPools().filter(function (x) { return ((x.pool.route === 'scp' ? x.pool.scp_destinations : (x.pool.hci || {}).destinations) || []).indexOf(dest) >= 0; }); }
     function place(scp, pool, tenant, cb) {
       var key = scp + '|' + pool + '|' + (tenant || ''), x = A.scpPlace[key];
       // A form drawn again while the answer is on its way waits for it too
@@ -54,6 +56,15 @@
       if (p.state === 'locked') return U.linkButton(t('locked.action'), '#/destinations?q=' + enc(h.connection || ''), { variant: 'primary', size: 'sm', key: 'pool-do-' + p.id });
       if (p.state === 'needs-destination') return U.linkButton(t('scp.do.dest'), '#/destinations/edit/' + enc(h.connection || ''), { variant: 'primary', size: 'sm', key: 'pool-do-' + p.id });
       return null;
+    }
+    // poolSays: what the pool is, or needs next, from the manager's facts and so in both languages. A state this
+    // console does not know is said in the manager's words.
+    var SAYS = { locked: 'scp.says.locked', 'needs-destination': 'scp.says.dest', 'not-a-target': 'scp.says.other' };
+    function poolSays(p, muted) {
+      var h = p.hci || {}, scp = p.route === 'scp', type = String(p.type || '');
+      var k = p.state === 'ready' ? (scp ? 'scp.says.scp' : 'scp.says.hci') : p.state === 'needs-sign-in' ? (h.address ? 'scp.says.signin' : 'scp.says.noAddress') : SAYS[p.state];
+      return el('p', { class: 'small server-text' + (muted ? ' muted' : ''), 'data-pool-text': '1' }, !k ? C.managerText(p.text)
+        : t(k, { address: h.address || '—', conn: h.connection || '—', dest: ((scp ? p.scp_destinations : h.destinations) || []).join(', '), type: /vmware/i.test(type) ? 'VMware' : type || '—' }));
     }
     // The SCP route: a pool not ready through an HCI sign-in can be made
     // ready through SCP alone (an SCP destination: the datastore and the
@@ -122,8 +133,10 @@
       // A ready pool whose cluster was found by itself: its sentence above
       // already names the connection; the link is changed from its button.
       if (!open && p.state === 'ready' && h.connection && !byHand) return null;
-      var line = el('p', { class: 'small muted', 'data-pool-link': h.connection ? h.linked_by || '1' : 'none' },
-        h.connection ? t(byHand ? 'scp.link.byHand' : 'scp.link.byAddress', { hci: h.connection }) : t('scp.link.none'), ' ',
+      if (!h.connection && !open && !K.isAdmin()) return null;
+      // One without a link is not told so: the button says it.
+      var line = !h.connection && open ? null : el('p', { class: 'small muted', 'data-pool-link': h.connection ? h.linked_by || '1' : 'none' },
+        h.connection ? t(byHand ? 'scp.link.byHand' : 'scp.link.byAddress', { hci: h.connection }) + ' ' : null,
         K.isAdmin() && !open ? button(t(h.connection ? 'scp.link.change' : 'scp.link.open'), { variant: 'quiet', size: 'sm', key: 'pool-link-' + p.id, onClick: function () {
           A.forms.poolLink = { scp: c.name, pool: p.id, hci: byHand ? h.connection : '', err: null }; K.render();
         } }) : null);
@@ -199,7 +212,9 @@
       if (x.loading) return { body: U.skeleton(1, t('load.route', { pool: p.name })), actions: [otherWay(p)] };
       if (!x.data) return null;
       var nets = x.data.networks || [];
-      if (!nets.length) return { shape: 'no-net', body: U.callout('warn', t('scp.route.noNet'), el('p', null, t('scp.route.noNetText'))), actions: [poolAction(p)] };
+      // Its HCI is signed in to and lacks only a destination: that is the next step, and why SCP alone cannot do it is there to read.
+      if (!nets.length && p.state === 'needs-destination') return { shape: 'no-net', body: [poolSays(p), K.fold('pool-nonet-' + c.name + p.id, t('scp.route.whyNot'), [el('p', { class: 'small' }, t('scp.route.noNet') + '. ' + t('scp.route.noNetText'))], 'fold-quiet')], actions: [poolAction(p)] };
+      if (!nets.length) return { shape: 'no-net', body: U.callout('warn', t('scp.route.noNet'), el('p', null, t('scp.route.noNetText') + ' ' + t('scp.route.orHci'))), actions: [poolAction(p)] };
       var f = x.f, opts = (nets.length > 1 ? [['', t('scp.route.pickNet')]] : []).concat(nets.map(function (n) { return [n.id, n.name]; }));
       var use = function () {
         x.saving = true; x.err = null;
@@ -209,7 +224,7 @@
       };
       return { shape: 'choose', badge: U.badge('warn', t('scp.state.chooseNet')),
         body: [el('p', { class: 'small', 'data-pool-text': '1' }, t('scp.route.inline')),
-          U.field(t('scp.route.net'), U.select(f, 'network', opts, { key: 'route-net-' + p.id, onChange: function () { K.render(); } })),
+          U.field(t('scp.route.net'), U.select(f, 'network', opts, { key: 'route-net-' + p.id, onChange: function () { K.render(); } }), { hint: t('scp.route.netReach') }),
           x.err ? U.problem(t('scp.route.saveErr'), x.err) : null],
         actions: [button(t('scp.route.use'), { variant: 'primary', size: 'sm', key: 'route-use-' + p.id, disabled: !f.network || x.saving, onClick: use }),
           button(t('scp.route.more'), { variant: 'quiet', size: 'sm', key: 'pool-route-' + p.id, onClick: function () { openRoute(c, p, null); } }),
@@ -273,7 +288,7 @@
           : el('p', { class: 'small', 'data-route-image-none': p.id }, t('scp.route.imageNone')));
       }
       if (x.err) box.appendChild(U.problem(t('scp.route.saveErr'), x.err));
-      box.appendChild(el('div', { class: 'row' }, button(t(x.edit ? 'scp.route.saveEdit' : 'scp.route.save'), { variant: 'primary', size: 'sm', key: 'route-save-' + p.id, disabled: !f.network || x.saving, onClick: function () {
+      box.appendChild(el('div', { class: 'row' }, button(t(x.edit ? 'scp.route.saveEdit' : 'scp.route.use'), { variant: 'primary', size: 'sm', key: 'route-save-' + p.id, disabled: !f.network || x.saving, onClick: function () {
         x.saving = true; x.err = null; K.render();
         var body = { network: f.network, storage: f.storage, group: f.group };
         if (f.policy && f.storage) body.storage_policy = f.policy;
@@ -286,7 +301,8 @@
           if (x.edit) U.toast(t('scp.route.saved', { name: x.edit }), 'ok');
           x.open = false; x.saving = false; info(c.name, true); K.load();
         }, function (e) { x.saving = false; x.err = e.message; K.render(); });
-      } }), button(t('common.cancel'), { variant: 'quiet', size: 'sm', key: 'route-cancel-' + p.id, onClick: function () { x.open = false; K.render(); } })));
+      } }), button(t('common.cancel'), { variant: 'quiet', size: 'sm', key: 'route-cancel-' + p.id, onClick: function () { x.open = false; K.render(); } }),
+        x.edit ? K.times.way('destination', x.edit) : null));
       return box;
     }
     function addr(c) { return String(c.url || '').replace(/^https?:\/\//, '').replace(/\/+$/, ''); }
@@ -329,7 +345,9 @@
       // found a problem is not ready: its row says so, as an HCI card does.
       var stuck = function (p) { var rd = p.state === 'ready' ? routeDest(c, p) : null; return !!(rd && HC.check.stateOf(rd.check, rd.checking) === 'blocked'); };
       var ready = pools.filter(function (p) { return p.state === 'ready' && !stuck(p); }).length;
-      card.appendChild(el('p', { class: 'small', 'data-scp-ready': String(ready) }, tn('scp.readyN', ready, { n: ready, all: pools.length })));
+      // Of those that are to be used: nobody waits for one that is marked "Not a target".
+      var targets = pools.filter(function (p) { return p.state !== 'not-a-target'; }).length;
+      if (targets) card.appendChild(el('p', { class: 'small', 'data-scp-ready': String(ready) }, tn('scp.readyN', ready, { n: ready, all: targets })));
       // Hundreds of pools: a search, the ones that need someone first, and
       // the ready ones folded into one line once the list is long.
       var PQ = A.forms.poolQ || (A.forms.poolQ = {});
@@ -345,18 +363,20 @@
         var main = poolAction(p), ad = autoDest(c, p);
         // No HCI route ready: through SCP first (inlinePart); made by itself: one line (ad).
         var ix = formOpen ? null : inlineRoute(c, p), ip = ix ? inlinePart(c, p, ix) : null;
+        // The whole form of that way is open: it says itself what is missing, and nothing sends the person to the HCI's sign-in meanwhile.
+        var rx = A.scpRoute[rk] || {}, inForm = formOpen && p.state !== 'ready' && !p.route_removed && (rx.data ? !!(rx.data.networks || []).length : !rx.err);
         var text = ad ? el('p', { class: 'small muted', 'data-pool-text': '1', 'data-pool-auto': ad.name }, t('scp.route.auto', { net: (ad.params || {}).network_name || (ad.params || {}).network }))
           : ip ? ip.body
-          // SCP's and the manager's sentence for what this pool needs next.
-          : el('p', { class: 'small server-text', 'data-pool-text': '1' }, p.text);
+          : inForm ? null : poolSays(p);
         var actions = ip ? ip.actions : [main, routeButton(c, p, !!main), linkButton(c, p), ad ? otherWay(p) : null, p.state === 'ready' && routeDest(c, p) ? K.removeDestButton(routeDest(c, p)) : null];
         return el('li', { class: 'pool-row tone-' + (bad ? 'bad' : ip && ip.shape === 'choose' ? 'warn' : NEXT[p.state] || 'neutral'), 'data-pool': p.id, 'data-pool-state': p.state, 'data-pool-stuck': bad ? '1' : null,
           'data-pool-shape': ad ? 'auto' : ip ? ip.shape || 'loading' : null },
-          el('div', { class: 'grow' }, el('div', { class: 'pool-name' }, el('strong', null, p.name), ' ', bad ? U.badge('bad', t('dest.state.bad')) : (ip && ip.badge) || U.badge(NEXT[p.state] || 'neutral', t('scp.state.' + p.state))),
+          el('div', { class: 'grow' }, el('div', { class: 'pool-name' }, el('strong', null, p.name), ' ', bad ? U.badge('bad', t('dest.state.bad')) : (ip && ip.badge) || inForm && U.badge('warn', t('scp.state.chooseNet')) || U.badge(NEXT[p.state] || 'neutral', t('scp.state.' + p.state))),
             text,
-            p.state === 'ready' && p.tenants != null ? el('p', { class: 'small muted' }, tn('scp.poolTenants', p.tenants, { n: p.tenants })) : null,
+            p.state === 'ready' && p.tenants != null ? el('p', { class: 'small muted' }, p.tenants ? tn('scp.poolTenants', p.tenants, { n: p.tenants }) : t('scp.poolNoTenant')) : null,
             linkPart(c, p),
             routeNow(c, p),
+            routeDest(c, p) ? K.times.line(routeDest(c, p).times) : null,
             routeForm(c, p)),
           // While its form is open the form's own buttons are the ones to press.
           formOpen ? null : el('div', { class: 'pool-actions' }, actions));
@@ -393,10 +413,10 @@
           U.radios(f, 'auth', [['keys', t('scp.auth.keys'), t('scp.auth.keysHint')], ['password', t('scp.auth.password'), t('scp.auth.passwordHint')]], { label: t('scp.auth'), onChange: draw })));
         if (f.auth === 'keys') {
           form.appendChild(U.field(t('scp.ak'), U.input(f, 'access_key', { key: 'scp-ak', autocomplete: 'off' })));
-          form.appendChild(U.field(t('scp.sk'), U.input(sec, 'scp_sk', { type: 'password', key: 'scp-sk', autocomplete: 'off' }), { hint: t('scp.secretHint') }));
+          form.appendChild(U.field(t('scp.sk'), U.input(sec, 'scp_sk', { type: 'password', key: 'scp-sk', autocomplete: 'off' }), { hint: K.pwHint() }));
         } else {
           form.appendChild(U.field(t('scp.user'), U.input(f, 'user', { key: 'scp-user', autocomplete: 'off' })));
-          form.appendChild(U.field(t('scp.password'), U.input(sec, 'scp_pw', { type: 'password', key: 'scp-pw', autocomplete: 'off' }), { hint: t('scp.secretHint') }));
+          form.appendChild(U.field(t('scp.password'), U.input(sec, 'scp_pw', { type: 'password', key: 'scp-pw', autocomplete: 'off' }), { hint: K.pwHint() }));
         }
         if (f.err) form.appendChild(U.problem(t('scp.addErr'), f.err));
         form.appendChild(el('div', { class: 'row' }, button(t('scp.connect'), { variant: 'primary', icon: 'plus', key: 'scp-go', onClick: function () {
@@ -494,7 +514,7 @@
         }, bad);
       } else {
         K.api('/api/connections/' + enc(p.connection) + '/options').then(function (o) {
-          x.nets = (o.networks || []).slice();
+          x.nets = (o.networks || []).map(function (n) { return { v: n, label: n, carries: (o.carries || {})[n] }; });
           done((o.storages || []).map(function (s) { return { v: s.name, label: s.name + (s.free_gb ? ' · ' + t('scp.route.free', { size: gb(s.free_gb * 1024) }) : '') }; }));
         }, bad);
       }
@@ -511,7 +531,7 @@
       // changed setting would move nothing).
       if (o.made) {
         return el('div', { class: 'field', 'data-ds-fixed': '1' }, el('span', { class: 'field-label' }, t('vm.datastore')),
-          el('p', null, o.made.storage || f.datastore || t('vm.dsMadeAuto')), el('span', { class: 'field-hint' }, t('tg.dsFixed')));
+          el('p', null, o.made.storage || f.datastore || t('vm.dsMadeAuto')));
       }
       var x = dsChoices(d);
       var now = p.storage_name || p.storage || t('vm.datastoreAuto');
@@ -531,34 +551,146 @@
       if (o.made) {
         var mn = (o.made.networks || []).filter(Boolean);
         return mn.length ? el('div', { class: 'field', 'data-hn-fixed': '1' }, el('span', { class: 'field-label' }, t('vm.network')),
-          el('p', null, mn.every(function (x) { return x === mn[0]; }) ? mn[0] : mn.map(function (x, i) { return t('vm.cardNet', { n: i + 1, net: x }); }).join('; ')),
-          el('span', { class: 'field-hint' }, t('tg.hnFixed'))) : null;
+          el('p', null, mn.every(function (x) { return x === mn[0]; }) ? mn[0] : mn.map(function (x, i) { return t('vm.cardNet', { n: i + 1, net: x }); }).join('; '))) : null;
       }
       var x = dsChoices(d), seen = {}, src = (o.srcNets || []).filter(function (n) { if (!n || seen[n]) return false; seen[n] = 1; return true; });
       if (!src.length) src = ['*'];
       f.hnets = f.hnets || {};
       // What was given for a network this source no longer names stays visible.
-      Object.keys(f.hnets).forEach(function (k) { if (f.hnets[k] && src.indexOf(k) < 0) src.push(k); });
-      return el('fieldset', { class: 'fs fs-inner', 'data-hci-nets': String(src.length) }, el('legend', { class: 'field-label' }, t('tg.hnTitle')),
-        el('p', { class: 'field-hint' }, x.err ? t('tg.hnErr', { err: x.err }) : x.loading && !x.nets ? t('common.loading') : t('tg.hnHint')),
-        src.map(function (sn, i) {
-          var opts = [['', t('tg.hnDefault', { net: now })]].concat((x.nets || []).map(function (n) { return [n, n]; }));
-          if (f.hnets[sn] && !(x.nets || []).some(function (n) { return n === f.hnets[sn]; })) opts.push([f.hnets[sn], f.hnets[sn]]);
-          return U.field(sn === '*' ? t('tg.hnAll') : t('tg.hnFrom', { net: sn }), U.select(f.hnets, sn, opts, { key: (o.key || 'tg') + '-hn-' + i, onChange: function () { f._hnTouched = true; if (o.onChange) o.onChange(); } }));
-        }));
+      if (!o.each) Object.keys(f.hnets).forEach(function (k) { if (f.hnets[k] && src.indexOf(k) < 0) src.push(k); });
+      var hint = x.err ? t('tg.hnErr', { err: x.err }) : x.loading && !x.nets ? t('common.loading') : src.join() === '*' ? '' : t('tg.hnHint');
+      return el('fieldset', { class: 'fs fs-inner', 'data-hci-nets': String(src.length) }, el('legend', { class: 'field-label' }, tn('tg.hnTitle', o.each ? 2 : 1)),
+        hint ? el('p', { class: 'field-hint' }, hint) : null,
+        netRows(f.hnets, src, o, { key: (o.key || 'tg') + '-hn-', first: t('tg.hnDefault', { net: now }), all: 'tg.hnAll', one: 'tg.hnFrom', nets: x.nets || [], each: function () {},
+          change: function () { f._hnTouched = true; if (o.onChange) o.onChange(); } }));
+    }
+    // netRows: the network of the new VM for the cards of each source network. v: where the choice is kept, by
+    // source network ('*': every other one). src: the networks with a row of their own; o.facts: what those hand to
+    // their cards. The networks that hand on the same stand first, and a button takes them for all rows without a
+    // choice, where just one does. o.each: the networks of all machines that a rule or a batch takes, behind one line.
+    // c: { key, first (nothing chosen), all and one (the labels of a row), nets [{ v, label, carries }], change,
+    // each (told the names of o.each) }
+    function netRows(v, src, o, c) {
+      var box = el('div', { class: 'stack' }), facts = o.facts || {};
+      var fit = function (k) { return c.nets.filter(function (n) { return C.netFits(k, n.carries); }); };
+      var row = function (sn, label, k, first) {
+        var op = function (n) { return [n.v, n.label]; }, good = fit(k), rest = c.nets.filter(function (n) { return good.indexOf(n) < 0; });
+        var opts = [['', first || c.first]].concat(good.length ? [{ group: k.tagged ? t('tg.sameTags') : t('tg.sameVlan', { vlan: k.vlan }), options: good.map(op) }] : [],
+          good.length && rest.length ? [{ group: t('tg.otherNets'), options: rest.map(op) }] : rest.map(op));
+        if (v[sn] && !c.nets.some(function (n) { return n.v === v[sn]; })) opts.push([v[sn], v[sn]]);
+        return U.field(label, U.select(v, sn, opts, { key: c.key + sn, onChange: c.change }));
+      };
+      var fill = function (list, draw) {
+        var can = list.filter(function (x) { return x.name !== '*' && !v[x.name] && fit(x.carries).length === 1; });
+        return can.length < 2 ? null : el('div', { class: 'row' }, button(t('tg.fill', { n: can.length }), { variant: 'secondary', size: 'sm', key: c.key + 'fill', onClick: function () {
+          can.forEach(function (x) { v[x.name] = fit(x.carries)[0].v; });
+          c.change(); draw();
+        } }));
+      };
+      // "Every other network" only while one has a choice of its own.
+      var every = el('span'), sayEvery = function () { every.textContent = t(o.each && Object.keys(v).some(function (k) { return k !== '*' && v[k]; }) ? 'tg.everyOther' : c.all); }, told = c.change;
+      c.change = function () { sayEvery(); told(); };
+      sayEvery();
+      var draw = function () {
+        put(box, [fill(src.map(function (sn) { return { name: sn, carries: facts[sn] }; }), draw)].concat(src.map(function (sn) {
+          return row(sn, sn === '*' ? every : t(c.one, { net: C.netNamed(sn, facts[sn]) }), facts[sn]);
+        })));
+      };
+      draw();
+      return o.each ? [box, eachNet(v, o, c, row, fill)] : box;
+    }
+    // eachNet: the networks of the machines that a rule or a batch takes, read when the line is opened. Of a long
+    // list the ones without a choice stand first, twenty at a time, and the others are a line each.
+    function eachNet(v, o, c, row, fill) {
+      var fk = c.key + 'each', ui = (A.eachNet = A.eachNet || {})[fk] || (A.eachNet[fk] = { n: 20, edit: {} }), body = el('div', { class: 'stack' });
+      A.folds = A.folds || {};
+      if (A.folds[fk] == null && Object.keys(v).some(function (k) { return k !== '*' && v[k]; })) A.folds[fk] = true;
+      var draw = function () {
+        var x = o.each(draw), have = {};
+        if (!x.list) { put(body, x.err ? U.problem(t('err.generic'), x.err) : U.skeleton(2, t('load.nets'))); return; }
+        c.each(x.list.map(function (n) { have[n.name] = 1; return n.name; }));
+        // One given before that none of the machines is on now stays in sight.
+        var list = x.list.concat(Object.keys(v).filter(function (k) { return k !== '*' && v[k] && !have[k]; }).map(function (k) { return { name: k }; }));
+        var said = function (n) { return C.netNamed(n.name, n.carries) + (n.vms ? ' · ' + tn('common.machines', n.vms, { n: n.vms }) : ''); };
+        var short = list.length > 12, open = list.filter(function (n) { return !short || !v[n.name] || ui.edit[n.name]; }), lines = list.filter(function (n) { return open.indexOf(n) < 0; });
+        var more = short ? open.length - ui.n : 0;
+        put(body, [el('p', { class: 'field-hint' }, t(list.length ? 'tg.eachHint' : 'tg.eachNone'), x.unread.length ? ' ' + t('tg.eachUnread', { names: x.unread.join(', ') }) : null), fill(list, draw)]
+          .concat((more > 0 ? open.slice(0, ui.n) : open).map(function (n) { return row(n.name, said(n), n.carries, t('tg.asOther')); }),
+            more > 0 ? [button(t('tg.moreNets', { n: more }), { variant: 'quiet', size: 'sm', key: c.key + 'more', onClick: function () { ui.n += 50; draw(); } })] : [],
+            lines.length ? [el('ul', { class: 'dl-list', 'data-each-set': String(lines.length) }, lines.map(function (n) {
+              var to = c.nets.filter(function (d) { return d.v === v[n.name]; })[0];
+              return el('li', { class: 'row' }, el('span', { class: 'grow' }, said(n), ' → ', to ? to.label : v[n.name]),
+                button(t('tg.change'), { variant: 'quiet', size: 'sm', key: c.key + 'edit-' + n.name, onClick: function () { ui.edit[n.name] = true; draw(); } }));
+            }))] : []));
+      };
+      var d = K.fold(fk, t('tg.eachNet'), body, 'fold-quiet');
+      d.addEventListener('toggle', function () { if (d.open) draw(); });
+      if (A.folds[fk]) draw();
+      return d;
+    }
+    // netsOf: the networks of the machines meant (a rule's match, or a connection with refs or a selection), kept ten
+    // minutes; an answer without all of them, half a minute. again is called when they are there.
+    function netsOf(q, again) {
+      var all = A.netsOf || (A.netsOf = {}), k = JSON.stringify(q), x = all[k];
+      if (x && (x.loading || Date.now() - x.at < (x.err || x.unread.length ? 30000 : 600000))) { if (x.loading) x.again = again; return x; }
+      x = all[k] = { loading: true, at: Date.now(), list: x ? x.list : null, unread: x ? x.unread : [], again: again };
+      var end = function (list, unread, err) { x.list = list; x.unread = unread; x.err = err; x.loading = false; x.at = Date.now(); x.again(); };
+      K.api('/api/mappings/networks', { method: 'POST', body: q }).then(function (r) { end(r.networks || [], r.unread || []); }, function (e) { end(null, [], e.message); });
+      return x;
+    }
+    // cardFacts: what each of the source's networks hands to its cards, by the network's name. An agent knows no
+    // network, but the VLANs that its system has on a card; of a single card they are for every one ('*').
+    function cardFacts(n) {
+      var o = (n && n.origin) || {}, nics = (n && n.machine && n.machine.nics) || [], out = {}, two = {};
+      var put1 = function (name, k) { if (!name || !k) return; if (out[name] && JSON.stringify(out[name]) !== JSON.stringify(k)) two[name] = 1; out[name] = k; };
+      (o.networks || []).forEach(function (x, i) { put1(x, (o.carries || [])[i]); });
+      nics.forEach(function (x, i) {
+        var own = x.within && x.within.tagged && !x.carries && !(o.carries || [])[i] ? { tagged: x.within.tagged } : null;
+        put1(x.network, x.carries);
+        put1((o.networks || []).length === nics.length ? o.networks[i] : x.network, own);
+        if (nics.length === 1) put1('*', own);
+      });
+      Object.keys(two).forEach(function (k) { delete out[k]; }); // one name, and not the same network
+      return out;
+    }
+    // netNames: the networks of the source's cards, each once; for an agent's machine they are the subnets of its
+    // cards. takes(card): has the new VM one for it?
+    function netNames(n, takes) {
+      var o = (n && n.origin) || {}, nics = (n && n.machine && n.machine.nics) || [], out = [];
+      var nets = (o.networks || []).length ? o.networks : nics.map(function (x) { return x.network; }); // an older agent on a Hyper-V host names none in its list
+      nets.forEach(function (x, i) {
+        if (nics.length === nets.length && !(takes ? takes(nics[i]) : !nics[i].left_out)) return;
+        if (x && out.indexOf(x) < 0) out.push(x);
+      });
+      return out;
+    }
+    // cardNets: the same for a choice of its own for each. One subnet of an agent's machine alone is every card.
+    function cardNets(n, takes) {
+      var out = netNames(n, takes);
+      return ((n && n.origin) || {}).platform === 'agent' && out.length < 2 ? [] : out;
+    }
+    // manyAddrs: the cards of the source with several addresses, of which the subnet of a tenant takes one each. What
+    // the system has in a VLAN of its own is on another network. takes: as in netNames.
+    function manyAddrs(n, takes) {
+      var o = (n && n.origin) || {}, nics = (n && n.machine && n.machine.nics) || [], named = (o.networks || []).length === nics.length;
+      return nics.filter(function (x) { return takes ? takes(x) : !x.left_out; }).map(function (x) {
+        var on = (x.within || {}).on || {};
+        return { card: x.name, net: named ? o.networks[nics.indexOf(x)] : x.network, ips: C.ipv4((x.addrs || []).length ? x.addrs : x.seen).filter(function (a) { return on[a] === undefined; }) };
+      }).filter(function (x) { return x.ips.length > 1; });
     }
     // missing: what a person still has to choose, in plain words; '' when complete.
     function missing(f, srcNets) {
+      srcNets = srcNets || f._each;
       if (f.mode === 'rules') return '';
       if (f.mode === 'dest') return f.destination ? '' : t('inv.destNeeded');
       if (!f.pool) return t('tg.needPool');
       if (!f.tenant && !f.notenant) return t('tg.needTenant');
       if (f.group === '+' && !f.new_group.trim()) return t('tg.needGroup');
-      if (!f.notenant && (srcNets || ['*']).some(function (n) { return !f.networks[n] && !f.networks['*']; })) return t('tg.needNets');
+      if (!f.notenant && (srcNets && srcNets.length ? srcNets : ['*']).some(function (n) { return !f.networks[n] && !f.networks['*']; })) return t('tg.needNets');
       return '';
     }
     function quotaLine(q) {
-      if (!q) return el('p', { class: 'small muted', 'data-quota': 'none' }, t('tg.noQuota'));
+      if (!q) return null; // no tenant, or SCP does not say
       var c = q.cores, m = q.memory_mb, left = function (x) { return x.left < 0 ? -1 : x.left - x.waiting; };
       var cl = left(c), ml = left(m), bad = (cl >= 0 && cl <= 0) || (ml >= 0 && ml <= 0);
       return el('p', { class: 'small quota-line ' + (bad ? 'warn-text' : 'muted'), 'data-quota': String(cl) },
@@ -567,20 +699,18 @@
     }
     // targetPart: one control used alike in a single set-up, a batch and
     // a mapping rule. o: { dests, srcNets, rules (offer "where the rules
-    // say"), onChange, key }
+    // say"), stays (the destination that has the new VM already: only what is on it can be chosen), page (one machine, on its page), onChange, key }
     function targetPart(f, o) {
       o = o || {};
       var box = el('div', { class: 'target-part', 'data-target-part': o.key || '1' });
-      var pools = readyPools(), dests = (o.dests || ((A.S && A.S.destinations) || []).filter(function (d) { return d.driver !== 'manual' && !d.seen_only; }));
+      var pools = o.stays ? poolsOn(o.stays) : readyPools(), dests = (o.dests || ((A.S && A.S.destinations) || []).filter(function (d) { return d.driver !== 'manual' && !d.seen_only && (!o.stays || d.name === o.stays); }));
       var changed = function () { draw(); if (o.onChange) o.onChange(); };
       var draw = function () {
         clear(box);
         box.appendChild(wherePick(f, o, pools, dests, changed));
         if (f.mode === 'rules') {
-          // o.plainRules: a form with no check below it (a wave): the
-          // picker's line already says what the rules do, so only the
-          // way to them.
-          box.appendChild(el('p', { class: 'small muted', 'data-rules-note': o.plainRules ? 'link' : 'full' }, o.plainRules ? null : t('tg.rulesNote'), o.plainRules ? null : ' ', el('a', { href: '#/rules' }, t('rules.open'))));
+          // The picker's line says what the rules do: here is the way to them.
+          box.appendChild(el('p', { class: 'small muted', 'data-rules-note': 'link' }, el('a', { href: '#/rules' }, t('rules.open'))));
           if (o.dry) box.appendChild(o.dry());
           return;
         }
@@ -593,7 +723,7 @@
         // An SCP pool, then the tenant, the group, the networks.
         if (!f.pool) return;
         var chosenPool = pools.filter(function (x) { return x.scp === f.scp && x.pool.id === f.pool; })[0];
-        if (chosenPool) box.appendChild(el('p', { class: 'small muted server-text' }, chosenPool.pool.text));
+        if (chosenPool) box.appendChild(poolSays(chosenPool.pool, true));
         box.appendChild(tenantPicker(f, o, changed));
         if (!f.tenant && !f.notenant) return;
         var pl = place(f.scp, f.pool, f.notenant ? '' : f.tenant, draw);
@@ -602,15 +732,22 @@
         var P = pl.data;
         if (!P.linked) { box.appendChild(el('p', { class: 'field-error server-text', role: 'alert', 'data-tg-refusal': '1' }, icon('alert'), P.error)); return; }
         if (P.no_network_text) box.appendChild(el('p', { class: 'field-error server-text', role: 'alert', 'data-tg-refusal': '1' }, icon('alert'), P.no_network_text));
-        box.appendChild(quotaLine(P.quota));
+        var ql = quotaLine(P.quota); if (ql) box.appendChild(ql);
         var gopts = [['', t('tg.groupDefault')]].concat(P.groups.filter(function (g) { return g.name !== 'Default group'; }).map(function (g) { return [g.name, g.name]; })).concat([['+', t('tg.groupNew')]]);
         box.appendChild(U.field(t('tg.group'), U.select(f, 'group', gopts, { key: (o.key || 'tg') + '-group', onChange: changed }), { optional: true }));
         if (f.group === '+') box.appendChild(U.field(t('tg.groupName'), U.input(f, 'new_group', { key: (o.key || 'tg') + '-newgroup', onInput: function () { if (o.onChange) o.onChange(); } }), { hint: t('tg.groupNewHint') }));
-        var nopts = [['', f.notenant ? t('tg.netKeep') : t('tg.pickNet')]].concat(P.networks.map(function (n) { return [n.ref, n.label]; }));
-        var srcNets = o.srcNets && o.srcNets.length ? o.srcNets : ['*'];
+        var srcNets = o.srcNets && o.srcNets.length ? o.srcNets : ['*'], few = el('div', { class: 'stack' });
+        // Of a card with several addresses one stays there: said while the network is being chosen.
+        var sayFew = function () {
+          put(few, (o.many || []).filter(function (c) { return String(f.networks[c.net] || f.networks['*'] || '').indexOf('vpc:') === 0; }).map(function (c) {
+            return el('p', { class: 'small', 'data-one-addr': c.card }, icon('info'), ' ', t(o.page ? 'tg.oneAddr.page' : 'tg.oneAddr', { card: c.card, n: c.ips.length, addrs: C.fewIPs(c.ips) }));
+          }));
+        };
+        sayFew();
         box.appendChild(el('fieldset', { class: 'fs fs-inner', 'data-tg-nets': String(srcNets.length) }, el('legend', { class: 'field-label' }, t('tg.nets')),
           el('p', { class: 'field-hint' }, t(f.notenant ? 'tg.netsHintAdmin' : 'tg.netsHint')),
-          srcNets.map(function (sn) { return U.field(sn === '*' ? t('tg.everyCard') : t('tg.cardOn', { net: sn }), U.select(f.networks, sn, nopts, { key: (o.key || 'tg') + '-net-' + sn, onChange: function () { if (o.onChange) o.onChange(); } })); })));
+          netRows(f.networks, srcNets, o, { key: (o.key || 'tg') + '-net-', first: f.notenant ? t('tg.netKeep') : t('tg.pickNet'), all: 'tg.everyCard', one: 'tg.cardOn',
+            nets: P.networks.map(function (n) { return { v: n.ref, label: n.label, carries: n.carries }; }), each: function (names) { f._each = names; }, change: function () { sayFew(); if (o.onChange) o.onChange(); } }), few));
         var st = (P.quota && P.quota.storage) || [];
         if (st.length > 1) box.appendChild(U.field(t('tg.storage'), U.select(f, 'storage_class', [['', t('tg.storageAny')]].concat(st.map(function (s) { return [s.tag, s.name + ' · ' + t('tg.left', { v: gb(s.left < 0 ? -1 : s.left - s.waiting) })]; })), { key: (o.key || 'tg') + '-storage', onChange: function () { if (o.onChange) o.onChange(); } }), { optional: true, hint: t('tg.storageHint') }));
       };
@@ -632,6 +769,7 @@
     // chosen it is one line with "Change".
     function wherePick(f, o, pools, dests, changed) {
       var k = o.key || 'tg', opts = [];
+      f.one = false;
       if (o.rules) opts.push({ v: 'rules', label: t('tg.mode.rules'), sub: t('tg.mode.rulesHint'), kind: 'rules' });
       pools.forEach(function (x) { opts.push({ v: 'pool:' + x.scp + '|' + x.pool.id, label: x.pool.name, sub: t('tg.poolOf', { scp: x.scp }), kind: 'pool', x: x }); });
       dests.forEach(function (d) { opts.push({ v: 'dest:' + d.name, label: d.driver === 'manual' ? t('dest.manualOption') : d.name, sub: d.driver === 'manual' ? '' : d.driver === 'scp' ? t('tg.destKindScp') : t('tg.destKind'), kind: 'dest', d: d }); });
@@ -645,13 +783,13 @@
         root.setTimeout(function () { var b = doc.querySelector('[data-key="' + k + '-where-x"]'); if (b && b.focus) b.focus(); }, 0);
       };
       // Only one place to go: said, not asked.
-      if (opts.length === 1 && opts[0].kind === 'dest') { f.mode = 'dest'; f.destination = opts[0].d.name; return el('p', { class: 'small', 'data-where': 'dest:' + f.destination }, t('inv.destOne', { name: f.destination })); }
+      if (opts.length === 1 && opts[0].kind === 'dest' && !o.stays) { f.one = true; f.mode = 'dest'; f.destination = opts[0].d.name; return el('p', { class: 'small', 'data-where': 'dest:' + f.destination }, opts[0].d.driver === 'manual' ? t('setup.destManualHint') : t('inv.destOne', { name: f.destination })); }
       var chosen = opts.filter(function (x) { return x.v === cur; })[0];
       if (chosen && !f.picking) {
-        return U.field(t('tg.where'), el('div', { class: 'where-chosen', 'data-where': chosen.v },
+        return U.field(t(o.page ? 'tg.whereShort' : 'tg.where'), el('div', { class: 'where-chosen', 'data-where': chosen.v },
           el('span', { class: 'where-icon', 'aria-hidden': 'true' }, icon(chosen.kind === 'rules' ? 'list' : chosen.kind === 'pool' ? 'cloud' : 'server')),
           el('span', { class: 'grow' }, el('strong', null, chosen.label), chosen.sub ? el('span', { class: 'muted small' }, ' · ', chosen.sub) : null),
-          button(t('tg.change'), { variant: 'quiet', size: 'sm', key: k + '-where-x', onClick: function () { f.picking = true; changed(); root.setTimeout(function () { var i = doc.querySelector('[data-key="' + k + '-where-q"]'); if (i && i.focus) i.focus(); }, 0); } })), { cls: o.titled ? 'field-titled' : '' });
+          opts.length === 1 ? null : button(t('tg.change'), { variant: 'quiet', size: 'sm', key: k + '-where-x', onClick: function () { f.picking = true; changed(); root.setTimeout(function () { var i = doc.querySelector('[data-key="' + k + '-where-q"]'); if (i && i.focus) i.focus(); }, 0); } })), { cls: o.titled ? 'field-titled' : '' });
       }
       var list = el('div', { class: 'fl-pick-list where-list', role: 'listbox', 'aria-label': t('tg.where'), id: k + '-where-list' });
       var drawList = function () {
@@ -682,9 +820,9 @@
       };
       s.addEventListener('keydown', closeList); list.addEventListener('keydown', closeList);
       drawList();
-      return U.field(t('tg.where'), el('div', { class: 'where-pick', 'data-where-pick': String(opts.length) }, opts.length > 6 ? el('div', { class: 'search' }, icon('search'), s) : null, list,
+      return U.field(t(o.page ? 'tg.whereShort' : 'tg.where'), el('div', { class: 'where-pick', 'data-where-pick': String(opts.length) }, opts.length > 6 ? el('div', { class: 'search' }, icon('search'), s) : null, list,
         chosen ? button(t('common.close'), { variant: 'quiet', size: 'sm', key: k + '-where-keep', onClick: function () { f.picking = false; changed(); } }) : null),
-        { cls: o.titled ? 'field-titled' : '', hint: pools.length || dests.length === 1 ? tn('tg.whereHint', dests.length, { n: dests.length, pools: pools.length }) : t('tg.whereHintDests', { n: dests.length }) });
+        { cls: o.titled ? 'field-titled' : '' });
     }
     // moveFocus: up and down through the options of a list with the arrows.
     function moveFocus(e, list) {
@@ -730,6 +868,8 @@
     // dryRun: where each chosen machine goes and by which rule, or why not;
     // totals per destination against capacity and quota. Right before
     // "Migrate these N". req: what a batch takes.
+    // ruleSaid: by what a machine goes there, in the reader's words; '' where a person chose the place for it.
+    function ruleSaid(rule) { return !rule || rule === 'given' ? '' : C.managerText(rule); }
     function dryRun(box, req, done) {
       put(box, el('p', { class: 'small muted' }, t('dry.loading')));
       // The dry run takes the target a batch's set-up would give at the top
@@ -741,28 +881,35 @@
       }
       return K.api('/api/mappings/resolve', { method: 'POST', body: req }).then(function (r) {
         var bad = r.items.filter(function (x) { return !x.target || (x.problems || []).length; });
-        var ok = r.items.length - bad.length;
+        // A reason stands once for all the machines it holds for, and not again below their destination.
+        var why = {}, whys = [], n = r.items.length, ok = n - bad.length, ruled = r.items.some(function (x) { return ruleSaid(x.rule); });
+        // The set-up of one machine: it is added already, and the question is where it goes; its name is the page's.
+        var one = box.getAttribute('data-dry-run') === 'single';
+        bad.forEach(function (x) { var p = (x.problems || [])[0] || ''; if (!why[p]) { why[p] = []; whys.push(p); } why[p].push(x.name); });
         var totals = el('ul', { class: 'dry-totals' }, r.totals.map(function (x) {
           var where = x.pool ? t('dry.pool', { pool: x.pool_name || x.pool, tenant: x.tenant_name || t('tg.noTenant'), dest: x.destination }) : x.destination;
           var cap = x.capacity || {}, capBad = cap.known && cap.fits === false, qBad = x.quota && x.quota.fits === false;
           return el('li', { class: 'dry-total' + (capBad || qBad ? ' is-bad' : ''), 'data-dry-dest': x.destination },
-            el('div', { class: 'grow' }, el('strong', null, where), el('div', { class: 'small muted' }, t('dry.need', { n: x.machines, cpus: x.cpus, mem: gb(x.memory_mb), disk: gb(x.disk_mb) }))),
+            el('div', { class: 'grow' }, el('strong', null, where), one && ruled ? el('span', { class: 'muted small', 'data-dry-rule': '1' }, ' · ', ruleSaid(r.items[0].rule)) : null, el('div', { class: 'small muted' }, tn('dry.need', x.machines, { n: x.machines, cpus: x.cpus, mem: gb(x.memory_mb), disk: gb(x.disk_mb) }))),
             el('div', { class: 'small' }, cap.known ? el('div', { class: capBad ? 'warn-text' : 'muted' }, t(capBad ? 'dry.capNo' : 'dry.capOk', { mem: gb(cap.memory_free_mb), disk: gb(cap.disk_free_mb) }), cap.note ? ' ' + cap.note : '') : el('div', { class: 'muted' }, t('dry.capUnknown')),
-              x.quota ? el('div', { class: (qBad ? 'warn-text' : 'muted') + ' server-text', 'data-dry-quota': qBad ? 'no' : 'ok' }, x.quota.text) : null));
+              x.quota && x.quota.text && !why[x.quota.text] ? el('div', { class: (qBad ? 'warn-text' : 'muted') + ' server-text', 'data-dry-quota': qBad ? 'no' : 'ok' }, x.quota.text) : null));
         }));
         var rows = function (list) {
           return el('ul', { class: 'dry-items' }, list.slice(0, 200).map(function (x) {
             var tg = x.target;
             return el('li', { class: 'dry-item' + ((x.problems || []).length || !tg ? ' is-bad' : ''), 'data-dry-item': x.ref || x.node },
               el('span', { class: 'grow' }, el('strong', null, x.name), ' ', el('span', { class: 'muted small' }, (x.origin && [x.origin.cluster, x.origin.folder].filter(Boolean).join(' · ')) || '')),
-              (x.problems || []).length ? el('span', { class: 'small bad-text server-text' }, x.problems[0]) : el('span', { class: 'small' }, tg.pool ? [tg.pool_name || tg.pool, tg.tenant_name || tg.tenant || t('tg.noTenant')].join(' / ') : tg.destination, el('span', { class: 'muted' }, ' · ', x.rule)));
+              (x.problems || []).length ? el('span', { class: 'small bad-text server-text' }, x.problems[0]) : el('span', { class: 'small' }, tg.pool ? [tg.pool_name || tg.pool, tg.tenant_name || tg.tenant || t('tg.noTenant')].join(' / ') : tg.destination, ruleSaid(x.rule) ? el('span', { class: 'muted' }, ' · ', ruleSaid(x.rule)) : null));
           }), list.length > 200 ? el('li', { class: 'muted small' }, t('fl.more', { n: list.length - 200 })) : null);
         };
-        put(box, [el('h4', { class: 'dry-title' }, t('dry.title')),
-          el('p', { class: 'small', 'data-dry': ok + '/' + r.items.length }, tn('dry.line', r.items.length, { n: r.items.length, ok: ok, bad: bad.length })),
+        var title = one ? t(ok ? 'dry.here' : 'dry.notHere') : tn(!bad.length ? 'dry.all' : ok ? 'dry.some' : 'dry.none', n, { n: n, ok: ok });
+        put(box, [el('h4', { class: 'dry-title', 'data-dry': ok + '/' + n }, title),
+          bad.length ? el('ul', { class: 'dry-items', 'data-dry-bad': String(bad.length) }, whys.map(function (p) {
+            var l = why[p], more = l.length - 20;
+            return el('li', { class: 'dry-item is-bad', 'data-dry-why': String(l.length) }, el('span', { class: 'grow' }, el('strong', null, l.slice(0, 20).join(', ')), more > 0 ? ' ' + tn('bulk.andMore', more, { n: more }) : null), el('span', { class: 'small bad-text server-text' }, p));
+          })) : null,
           totals,
-          bad.length ? el('div', { class: 'dry-bad', 'data-dry-bad': String(bad.length) }, el('p', { class: 'small warn-text' }, icon('alert'), ' ', tn('dry.badLine', bad.length, { n: bad.length })), rows(bad)) : null,
-          K.fold('dry-all', tn('dry.showAll', r.items.length, { n: r.items.length }), rows(r.items), 'fold-quiet')]);
+          n > 1 ? K.fold('dry-all', t(ruled ? 'dry.showAll' : 'dry.showNames', { n: n }), rows(r.items), 'fold-quiet') : ruled && ok && !one ? rows(r.items) : null]);
         if (done) done(r);
         return r;
       }, function (e) { put(box, U.problem(t('dry.err'), e.message)); if (done) done(null); });
@@ -779,13 +926,14 @@
         el('div', { class: 'page-head' }, el('div', null, el('h1', { class: 'page-title' }, t('rules.title')), el('p', { class: 'page-sub' }, t('rules.intro')))));
       if (R.err) { page.appendChild(U.problem(t('err.generic'), R.err.message, null, [button(t('act.retry'), { variant: 'secondary', onClick: function () { A.rules = null; K.render(); } })])); return page; }
       if (!R.draft) { page.appendChild(U.skeleton(4, t('load.rules'))); return page; }
-      var D = R.draft, dirty = function () { R.dirty = true; drawBar(); };
+      var D = R.draft, dirty = function () { R.dirty = true; drawBar(); if (R.preview && R.preview.out) { clear(R.preview.out); R.preview.out = null; } };
       // The bar with Save only while something is unsaved: with nothing
       // to save it was a full-width card around a greyed-out button. Then
       // one quiet line says which version is saved; and how to place
       // machines again is said after a save, when it is needed.
       var bar = el('div', { class: 'rules-bar' });
       var drawBar = function () {
+        bar.hidden = !!R.conflict; // nothing here can be saved any more
         bar.setAttribute('class', R.dirty ? 'rules-bar' : 'rules-saved');
         bar.setAttribute('data-rules-bar', R.dirty ? 'unsaved' : 'saved');
         if (!R.dirty) {
@@ -810,11 +958,11 @@
       };
       drawBar();
       page.appendChild(bar);
-      if (R.saveErr) page.appendChild(U.problem(t(R.conflict ? 'rules.conflict' : 'rules.saveErr'), R.saveErr.message, null, R.conflict ? [button(t('rules.reload'), { variant: 'secondary', key: 'rules-reload', onClick: function () { A.rules = null; K.render(); } })] : null));
+      if (R.saveErr) page.appendChild(U.problem(t(R.conflict ? 'rules.conflict' : 'rules.saveErr'), R.conflict ? t('rules.conflictText') : C.managerText(R.saveErr.message), null, R.conflict ? [button(t('rules.reload'), { variant: 'secondary', key: 'rules-reload', onClick: function () { A.rules = null; K.render(); } })] : null));
       // The rules, in order: the first that matches wins.
       var list = el('ol', { class: 'rule-list', 'data-rule-count': String(D.rules.length) });
       D.rules.forEach(function (r, i) { list.appendChild(ruleCard(r, i, D, dirty)); });
-      page.appendChild(U.section(t('rules.rules'), [el('p', { class: 'small muted' }, t('rules.order')), D.rules.length ? list : el('p', { class: 'quiet-line small' }, t('rules.none')),
+      page.appendChild(U.section(t('rules.rules'), [D.rules.length > 1 ? el('p', { class: 'small muted', 'data-rules-order': '1' }, t('rules.order')) : null, D.rules.length ? list : el('p', { class: 'quiet-line small' }, t('rules.none')),
         button(t('rules.add'), { variant: 'secondary', icon: 'plus', key: 'rules-add', onClick: function () { D.rules.push({ name: '', note: '', match: {}, target: {}, _tg: newTarget(''), _open: true }); R.dirty = true; K.render(); } })], { count: D.rules.length }));
       // Defaults per site, then for every site.
       var sites = Object.keys(D.defaults).filter(function (k) { return k !== '*'; }).sort();
@@ -823,10 +971,10 @@
         D.defaults[site] = x;
         return el('li', { class: 'rule-card', 'data-default': site }, el('div', { class: 'rule-head' }, el('strong', { class: 'grow' }, site === '*' ? t('rules.everySite') : t('rules.siteDefault', { site: site })),
           button(t('rules.remove'), { variant: 'quiet', size: 'sm', icon: 'trash', key: 'def-rm-' + site, onClick: function () { delete D.defaults[site]; R.dirty = true; K.render(); } })),
-          targetPart(tg, { key: 'def-' + site, onChange: dirty }));
+          targetPart(tg, { key: 'def-' + site, each: function (again) { return netsOf({ match: site === '*' ? {} : { site: site } }, again); }, onChange: dirty }));
       };
       var ns = { site: '' };
-      page.appendChild(U.section(t('rules.defaults'), [el('p', { class: 'small muted' }, t('rules.defaultsIntro')),
+      page.appendChild(U.section(t('rules.defaults'), [
         el('ul', { class: 'rule-list' }, sites.map(defRow), D.defaults['*'] ? defRow('*') : null),
         el('div', { class: 'row' }, U.input(ns, 'site', { placeholder: t('rules.sitePh'), key: 'def-site' }),
           button(t('rules.addSite'), { variant: 'secondary', size: 'sm', icon: 'plus', key: 'def-add', onClick: function () { var s = ns.site.trim(); if (!s || D.defaults[s]) return; D.defaults[s] = {}; R.dirty = true; K.render(); } }),
@@ -834,14 +982,17 @@
       // A dry run of the rules being edited, on one connection's VMs.
       var conns = ((A.S && A.S.connections) || []).filter(function (c) { return c.kind !== 'hci' && c.kind !== 'scp' && c.unlocked; });
       if (conns.length) {
-        var pf = R.preview || (R.preview = { conn: conns[0].name, q: '' }), out = el('div', { class: 'dry-run', 'data-dry-run': 'rules' });
+        var pf = R.preview || (R.preview = { conn: conns[0].name, q: '' });
+        var asked = function () {
+          var mp = { rules: D.rules.map(function (r) { return { name: r.name || '?', match: r.match, target: r._tg ? targetOf(r._tg) : r.target }; }), defaults: {} };
+          Object.keys(D.defaults).forEach(function (k) { var x = D.defaults[k]; mp.defaults[k] = x._tg ? targetOf(x._tg) : x; });
+          return { connection: pf.conn, select: pf.q ? { q: pf.q } : {}, mappings: mp };
+        }, sig = function () { return HC.lang() + JSON.stringify(asked()); };
+        // The page is drawn again whenever something changes on the manager: the answer stays while it is one to these rules.
+        var out = pf.out && pf.sig === sig() ? pf.out : el('div', { class: 'dry-run', 'data-dry-run': 'rules' });
         page.appendChild(U.section(t('rules.preview'), [el('p', { class: 'small muted' }, t('rules.previewIntro')),
           el('div', { class: 'row' }, U.select(pf, 'conn', conns.map(function (c) { return [c.name, c.name]; }), { key: 'prev-conn' }), U.input(pf, 'q', { type: 'search', placeholder: t('vs.searchPh'), key: 'prev-q' }),
-            button(t('rules.try'), { variant: 'secondary', size: 'sm', key: 'prev-go', onClick: function () {
-              var mp = { rules: D.rules.map(function (r) { return { name: r.name || '?', match: r.match, target: r._tg ? targetOf(r._tg) : r.target }; }), defaults: {} };
-              Object.keys(D.defaults).forEach(function (k) { var x = D.defaults[k]; mp.defaults[k] = x._tg ? targetOf(x._tg) : x; });
-              return dryRun(out, { connection: pf.conn, select: pf.q ? { q: pf.q } : {}, mappings: mp });
-            } })), out]));
+            button(t('rules.try'), { variant: 'secondary', size: 'sm', key: 'prev-go', onClick: function () { pf.out = out; pf.sig = sig(); return dryRun(out, asked()); } })), out]));
       }
       return page;
     }
@@ -853,14 +1004,22 @@
       if (!r._tg) r._tg = fromTarget(r.target);
       r.match = r.match || {};
       var said = MATCH.filter(function (k) { return r.match[k]; }).map(function (k) { return t('rules.m.' + k) + ' ' + r.match[k]; });
-      var tg = r.target || {}, where = tg.pool ? [tg.pool_name || tg.pool, tg.tenant_name || tg.tenant || t('tg.noTenant'), tg.group_name || tg.group].filter(Boolean).join(' / ') : [tg.destination || '', tg.datastore || ''].filter(Boolean).join(' · ');
-      var nn = tg.network_names || {}, netSaid = Object.keys(tg.networks || {}).sort().map(function (k) { return (k === '*' ? t('tg.everyCard') : k) + ' → ' + (nn[k] || tg.networks[k]); }).join(', ');
+      // As the form has it, saved or not: a closed rule that still said the old place looked like one whose change was not taken.
+      var f = r._tg, was = r.target || {}, tg = targetOf(f), here = was.pool === tg.pool, pl = tg.pool && (A.scpPlace[f.scp + '|' + f.pool + '|' + tg.tenant] || {}).data;
+      var poolName = here && was.pool_name || readyPools().filter(function (x) { return x.scp === f.scp && x.pool.id === f.pool; }).map(function (x) { return x.pool.name; })[0] || tg.pool;
+      var where = tg.pool ? [poolName, f.notenant ? t('tg.noTenant') : f.tenant_name, here && was.group === tg.group && was.group_name || tg.group].filter(Boolean).join(' / ') : [tg.destination || '', tg.datastore || ''].filter(Boolean).join(' · ');
+      var netSaid = Object.keys(tg.networks || {}).sort().map(function (k) {
+        var v = tg.networks[k], n = ((pl && pl.networks) || []).filter(function (x) { return x.ref === v; })[0];
+        return (k === '*' ? t('tg.everyCard') : k) + ' → ' + ((was.networks || {})[k] === v && (was.network_names || {})[k] || (n && n.label) || v);
+      });
+      netSaid = netSaid.slice(0, 3).join(', ') + (netSaid.length > 3 ? ' +' + (netSaid.length - 3) : '');
       var move = function (d) { var j = i + d; if (j < 0 || j >= D.rules.length) return; var a = D.rules[i]; D.rules[i] = D.rules[j]; D.rules[j] = a; R.dirty = true; K.render(); };
       var open = !!r._open;
       var card = el('li', { class: 'rule-card' + (open ? ' is-open' : ''), 'data-rule': r.name || '(new)' },
         el('div', { class: 'rule-head' }, el('span', { class: 'rule-n' }, String(i + 1)),
-          el('div', { class: 'grow' }, el('strong', null, r.name || t('rules.unnamed')), el('div', { class: 'small muted' }, said.length ? said.join(' · ') : t('rules.matchAll'), where ? ' → ' + where : ''),
-            r.app_group ? el('div', { class: 'small muted', 'data-rule-group': r.app_group }, t('rules.groupSaid', { group: r.app_group, tier: r.app_tier || 1 })) : null, netSaid ? el('div', { class: 'small muted', 'data-rule-nets': '1' }, netSaid) : null),
+          // Open, its form says the rest.
+          el('div', { class: 'grow' }, el('strong', null, r.name || t('rules.unnamed')), open ? null : el('div', { class: 'small muted' }, said.length ? said.join(' · ') : t('rules.matchAll'), where ? ' → ' + where : ''),
+            open ? null : r.app_group ? el('div', { class: 'small muted', 'data-rule-group': r.app_group }, t('rules.groupSaid', { group: r.app_group, tier: r.app_tier || 1 })) : null, netSaid && !open ? el('div', { class: 'small muted', 'data-rule-nets': '1' }, netSaid) : null),
           button(null, { variant: 'quiet', size: 'icon', icon: 'up', ariaLabel: t('rules.up'), key: 'rule-up-' + i, disabled: i === 0, onClick: function () { move(-1); } }),
           button(null, { variant: 'quiet', size: 'icon', icon: 'down', ariaLabel: t('rules.down'), key: 'rule-down-' + i, disabled: i === D.rules.length - 1, onClick: function () { move(1); } }),
           button(t(open ? 'common.close' : 'rules.edit'), { variant: 'secondary', size: 'sm', key: 'rule-edit-' + i, onClick: function () { r._open = !open; K.render(); } })));
@@ -868,8 +1027,8 @@
       var body = el('div', { class: 'rule-body', 'data-form': 'rule-' + i });
       body.appendChild(U.field(t('rules.name'), U.input(r, 'name', { key: 'rule-name-' + i, onInput: dirty })));
       body.appendChild(el('fieldset', { class: 'fs fs-inner' }, el('legend', { class: 'field-label' }, t('rules.when')), el('p', { class: 'field-hint' }, t('rules.whenHint')),
-        el('div', { class: 'rule-match' }, MATCH.map(function (k) { return U.field(t('rules.m.' + k), U.input(r.match, k, { key: 'rule-m-' + k + '-' + i, placeholder: MATCH_EX[k] || '', onInput: dirty }), { optional: true }); }))));
-      body.appendChild(el('fieldset', { class: 'fs fs-inner' }, el('legend', { class: 'field-label' }, t('rules.goes')), targetPart(r._tg, { key: 'rule-' + i, onChange: dirty })));
+        el('div', { class: 'rule-match' }, MATCH.map(function (k) { return U.field(t('rules.m.' + k), U.input(r.match, k, { key: 'rule-m-' + k + '-' + i, placeholder: MATCH_EX[k] || '', onInput: dirty })); }))));
+      body.appendChild(el('fieldset', { class: 'fs fs-inner' }, el('legend', { class: 'field-label' }, t('rules.goes')), targetPart(r._tg, { key: 'rule-' + i, titled: true, each: function (again) { return netsOf({ match: r.match }, again); }, onChange: dirty })));
       // Seldom needed: folded, open when the rule names a group.
       if (K.feat('app-groups') || r.app_group) {
         A.folds = A.folds || {};
@@ -903,18 +1062,12 @@
         }, function (e) { K.failToast(e, 'err.action'); });
       });
     }
-    // giveUp: the cutover ends without the new VM, and the source, shut down
-    // or taken off the network for it, is brought back.
-    function giveUp(j) {
-      return U.dialog({ title: t('ho.giveUpTitle'), intro: t('ho.giveUpIntro'), icon: 'alert', confirm: t('ho.giveUpDo') }).then(function (ok) {
-        if (ok) return K.api('/api/jobs/' + enc(j.id) + '/stop', { method: 'POST' }).then(function () { U.toast(t('ho.giveUpDone'), 'ok'); return K.load(); }, function (e) { K.failToast(e, 'err.action'); });
-      });
-    }
     // scpTodo: what to do about a refusal in SCP's or the manager's own
     // words, for the ones hcimig knows (docs/operations.md 7.4). known:
     // '' instead of the general advice when it is none of them.
-    var TODO = [[/cores left|of memory left|GB (of [^ ]+ )?left|quota/i, 'scp.todo.quota'], [/is not linked to resource pool/i, 'scp.todo.link'], [/has no group/i, 'scp.todo.group'],
-      [/has no network|is not one of tenant|needs one of tenant/i, 'scp.todo.network'], [/storage class/i, 'scp.todo.storage'], [/sign in to SCP|secret key/i, 'scp.todo.signin']];
+    // (a storage class the tenant has no quota for: the manager names the ones it has)
+    var TODO = [[/storage class/i, 'scp.todo.storage'], [/cores left|of memory left|of storage .+ left|GB (of [^ ]+ )?left|quota/i, 'scp.todo.quota'], [/is not linked to resource pool/i, 'scp.todo.link'], [/has no group/i, 'scp.todo.group'],
+      [/has no network|is not one of tenant|needs one of tenant/i, 'scp.todo.network'], [/sign in to SCP|secret key/i, 'scp.todo.signin']];
     function scpTodo(text, known) {
       for (var i = 0; i < TODO.length; i++) if (TODO[i][0].test(text || '')) return t(TODO[i][1]);
       return known ? '' : t('scp.todo.other');
@@ -927,39 +1080,37 @@
     }
     function machinePart(it) {
       var j = it.job, tg = j && j.target;
-      if (!tg || (!tg.pool && !tg.rule)) return null;
+      if (!tg || (!tg.pool && !ruleSaid(tg.rule) && !(tg.cards || []).length)) return null;
       var x = j.scp || null, rows = [];
       if (tg.pool) rows.push([t('tg.pool'), tg.pool_name || tg.pool], [t('tg.tenant'), tg.tenant_name || tg.tenant || t('tg.noTenant')], [t('tg.group'), tg.group_name || tg.group || t('tg.groupDefault')]);
       else rows.push([t('setup.dest'), K.destLabel(tg.destination || j.destination)]);
       (tg.cards || []).forEach(function (c, i) { rows.push([t('tg.card', { n: i + 1 }), (c.label || c.network) + (c.ip ? ' · ' + c.ip : '')]); });
-      if (tg.rule) rows.push([t('tg.rule'), tg.rule]);
+      if (ruleSaid(tg.rule)) rows.push([t('tg.rule'), ruleSaid(tg.rule)]);
       var out = el('section', { class: 'spec-card scp-part', 'data-scp-part': x ? x.state : 'none' }, el('h3', { class: 'spec-title' }, t(tg.pool ? 'scp.where' : 'tg.whereShort')));
-      if (x && x.state === 'failed') {
-        var who = tg.tenant_name || tg.tenant || 'admin';
+      var who = tg.tenant_name || tg.tenant || 'admin', refused = !!x && x.state === 'failed' && j.state === 'done';
+      // The new VM waits for it: the card at the top says what SCP said and what to do, and the buttons are among the actions.
+      if (refused && x.pending) out.appendChild(el('p', { class: 'small', 'data-handover': 'waits' }, icon('alert'), ' ', t('ho.waits', { tenant: who }), todoKind(x.error) ? '' : ' ' + t('ho.log')));
+      else if (refused) {
         out.appendChild(el('div', { class: 'next tone-warn', 'data-handover': 'failed' },
           el('div', { class: 'next-head' }, el('span', { class: 'next-icon', 'aria-hidden': 'true' }, icon('alert')),
-            el('div', { class: 'next-titles' }, el('p', { class: 'next-eyebrow' }, t('ho.eyebrow')), el('h2', { class: 'next-title' }, t('ho.title', { tenant: who })))),
+            el('div', { class: 'next-titles' }, el('h2', { class: 'next-title' }, t('ho.title', { tenant: who })))),
           el('p', { class: 'next-body server-text', 'data-scp-error': '1' }, x.error),
           // One it does not know is still not left bare: where to read more.
           el('p', { class: 'small', 'data-scp-todo': todoKind(x.error) || 'task' }, scpTodo(x.error, true) || t('scp.todo.task')),
-          el('p', { class: 'small', 'data-started': String(!!x.started) }, t(x.started ? 'ho.started' : 'ho.notStarted')),
-          !x.pending ? el('p', { class: 'small', 'data-note': 'anyway' }, icon('info'), ' ', t('ho.anywayNote', { tenant: who })) : null,
+          // Not waiting any more: a person had it started outside its tenant.
+          el('p', { class: 'small', 'data-note': 'anyway' }, icon('info'), ' ', t('ho.anywayNote')),
           el('p', { class: 'small muted' }, t('ho.what')),
-          el('div', { class: 'row' }, button(t('ho.again'), { variant: 'primary', icon: 'refresh', key: 'handover-' + j.id, onClick: function () { return handOver(j); } }),
-          // Start outside the tenant (round 5): the VM starts on HCI outside its tenant;
-          // offered while the machine waits for the hand-over (scp.pending).
-          x.pending && (!K.canAct || K.canAct()) ? button(t('ho.anyway'), { variant: 'secondary', icon: 'play', key: 'handover-anyway-' + j.id, onClick: function () { return startAnyway(j); } }) : null,
-          // Its source, or its services, are off for this cutover: the third way, back to it.
-          x.pending && C.givesBack(j) && (!K.canAct || K.canAct()) ? button(t('ho.giveUp'), { variant: 'quiet', key: 'handover-giveup-' + j.id, onClick: function () { return giveUp(j); } }) : null)));
+          el('div', { class: 'row' }, button(t('ho.again'), { variant: 'primary', icon: 'refresh', key: 'handover-' + j.id, onClick: function () { return handOver(j); } }))));
       } else if (x && (x.state === 'running')) out.appendChild(el('p', { class: 'small', 'data-handover': 'running' }, el('span', { class: 'spinner', 'aria-hidden': 'true' }), ' ', t('ho.running')));
       else if (x && x.state === 'done') out.appendChild(el('p', { class: 'small ok-text', 'data-handover': 'done' }, icon('check'), ' ', t('ho.done', { tenant: tg.tenant_name || t('tg.noTenant'), s: x.seconds || 0 }), ' ', t(x.started ? 'ho.started' : 'ho.notStarted')));
-      else if (x && x.state === 'waiting') out.appendChild(el('p', { class: 'small muted', 'data-handover': 'waiting' }, t('ho.waiting')));
+      // (one whose cutover was given up after SCP had refused it waits for the next cutover, as before the first)
+      else if (x && (x.state === 'waiting' || x.state === 'failed')) out.appendChild(el('p', { class: 'small muted', 'data-handover': 'waiting' }, t('ho.waiting')));
       out.appendChild(U.dl(rows));
       if (x && x.task_text) out.appendChild(el('p', { class: 'small muted server-text' }, x.task_text));
       return out;
     }
 
-    return { hasRules: hasRules, moveFocus: moveFocus, section: section, addScreen: addScreen, targetPart: targetPart, targetOf: targetOf, newTarget: newTarget, fromTarget: fromTarget, missing: missing, dryRun: dryRun,
-      rulesScreen: rulesScreen, machinePart: machinePart, scpTodo: scpTodo, todoKind: todoKind, handOver: handOver, startAnyway: startAnyway, readyPools: readyPools, scpConns: scpConns, info: info, editRoute: editRoute };
+    return { cardNets: cardNets, manyAddrs: manyAddrs, netNames: netNames, cardFacts: cardFacts, netsOf: netsOf, hasRules: hasRules, moveFocus: moveFocus, section: section, addScreen: addScreen, targetPart: targetPart, targetOf: targetOf, newTarget: newTarget, fromTarget: fromTarget, missing: missing, dryRun: dryRun,
+      rulesScreen: rulesScreen, machinePart: machinePart, scpTodo: scpTodo, todoKind: todoKind, handOver: handOver, startAnyway: startAnyway, readyPools: readyPools, poolsOn: poolsOn, scpConns: scpConns, info: info, editRoute: editRoute };
   } };
 })(typeof window !== 'undefined' ? window : globalThis);

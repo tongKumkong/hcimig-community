@@ -5,6 +5,7 @@ package manager
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -44,12 +45,14 @@ type Account struct {
 	Created   time.Time     `json:"created"`
 	CreatedBy string        `json:"created_by,omitempty"`
 	Hash      *PasswordHash `json:"password_hash,omitempty"` // never in an answer
+	Second    *SecondFactor `json:"second_factor,omitempty"` // the same (secondfactor.go)
 }
 
 type acctSession struct {
 	name    string
 	expires time.Time // sessionTTL after the sign-in, whatever happens
 	last    time.Time // the last request: unused for accountIdle ends it
+	setup   bool      // signed in without the second factor that is asked for (secondfactor.go)
 }
 
 // accountIdle: a named account's session unused this long is over.
@@ -404,7 +407,15 @@ func bearer(r *http.Request) string {
 // whoami: the break-glass account, a named account, or nobody.
 func (m *Manager) whoami(r *http.Request) *reqInfo {
 	if m.isAdmin(r) {
-		return &reqInfo{actor: "admin"}
+		m.authMu.Lock()
+		setup := m.setupSess[sessionOf(r)]
+		m.authMu.Unlock()
+		if setup {
+			m.mu.Lock()
+			setup = m.factorMissing(nil)
+			m.mu.Unlock()
+		}
+		return &reqInfo{actor: "admin", setup: setup}
 	}
 	tok := bearer(r)
 	if tok == "" {
@@ -427,7 +438,7 @@ func (m *Manager) whoami(r *http.Request) *reqInfo {
 		return nil
 	}
 	s.last = now
-	return &reqInfo{actor: a.Name, account: a}
+	return &reqInfo{actor: a.Name, account: a, setup: s.setup && m.factorMissing(a)}
 }
 
 // allowed is the route policy for named accounts that are not admins:
@@ -449,13 +460,13 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 	switch {
 	case get && (p == "/api/machines" || p == "/api/summary" || p == "/api/me" || p == "/api/waves" || p == "/api/connections" || p == "/api/capabilities" || p == "/api/plans"):
 		return nil // /api/plans: the lists the account imported (plan.go)
-	case get && p == "/api/migration-report":
+	case get && (p == "/api/migration-report" || p == "/api/migration-report/open"):
 		return nil // of the machines in its scope (reportPick)
 	case get && p == "/api/state" && r.URL.Query().Get("jobs") == "0":
 		return nil // the shell its console starts from, held to its scope (scopedshell.go)
 	case get && (p == "/api/app-groups" || strings.HasPrefix(p, "/api/app-groups/")):
 		return nil // the handler shows the groups whose machines are all in the account's scope
-	case p == "/api/logout", p == "/api/me/password", get && p == "/api/events":
+	case p == "/api/logout", p == "/api/me/password", p == "/api/me/second-factor", get && p == "/api/events":
 		return nil // the stream says "changed" and carries no data
 	case get && strings.HasPrefix(p, "/api/waves/"):
 		if listHas(a.Scope.Waves, strings.SplitN(strings.TrimPrefix(p, "/api/waves/"), "/", 2)[0]) {
@@ -485,7 +496,8 @@ func (m *Manager) allowed(ri *reqInfo, r *http.Request) error {
 		return nil // an install code in the account's source scope (credentials.go)
 	case get && (p == "/api/nodes" || strings.HasPrefix(p, "/api/nodes/") && strings.Count(p, "/") == 3):
 		return nil // the machines of its scope to set up; the handlers check each (seesNode)
-	case p == "/api/jobs" || p == "/api/jobs/batch" || p == "/api/machines/act" || p == "/api/mappings/resolve":
+	case p == "/api/jobs" || p == "/api/jobs/batch" || p == "/api/machines/act" || p == "/api/mappings/resolve" || p == "/api/mappings/networks" || p == "/api/migration-report/marks" ||
+		p == "/api/times/ask":
 		return nil // the handlers check the scope of what is named
 	case p == "/api/plans" || strings.HasPrefix(p, "/api/plans/"):
 		return nil // a list is its importer's; applying one checks the scope of every machine (plan.go)
@@ -541,14 +553,16 @@ type accountView struct {
 	// Sessions: how many sign-ins of the account are open now (in the list
 	// of accounts only): POST /api/accounts/{name}/signout ends them.
 	Sessions int `json:"sessions,omitempty"`
+	// SecondFactor: it signs in with a code from an app as well.
+	SecondFactor bool `json:"second_factor,omitempty"`
 }
 
 func viewOf(a *Account) accountView {
-	return accountView{Name: a.Name, Role: a.Role, Scope: a.Scope, Disabled: a.Disabled, Created: a.Created, CreatedBy: a.CreatedBy}
+	return accountView{Name: a.Name, Role: a.Role, Scope: a.Scope, Disabled: a.Disabled, Created: a.Created, CreatedBy: a.CreatedBy, SecondFactor: a.Second != nil}
 }
 
 // accountLogin: POST /api/login with a name.
-func (m *Manager) accountLogin(w http.ResponseWriter, r *http.Request, name, pw string) {
+func (m *Manager) accountLogin(w http.ResponseWriter, r *http.Request, name, pw, code string) {
 	now := time.Now()
 	m.mu.Lock()
 	if f := m.acctFails[name]; f != nil && now.Before(f.until) {
@@ -580,14 +594,18 @@ func (m *Manager) accountLogin(w http.ResponseWriter, r *http.Request, name, pw 
 			return
 		}
 	}
-	m.mu.Lock()
 	if !ok {
+		m.mu.Lock()
 		m.noteAcctFail(name, now)
 		m.mu.Unlock()
 		m.auditSignInFailed(r, name, "wrong name or password", trace.F{"remote": r.RemoteAddr})
 		fail(w, http.StatusUnauthorized, errors.New("wrong name or password"))
 		return
 	}
+	if !m.passSecond(w, a, code, http.StatusUnauthorized, func(why string) { m.auditSignInFailed(r, name, why, trace.F{"remote": r.RemoteAddr}) }) {
+		return
+	}
+	m.mu.Lock()
 	delete(m.acctFails, name)
 	m.guard.okAs(failLogin, ip, name)
 	for k, s := range m.acctSess {
@@ -601,12 +619,17 @@ func (m *Manager) accountLogin(w http.ResponseWriter, r *http.Request, name, pw 
 	if m.acctSess == nil {
 		m.acctSess = map[string]*acctSession{}
 	}
-	m.acctSess[tokenKey(tok)] = &acctSession{name: name, expires: exp, last: now}
+	setup := m.factorMissing(a)
+	m.acctSess[tokenKey(tok)] = &acctSession{name: name, expires: exp, last: now, setup: setup}
 	v := viewOf(a)
 	m.mu.Unlock()
 	m.audit(withReq(r, &reqInfo{actor: name, account: a}), "account.login", name, nil)
 	http.SetCookie(w, &http.Cookie{Name: acctCookie, Value: tok, Path: "/", HttpOnly: true, Secure: true, SameSite: http.SameSiteStrictMode, MaxAge: int(sessionTTL.Seconds())})
-	writeJSON(w, 200, map[string]interface{}{"token": tok, "expires": exp.UTC(), "account": v})
+	out := map[string]interface{}{"token": tok, "expires": exp.UTC(), "account": v}
+	if setup {
+		out["second_factor_setup"] = true
+	}
+	writeJSON(w, 200, out)
 }
 
 // noteAcctFail counts a wrong password for name: 5 within a minute lock
@@ -638,7 +661,11 @@ func (m *Manager) noteAcctFail(name string, now time.Time) {
 	m.acctFails[name] = f
 }
 
-var dummyHash, _ = hashPassword("hcimig-no-such-account")
+// dummyHash is the hash of no password, for dummyVerify. It is not made with hashPassword: that
+// takes a quarter of a second on purpose, and each start of this program would wait for it,
+// a dozen of them while a machine is off for its cutover.
+var dummyHash = &PasswordHash{Alg: pbkdf2Alg, Iter: pbkdf2Iter, Salt: base64.StdEncoding.EncodeToString(make([]byte, 16)),
+	Hash: base64.StdEncoding.EncodeToString(make([]byte, 32))}
 
 // dummyVerify spends what a real check costs, so a missing name does not
 // answer faster than a wrong password.
@@ -700,18 +727,11 @@ func (m *Manager) hMePassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, err)
 		return
 	}
-	keep := tokenKey(bearer(r))
 	m.mu.Lock()
 	a.Hash = nh
-	n := 0
-	for k, s := range m.acctSess {
-		if s.name == a.Name && k != keep {
-			delete(m.acctSess, k)
-			n++
-		}
-	}
 	m.save()
 	m.mu.Unlock()
+	n := m.endOtherSessions(r, a)
 	m.guard.okAs(failLogin, ip, a.Name)
 	m.audit(r, "account.password", a.Name, trace.F{"ended_sessions": n})
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "signed_out": n})
@@ -743,15 +763,23 @@ func abilitiesOf(a *Account) []string {
 // hMe: GET /api/me.
 func (m *Manager) hMe(w http.ResponseWriter, r *http.Request) {
 	ri := reqOf(r)
+	a := acctOf(r)
 	m.mu.Lock()
-	exist := len(m.Accounts) > 0
-	m.mu.Unlock()
-	if ri == nil || ri.account == nil {
-		writeJSON(w, 200, map[string]interface{}{"actor": "admin", "role": RoleAdmin, "break_glass": true, "accounts": exist, "abilities": abilitiesOf(nil)})
-		return
+	exist, on, second := len(m.Accounts) > 0, m.worksOn(r.RemoteAddr), m.factorViewOf(a, ri != nil && ri.setup)
+	if on != nil && !m.seesJob(a, m.Jobs[on.Job]) {
+		on = nil
 	}
-	writeJSON(w, 200, map[string]interface{}{"actor": ri.actor, "role": ri.account.Role, "scope": ri.account.Scope, "break_glass": false,
-		"accounts": exist, "abilities": abilitiesOf(ri.account)})
+	m.mu.Unlock()
+	out := map[string]interface{}{"actor": "admin", "role": RoleAdmin, "break_glass": true, "accounts": exist, "abilities": abilitiesOf(nil)}
+	if ri != nil && ri.account != nil {
+		out = map[string]interface{}{"actor": ri.actor, "role": ri.account.Role, "scope": ri.account.Scope, "break_glass": false,
+			"accounts": exist, "abilities": abilitiesOf(ri.account)}
+	}
+	out["second_factor"] = second
+	if on != nil {
+		out["works_on"] = on
+	}
+	writeJSON(w, 200, out)
 }
 
 // hAccounts: /api/accounts and /api/accounts/<name>. Admins only (the
@@ -764,6 +792,9 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 		Scope    *Scope  `json:"scope"`
 		Disabled *bool   `json:"disabled"`
 		Password *string `json:"password"`
+		// SecondFactor: only false, which turns it off: for a person who has lost
+		// the phone and the recovery codes.
+		SecondFactor *bool `json:"second_factor"`
 	}
 	if (r.Method == http.MethodPost || r.Method == http.MethodPut) && !strings.HasSuffix(name, "/signout") {
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
@@ -842,6 +873,10 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 		m.audit(r, "account.create", a.Name, trace.F{"role": a.Role, "scope": a.Scope})
 		writeJSON(w, 200, viewOf(a))
 	case name != "" && r.Method == http.MethodPut:
+		if in.SecondFactor != nil && *in.SecondFactor {
+			fail(w, 400, errors.New("second_factor: only false. Each person sets up their own, after signing in"))
+			return
+		}
 		var h *PasswordHash
 		if in.Password != nil {
 			if len([]rune(*in.Password)) < MinAccountPasswordLen {
@@ -885,7 +920,11 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 		if h != nil {
 			a.Hash = h
 		}
-		if a.Disabled || h != nil {
+		off := in.SecondFactor != nil && a.Second != nil
+		if off {
+			a.Second = nil
+		}
+		if a.Disabled || h != nil || off {
 			m.endAccountSessions(a.Name)
 		}
 		// A disabled or read-only account adds no machines: its install
@@ -901,7 +940,11 @@ func (m *Manager) hAccounts(w http.ResponseWriter, r *http.Request) {
 		if stop {
 			m.releaseAccountWork(name, false)
 		}
-		m.audit(r, "account.change", name, trace.F{"role": v.Role, "scope": v.Scope, "disabled": v.Disabled, "password": h != nil})
+		f := trace.F{"role": v.Role, "scope": v.Scope, "disabled": v.Disabled, "password": h != nil}
+		if off {
+			f["second_factor_off"] = true
+		}
+		m.audit(r, "account.change", name, f)
 		writeJSON(w, 200, v)
 	case strings.HasSuffix(name, "/signout") && r.Method == http.MethodPost:
 		name = strings.TrimSuffix(name, "/signout")

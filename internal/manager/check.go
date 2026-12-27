@@ -26,6 +26,7 @@ import (
 	"hcimig/internal/dest"
 	"hcimig/internal/dest/hci"
 	"hcimig/internal/dest/scpdest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/nutanix"
 	"hcimig/internal/trace"
 	"hcimig/internal/vmware"
@@ -76,7 +77,8 @@ func (vsphereKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *com
 	m.mu.Unlock()
 	var hosts []vmware.NFCHost
 	r := vmware.Probe(vmware.Config{URL: c.URL, User: c.User, Password: c.password, Thumbprint: c.Thumbprint, Logf: m.logf, Trace: m.tr},
-		vmware.ProbeOptions{Target: c.Name, Deep: deep, VM: o.VM, Space: floor, NFCHosts: &hosts})
+		vmware.ProbeOptions{Target: c.Name, Deep: deep, VM: o.VM, Space: floor, NFCHosts: &hosts,
+			LicenceEnds: func(l []vmware.LicenceEnd) { m.licencesRead(c.Name, l) }})
 	// A collector at the site reads the VMs: it must reach the server too.
 	m.mu.Lock()
 	col, n := m.collectorOf(c)
@@ -173,7 +175,7 @@ func (hypervKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *comp
 type hciKind struct{}
 
 func (hciKind) signIn(m *Manager, c *Connection) (string, error) {
-	cl, err := m.hsClient(c)
+	cl, err := m.hsSignIn(c, true)
 	if err != nil {
 		return "", err
 	}
@@ -193,7 +195,8 @@ func (hciKind) check(m *Manager, c *Connection, deep bool, o checkOpts) *compat.
 	if c.password == "" {
 		return noPassword("hci", c.Name)
 	}
-	po := hci.ProbeOptions{URL: c.URL, User: c.User, Password: c.password, Thumbprint: c.Thumbprint, Target: c.Name, Deep: deep, Trace: m.tr}
+	po := hci.ProbeOptions{URL: c.URL, User: c.User, Password: c.password, Thumbprint: c.Thumbprint, Target: c.Name, Deep: deep, Trace: m.tr,
+		Nets: func(k map[string]*inventory.Carries) { m.hciNetsRead(c.Name, k) }}
 	if o.Dest != nil {
 		po.Target = o.Dest.Name
 		po.Params = map[string]string{}
@@ -843,16 +846,18 @@ func (m *Manager) gateSource(c *Connection, ref string) error {
 	if r.Blocking(compat.NeedLive) == nil {
 		return nil
 	}
-	if k := connKinds[c.Kind]; k != nil {
-		vms, _, err := k.listVMs(m, c)
+	runs := func(age time.Duration) bool {
+		l, err := m.listConn(c, age)
 		if err != nil {
-			return nil // the reader itself will say what is wrong
+			return false // the reader itself will say what is wrong
 		}
-		for _, v := range vms {
-			if v.Ref == ref && v.Power == "poweredOn" {
-				return gate(r, compat.NeedLive)
-			}
-		}
+		i, listed := l.byRef[ref]
+		return listed && l.Rows[i].Power == "poweredOn"
+	}
+	// One list for all the VMs of an order for many. A VM that runs by that may have been
+	// switched off just now, for this: it is refused by a new one.
+	if runs(time.Minute) && runs(10*time.Second) {
+		return gate(r, compat.NeedLive)
 	}
 	return nil
 }
@@ -931,10 +936,12 @@ func namesOf(names []string) string {
 // in its own argument). One sentence part per kind, "" when nothing does.
 // m.mu held.
 func (m *Manager) usesOf(hit func(destination string, t *Target) bool) string {
-	var jobs, rules, waves []string
+	var jobs, rules, waves, looks []string
 	for _, j := range m.Jobs {
 		if j.State != "done" && hit(j.Destination, j.Target) {
 			jobs = append(jobs, j.Name)
+		} else if j.nsKept() && hit(j.Destination, j.Target) {
+			looks = append(looks, j.Name)
 		}
 	}
 	if mp := m.Mappings; mp != nil {
@@ -966,6 +973,9 @@ func (m *Manager) usesOf(hit func(destination string, t *Target) bool) string {
 	}
 	if len(waves) > 0 {
 		out = append(out, "wave "+namesOf(waves)+" sends its machines there: change the wave")
+	}
+	if len(looks) > 0 {
+		out = append(out, "hcimig is looking why the new VM of "+namesOf(looks)+" does not start, and gives it its own disk back there: wait until it is done")
 	}
 	return strings.Join(out, "; ")
 }

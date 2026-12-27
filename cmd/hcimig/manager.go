@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,8 +25,13 @@ func managerMain(args []string) {
 	pubAddr := fs.String("public-address", envOr("HCIMIG_PUBLIC_ADDRESS", ""), "host:port remote machines use to reach the public listener (the address and port the firewall forwards, e.g. mgr.example.com:443); switches it on")
 	pubAllow := fs.String("public-allow", envOr("HCIMIG_PUBLIC_ALLOW", ""), "comma-separated addresses or networks allowed on the public listener (default: any)")
 	logCap := fs.Int("log-cap-mb", int(envInt("HCIMIG_LOG_CAP_MB", 500)), "total size of <data>/logs without the audit record; the oldest logs of finished jobs go first")
-	reset := fs.Bool("reset-password", false, "forgot the console password: clear it (on this machine only) and show a new setup code, then exit")
+	reset := fs.Bool("reset-password", false, "forgot the console password, or lost its second factor: clear both (on this machine only) and show a new setup code, then exit")
+	next := fs.String("next-address", "", "this machine is about to get this IP address: the running manager with this --data tells its machines while the present one still works, then this command exits (the boot image's screen does it by itself)")
 	fs.Parse(args)
+	if *next != "" {
+		tellNext(*data, *next)
+		return
+	}
 	if *reset {
 		resetPassword(*data, *port)
 		return
@@ -118,7 +124,7 @@ func resetPassword(data string, port int) {
 		}
 	}
 	if _, err := os.Stat(rf); err == nil {
-		fmt.Printf("The manager does not seem to run. The console password is cleared\nwhen it starts next (with --data %s); it then shows a new setup code.\n", data)
+		fmt.Printf("The manager does not seem to run. The console password and its second\nfactor are cleared when it starts next (with --data %s); it then shows a new setup code.\n", data)
 		return
 	}
 	var code string
@@ -129,10 +135,31 @@ func resetPassword(data string, port int) {
 			time.Sleep(200 * time.Millisecond)
 		}
 	}
-	fmt.Println("The console password is cleared and every browser is signed out.")
+	fmt.Println("The console password and its second factor are cleared and every browser is signed out.")
 	if code != "" {
 		fmt.Printf("To set up: open https://%s:%d and enter setup code %s\n", consoleHost(""), port, manager.FormatSetupCode(code))
 	}
+}
+
+// tellNext has the manager with this data directory tell its machines the address
+// that this machine will have next, and waits until it did.
+func tellNext(data, ip string) {
+	if net.ParseIP(ip) == nil {
+		fatal("--next-address: an IP address, not %q", ip)
+	}
+	f := manager.NextFile(data)
+	if err := os.WriteFile(f, []byte(ip+"\n"), 0o600); err != nil {
+		fatal("the machines cannot be told: %v", err)
+	}
+	for i := 0; i < 40; i++ {
+		time.Sleep(200 * time.Millisecond)
+		if _, err := os.Stat(f); os.IsNotExist(err) {
+			fmt.Printf("The machines that report to this manager were told its new address %s.\n", ip)
+			return
+		}
+	}
+	os.Remove(f)
+	fatal("the manager does not seem to run: no machine was told")
 }
 
 // isoMain writes settings into the config slot of a boot image:

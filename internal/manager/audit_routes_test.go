@@ -54,6 +54,9 @@ func newAuditWorld(t *testing.T) *auditWorld {
 		m.Conns[c] = &Connection{Name: c, Kind: "vsphere", URL: "https://127.0.0.1:1/" + c, User: "svc-" + c, password: "pw-of-" + c}
 	}
 	m.Waves = map[string]*Wave{"wave-alpha": {Name: "wave-alpha"}, "wave-bravo": {Name: "wave-bravo"}}
+	// Something is said for the copies of all of bravo's (times.go).
+	slow := &Times{Rest: doLimit, Mbps: 50}
+	m.Dests["dest-bravo"].Times, m.Conns["vc-bravo"].Times, m.Waves["wave-bravo"].Times = slow, slow, slow
 	mapNode(m, "nA", "app-alpha", &Origin{Site: "local", Connection: "vc-alpha"})
 	mapNode(m, "nB", "app-bravo", &Origin{Site: "local", Connection: "vc-bravo"})
 	m.mu.Unlock()
@@ -146,12 +149,14 @@ func (w *auditWorld) routes() []auditRoute {
 	for _, p := range []string{"/api/state", "/api/tls", "/api/destinations", "/api/nodes", "/api/enroll", "/api/connections",
 		"/api/me", "/api/capabilities", "/api/manager/network", "/api/manager/network/confirm", "/api/accounts", "/api/archive", "/api/archive/run",
 		"/api/backup", "/api/restore", "/api/wan", "/api/wan/codes", "/api/manager", "/api/audit", "/api/machines", "/api/mappings",
-		"/api/waves", "/api/summary", "/api/options", "/api/bundle", "/api/migration-report", "/api/report-settings", "/api/jobs/batch",
+		"/api/waves", "/api/summary", "/api/options", "/api/times", "/api/bundle", "/api/migration-report", "/api/report-settings", "/api/jobs/batch",
 		"/dl/site.iso", "/api/password"} {
 		add(false, "{}", p, all...)
 	}
 	add(false, "", "/api/events", "GET")
 	add(false, "", "/api/migration-report?format=csv", "GET")
+	add(false, "", "/api/migration-report/open", "GET")
+	add(true, `{"points":["up"],"ids":["`+B+`"]}`, "/api/migration-report/marks", "POST")
 	// Bravo's objects.
 	add(true, `{"source_node":"nB","destination":"dest-bravo"}`, "/api/jobs", "POST")
 	add(true, `{"source_node":"nA","destination":"dest-bravo"}`, "/api/jobs", "POST")
@@ -159,12 +164,14 @@ func (w *auditWorld) routes() []auditRoute {
 	add(true, `{"action":"pause","ids":["`+B+`"]}`, "/api/machines/act", "POST")
 	add(true, `{"connection":"vc-bravo","refs":["ref-nB"]}`, "/api/mappings/resolve", "POST")
 	add(true, `{"nodes":["nB"]}`, "/api/mappings/resolve", "POST")
+	add(true, `{"connection":"vc-bravo","refs":["ref-nB"]}`, "/api/mappings/networks", "POST")
+	add(true, `{"match":{"connection":"vc-bravo"}}`, "/api/mappings/networks", "POST")
 	add(true, "{}", "/api/jobs/"+B, all...)
-	for _, s := range []string{"trail", "bundle", "vm-state", "cutover-check"} {
+	for _, s := range []string{"trail", "bundle", "vm-state", "used-by", "calls", "cutover-check", "cutover-time"} {
 		add(true, "", "/api/jobs/"+B+"/"+s, "GET")
 	}
 	add(true, `{"destination":"dest-bravo"}`, "/api/jobs/"+B+"/target", "PUT")
-	for _, s := range []string{"pause", "set-wave?arg=wave-alpha", "change-record?arg=trusted", "source-after?arg=shutdown", "takeover", "verify", "delete"} {
+	for _, s := range []string{"pause", "set-wave?arg=wave-alpha", "change-record?arg=trusted", "source-after?arg=shutdown", "takeover", "verify", "see-why", "see-why-end", "delete"} {
 		add(true, "", "/api/jobs/"+B+"/"+s, "POST")
 	}
 	add(true, "{}", "/api/destinations/dest-bravo", all...)
@@ -178,10 +185,14 @@ func (w *auditWorld) routes() []auditRoute {
 	add(false, `{"accept":"00"}`, "/api/connections/vc-alpha/certificate", "POST")
 	add(true, "", "/api/jobs/"+B+"/accept-unreadable?arg=yes", "POST")
 	add(true, "", "/api/jobs/"+B+"/accept-role?arg=domain-controller", "POST")
+	add(true, "", "/api/jobs/"+B+"/mark-checked?arg=bravo", "POST")
+	add(true, "", "/api/jobs/"+B+"/start-from-copy?arg=yes", "POST")
 	add(true, "", "/api/connections/vc-bravo/attach?vm=ref-nB", "POST")
 	add(true, "", "/api/connections/vc-bravo/detach?vm=ref-nB", "POST")
 	add(true, "{}", "/api/waves/wave-bravo", all...)
 	add(true, "{}", "/api/waves/wave-bravo/start", gp...)
+	add(true, "", "/api/waves/wave-bravo/together", "GET")
+	add(true, "", "/api/waves/wave-bravo/cutover-time", "GET")
 	add(true, "{}", "/api/accounts/opa", "PUT", "DELETE")
 	add(true, "", "/api/accounts/opa/signout", "POST")
 	add(true, "", "/api/wan/codes/x", "DELETE")
@@ -189,11 +200,18 @@ func (w *auditWorld) routes() []auditRoute {
 	add(true, "", "/api/migration-report?wave=wave-bravo", "GET")
 	// Alpha's own objects: allowed, but must not carry bravo.
 	add(false, "", "/api/jobs/"+A, "GET")
-	for _, s := range []string{"trail", "bundle", "vm-state", "cutover-check"} {
+	for _, s := range []string{"trail", "bundle", "vm-state", "used-by", "calls", "cutover-check", "cutover-time"} {
 		add(false, "", "/api/jobs/"+A+"/"+s, "GET")
 	}
 	add(false, "", "/api/connections/vc-alpha", "GET")
 	add(false, "", "/api/waves/wave-alpha", "GET")
+	add(false, "", "/api/waves/wave-alpha/together", "GET")
+	add(false, "", "/api/waves/wave-alpha/cutover-time", "GET")
+	// Alpha's machine, asked about as one of bravo's wave and destination.
+	add(true, `{"node":"nB"}`, "/api/times/ask", all...)
+	add(true, `{"job":"`+B+`"}`, "/api/times/ask", "POST")
+	add(true, `{"for":"wave","name":"wave-bravo"}`, "/api/times/ask", "POST")
+	add(false, `{"node":"nA","destination":"dest-bravo","wave":"wave-bravo"}`, "/api/times/ask", "POST")
 	// Alpha's job put into bravo's wave (the batch route refuses this).
 	add(true, "", "/api/jobs/"+A+"/set-wave?arg=wave-bravo", "POST")
 	// Changes last: deletions would hide later rows.
@@ -428,4 +446,58 @@ func TestAuditNamesDestinationConnectionAndSettingsChanges(t *testing.T) {
 	if _, _, ok := auditName("POST", "/api/something-new"); ok {
 		t.Fatal("an unknown path must keep the generic name")
 	}
+}
+
+// The record has a machine's id. Whoever reads it is told what the machine
+// is called, finds it by that name, and still does when it is gone.
+func TestAuditSaysWhatAMachineIsCalled(t *testing.T) {
+	m, srv := testManager(t)
+	m.mu.Lock()
+	m.Jobs["jerp01"] = &Job{ID: "jerp01", Name: "erp-db01", State: "synced", Destination: "manual"}
+	m.Jobs["jweb01"] = &Job{ID: "jweb01", Name: "web01", State: "synced", Destination: "manual"}
+	m.archive = append(m.archive, &ArchivedJob{ID: "jold01", Name: "old-crm"})
+	m.mu.Unlock()
+	m.audit(nil, "job.cutover", "jold01", nil)
+	m.audit(nil, "wave.create", "erp-night", nil)
+	read := func(query string) []string {
+		t.Helper()
+		code, b := apiDo(t, m, "GET", srv.URL+"/api/audit?"+query, "")
+		var out struct {
+			Entries []AuditEntry `json:"entries"`
+		}
+		if err := json.Unmarshal(b, &out); err != nil || code != 200 {
+			t.Fatalf("audit: %d %v %s", code, err, b)
+		}
+		said := []string{}
+		for _, e := range out.Entries {
+			said = append(said, e.Action+" "+e.Target+" "+e.Name)
+		}
+		return said
+	}
+	want := func(query string, lines ...string) {
+		t.Helper()
+		if got := read(query); strings.Join(got, "|") != strings.Join(lines, "|") {
+			t.Errorf("%s: %q, want %q", query, got, lines)
+		}
+	}
+	for _, id := range []string{"jerp01", "jweb01"} {
+		if code, b := apiPost(t, m, srv.URL+"/api/jobs/"+id+"/set-wave", ""); code != 200 {
+			t.Fatalf("%s: %d %s", id, code, b)
+		}
+	}
+	want("limit=9", "job.set-wave jweb01 web01", "job.set-wave jerp01 erp-db01", "wave.create erp-night ", "job.cutover jold01 old-crm")
+	want("q=+ERP", "job.set-wave jerp01 erp-db01", "wave.create erp-night ")
+	want("q=jweb", "job.set-wave jweb01 web01")
+	want("target=jerp01", "job.set-wave jerp01 erp-db01")
+	want("target=erp-db01") // exactly this target, as before
+	if code, b := apiPost(t, m, srv.URL+"/api/jobs/jerp01/delete", ""); code != 200 {
+		t.Fatalf("remove: %d %s", code, b)
+	}
+	m.mu.Lock()
+	gone := m.Jobs["jerp01"] == nil
+	m.mu.Unlock()
+	if !gone {
+		t.Fatal("the machine is still here")
+	}
+	want("q=erp-db", "job.delete jerp01 erp-db01", "job.set-wave jerp01 erp-db01")
 }

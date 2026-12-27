@@ -30,7 +30,8 @@ func (d *FileDisk) DropCache() error {
 	return d.DropFn()
 }
 
-// OpenImage opens a raw image file as a source disk.
+// OpenImage opens a raw image file as a source disk, or the disk that a path of the system
+// stands for: a VM's disk on its host is often no file (LVM, ZFS).
 func OpenImage(path string, index int) (*FileDisk, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -41,11 +42,18 @@ func OpenImage(path string, index int) (*FileDisk, error) {
 		f.Close()
 		return nil, err
 	}
-	if k := imageFormat(f, st.Size()); k != "" {
+	size := st.Size()
+	if !st.Mode().IsRegular() { // its size is not in what the system says of the path
+		if size, err = f.Seek(0, io.SeekEnd); err != nil || st.IsDir() || size <= 0 {
+			f.Close()
+			return nil, fmt.Errorf("%s is neither an image file nor a disk that can be read", path)
+		}
+	}
+	if k := imageFormat(f, size); k != "" {
 		f.Close()
 		return nil, fmt.Errorf("%s is a %s image, not a raw one: the file would be copied and not the disk in it, and the new VM could not start. Make a raw image of it first: qemu-img convert -f %s -O raw %q %q", path, k, qemuFormat[k], path, path+".raw")
 	}
-	d := &FileDisk{F: f, DiskInfo: inventory.Disk{Index: index, Name: st.Name(), Path: path, Size: st.Size(), SectorSize: 512, Bus: "image"}}
+	d := &FileDisk{F: f, DiskInfo: inventory.Disk{Index: index, Name: st.Name(), Path: path, Size: size, SectorSize: 512, Bus: "image"}}
 	d.DiskInfo.Table, d.DiskInfo.HasESP, d.DiskInfo.Bootable, d.DiskInfo.BIOSBoot = inventory.ProbeDisk(f, 512)
 	return d, nil
 }

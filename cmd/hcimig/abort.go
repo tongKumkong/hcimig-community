@@ -52,6 +52,8 @@ type passCtl struct {
 	person     bool        // the stop is a person's pause (Command.PersonPause): goes on when it is resumed
 	holdPause  bool        // a final copy ordered to keep the pause after it (hold.go)
 	services   bool        // the chosen services are being stopped right now (serviceshere.go)
+	ways       []string    // where this copy may reach the new VM: its addresses, and relay, where the job may use it (otherWay)
+	relay      string
 	release    func()
 	wake       chan struct{} // closed on abort: interrupts waits
 	turn       chan struct{} // a final copy ahead of its turn in an application group (settling.go): closed when that comes; nil: none is waited for
@@ -272,6 +274,17 @@ func stopOutcome(p *passCtl, grace, open time.Duration, stillOpening func()) str
 		case <-time.After(open):
 		}
 	}
+	// It reads no more and releases the source itself: a merge of its checkpoint's
+	// files can take minutes, and has limits of its own. Once more after that: the
+	// copy says then how it ended, and what is left on the source.
+	for free := releasesNow(); free; {
+		free = releasesNow()
+		select {
+		case <-p.done:
+			return "ended"
+		case <-time.After(grace):
+		}
+	}
 	if p.forceRelease() {
 		return "released"
 	}
@@ -279,6 +292,9 @@ func stopOutcome(p *passCtl, grace, open time.Duration, stillOpening func()) str
 }
 
 func (p *passCtl) isDetached() bool {
+	if p == nil {
+		return false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.detached

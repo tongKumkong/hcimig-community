@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/dest"
 	"hcimig/internal/trace"
 )
@@ -96,7 +97,7 @@ func (d *driver) Cluster() (*dest.Cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.cluster()
+	return c.sharing(askonce.Room).cluster()
 }
 
 func (c *Client) cluster() (*dest.Cluster, error) {
@@ -107,7 +108,7 @@ func (c *Client) cluster() (*dest.Cluster, error) {
 // nodes is cluster with HCI's own words on the processors of its nodes.
 func (c *Client) nodes() (*dest.Cluster, string, error) {
 	var hosts []hostEntry
-	if err := c.call("GET", "/vapi/extjs/index/host_list", url.Values{"sort_key": {"name"}, "sort_direct": {"DESC"}}, &hosts); err != nil {
+	if err := c.call("GET", pathNodes, url.Values{"sort_key": {"name"}, "sort_direct": {"DESC"}}, &hosts); err != nil {
 		return nil, "", fmt.Errorf("listing the HCI nodes: %v", err)
 	}
 	if len(hosts) == 0 {
@@ -179,7 +180,7 @@ func (d *driver) FreeSpace() (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	st, err := c.pickStorage(d.p["storage"])
+	st, err := c.sharing(askonce.Room).pickStorage(d.p["storage"])
 	if err != nil {
 		return "", 0, err
 	}
@@ -191,6 +192,9 @@ func (d *driver) RunningNode(vm *dest.VM) (string, error) {
 	c, err := d.client()
 	if err != nil {
 		return "", err
+	}
+	if _, node := c.power(vm.ID); node != "" {
+		return node, nil // HCI said it with the start
 	}
 	var st struct {
 		Node string `json:"running_node"`

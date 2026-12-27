@@ -79,25 +79,4 @@ func (h *freeHist) usedSince(token, cur string, now []transfer.Extent) (used []t
 
 // subtractExtents returns the parts of a that are not in b. Both sorted
 // and merged (mergeExtents in fsfiles.go).
-func subtractExtents(a, b []transfer.Extent) []transfer.Extent {
-	var out []transfer.Extent
-	j := 0
-	for _, e := range a {
-		pos, end := e.Offset, e.Offset+e.Length
-		for j < len(b) && b[j].Offset+b[j].Length <= pos {
-			j++
-		}
-		for k := j; k < len(b) && b[k].Offset < end; k++ {
-			if b[k].Offset > pos {
-				out = append(out, transfer.Extent{Offset: pos, Length: b[k].Offset - pos})
-			}
-			if e := b[k].Offset + b[k].Length; e > pos {
-				pos = e
-			}
-		}
-		if pos < end {
-			out = append(out, transfer.Extent{Offset: pos, Length: end - pos})
-		}
-	}
-	return out
-}
+func subtractExtents(a, b []transfer.Extent) []transfer.Extent { return transfer.SubtractExtents(a, b) }

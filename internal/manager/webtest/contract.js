@@ -277,7 +277,7 @@ async function walk(n, base, token, opts) {
   const anyDest = (st.destinations || []).map((d) => d.name).sort()[0];
   const later = (h) => new Date(Date.now() + h * 3600e3).toISOString();
   if (!opts.lists) {
-    await raw(base, token, 'POST', '/api/waves', { name: 'w-contract', note: 'contract run', window_start: later(1), window_end: later(7), max_copies: 5 }).catch(() => {});
+    await raw(base, token, 'POST', '/api/waves', { name: 'w-contract', note: 'contract run', window_start: later(1), window_end: later(7), max_copies: 5, times: { rest: 'limit', mbps: 500 } }).catch(() => {});
     const some = jobs.filter((j) => j.state === 'synced' || j.state === 'ready').slice(0, 5).map((j) => j.id);
     await raw(base, token, 'POST', '/api/machines/act', { action: 'set-wave', arg: 'w-contract', ids: some }).catch((e) => R.errors.push({ page: 'setup', route: 'POST /api/machines/act', status: 0, msg: e.message }));
     // An application group of three of them, in two tiers.
@@ -423,6 +423,16 @@ async function walk(n, base, token, opts) {
   });
   await step(win, 'Destinations (with SCP)', () => visit(win, '#/destinations', 2000));
   await step(win, 'Settings: copying', () => visit(win, '#/settings'));
+  await step(win, 'Settings: times and speed', async () => {
+    const has = (of) => main(win).querySelectorAll('[data-times-of]').some((x) => x.getAttribute('data-times-of') === of);
+    if (!has('all:') || !has('source:' + vsphere) || !has('wave:w-contract')) throw new Error('what is set is not shown: ' + main(win).querySelectorAll('[data-times-of]').map((x) => x.getAttribute('data-times-of')).join(' '));
+    byKey(main(win), 'times-new').click(); await settle(win, R, 800);
+    const dlg = win.document.body.querySelector('dialog');
+    setVal(byKey(dlg, 'tm-for'), 'destination:' + anyDest); await settle(win, R, 800);
+    setVal(byKey(dlg, 'tm'), 'limit'); setVal(byKey(dlg, 'tm-mbps'), '900'); await settle(win, R, 1500);
+    lastDialogButton(win).click(); await settle(win, R, 1500);
+    if (!has('destination:' + anyDest)) throw new Error('not set: ' + alertsOf(win).join(' | '));
+  });
   await step(win, 'Settings: report', () => visit(win, '#/settings?g=report'));
   await step(win, 'Settings: sites (WAN)', () => visit(win, '#/settings?g=sites'));
   await step(win, 'Settings: security', () => visit(win, '#/settings?g=security'));

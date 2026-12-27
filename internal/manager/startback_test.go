@@ -45,7 +45,7 @@ func TestTheNewVMIsOrderedOffBeforeItsSourceStarts(t *testing.T) {
 			}
 			return nil
 		}}
-		dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+		dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 		return a
 	}
 	offs := func(a *again) int { return len(a.drv.did("off")) }
@@ -121,7 +121,7 @@ func TestALateStartBesideASourceThatSomebodyStarted(t *testing.T) {
 		}
 		return nil
 	}}
-	dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+	dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 	rounds := func(enough func() bool) {
 		for i, ok := 0, false; i < 500 && !ok; i++ {
 			a.with(func(m *Manager) {
@@ -161,7 +161,7 @@ func TestANewVMThatRunsIsNotPoweredOffForItsSource(t *testing.T) {
 	srcLookWait, startLookEvery = 20*time.Millisecond, 0
 	a := refusedStart(t)
 	drv := &takeDriver{groupDriver: a.drv, take: func() error { return nil }}
-	dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+	dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 	a.with(func(m *Manager) {
 		a.drv.power["db"] = "running"
 		m.srcSeenOn(a.j, &SourceLook{On: true, State: "poweredOn", At: time.Now()})

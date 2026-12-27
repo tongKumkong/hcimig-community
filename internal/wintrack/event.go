@@ -10,11 +10,11 @@ import (
 // The layouts in this file come from Microsoft's documentation (the MOF
 // classes of the kernel's "MSNT_SystemTrace" events: DiskIo,
 // DiskIo_TypeGroup1, EventTrace and RT_LostEvent) and from the description
-// that Windows holds of Microsoft-Windows-Kernel-Disk. They have NOT yet been
-// checked against events of a real session. The self-test at start (see
-// selftest.go) is what checks them on each machine: if the events do not
+// that Windows holds of Microsoft-Windows-Kernel-Disk. The self-test at start
+// (see selftest.go) is what checks them on each machine: if the events do not
 // say what this file thinks, the test write is not found and tracking is
-// off for the run.
+// off for the run. How long a read or write took is believed only as long as it
+// fits the tracker's own reads (Tracker.timed).
 
 // GUID is a Windows GUID in its memory layout (the first three fields
 // little-endian), as it appears in an EVENT_RECORD.
@@ -84,12 +84,13 @@ type Record struct {
 	Data     []byte
 }
 
-// Event is one completed write to a disk.
+// Event is one completed write to a disk, or one completed read of it.
 type Event struct {
 	Disk   uint32 // the N of \\.\PhysicalDriveN
 	Offset uint64 // bytes from the start of the disk
 	Length uint64
-	Time   int64
+	Time   int64 // when it had ended
+	Took   int64 // from when Windows' partition manager took it over, in the same ticks; 0 = not said
 }
 
 type recKind int
@@ -97,6 +98,7 @@ type recKind int
 const (
 	recOther recKind = iota // not ours, or nothing written
 	recWrite                // a write: Event is set
+	recRead                 // a read: Event is set
 	recLost                 // the session lost events
 	recBad                  // one of our events in a form this code cannot read
 )
@@ -118,27 +120,52 @@ const (
 // Microsoft-Windows-Kernel-Disk begins with them too, from its version 0 on.
 const diskIoMin = 24
 
-// decode classifies a record and, for a write, returns it.
+// diskIoTook: where HighResResponseTime is in a payload of n bytes, behind two pointers
+// of 8 bytes, or of 4 on a 32-bit Windows (0: it has none).
+func diskIoTook(n int) int {
+	switch {
+	case n >= 48:
+		return 40
+	case n >= 40:
+		return 32
+	}
+	return 0
+}
+
+// decode classifies a record and, for a write or a read, returns it.
 func decode(r Record) (Event, recKind) {
 	switch r.Provider {
 	case DiskIoGUID, KernelDiskGUID:
 		kernel := r.Provider == DiskIoGUID
-		if kernel && r.Opcode != opDiskWrite || !kernel && r.ID != opDiskWrite {
+		what := r.ID
+		if kernel {
+			what = uint16(r.Opcode)
+		}
+		is, bad := recWrite, recBad
+		switch what {
+		case opDiskWrite:
+		case opDiskRead:
+			is, bad = recRead, recOther // nothing that was written is missed with it
+		default:
 			return Event{}, recOther
 		}
 		if kernel && r.Version < 2 || len(r.Data) < diskIoMin {
-			return Event{}, recBad
+			return Event{}, bad
 		}
 		d := r.Data
 		size := binary.LittleEndian.Uint32(d[8:])
 		off := int64(binary.LittleEndian.Uint64(d[16:]))
 		if off < 0 {
-			return Event{}, recBad
+			return Event{}, bad
 		}
 		if size == 0 {
 			return Event{}, recOther
 		}
-		return Event{Disk: binary.LittleEndian.Uint32(d[0:]), Offset: uint64(off), Length: uint64(size), Time: r.Time}, recWrite
+		ev := Event{Disk: binary.LittleEndian.Uint32(d[0:]), Offset: uint64(off), Length: uint64(size), Time: r.Time}
+		if at := diskIoTook(len(d)); at > 0 {
+			ev.Took = int64(binary.LittleEndian.Uint64(d[at:]))
+		}
+		return ev, is
 	case EventTraceGUID:
 		switch r.Opcode {
 		case opRTLostEvent, opRTLostBuffer, opRTLostFile:

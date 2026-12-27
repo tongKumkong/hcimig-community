@@ -122,6 +122,69 @@ func TestInvWatchLightLook(t *testing.T) {
 	}
 }
 
+// The readers of one connection share a pace: a thousand VMs at rest are one look in ten
+// seconds, not three in one, also when all of their readers started at once, and each of
+// them still looks. (The lab, 2026-12-27: an SCP takes one to three seconds for a look.)
+func TestReadersShareThePlatform(t *testing.T) {
+	const n, every = 1000, 10000 * time.Second // the manager's word for so many (restpace.go)
+	t0, looks := time.Unix(1_800_000_000, 0), 0
+	cur := &inventory.Machine{Hostname: "vm", Disks: []inventory.Disk{{Name: "disk0", Size: 1 << 30}}}
+	ws, by := make([]*invWatch, n), make([]int, n)
+	for i := range ws {
+		i := i
+		ws[i] = &invWatch{take: func() (*inventory.Machine, error) { looks++; by[i]++; return cur, nil }}
+		ws[i].registered(cur, t0)
+		ws[i].pace(every)
+	}
+	most := 0
+	for at := time.Duration(0); at < 24*time.Hour; at += 10 * time.Minute {
+		was := looks
+		for p := time.Duration(0); p < 10*time.Minute; p += 20 * time.Second { // its polls
+			for _, w := range ws {
+				w.due(t0.Add(at + p))
+			}
+		}
+		if looks-was > most {
+			most = looks - was
+		}
+		if at == 0 && looks > 2*30 {
+			t.Errorf("%d looks in the first ten minutes after their start", looks)
+		}
+	}
+	if day := 24 * 360; looks > day || looks < day*9/10 {
+		t.Errorf("%d looks in a day, one in ten seconds are %d", looks, day)
+	}
+	if most > 100 { // 60 of them, as they fall
+		t.Errorf("%d looks in ten minutes", most)
+	}
+	for i, k := range by {
+		if k < 7 {
+			t.Fatalf("reader %d looked %d times in a day", i, k)
+		}
+	}
+	// One that is asked looks at once; a copy that was refused for the disks waits for the
+	// word that they fit, and few machines are in that state.
+	w, at := ws[0], t0.Add(24*time.Hour)
+	was := looks
+	w.now()
+	if m, _ := w.due(at); m == nil || looks != was+1 {
+		t.Errorf("asked: %d looks", looks-was)
+	}
+	w.diskSetRefused()
+	if m, _ := w.due(at.Add(time.Second)); m == nil || looks != was+2 {
+		t.Errorf("right after the refusal: %d looks", looks-was)
+	}
+	if w.due(at.Add(time.Second + invEvery)); looks != was+3 {
+		t.Errorf("five minutes after it: %d looks", looks-was)
+	}
+	// An older manager says nothing of it.
+	w.copyStarts()
+	w.pace(0)
+	if w.due(at.Add(time.Second + 2*invEvery)); looks != was+4 {
+		t.Errorf("with an older manager: %d looks", looks-was)
+	}
+}
+
 // F4: the manager asks for a look before it makes a job: the next poll
 // carries the inventory at once, also when nothing changed.
 func TestInvWatchAskedNow(t *testing.T) {
@@ -242,13 +305,13 @@ func TestNewSignInWaitsForTheCopy(t *testing.T) {
 	ended := 0
 	readerExit = func(int) { ended++ }
 	c, st := &mgrClient{}, &agentBusy{running: true}
-	renewIfIdle(c, st)
+	renewIfIdle(c, st, &passSource{})
 	st.renew = true
-	if renewIfIdle(c, st); ended != 0 {
+	if renewIfIdle(c, st, &passSource{}); ended != 0 {
 		t.Fatal("a running copy was ended for a new sign-in")
 	}
 	st.running = false
-	if renewIfIdle(c, st); ended != 1 {
+	if renewIfIdle(c, st, &passSource{}); ended != 1 {
 		t.Fatal("not started again once the copy was over")
 	}
 }

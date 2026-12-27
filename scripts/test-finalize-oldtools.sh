@@ -89,7 +89,7 @@ prog() {
 run() {
   : > "$T/log"; WARNINGS=0; TOOLS_SCHEDULED=""; NET_SCHEDULED=""; NETKVM_SCHEDULED=""; HW_SCHEDULED=""; VSS_SCHEDULED=""; DISKS_SCHEDULED=""
   REG=$T/out.reg; printf 'Windows Registry Editor Version 5.00\r\n\r\n' > "$REG"
-  win_old_tools "$R" "$H" ControlSet001 "$REG"
+  win_old_tools "$R" "$H" ControlSet001 "$REG"; soft_write "$SW"
   firstboot_windows "$R" ControlSet001 "$REG"
   if [ "${1:-}" = failed ]; then ot_flush failed; return; fi
   hivexregedit --merge --prefix "$S" "$H" "$REG" 2>"$T/err" || fail "merge: $(cat "$T/err")"
@@ -247,6 +247,9 @@ for c in "PowerShell 1.0" "no PowerShell"; do
   tr -d '\r' < "$FB/hcimig-run.cmd" | grep -qxF '%REP% up 0 na na na <nul >> "%LOG%" 2>&1' && ok "$c: the system says that it is up, without asking for PowerShell" || fail "$c: no up line"
   has 'reports to the manager (' "$T/log" "$c: the record says a reporter is there"
 done
+OPT[tools_report_look]=1; upcase wup5 1.0; unset 'OPT[tools_report_look]'
+lacks '" look "' "$FB/hcimig-run.cmd" "before Windows 7: the open ports are not said, its program cannot"
+is "$TOOLS_LOOK" "" "before Windows 7: and it is not promised"
 upcase wup2 2.0
 [ -e "$FB/report.conf" ] && [ -e "$FB/hcimig-report.ps1" ] && ok "PowerShell 2.0: the reporter is placed" || fail "PowerShell 2.0: no reporter"
 has ' up 0 na' "$FB/hcimig-run.cmd" "PowerShell 2.0: the script reports that the system is up"
@@ -276,7 +279,12 @@ mkdir -p "$R/Windows/Temp/HCIMIG-FirstBoot" "$R/Windows/Temp/hcimig-firstboot" "
 echo x > "$R/Windows/Temp/HCIMIG-FirstBoot/hcimig-parts-done.flag"; echo 'net user evil /add' > "$R/Windows/Temp/HCIMIG-FirstBoot/hcimig-run.cmd"
 echo x > "$R/Windows/Temp/hcimig-firstboot/hcimig-parts-done.flag"; echo 'net user evil /add' > "$R/Windows/Temp/hcimig-firstboot/hcimig-net.cmd"
 echo keep > "$T/outside-fb/mine.txt"; ln -s "$T/outside-fb" "$R/Windows/Temp/Hcimig-Firstboot"
+echo "of the move before" > "$R/Windows/Temp/hcimig-vmtools.log"; echo mine > "$R/Windows/Temp/hcimig-own.log"
 run
+[ ! -e "$R/Windows/Temp/hcimig-vmtools.log" ] && [ "$(cat "$R/Windows/Temp/hcimig-vmtools.log.before" 2>/dev/null)" = "of the move before" ] && [ -e "$R/Windows/Temp/hcimig-own.log" ] && ok "the log of an earlier migration is set aside, another file is not" || fail "the logs: $(ls "$R/Windows/Temp")"
+mkdir -p "$T/lx/var/log" "$T/lx/var/lib/hcimig-tools" "$T/lx/etc"; echo "of the move before" > "$T/lx/var/log/hcimig-vmtools.log"
+( eval "$(sed -n '/^log_aside() {/p;/^first_fresh() {/,/^}/p' "$FIN")"; log() { :; }; first_fresh "$T/lx" )
+[ ! -e "$T/lx/var/log/hcimig-vmtools.log" ] && [ "$(cat "$T/lx/var/log/hcimig-vmtools.log.before" 2>/dev/null)" = "of the move before" ] && [ ! -e "$T/lx/var/lib/hcimig-tools" ] && ok "a Linux: so is its log" || fail "a Linux: $(ls "$T/lx/var/log")"
 is "$(find "$R/Windows/Temp" -maxdepth 1 -iname hcimig-firstboot | wc -l | tr -d ' ')" 1 "one folder of that name is left, in whatever capitals the source had others"
 [ -d "$FB" ] && [ ! -L "$FB" ] && ok "it is a plain new folder" || fail "the first-start folder is not a plain folder"
 [ ! -e "$FB/hcimig-parts-done.flag" ] && ok "the planted flag is gone" || fail "the planted flag is still there"

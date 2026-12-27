@@ -96,6 +96,33 @@ func TestCompressionEffortTunesItself(t *testing.T) {
 	}
 }
 
+// A disk is on trial (sideRun): what gets through changes by that. No effort is tried
+// meanwhile, and one that was on trial is taken back without a word against it.
+func TestCompressionWaitsForADiskOnTrial(t *testing.T) {
+	s, sd := &sender{o: SendOptions{Compress: true, Workers: 4}, level: 1}, &sendDisk{}
+	step := func(sentMiB int64) int {
+		sd.tPack, sd.tSend = sd.tPack+2e9, sd.tSend+26e9
+		sd.stats.SentBytes += sentMiB << 20
+		return s.tune(sd)
+	}
+	s.disks.trial = 1
+	if got := step(300); got != 1 || s.tuneTrial {
+		t.Fatalf("beside a disk on trial: effort %d (trial %v), want 1", got, s.tuneTrial)
+	}
+	s.disks.trial = 0
+	if got := step(300); got == 1 || !s.tuneTrial {
+		t.Fatalf("effort %d (trial %v), want another one on trial", got, s.tuneTrial)
+	}
+	s.disks.trial = 1
+	if got := step(3000); got != 1 || s.tuneTrial || s.level != 1 || s.tuneFails != 0 {
+		t.Fatalf("a disk came on trial as well: effort %d (%d, trial %v, %d failed), want 1 again", got, s.level, s.tuneTrial, s.tuneFails)
+	}
+	s.disks.trial = 0
+	if got := step(300); got == 1 { // by what came since then, and it is tried again at once
+		t.Fatalf("after the disk's trial: effort %d, want another one on trial", got)
+	}
+}
+
 // Compression can be the brake itself: a new VM with one processor, or a
 // fast network. Then none is tried first, and stays where clearly more gets
 // through; it is no trap when the network becomes the slow part later.

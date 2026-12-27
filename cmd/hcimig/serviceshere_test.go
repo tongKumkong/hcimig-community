@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -61,8 +62,14 @@ func TestServicesRunUntilTheNewVMAnswers(t *testing.T) {
 // answers.
 func finalWith(t *testing.T, c *mgrClient, src *passSource, cmd manager.Command) error {
 	t.Helper()
+	return finalThat(t, c, src, cmd, nil)
+}
+
+// finalThat: the new VM adapts the system it received with finalize.
+func finalThat(t *testing.T, c *mgrClient, src *passSource, cmd manager.Command, finalize transfer.FinalizeFunc) error {
+	t.Helper()
 	const tok = "tok-services-0123456789"
-	addr := e2eReceiver(t, filepath.Join(t.TempDir(), "out.img"), 1<<20, "job1", tok)
+	addr := e2eReceiverThat(t, filepath.Join(t.TempDir(), "out.img"), 1<<20, "job1", tok, finalize)
 	cmd.Job, cmd.Pass, cmd.Token, cmd.Targets, cmd.Final, cmd.ServicesAlone, cmd.Options = "job1", 3, tok, []string{addr}, true, 900, map[string]string{}
 	_, err := managedPass(c, &agentFlags{blockKB: 256, workers: 1, retries: 1}, src, cmd, newPassCtl("job1", 3))
 	return err
@@ -94,6 +101,40 @@ func TestServicesComeBackWhenTheFinalCopyFails(t *testing.T) {
 	defer svcMu.Unlock()
 	if !f.running["db"] || !f.running["app"] || servicesHeld() != nil {
 		t.Fatalf("running %v", f.running)
+	}
+}
+
+// The new system is told which services ran as the final copy began: before hcimig stopped
+// any, and with those that an earlier try has left stopped. By hand it starts them only
+// where the manager says so.
+func TestWhatRanIsToldToTheNewSystem(t *testing.T) {
+	f := newFakeSvc("db", "app")
+	servicesOf(t, f)
+	was := ownServices
+	t.Cleanup(func() { ownServices = was })
+	var asked []string
+	ownServices = func(stopped []string) (auto, hand []string) {
+		asked = append(asked, fmt.Sprintf("db runs %v, stopped %q", f.running["db"], stopped))
+		return []string{"db", "app"}, []string{"till.service", "My Sync"}
+	}
+	_, c := newFakeMgr(t)
+	src := (&pausingSource{img: randImage(t, t.TempDir(), 1<<20)}).pass()
+	for _, how := range []string{manager.OwnServicesStart, manager.OwnServicesLook, ""} {
+		if err := finalWith(t, c, src, manager.Command{StopServices: []string{"db"}, OwnServices: how}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := []string{`db runs true, stopped []`, `db runs false, stopped ["db"]`}; !reflect.DeepEqual(asked, want) {
+		t.Errorf("asked: %q, want %q", asked, want)
+	}
+	for how, want := range map[string]map[string]string{
+		manager.OwnServicesLook:  {"ran_auto": "db;app"},
+		manager.OwnServicesStart: {"ran_auto": "db;app", "ran_by_hand": "till.service;My Sync"},
+	} {
+		opts := map[string]string{}
+		if ranBefore(svcLog(), manager.Command{Job: "job1", OwnServices: how}, opts); !reflect.DeepEqual(opts, want) {
+			t.Errorf("%s: %v, want %v", how, opts, want)
+		}
 	}
 }
 

@@ -69,10 +69,14 @@ type fakeSCP struct {
 	nextID                                                            int
 	images                                                            []map[string]interface{}
 	uploads                                                           map[string][]byte // image id -> file
+	noFiles                                                           bool              // an SCP without the path for large files
 	// imageLag: the image list leaves an image out for this many lists
 	// after its upload (a real SCP's list was behind its tasks).
 	imageLag    int
 	imageHidden map[string]int
+	taskList    func() []string // the ids in SCP's list of its newest tasks; nil: it fails
+	taskTakes   time.Duration   // so long SCP takes to show one task by itself
+	noNames     bool            // its list of VMs cannot be asked for a name
 }
 
 type fq struct {
@@ -85,8 +89,9 @@ type fakeTask struct {
 	status string
 	desc   string
 	action string
-	image  string // stays "doing" until this image's file has arrived
-	unread int    // answers 500 that many times first (a task SCP has only just written down)
+	image  string    // stays "doing" until this image's file has arrived
+	unread int       // answers 500 that many times first (a task SCP has only just written down)
+	until  time.Time // it is "doing" before that
 }
 
 const (
@@ -313,6 +318,13 @@ func (f *fakeSCP) checkSignature(r *http.Request, body []byte) string {
 }
 
 func (f *fakeSCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p := r.URL.Path; f.noFiles && strings.HasPrefix(p, "/janus/files/") { // refused before the file is sent
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.calls = append(f.calls, r.Method+" "+p+"?"+r.URL.RawQuery)
+		f.reply(w, 404, 404, "The resource could not be found.", nil)
+		return
+	}
 	body, _ := io.ReadAll(r.Body)
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -349,6 +361,11 @@ func (f *fakeSCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.Header.Get("Authorization"), "Token "):
 		if !f.tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Token ")] {
 			f.reply(w, 401, 401, "The request you have made requires authentication.", nil)
+			return
+		}
+	case strings.HasPrefix(p, "/janus/files/"): // the gateway does not read the file: the signature is over an empty body
+		if why := f.checkSignature(r, nil); why != "" {
+			f.reply(w, 401, 401, "EC2 signature check failed: "+why, nil)
 			return
 		}
 	default:
@@ -400,6 +417,8 @@ func (f *fakeSCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.page(w, q, filterRows(f.switches, q, "project_id", "az_id"))
 	case r.Method == "GET" && p == "/janus/20180725/server-groups":
 		f.page(w, q, filterRows(f.groups, q, "project_id", "az_id"))
+	case r.Method == "GET" && p == "/janus/20180725/servers" && f.noNames && q["name"] != nil:
+		f.reply(w, 400, -1, "Extra argument (name) is not accepted", nil)
 	case r.Method == "GET" && p == "/janus/20180725/servers":
 		rows := filterRows(f.servers, q, "az_id", "project_id")
 		if len(f.listNoCards) > 0 { // the list leaves a VM's cards out; its own record has them
@@ -432,7 +451,24 @@ func (f *fakeSCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		one["location"] = map[string]interface{}{"location": 0, "policy_type": "", "id": "cluster"}
 		f.reply(w, 200, 0, "", one)
+	case r.Method == "GET" && len(parts) == 3 && parts[2] == "tasks":
+		if f.taskList == nil {
+			f.reply(w, 500, 500, "internal error", nil)
+			return
+		}
+		rows := []interface{}{}
+		for _, id := range f.taskList() {
+			st, prog := "doing", 50
+			if tk := f.tasks[id]; !time.Now().Before(tk.until) {
+				if st, prog = tk.status, 100; st == "failure" {
+					prog = -1
+				}
+			}
+			rows = append(rows, map[string]interface{}{"id": id, "status": st, "progress": prog, "description": "from the list"})
+		}
+		f.reply(w, 200, 0, "", map[string]interface{}{"total_size": 355531, "page_num": 0, "data": rows})
 	case r.Method == "GET" && len(parts) == 4 && parts[2] == "tasks":
+		time.Sleep(f.taskTakes)
 		tk := f.tasks[parts[3]]
 		if tk == nil {
 			f.reply(w, 404, 404, "task not found", nil)
@@ -446,7 +482,7 @@ func (f *fakeSCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		st, prog := tk.status, 100
 		if _, up := f.uploads[tk.image]; tk.image != "" && !up {
 			st, prog = "doing", 10
-		} else if tk.left > 0 {
+		} else if tk.left > 0 || time.Now().Before(tk.until) {
 			tk.left--
 			st, prog = "doing", 50
 		} else if st == "failure" {
@@ -488,6 +524,8 @@ func (f *fakeSCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.createImage(w, in)
 	case r.Method == "PUT" && len(parts) == 5 && parts[2] == "images" && parts[4] == "upload":
 		f.upload(w, r, parts[3], body)
+	case r.Method == "PUT" && len(parts) == 6 && parts[1] == "files" && parts[3] == "images" && parts[5] == "upload":
+		f.upload(w, r, parts[4], body)
 	case r.Method == "DELETE" && len(parts) == 4 && parts[2] == "images":
 		for i, im := range f.images {
 			if im["id"] == parts[3] {
@@ -544,6 +582,9 @@ func filterRows(rows []map[string]interface{}, q map[string][]string, keys ...st
 	var out []map[string]interface{}
 	for _, r := range rows {
 		ok := true
+		if v := q["name"]; len(v) > 0 { // a part of it, in any case (seen of the VMs, 2026-12-27)
+			ok = strings.Contains(strings.ToLower(fmt.Sprint(r["name"])), strings.ToLower(v[0]))
+		}
 		for _, k := range keys {
 			if v := q[k]; len(v) > 0 && v[0] != "" && fmt.Sprint(r[k]) != v[0] {
 				ok = false

@@ -4,10 +4,10 @@ package main
 // the calls to the customer's own automation around a cutover
 // (/api/notifications, /api/hooks; admins only).
 //
-// An address of a chat webhook, a shared secret and an SMTP password are
-// secrets: they are read from a file (--url-file, --secret-file,
-// --password-file), so that they are not in the shell's history or in the
-// list of processes. The manager never sends them back.
+// An address of a chat webhook, a shared secret, an SMTP password and a LINE
+// token are secrets: they are read from a file (--url-file, --secret-file,
+// --password-file, --line-token-file), so that they are not in the shell's
+// history or in the list of processes. The manager never sends them back.
 
 import (
 	"flag"
@@ -17,13 +17,18 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 )
 
 const ctlNotifyHelp = `  notify [list]                  who is told when hcimig needs a person, and each destination's last result
   notify add-webhook --name N --url-file F [--secret-file F] [--fingerprint SHA256] [--events a,b]
                                  a chat tool or any HTTPS address (https only; --url URL also works, but stays
-                                 in the shell's history). events: problem, offline, platform, cutover-done,
-                                 wave-done (default: all)
+                                 in the shell's history). events: problem, offline, platform, cutover-start,
+                                 cutover-done, wave-done (default: all)
+  notify add-line --name N --line-token-file F --to ID[,ID] [--events a,b]
+                                 LINE: the channel access token of an account made for hcimig, and the id of each
+                                 person (U...) or group (C...). events: at first only problem and platform, since LINE
+                                 limits the messages of a month and counts each person who gets one
   notify add-email --name N --host RELAY [--port 587] [--tls starttls|tls|none] [--user U --password-file F]
                    --from A --to a,b [--events a,b]
   notify set <name|id> [the flags above] [--on|--off]
@@ -92,6 +97,7 @@ func (c *ctl) notifyCmd(args []string) {
 	tlsF := fs.String("tls", "", "")
 	user := fs.String("user", "", "")
 	pwFile := fs.String("password-file", "", "")
+	tokenFile := fs.String("line-token-file", "", "")
 	from := fs.String("from", "", "")
 	to := fs.String("to", "", "")
 	on := fs.Bool("on", false, "")
@@ -147,6 +153,9 @@ func (c *ctl) notifyCmd(args []string) {
 		if *pwFile != "" {
 			d["password"] = fileSecret(*pwFile, "the password (--password-file)")
 		}
+		if *tokenFile != "" {
+			d["token"] = fileSecret(*tokenFile, "the channel access token (--line-token-file)")
+		}
 		if set["fingerprint"] {
 			d["fingerprint"] = *fp
 		}
@@ -182,12 +191,15 @@ func (c *ctl) notifyCmd(args []string) {
 		c.emit(out, func() {
 			ds := list(out, "destinations")
 			if len(ds) == 0 {
-				fmt.Println("nobody is told: hcimig ctl notify add-webhook / add-email")
+				fmt.Println("nobody is told: hcimig ctl notify add-webhook / add-line / add-email")
 			}
 			for _, d := range ds {
 				where := str(d, "where")
-				if str(d, "kind") == "email" {
+				switch str(d, "kind") {
+				case "email":
 					where = fmt.Sprintf("%v through %v:%v", d["to"], d["host"], d["port"])
+				case "line":
+					where = strings.Trim(fmt.Sprint(d["to"]), "[]")
 				}
 				state := "nothing sent yet"
 				if d["off"] == true {
@@ -198,11 +210,8 @@ func (c *ctl) notifyCmd(args []string) {
 						state = "last try failed " + localWhen(l["at"]) + ": " + localTimes(str(l, "error"))
 					}
 				}
-				ev := "everything"
-				if e, _ := d["events"].([]interface{}); len(e) > 0 {
-					ev = strings.Trim(fmt.Sprint(e), "[]")
-				}
-				fmt.Printf("%-8s %-20s %-8s %s\n         tells: %s; %s\n", str(d, "id"), str(d, "name"), str(d, "kind"), where, ev, state)
+				state += lineMonth(d)
+				fmt.Printf("%-8s %-20s %-8s %s\n         tells: %s; %s\n", str(d, "id"), str(d, "name"), str(d, "kind"), where, tellsOf(d, strs(out, "categories")), state)
 			}
 			if s, _ := out["settings"].(map[string]interface{}); s != nil {
 				fmt.Println(notifyLimits(s))
@@ -210,6 +219,8 @@ func (c *ctl) notifyCmd(args []string) {
 		})
 	case "add-webhook":
 		dest(map[string]interface{}{"kind": "webhook"})
+	case "add-line":
+		dest(map[string]interface{}{"kind": "line"})
 	case "add-email":
 		dest(map[string]interface{}{"kind": "email"})
 	case "set":
@@ -222,7 +233,7 @@ func (c *ctl) notifyCmd(args []string) {
 		}
 		c.emit(out, func() {
 			if out["ok"] == true {
-				fmt.Printf("the test message reached %s\n", str(d, "name"))
+				fmt.Println(testReached(d))
 			} else {
 				fmt.Printf("the test message did not reach %s: %s\n", str(d, "name"), str(out, "error"))
 			}
@@ -257,8 +268,42 @@ func (c *ctl) notifyCmd(args []string) {
 			fmt.Println(notifyLimits(s))
 		})
 	default:
-		fatal("notify: list, add-webhook, add-email, set, test, remove or limits")
+		fatal("notify: list, add-webhook, add-line, add-email, set, test, remove or limits")
 	}
+}
+
+// tellsOf: the categories a destination is told, of all there are. A manager of before names none
+// where it is all.
+func tellsOf(d map[string]interface{}, all []string) string {
+	if e := strs(d, "events"); len(e) > 0 && len(e) < len(all) {
+		return strings.Join(e, ", ")
+	}
+	return "everything"
+}
+
+// testReached: what an accepted test message means. LINE takes one for a person who has not
+// added the account as a friend like any other, and it arrives nowhere.
+func testReached(d map[string]interface{}) string {
+	if str(d, "kind") == "line" && strings.Contains(fmt.Sprint(d["to"]), "U") {
+		return fmt.Sprintf("LINE took the test message for %s. If it does not arrive on the phone, that person must first add the account as a friend", str(d, "name"))
+	}
+	return "the test message reached " + str(d, "name")
+}
+
+// lineMonth: LINE's own count of the month in which it was asked last, "" where there is none.
+func lineMonth(d map[string]interface{}) string {
+	mo, _ := d["month"].(map[string]interface{})
+	if mo == nil {
+		return ""
+	}
+	at, err := time.Parse(time.RFC3339, str(mo, "at"))
+	if now := time.Now(); err != nil || at.Local().Format("2006-01") != now.Format("2006-01") {
+		return ""
+	}
+	if mo["limit"] == nil {
+		return fmt.Sprintf("; LINE counts %v messages this month", mo["used"])
+	}
+	return fmt.Sprintf("; LINE counts %v of %v messages this month", mo["used"], mo["limit"])
 }
 
 // notifyLimits: how often messages are sent, in one line.

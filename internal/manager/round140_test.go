@@ -36,11 +36,18 @@ func TestKeptSourceAgentGoesAtTheEnd(t *testing.T) {
 	}
 	m.mu.Unlock()
 
-	j, src, _ = c.job("clear", "linux", "clear 192.0.2.10#0=-", withAgent)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if j.State != "done" || told(src, "uninstall") == nil || !strings.Contains(strings.Join(j.Log, "\n"), "removes itself from the source then") {
-		t.Fatalf("a clear cutover: %q queue=%+v\n%s", j.State, src.queue, strings.Join(j.Log, "\n"))
+	// A person starts the new VM on a destination without an API: hcimig is gone by then.
+	for id, driver := range map[string]string{"clear": m.Dests["a"].Driver, "by-hand": "manual"} {
+		m.mu.Lock()
+		m.Dests["a"].Driver = driver
+		m.mu.Unlock()
+		j, src, _ = c.job(id, "linux", "clear 192.0.2.10#0=-", withAgent)
+		m.mu.Lock()
+		said := strings.Join(j.Log, "\n")
+		if j.State != "done" || told(src, "uninstall") == nil || !strings.Contains(said, "removes itself from the source then") || strings.Contains(said, "stays on the source until the new VM is started") != (id == "clear") {
+			t.Errorf("%s: %q queue=%+v\n%s", id, j.State, src.queue, said)
+		}
+		m.mu.Unlock()
 	}
 }
 
@@ -125,6 +132,21 @@ func TestSameMachineAgain(t *testing.T) {
 	if j.SourceNode != "new" || n.JobID != "back" {
 		t.Fatalf("went back, same identity: source=%s job=%s", j.SourceNode, n.JobID)
 	}
+	// Not a PC made from the same disk image, whose board gives the same number.
+	pc := func(id, disk, mac string) *Node {
+		m.Nodes[id] = &Node{ID: id, Kind: "agent", Machine: &inventory.Machine{MachineID: "dmi=x", Disks: []inventory.Disk{{Serial: disk}}, NICs: []inventory.NIC{{MAC: mac}}}}
+		return m.Nodes[id]
+	}
+	j.SourceNode = pc("pc1", "WD-WX11A1234567", "00:50:56:00:09:01").ID
+	for _, x := range []struct {
+		disk, mac, want string
+	}{{"WD-WX11A7654321", "00:50:56:00:09:02", "pc1"}, {"WD-WX11A7654321", "00:50:56:00:09:01", "pc2"}, {"WD-WX11A1234567", "00:50:56:00:09:02", "pc2"}} {
+		j.SourceNode = "pc1"
+		m.adoptWentBack(pc("pc2", x.disk, x.mac))
+		if j.SourceNode != x.want {
+			t.Errorf("%+v: %s", x, j.SourceNode)
+		}
+	}
 }
 
 func TestReadMachineIDIsRecordedAtCutover(t *testing.T) {
@@ -151,6 +173,17 @@ func TestAddressOnTheSourcesWord(t *testing.T) {
 	l := strings.Join(j.Log, "\n")
 	if j.State != "done" || !strings.Contains(l, addrOnWord) {
 		t.Fatalf("%q\n%s", j.State, l)
+	}
+	// The manager had reached the source at that address, and got no answer there when it was off: looked again.
+	for _, x := range []struct {
+		was, now, addr string
+		again          bool
+	}{{"accepted", "none", "192.0.2.10", true}, {"refused", "none", "192.0.2.10", true}, {"none", "none", "192.0.2.10", false}, {"accepted", "refused", "192.0.2.10", false}, {"accepted", "none", "192.0.2.11", false}} {
+		j.AddrSrcSeen, j.AnswerBefore, j.AnswerBetween, j.Log = true, &AnswerLook{Addr: x.addr, How: x.was}, &AnswerLook{Addr: x.addr, How: x.now}, nil
+		c.m.addrOnWordLine(j)
+		if l := strings.Join(j.Log, "\n"); strings.Contains(l, addrAgainWord) != x.again || strings.Contains(l, addrOnWord) == x.again {
+			t.Fatalf("%+v: %s", x, l)
+		}
 	}
 	c.m.mu.Unlock()
 	j, _, _ = c.job("first", "vmware", "clear 192.0.2.10#0=-", func(j *Job, _ *Node) { j.ShutdownSrc, j.SrcOffFirst = true, true })

@@ -106,7 +106,8 @@ func pauseHoldPreset(j *Job, src *Node) string {
 	return ""
 }
 
-// dbRoleOf names the first database found on j's machine ("": none).
+// dbRoleOf names the first database found on j's machine, or its mirrored disks: what is
+// written after the final copy is on the other machine ("": none).
 func dbRoleOf(j *Job, src *Node) string {
 	roles := rolesOf(j)
 	if len(roles) == 0 && src != nil && src.Machine != nil {
@@ -114,7 +115,7 @@ func dbRoleOf(j *Job, src *Node) string {
 	}
 	for _, r := range roles {
 		switch r.Kind {
-		case inventory.RolePostgres, inventory.RoleMySQL, inventory.RoleOracle, inventory.RoleMongo, inventory.RoleSQL, inventory.RoleEtcd:
+		case inventory.RolePostgres, inventory.RoleMySQL, inventory.RoleOracle, inventory.RoleMongo, inventory.RoleDatabase, inventory.RoleSQL, inventory.RoleEtcd, inventory.RoleMirror:
 			return inventory.RoleLabel(r)
 		}
 	}

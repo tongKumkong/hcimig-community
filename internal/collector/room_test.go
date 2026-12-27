@@ -3,7 +3,9 @@ package collector
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -123,4 +125,48 @@ func TestTheFirstReaderAlwaysStarts(t *testing.T) {
 	if waits != 1 || fs.n() != 3 {
 		t.Fatalf("%d wait, %d starts", waits, fs.n())
 	}
+}
+
+// The readers of a Hyper-V host begin with questions to Hyper-V, each in a
+// PowerShell of its own: they start one after the other, however many there are.
+// One that ended by itself while no other waits starts again as ever, and readers
+// of other platforms are not held up.
+func TestReadersOfAHyperVHostStartOneAfterTheOther(t *testing.T) {
+	const gap, many = 10 * time.Millisecond, 30
+	fs := &fakeStarter{}
+	s, _, _ := newSup(t, fs)
+	s.StartGap = gap
+	var mu sync.Mutex
+	at := map[string][]time.Time{}
+	s.Start = func(c ChildSpec) (Proc, error) {
+		mu.Lock()
+		at[c.Label] = append(at[c.Label], time.Now())
+		mu.Unlock()
+		return fs.start(c)
+	}
+	defer s.Detach("", "")
+	began := time.Now()
+	for i := 0; i < many; i++ {
+		if err := s.Attach(Attach{Kind: "hyperv", Connection: "hv01", VM: fmt.Sprintf("vm-%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "all readers", func() bool { return s.Running() == many })
+	var all []time.Time
+	for _, l := range at {
+		all = append(all, l...)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Before(all[j]) })
+	for i := range all { // none before its turn
+		if early := began.Add(time.Duration(i) * gap).Sub(all[i]); early > 0 {
+			t.Fatalf("reader %d of %d started %s before its turn", i+1, many, early)
+		}
+	}
+	if err := s.Attach(Attach{Connection: "vc", URL: "https://192.0.2.10", User: "u", Password: pw, VM: "vm-7"}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.nextStart = time.Now().Add(time.Hour) // a long row of them waits
+	s.mu.Unlock()
+	waitFor(t, "the reader of another platform", func() bool { return s.Running() == many+1 })
 }

@@ -86,7 +86,7 @@ func TestGoBackLineAfterReimage(t *testing.T) {
 	j := &Job{ID: "a", Name: "a", State: "failed", FailedStep: stepGoBack}
 	b := &WentBack{VM: "the new VM \"a\" was powered off through its platform", Source: "The source VM is started again through its platform" + goBackAsked}
 	j.Back = b
-	j.Detail = "went back after the cutover: " + b.VM + ". " + b.Source + ". " + goBackAgain + goBackCompare + ". Until then, what was written on the new VM since the cutover is on its disks only"
+	j.Detail = "went back after the cutover: " + b.VM + ". " + b.Source + ". " + goBackAgain + goBackCompare + ". " + goBackOnly
 	m := &Manager{}
 	m.backReimaged(j)
 	if n := strings.Count(j.Detail, "compares"); n != 1 {

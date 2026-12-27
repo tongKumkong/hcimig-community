@@ -84,3 +84,53 @@ func TestARecordOfWritesThatDoesNotStart(t *testing.T) {
 		t.Errorf("why not: %s", why)
 	}
 }
+
+// The record of a kernel before 3.10 is kept only as long as the manager allows it: a copy
+// without its word ends the one that runs, and so does an order between two copies. That of
+// a newer kernel, where nobody allows anything, runs on.
+func TestTheRecordOfAnOldKernelEndsWithThePermission(t *testing.T) {
+	was, ended := tracking.t, tracking.ended // (by a test before this one)
+	defer func() {
+		startTrack, closeTrack = track.Start, (*track.Tracker).Close
+		tracking.t, tracking.old, tracking.ended, tracking.whyNot = was, false, ended, ""
+		trackerNow.Store(was)
+	}()
+	tracking.ended = false
+	var asked []bool
+	startTrack = func(cfg track.Config) (*track.Tracker, error) {
+		asked = append(asked, cfg.PerfEvents)
+		return nil, errors.New("switched off")
+	}
+	ends := 0
+	closeTrack = func(*track.Tracker) error { ends++; return nil }
+	runs := func(old bool) *track.Tracker {
+		tr := &track.Tracker{}
+		tracking.t, tracking.old, ends = tr, old, 0
+		trackerNow.Store(tr)
+		return tr
+	}
+	copied := func(allowed bool) *track.Tracker {
+		return localTracker(&Options{TrackWrites: true, PerfEvents: allowed, Logf: t.Logf})
+	}
+	if tr := runs(false); copied(false) != tr || ends != 0 {
+		t.Error("the record of a newer kernel ended")
+	}
+	if tr := runs(true); copied(true) != tr || ends != 0 {
+		t.Error("it ended although it is allowed")
+	}
+	if runs(true); copied(false) != nil || ends != 1 || trackerNow.Load() != nil || trackingWhyNot() != "switched off" {
+		t.Errorf("a copy without the permission: ended %d times, %q", ends, trackingWhyNot())
+	}
+	if copied(true); len(asked) != 2 || asked[0] || !asked[1] {
+		t.Errorf("the tracker heard %v", asked)
+	}
+	for _, old := range []bool{true, false} {
+		runs(old)
+		if EndRecord(); ends != 1 || tracking.t != nil || trackerNow.Load() != nil {
+			t.Errorf("ordered to end: %d times", ends)
+		}
+		if EndRecord(); ends != 1 {
+			t.Error("ended twice")
+		}
+	}
+}

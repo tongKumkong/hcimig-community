@@ -14,6 +14,7 @@ import (
 	"hcimig/internal/hyperv"
 	"hcimig/internal/manager"
 	"hcimig/internal/proto"
+	"hcimig/internal/sockets"
 	"hcimig/internal/trace"
 )
 
@@ -92,6 +93,10 @@ func windowsCardsOffNow(out func(name string, args ...string) (string, error)) e
 const linuxCardsOff = `if command -v nmcli >/dev/null 2>&1 && [ "$(nmcli -t -f RUNNING general 2>/dev/null)" = running ]; then nmcli networking off; fi
 for d in /sys/class/net/*; do n=${d##*/}; [ "$n" = lo ] && continue; [ -e "$d/device" ] || continue; ip link set dev "$n" down; done`
 
+// hangUpLines (replaced in tests): what a Linux runs before linuxCardsOff and after it, so
+// that its programs' connections to other machines are closed and not just silent.
+var hangUpLines = sockets.HangUpLines
+
 // disconnectThisComputer takes this computer off the network in
 // agentOffDelay: time for the agent to tell the manager first. It says in
 // how long, and how to go back. On Windows nothing is done yet: the step is
@@ -118,14 +123,16 @@ func disconnectThisComputer(goos string, haveSystemd, haveNM bool, run, detached
 	if haveNM {
 		back, stays = "nmcli networking on", true
 	}
+	before, after := hangUpLines()
+	off := before + linuxCardsOff + after
 	if haveSystemd {
 		// A one-off timer is not part of the agent's own service, so it
 		// outlives the agent's removal.
-		if err = run("systemd-run", "--on-active="+strconv.Itoa(secs), "--timer-property=AccuracySec=1s", "--description="+why, "/bin/sh", "-c", linuxCardsOff); err == nil {
+		if err = run("systemd-run", "--on-active="+strconv.Itoa(secs), "--timer-property=AccuracySec=1s", "--description="+why, "/bin/sh", "-c", off); err == nil {
 			return agentOffDelay, back, stays, nil
 		}
 	}
-	err = detached("/bin/sh", "-c", "sleep "+strconv.Itoa(secs)+"; "+linuxCardsOff)
+	err = detached("/bin/sh", "-c", "sleep "+strconv.Itoa(secs)+"; "+off)
 	return agentOffDelay, back, stays, err
 }
 

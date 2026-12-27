@@ -173,6 +173,29 @@ case_plainwait() {
   [ "$(starts)" = yes ] && grep -q -- "^-f [^ ]* $K --no-hostonly --kernel-cmdline rd.lvm.lv=system/root rd.md.uuid=$root *\$" "$M/root/called" && ! grep -q hostonly "$M/etc/dracut.conf.d/99-hcimig.conf"; want "built anew: LVM and the RAID set of the root are still opened, and later ramdisks are made the system's own way" $?; umount "$M"
 }
 
+# --- A second disk that is new and empty -----------------------------------------
+# It is made before anything looks at the disks, so what fstab mounts from it is there
+# and no line is changed. A disk that the system needs is named to the manager.
+case_newdisks() {
+  local u=0a1b2c3d-1111-4222-8333-444455557777 two was
+  K=6.4.0-150600.23.7-default; truncate -s 64M "$W/two.img"; two=$(losetup -f --show "$W/two.img")
+  cat > "$W/hcimig" <<EOF
+#!/bin/sh
+case "\$*" in
+  "new-disks --needed "*) [ ! -e "\$3/etc/needs" ] || echo '[{"disk":"sdb","why":"paging"}]' ;;
+  "new-disks "*) mkfs.ext4 -q -F -U $u $two && echo "made 1 $two ext4 $u" ;;
+esac
+EOF
+  chmod +x "$W/hcimig"; export HCIMIG_BIN=$W/hcimig
+  newdisk "Linux"; guest "SUSE Linux Enterprise Server 15 SP6" sles; ramdisk "$M/boot/initrd-$K" "$K" $DRIVERS; tool dracut 'exit 1'
+  job ".machine.disks += [{name:\"sdb\",size:67108864,new:{fs:[]}}] | .targets += [{disk:1,device:\"$two\",size:67108864}]"
+  printf 'UUID=%s /srv/rec ext4 defaults 0 2\n/srv/rec/cam1 /cams/1 none bind 0 0\n' $u >> "$M/etc/fstab"; was=$(cat "$M/etc/fstab")
+  run; mount "$P2" "$M"; [ "$(cat "$M/etc/fstab")" = "$was" ] && [ "$(starts)" = yes ] && said "sdb ($two) is new and empty, as chosen: made again with ext4 $u" && ! said "RESULT needed="; want "a new and empty disk is there for fstab, which stays as it was" $?
+  umount "$M"; mount "$two" "$M"; [ -d "$M/cam1" ]; want "the folder that fstab binds from it is made" $?
+  umount "$M"; mount "$P2" "$M"; : > "$M/etc/needs"; run; said '^\[finalize\] RESULT needed=\[{"disk":"sdb","why":"paging"}\]$'; want "a disk that the system needs is named" $?
+  losetup -d "$two"; unset HCIMIG_BIN
+}
+
 # --- Folders whose disk was left out of the copy --------------------------------
 # With "UUID=... /data" and no such disk the start waits 90 seconds and stops in the
 # repair shell: such a line gets nofail on the new VM, and a warning names the folder.
@@ -181,16 +204,17 @@ case_absent() {
   K=6.4.0-150600.23.7-default
   machine() { newdisk "Linux"; guest "SUSE Linux Enterprise Server 15 SP6" sles; ramdisk "$M/boot/initrd-$K" "$K" $DRIVERS; tool dracut 'exit 1'; mkdir -p "$M/usr/lib/systemd" "$M/sbin"; ln -s ../usr/lib/systemd/systemd "$M/sbin/init"; }
   line() { awk -v m="$1" '$2 == m || $2 == m "/"' "$M/etc/fstab"; }
-  machine; q=$(uuid "$P1")
+  machine; q=$(uuid "$P1"); e2label "$P2" "disk 1"
   cat >> "$M/etc/fstab" <<EOF
 # UUID=$x /old ext4 defaults 0 2
+LABEL=disk\\0401 /here4 ext4 defaults 0 0
 UUID=$x /data/ ext4 defaults 0 2
 LABEL=my\\040files	/srv	xfs	rw,noatime	0	0
 PARTUUID=$x /p1 xfs defaults 0 0
 /dev/disk/by-uuid/$x /p2 xfs defaults
 /dev/disk/by-id/scsi-36000c29-part1 /p3 ext3 acl,user_xattr 1 2
-/dev/mapper/data-archive /p4 xfs defaults 0 0
-/dev/data/logs /p5 xfs
+/dev/mapper/absentvg-archive /p4 xfs defaults 0 0
+/dev/absentvg/logs /p5 xfs
 UUID=$x none swap sw 0 0
 /data/share /export none bind 0 0
 UUID=$q /data/efi vfat defaults 0 0
@@ -212,8 +236,25 @@ EOF
   [ "$(for n in 1 2 3 4 5; do line /p$n | awk '{print $4}'; done | paste -sd' ' -)" = "defaults,nofail defaults,nofail acl,user_xattr,nofail defaults,nofail defaults,nofail" ]; want "the same by partition UUID, by-uuid, a name of the old hardware and LVM, also without options" $?
   [ "$(line none | awk '{print $4}')" = sw,nofail ] && [ "$(line /export)" = "/data/share /export none bind,nofail 0 0" ] && [ "$(line /data/efi | awk '{print $4}')" = defaults,nofail ]; want "a swap area, and what is mounted from or below such a folder" $?
   [ "$(diff "$W/fstab.was" "$M/etc/fstab" | grep -c '^>')" = 10 ]; want "what is here, on the network, on demand, or already nofail stays as it was" $?
-  [ "$(starts)" = yes ] && said "WARN: no disk of this VM has what fstab mounts at /data (UUID=$x), /srv (LABEL=my.040files), /p1 .*, /p5 (/dev/data/logs): .*nofail was added.*not mounted either (/export, /data/efi)" && [ "$(grep -c 'WARN: no disk of this VM' "$W/out")" = 1 ]; want "the new VM starts, and one warning names the folders" $?
+  [ "$(starts)" = yes ] && said "WARN: no disk of this VM has what fstab mounts at /data (UUID=$x), /srv (LABEL=my.040files), /p1 .*, /p5 (/dev/absentvg/logs): .*nofail was added.*not mounted either (/export, /data/efi)" && [ "$(grep -c 'WARN: no disk of this VM' "$W/out")" = 1 ]; want "the new VM starts, and one warning names the folders" $?
   was=$(cat "$M/etc/fstab"); run; mount "$P2" "$M"; [ "$(cat "$M/etc/fstab")" = "$was" ]; want "a second time nothing more is changed" $?
+
+  # What the source had not mounted either, by its agent's word: whatever is wrong with
+  # the line, the new VM starts as the source worked. Not a word of a missing disk.
+  machine; q=$(uuid "$P1"); job '.options.not_mounted="/cache\n/data\n/my\\040photos\n/k1\n/k2\n/var\n/gone"'
+  cat >> "$M/etc/fstab" <<EOF
+tmpfs /cache tmpfs size=2Q,mode=755 0 0
+UUID=$x /data ext4 defaults 0 2
+UUID=$q /my\\040photos vfat
+/cache/share /export none bind 0 0
+tmpfs /cache2 tmpfs size=1g 0 0
+UUID=$x /k1 ext4 defaults,nofail 0 2
+UUID=$x /k2 ext4 noauto 0 0
+UUID=$q /var vfat defaults 0 0
+EOF
+  cp "$M/etc/fstab" "$W/fstab.was"; run; mount "$P2" "$M"
+  [ "$(diff "$W/fstab.was" "$M/etc/fstab" | sed -n 's/^> //p' | paste -sd'|' -)" = "tmpfs /cache tmpfs size=2Q,mode=755,nofail 0 0|UUID=$x /data ext4 defaults,nofail 0 2|UUID=$q /my\\040photos vfat defaults,nofail|/cache/share /export none bind,nofail 0 0" ]; want "what the source had not mounted: nofail, whatever the line is, and what hangs on it" $?
+  [ "$(starts)" = yes ] && said "the source had nothing mounted at /cache, /data, /my" && ! said "no disk of this VM has"; want "said once, and not as a disk that is missing" $?
 
   # What the system cannot be without: a person decides before the source goes off.
   for n in /var /usr /boot; do
@@ -445,6 +486,7 @@ tree() { # DIRECTORY KVER MODULE...: a module tree, some modules needing others
 }
 case_adddrivers() {
   local c pre o; K=5.14.0-503.el9.x86_64
+  for c in gzip xz zstd; do printf '#!/bin/sh\necho "%s $*" >> %s/packs\nexec /usr/bin/%s "$@"\n' $c "$W" $c > "$W/stub/$c"; done; chmod +x "$W"/stub/*
   for c in gzip "xz --check=crc32" zstd; do
     newdisk "Linux"; guest "Rocky Linux 9" rocky; rm -rf "$M/usr/lib/modules/$K"; tree "$M" "$K" virtio $DRIVERS vmw_pvscsi; depmod -b "$M" "$K" 2>/dev/null
     # Its modules are packed, those in its ramdisk are not.
@@ -454,8 +496,10 @@ case_adddrivers() {
     rm -rf "$W/t"; tree "$W/t" "$K" vmw_pvscsi sd_mod; mkdir -p "$W/t/usr/lib/systemd" "$W/t/etc/cmdline.d" "$W/e/kernel/x86/microcode"; echo init > "$W/t/init"; echo udevd > "$W/t/usr/lib/systemd/systemd-udevd"; echo cpu > "$W/e/kernel/x86/microcode/GenuineIntel.bin"
     echo "rd.lvm.lv=rl/root" > "$W/t/etc/cmdline.d/90lvm.conf"; ln -s usr/lib "$W/t/lib"; depmod -b "$W/t" "$K" 2>/dev/null
     { ( cd "$W/e" && find . | cpio -o -H newc 2>/dev/null ); ( cd "$W/t" && find . | cpio -o -H newc 2>/dev/null | $c ); } > "$M/boot/initramfs-$K.img"; cp "$M/boot/initramfs-$K.img" "$W/had"
-    tool dracut 'echo called > /root/called; exit 1'; run; mount "$P2" "$M"
+    tool dracut 'echo called > /root/called; exit 1'; : > "$W/packs"; run; mount "$P2" "$M"
     [ "$(starts)" = yes ] && said "the missing drivers were added to /boot/initramfs-$K.img" && [ ! -e "$M/root/called" ]; want "${c%% *}: the drivers are added, and no ramdisk is built" $?
+    # To look into it, to add to it, to prove the new one; each time is a second or two. (xz: and seven modules.)
+    o="$(grep -c '^[a-z]* -dc$' "$W/packs") $(grep -c ' -c$' "$W/packs")"; [ "$o" = "$([ "${c%% *}" = xz ] && echo 10 || echo 3) 1" ]; want "  it was unpacked three times and packed once ($o)" $?
     # As the kernel does it: one archive after the other into one root.
     o=$(( ($(cd "$W/e" && find . | cpio -o -H newc 2>/dev/null | wc -c)) )); rm -rf "$W/n"; mkdir "$W/n"
     tail -c +$((o + 1)) "$M/boot/initramfs-$K.img" | ${c%% *} -dc | ( cd "$W/n" && cpio -idmu --quiet )
@@ -473,6 +517,7 @@ case_adddrivers() {
   rm "$W/t/etc/cmdline.d/90lvm.conf"; echo 'root=/dev/disk/by-id/scsi-36000c29aaaa-part2' > "$W/t/etc/cmdline.d/95root.conf"; ( cd "$W/t" && find . | cpio -o -H newc 2>/dev/null | gzip ) > "$M/boot/initramfs-$K.img"
   ramdisk "$M/root/new" "$K" $DRIVERS; tool dracut 'cat /root/new > "$2"'; run; mount "$P2" "$M"
   [ "$(starts)" = yes ] && said 'initramfs rebuilt with dracut' && grep -q 'hostonly="no"' "$M/etc/dracut.conf.d/99-hcimig.conf"; want "one that names the old disk is built anew, for any hardware" $?; umount "$M"
+  rm "$W"/stub/gzip "$W"/stub/xz "$W"/stub/zstd
 }
 # --- LVM's settings named the old disks, and a full /boot ----------------------------
 # The system's LVM is a stand-in: it finds the volume group unless a list or a

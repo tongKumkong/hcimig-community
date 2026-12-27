@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
+
+	"hcimig/internal/askonce"
+	"hcimig/internal/platform"
 )
 
-// powerPoll is how often Shutdown looks whether the VM is off.
+// powerPoll: Shutdown looks at least so often whether the VM is off, and five times as often
+// at first.
 var powerPoll = 5 * time.Second
 
 // powerState reads a VM's power state ("on", "off", ...), lower case.
@@ -46,52 +51,112 @@ func refused(err error) bool {
 	return errors.As(err, &ae) && ae.Method != "GET" && !transient(err)
 }
 
-// Shutdown switches a VM off: it asks the guest to shut down (ACPI) and
-// waits up to wait for the VM to be off; a VM that still runs then (no
-// guest answer to ACPI) is powered off, and so is one at once whose shutdown
-// Prism refuses. An order without an answer is waited for like any other: the
-// guest may be in the middle of its shutdown. A VM that is off already is left
-// alone.
-func (c *Client) Shutdown(ctx context.Context, uuid string, wait time.Duration) error {
-	st, err := c.powerState(ctx, uuid)
-	if err != nil {
-		return err
+// Shutdown switches a VM off: it asks the guest to shut down (ACPI) and waits up
+// to wait for the VM to be off. A VM that still runs then is still's to judge
+// (nil: it is powered off): it went off meanwhile (true), it is powered off
+// (false), or it is left as it is (an error). One whose shutdown Prism refuses is
+// powered off at once. cut says that its power was cut, and why
+// (platform.CutLate, CutUnasked). An order without an answer is waited for like
+// any other: the guest may be in the middle of its shutdown. A VM that is off
+// already is left alone.
+func (c *Client) Shutdown(ctx context.Context, uuid string, wait time.Duration, still func() (bool, error)) (cut string, err error) {
+	asking, cancel := context.WithTimeout(ctx, wait+10*time.Minute)
+	defer cancel()
+	st, err := c.powerState(asking, uuid)
+	if err != nil || st == "off" {
+		return "", err
 	}
-	if st == "off" {
-		return nil
-	}
-	deadline := time.Now().Add(wait) // the guest's time runs from the order on
-	if err := c.setPower(ctx, uuid, "ACPI_SHUTDOWN", "asking the guest to shut down"); refused(err) {
+	told := time.Now()
+	deadline := told.Add(wait) // the guest's time runs from the order on
+	if err := c.setPower(asking, uuid, "ACPI_SHUTDOWN", "asking the guest to shut down"); refused(err) {
 		c.logf("nutanix: %v; powering the VM off", err)
-	} else {
-		if err != nil {
-			c.logf("nutanix: %v; the guest may have been asked, and gets its time", err)
-		}
-		for {
-			if st, err = c.powerState(ctx, uuid); err == nil && st == "off" {
-				return nil
-			}
-			if !time.Now().Before(deadline) {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(powerPoll):
-			}
-		}
-		c.logf("nutanix: VM %s still runs %s after the shutdown request; powering it off", uuid, wait)
+		return c.cutFor(ctx, uuid, platform.CutUnasked)
+	} else if err != nil {
+		c.logf("nutanix: %v; the guest may have been asked, and gets its time", err)
 	}
+	for {
+		looked := time.Now()
+		if st, err = c.powerState(asking, uuid); err == nil && st == "off" {
+			return "", nil
+		}
+		took := time.Since(looked)
+		if !time.Now().Before(deadline) {
+			break
+		}
+		select {
+		case <-asking.Done():
+			return "", asking.Err()
+		case <-time.After(askonce.Ending(time.Since(told), powerPoll/5, powerPoll, took)):
+		}
+	}
+	if still != nil {
+		if gone, err := still(); gone || err != nil {
+			return "", err
+		}
+	}
+	c.logf("nutanix: VM %s still runs %s after the shutdown request; powering it off", uuid, wait)
+	return c.cutFor(ctx, uuid, platform.CutLate)
+}
+
+// cutFor is CutPower for a VM that was to shut down by itself: why goes back when
+// its power was cut.
+func (c *Client) cutFor(ctx context.Context, uuid, why string) (string, error) {
+	cut, err := c.CutPower(ctx, uuid)
+	if !cut {
+		why = ""
+	}
+	return why, err
+}
+
+// CutPower cuts the power of a VM. cut: that is why it is off; false: Prism
+// refused the order, and the VM had gone off by itself in that moment.
+func (c *Client) CutPower(ctx context.Context, uuid string) (cut bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
 	// What the VM shows counts: an order without an answer may have been carried
-	// out, and one for a VM that went off by itself in that moment is refused.
+	// out.
 	off := c.setPower(ctx, uuid, "OFF", "powering the VM off")
-	switch st, err = c.powerState(ctx, uuid); {
+	switch st, err := c.powerState(ctx, uuid); {
 	case err == nil && st == "off":
-		return nil
+		return !refused(off), nil
 	case off != nil:
-		return off
+		return false, off
 	case err != nil:
-		return err
+		return false, err
+	default:
+		return false, fmt.Errorf("nutanix: VM %s is %q after the power-off", uuid, st)
 	}
-	return fmt.Errorf("nutanix: VM %s is %q after the power-off", uuid, st)
+}
+
+// Load is what Prism shows of a VM's work. Only the first version of its API has
+// these figures.
+func (c *Client) Load(ctx context.Context, uuid string) (platform.Load, error) {
+	l := platform.NoLoad
+	var size struct {
+		Sockets num `json:"num_vcpus"`
+		Cores   num `json:"num_cores_per_vcpu"`
+	}
+	if _, err := c.call(ctx, "GET", v2Base, "/vms/"+url0(uuid), nil, nil, &size); err != nil {
+		return l, fmt.Errorf("nutanix: reading VM %s: %w", uuid, err)
+	}
+	if l.Of = int(size.Sockets); size.Cores > 1 {
+		l.Of *= int(size.Cores)
+	}
+	var v struct {
+		Stats map[string]interface{} `json:"stats"`
+	}
+	if _, err := c.call(ctx, "GET", v1Base, "/vms/"+url0(uuid), nil, nil, &v); err != nil {
+		return l, fmt.Errorf("nutanix: reading the figures of VM %s: %w", uuid, err)
+	}
+	figure := func(name string) float64 { // a text; "-1": it has none
+		if f, err := strconv.ParseFloat(strings.TrimSpace(fmt.Sprint(v.Stats[name])), 64); err == nil && f >= 0 {
+			return f
+		}
+		return -1
+	}
+	if ppm := figure("hypervisor_cpu_usage_ppm"); ppm >= 0 {
+		l.CPUs = ppm / 1e6 * float64(l.Of)
+	}
+	l.Writes = figure("controller_num_write_iops")
+	return l, nil
 }

@@ -8,6 +8,17 @@ type proc struct {
 	parent uint32 // the process that started it; by now perhaps another one with the same id
 }
 
+// onlyService: the service of each process, "" for a process with more than one.
+func onlyService(services map[uint32][]string) map[uint32]string {
+	out := map[uint32]string{}
+	for pid, names := range services {
+		if out[pid] = ""; len(names) == 1 {
+			out[pid] = names[0]
+		}
+	}
+	return out
+}
+
 // serviceSteps: how many parents are asked at most. Between a service and the
 // program that holds the port stand a wrapper, a shell and a launcher.
 const serviceSteps = 8

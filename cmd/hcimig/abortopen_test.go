@@ -52,3 +52,33 @@ func TestStopWhileTheSourceIsBeingOpened(t *testing.T) {
 		t.Fatalf("ended: %q", got)
 	}
 }
+
+// A copy that was stopped and releases its source itself is not one that hangs,
+// however long that takes: a real Hyper-V host merged a checkpoint of 2.7 GB for
+// 23 s (2026-12-26), the record warned that the copy "did not end within 20s",
+// and what the copy itself had to say at its end was never sent.
+func TestStoppedCopyMayReleaseItsSourceForLong(t *testing.T) {
+	const grace = 50 * time.Millisecond
+	stop := func(f func(p *passCtl)) (string, *passCtl) {
+		p := newPassCtl("j", 1)
+		p.setRelease(func() {})
+		p.abort()
+		releasing(true)
+		defer releasing(false)
+		go f(p)
+		return stopOutcome(p, grace, time.Hour, func() { t.Error("not opening") }), p
+	}
+	// It merges for several times the limit, and says so then.
+	if got, p := stop(func(p *passCtl) {
+		time.Sleep(5 * grace)
+		releasing(false)
+		time.Sleep(grace / 2) // its report goes out
+		close(p.done)
+	}); got != "ended" || p.isDetached() {
+		t.Errorf("a release that takes its time: %q, reported without the copy: %v", got, p.isDetached())
+	}
+	// Released, and the copy still does not end: a read that hangs.
+	if got, p := stop(func(p *passCtl) { time.Sleep(2 * grace); releasing(false) }); got != "released" || !p.isDetached() {
+		t.Errorf("a read that hangs after the release: %q", got)
+	}
+}

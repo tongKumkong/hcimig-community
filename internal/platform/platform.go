@@ -5,6 +5,12 @@
 // and nowhere else.
 package platform
 
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
 // Support levels.
 const (
 	Tested   = "tested"
@@ -40,7 +46,7 @@ const UntestedNote = "Untested: this way of reading the VM was built from the ve
 // Feature is one part of a route whose proof level is not the route's own:
 // the route is tested, this part of it is not (or the other way round).
 type Feature struct {
-	Route   string `json:"route"` // a Routes id
+	Route   string `json:"route"` // a Routes id, or LinuxOld
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Support string `json:"support"`
@@ -66,8 +72,26 @@ var Features = []Feature{
 		Support: Tested, Note: "Tested with ESXi 6.5 and vCenter 6.7, Windows and Linux VMs."},
 	{Route: "linux", ID: "write-tracking", Name: "Linux agent: reading only the areas written since the pass before (the kernel's block trace)",
 		Support: Tested, Note: "Tested with RHEL, Rocky and Oracle Linux 9, SLES 15 and 16, Ubuntu 22.04 and 24.04."},
+	{Route: LinuxOld, ID: "write-tracking", Name: "Linux agent, kernel before 3.10: reading only the areas written since the pass before (perf events of the kernel)",
+		Support: Untested, Note: "So far only run in an emulator, with the kernels of RHEL 6.7 to 6.10, SLES 11 SP4 and Debian 6, and with 3.0, 3.2 and 3.8."},
 	{Route: "image", ID: "unchanged-check", Name: "Machine started from the hcimig image: not reading again a disk whose write counters did not move",
 		Support: Tested, Note: "Tested with CentOS 3 to 5, Windows XP and Windows 10."},
+}
+
+// LinuxOld is the kind of a Linux with a kernel before 3.10 (Red Hat 6, SLES 11) where
+// it is about its record of what was written: that is made in another way there
+// (internal/track, perf_linux.go), has a setting of its own, and as long as it is
+// Untested nothing of it is begun unless a person switched it on.
+const LinuxOld = "linux-old"
+
+// LinuxOldOff: why nothing is recorded there, in the agent's log and the manager's.
+const LinuxOldOff = "that is switched off for a Linux with a kernel before 3.10 (the manager's settings, What later copies read)"
+
+// OldLinux: a kernel of this release ("2.6.32-754.el6.x86_64") is such a one.
+func OldLinux(release string) bool {
+	var major, minor int
+	n, _ := fmt.Sscanf(release, "%d.%d", &major, &minor)
+	return n == 2 && (major < 3 || major == 3 && minor < 10)
 }
 
 // Record mechanisms of a source (Feature.ID): what lets a pass skip reading
@@ -177,4 +201,64 @@ func IsUntested(id string) bool {
 func IsAgentless(id string) bool {
 	r, ok := Get(id)
 	return ok && r.Agentless
+}
+
+// Why the power of a source VM was cut that was told to shut down: its reader
+// says it, and the record of the cutover has it. A VM without one ended by
+// itself.
+const (
+	CutLate    = "late"    // its system had its time, and still ran
+	CutUnasked = "unasked" // its system could not be asked
+	CutOrdered = "ordered" // a person ordered it
+)
+
+// NotAsked is the error of a platform that did not ask a VM's system to shut
+// down: the system knows nothing of it, and runs on. After any other error of a
+// shutdown it may be at it.
+type NotAsked struct{ Err error }
+
+func (e NotAsked) Error() string { return e.Err.Error() }
+func (e NotAsked) Unwrap() error { return e.Err }
+
+// SaysNoWithin: a platform that does not ask a system says so in seconds. An order
+// to shut down that ends with an error after this long had been given to it.
+const SaysNoWithin = time.Minute
+
+// Load is what a platform shows of a VM's work. A figure is -1 where it does not
+// say.
+type Load struct {
+	CPUs   float64 // how many of its virtual processors are busy
+	Of     int     // how many it has
+	Writes float64 // how many writes its disks take in a second
+}
+
+// NoLoad: the platform shows nothing.
+var NoLoad = Load{CPUs: -1, Writes: -1}
+
+// Works: the system of the VM is at work. One that hangs has its clock and a
+// line in a log now and then: less than a quarter of one processor (of a large
+// VM: than one in a hundred of them) and less than five writes a second. A
+// Windows that installs updates while it shuts down, or a database that writes
+// out what it holds, is above one of the two on the slowest disk.
+func (l Load) Works() bool {
+	idle := 0.25
+	if n := float64(l.Of) / 100; n > idle {
+		idle = n
+	}
+	return l.CPUs >= idle || l.Writes >= 5
+}
+
+// Known: the platform shows at least one of them.
+func (l Load) Known() bool { return l.CPUs >= 0 || l.Writes >= 0 }
+
+// String is for the record: "processors 22% busy, 85 writes a second".
+func (l Load) String() string {
+	var say []string
+	if l.CPUs >= 0 && l.Of > 0 {
+		say = append(say, fmt.Sprintf("processors %.0f%% busy", 100*l.CPUs/float64(l.Of)))
+	}
+	if l.Writes >= 0 {
+		say = append(say, fmt.Sprintf("%.0f writes a second", l.Writes))
+	}
+	return strings.Join(say, ", ")
 }

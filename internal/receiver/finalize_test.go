@@ -70,7 +70,7 @@ echo "##hcimig step=cleanup status=start"
 echo "[finalize] finished with 1 warning(s)"
 `), 0o700)
 	l := trace.New(trace.Options{Stderr: io.Discard})
-	f := FinalizeCommandT(script, nil)
+	f := FinalizeCommandT(script, nil, nil)
 	human, err := f(l.With("j", 2), &inventory.Machine{}, []transfer.TargetInfo{{Disk: 0, Device: "/dev/sda", Size: 1 << 30}}, nil)
 	if err != nil {
 		t.Fatal(err)

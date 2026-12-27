@@ -3,6 +3,8 @@ package hyperv
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -190,6 +192,55 @@ func TestInventoryNoteForAVolume(t *testing.T) {
 	}
 }
 
+// A volume can lie in a virtual disk file that is mounted on the host. On such a
+// volume a request got lost in Windows' own driver twice while a copy read the
+// disk (a real host, 2026-12-26), and the VM stood still until the host was
+// restarted. Said where the machine is added, not when it has happened.
+func TestAVolumeInsideAVirtualDiskFileIsSaid(t *testing.T) {
+	f := newFake(t, 3, "Running")
+	f.drives = []map[string]interface{}{
+		f.drive("SCSI", 0, 0, `D:\VMs\erp-hv\data-boot.vhdx`, 2<<20),
+		f.drive("SCSI", 0, 1, `T:\vms\erp-hv\data.vhdx`, 3<<20),
+		f.drive("SCSI", 0, 2, `T:\vms\erp-hv\log.vhdx`, 3<<20),
+	}
+	c := spaceClient(f, &opener{}, &fakeVolumes{free: map[string]int64{`D:\`: 400 * hvGiB, `T:\`: 400 * hvGiB}, total: 1000 * hvGiB})
+	var asked []string
+	c.cfg.VolumeInFile = func(root string) bool { asked = append(asked, root); return root == `T:\` }
+	said := func() (out []string) {
+		m, err := c.Inventory(context.Background(), vmID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range m.Notes {
+			if strings.Contains(n, "virtual disk file") {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	want := `The volume "T:\" is a virtual disk file itself, mounted on this host. A running VM on it can stand still while it is copied, until the host is restarted. Move the VM's files to an ordinary volume first, or use the agent inside the VM`
+	if got := said(); len(got) != 1 || got[0] != want {
+		t.Fatalf("notes: %q", got)
+	}
+	if len(asked) != 2 {
+		t.Errorf("each volume is asked once: %q", asked)
+	}
+	// The page knows the sentence, so that it is there in Thai too.
+	page, err := os.ReadFile(filepath.Join("..", "manager", "web", "i18n.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := "'ms.hvInFile': '" + strings.NewReplacer(`T:\`, "{vol}", "'", `\'`).Replace(want) + "',"
+	if !strings.Contains(string(page), row) || strings.Count(string(page), "'ms.hvInFile': '") != 2 {
+		t.Errorf("i18n.js does not hold it in both languages: %s", row)
+	}
+	// Nothing stands still when the VM is off.
+	f.state = "Off"
+	if got := said(); len(got) != 0 {
+		t.Fatalf("a VM that is off: %q", got)
+	}
+}
+
 // A VM without change tracking gets a standard checkpoint, and that writes the
 // VM's memory to the folder for checkpoint files at once: the system drive of
 // the host, unless somebody moved it. Nobody looked at that volume.
@@ -243,6 +294,108 @@ func TestRoomForTheMemoryOfAStandardCheckpoint(t *testing.T) {
 		}
 		if c.sharesDisk && (len(s.SpaceBefore()) != 1 || s.SpaceBefore()[0].Free != 492*hvGiB) {
 			t.Errorf("%s: what the forecast starts from: %+v", c.what, s.SpaceBefore())
+		}
+	}
+}
+
+// What the removal of the checkpoint can need: a disk file that grows on demand
+// gets larger by up to the size of the checkpoint's file, as far as it is not at
+// its full size yet. Only where the next copy can go on from here: elsewhere
+// it would begin at the first block, and a final copy is not ended for it.
+func TestSpaceSaysWhatTheMergeCanNeed(t *testing.T) {
+	const boot = `D:\VMs\erp-hv\data-boot.vhdx`
+	size := func(files map[string]int64) func(string) (int64, error) {
+		return func(p string) (int64, error) {
+			if n, ok := files[p]; ok {
+				return n, nil
+			}
+			if strings.HasSuffix(p, ".avhdx") {
+				p = p[:strings.LastIndex(p, "_")] + ".avhdx"
+			}
+			if n, ok := files[p]; ok {
+				return n, nil
+			}
+			return 0, errors.New("not found")
+		}
+	}
+	const data, dataCP, bootCP = `D:\VMs\erp-hv\data.vhdx`, `D:\VMs\erp-hv\data.avhdx`, `D:\VMs\erp-hv\data-boot.avhdx`
+	for _, c := range []struct {
+		what    string
+		version string
+		final   bool
+		files   map[string]int64 // KiB
+		want    int64
+	}{
+		{"both files grow on demand", "9.0", false, map[string]int64{data: 1000, dataCP: 700, boot: 500, bootCP: 300}, 1000},
+		{"one has little left to grow, one is at its full size", "9.0", false, map[string]int64{data: 3<<10 - 100, dataCP: 700, boot: 2<<10 + 4, bootCP: 300}, 100},
+		{"the size of one is not known", "9.0", false, map[string]int64{data: 1000, dataCP: 700, bootCP: 300}, 700},
+		{"no change tracking: the next copy would begin at the first block", "5.0", false, map[string]int64{data: 1000, dataCP: 700, boot: 500, bootCP: 300}, 0},
+		{"a final copy", "9.0", true, map[string]int64{data: 1000, dataCP: 700, boot: 500, bootCP: 300}, 0},
+	} {
+		r := newRCTFake(t, "Running")
+		r.vm["version"] = c.version
+		cl := rctClient(r, t.TempDir())
+		v := &fakeVolumes{free: map[string]int64{`D:\`: 400 * hvGiB}, total: 1000 * hvGiB}
+		for f := range c.files {
+			c.files[f] <<= 10
+		}
+		cl.cfg.VolumeSpace, cl.cfg.FileSize = v.look, size(c.files)
+		s, err := cl.Open(context.Background(), vmID, Options{Job: "job-a", Final: c.final, Space: &spaceguard.Config{}})
+		if err != nil {
+			t.Fatalf("%s: %v", c.what, err)
+		}
+		st, err := s.Space()
+		s.Close()
+		if err != nil || len(st) != 1 || st[0].Free != 400*hvGiB || st[0].Merge != c.want<<10 {
+			t.Errorf("%s: %+v %v, want %d KiB", c.what, st, err, c.want)
+		}
+		if b := s.SpaceBefore(); len(b) != 1 || b[0].Merge != 0 {
+			t.Errorf("%s: before there is a checkpoint: %+v", c.what, b)
+		}
+	}
+}
+
+// What the last merge did not make the disk's file grow by, the VM had written
+// over older data. It is taken to do so again, and only what goes beyond that
+// can need room.
+func TestWhatAMergeNeededIsKnownToTheNextCopy(t *testing.T) {
+	type copied struct{ holds, wants, grew int64 } // KiB: its checkpoint; what the merge can need; what it needed
+	for _, c := range []struct {
+		what   string
+		copies []copied
+	}{
+		{"a database writes the same blocks again, also after a copy that broke off at once", []copied{{700, 700, 0}, {100, 0, 0}, {700, 0, 0}}},
+		{"a little of it was new, and then more", []copied{{700, 700, 100}, {900, 300, 0}}},
+		{"all of it is new each time", []copied{{700, 700, 700}, {700, 700, 700}}},
+		{"it writes over what it has, and then only new data", []copied{{700, 700, 0}, {700, 0, 700}, {700, 700, 0}}},
+		{"the merge of another program came between", []copied{{700, 700, 1100}, {600, 600, 0}}},
+		{"the file was made smaller since: nothing can be told", []copied{{700, 700, -200}, {700, 700, 0}}},
+	} {
+		cl := rctClient(newRCTFake(t, "Running"), t.TempDir())
+		v := &fakeVolumes{free: map[string]int64{`D:\`: 400 * hvGiB}, total: 1000 * hvGiB}
+		own, holds := int64(1000), int64(0)
+		cl.cfg.VolumeSpace = v.look
+		cl.cfg.FileSize = func(p string) (int64, error) {
+			switch {
+			case strings.Contains(p, "boot"):
+				return 0, errors.New("not looked at here")
+			case strings.HasSuffix(p, ".avhdx"):
+				return holds << 10, nil
+			}
+			return own << 10, nil
+		}
+		for i, n := range c.copies {
+			holds = n.holds
+			s, err := cl.Open(context.Background(), vmID, Options{Job: "job-a", Space: &spaceguard.Config{}})
+			if err != nil {
+				t.Fatalf("%s: copy %d: %v", c.what, i+1, err)
+			}
+			st, err := s.Space()
+			if err != nil || len(st) != 1 || st[0].Merge != n.wants<<10 {
+				t.Errorf("%s: copy %d: %+v %v, want %d KiB", c.what, i+1, st, err, n.wants)
+			}
+			s.Close()
+			own += n.grew
 		}
 	}
 }

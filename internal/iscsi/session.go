@@ -40,6 +40,22 @@ func (e *LostError) Error() string {
 
 func (e *LostError) Unwrap() error { return e.Err }
 
+// BrokenError: one command ended several connections, one after the other, though
+// each new login worked. Perhaps the target cannot answer it, perhaps what serves
+// the session is in trouble.
+type BrokenError struct {
+	Op    string
+	LUN   uint64
+	Tries int
+	Err   error // the last
+}
+
+func (e *BrokenError) Error() string {
+	return fmt.Sprintf("iscsi: %s on LUN %d ended %d connections, one after the other: %v", e.Op, e.LUN, e.Tries, e.Err)
+}
+
+func (e *BrokenError) Unwrap() error { return e.Err }
+
 // The pauses between two logins of a lost session grow from reloginStep to
 // reloginStepMax.
 var reloginStep = time.Second
@@ -279,7 +295,7 @@ func (s *Session) exec(ctx context.Context, lun uint64, cdb []byte, buf []byte) 
 			return t, err
 		}
 		if try == cmdTries {
-			return nil, fmt.Errorf("iscsi: %s on LUN %d ended %d connections, one after the other: %w", opName(cdb), lun, try, err)
+			return nil, &BrokenError{Op: opName(cdb), LUN: lun, Tries: try, Err: err}
 		}
 		if c, err = s.reconnect(ctx, c, err); err != nil {
 			return nil, err

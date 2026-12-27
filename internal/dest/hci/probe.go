@@ -10,8 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/compat"
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -28,6 +30,8 @@ type ProbeOptions struct {
 	// and deletes it.
 	Deep  bool
 	Trace *trace.Logger
+	// Nets is told what the networks hand to a card (Options.Carries), once they were read.
+	Nets func(map[string]*inventory.Carries)
 }
 
 // An HCI is only used to create VMs, so every check whose failure stops
@@ -61,11 +65,12 @@ func Probe(o ProbeOptions) *compat.Report {
 		Blocks: "nothing can be created on this HCI",
 		Fix:    "check the address, the user name and the password (an account with two-factor sign-in cannot be used)"},
 		func(ck *compat.Check) error {
-			cl, err := LoginTraced(o.URL, o.User, o.Password, o.Thumbprint, o.Trace)
+			began := time.Now()
+			cl, _, err := SignIn(o.URL, o.User, o.Password, o.Thumbprint, o.Trace)
 			if err != nil {
 				return err
 			}
-			c = cl
+			c = cl.sharing(askonce.Since(began))
 			ck.Detail = "signed in as " + o.User + " (session token received)"
 			return nil
 		})
@@ -216,25 +221,27 @@ func Probe(o ProbeOptions) *compat.Report {
 		})
 	}
 
-	var net *network
+	var net, copyNet *network
 	ns := compat.Spec{ID: "networks", Title: "Networks (edges and virtual switches)", Core: true, Needs: []string{compat.NeedCreate},
 		Blocks: "no VM can be created: its network card has nothing to connect to",
 		Fix:    "choose one of the listed networks in the destination"}
 	if !skip(ns) {
 		rn.Run(ns, func(ck *compat.Check) error {
 			var ev struct {
-				List []struct{ ID, Name string } `json:"evswitches"`
+				List []edgeSwitch `json:"evswitches"`
 			}
-			if err := c.call("GET", "/vapi/extjs/network/v1.0/evswitches", nil, &ev); err != nil {
+			if err := c.call("GET", pathEdges, nil, &ev); err != nil {
 				return fmt.Errorf("listing edges: %v", err)
 			}
 			var vg struct {
-				List []struct {
-					ID string `json:"id"`
-				} `json:"vlan_groups"`
+				List []vlanGroup `json:"vlan_groups"`
 			}
-			if err := c.call("GET", "/vapi/extjs/network/v1.1/vlan-groups", nil, &vg); err != nil {
+			if err := c.call("GET", pathGroups, nil, &vg); err != nil {
 				return fmt.Errorf("listing port groups: %v", err)
+			}
+			if o.Nets != nil {
+				_, k := edgeNets(ev.List, vg.List)
+				o.Nets(k)
 			}
 			sw, err := c.switches()
 			if err != nil {
@@ -258,7 +265,13 @@ func Probe(o ProbeOptions) *compat.Report {
 				return err
 			}
 			net = n
+			if copyNet, err = d.copyNet(c); err != nil {
+				return err
+			}
 			ck.Detail += fmt.Sprintf("; %q found", want)
+			if copyNet != nil {
+				ck.Detail += fmt.Sprintf("; %q found for the copies", p["copy_network"])
+			}
 			return nil
 		})
 	}
@@ -279,7 +292,7 @@ func Probe(o ProbeOptions) *compat.Report {
 					Name string `json:"name"`
 				} `json:"isos"`
 			}
-			if err := c.call("GET", "/vapi/json/vtpstorage/isolist", url.Values{"vm_storeid": {st.ID}}, &stores); err != nil {
+			if err := c.call("GET", pathImages, url.Values{"vm_storeid": {st.ID}}, &stores); err != nil {
 				return fmt.Errorf("listing ISO images: %v", err)
 			}
 			n, usable := 0, 0
@@ -326,7 +339,7 @@ func Probe(o ProbeOptions) *compat.Report {
 	case st == nil:
 		rn.Skip(vc, "needs a datastore")
 	default:
-		deep(rn, d, c, st, net, vc)
+		deep(rn, d, c, &plan{st: st, net: net, copy: copyNet, iso: "none,media=cdrom"}, vc)
 	}
 	return rn.Done()
 }
@@ -336,7 +349,8 @@ func Probe(o ProbeOptions) *compat.Report {
 // its disk and CD drive are empty), powers it off and deletes it. The
 // delete is always attempted, also after a failure; a VM that could not
 // be removed is named in the report.
-func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s compat.Spec) {
+func deep(rn *compat.Runner, d *driver, c *Client, p *plan, s compat.Spec) {
+	st, net := p.st, p.net
 	b := make([]byte, 4)
 	rand.Read(b)
 	name := "hcimig-check-" + hex.EncodeToString(b)
@@ -345,7 +359,6 @@ func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s 
 	rn.Run(s, func(ck *compat.Check) (err error) {
 		spec := &dest.VMSpec{Name: name, OS: "linux", CPUs: 1, MemoryMB: 512, DiskMB: []int64{1024}, Firmware: "bios", DiskBus: "virtio"} // VirtIO, as the VMs of a migration are created
 		list, err := c.policies(st.ID)
-		p := &plan{st: st, net: net, iso: "none,media=cdrom"}
 		if p.policy, err = st.policy(list, err, d.p["storage_policy"]); err != nil {
 			return err
 		}
@@ -410,6 +423,13 @@ func deep(rn *compat.Runner, d *driver, c *Client, st *storage, net *network, s 
 			return fmt.Errorf("editing it (the change a cutover makes for a Windows system: Windows guest type, IDE disk): %v", eerr)
 		}
 		steps = append(steps, "edited as for a Windows system (IDE)")
+		if vm.CopyMAC != "" { // what the switch does with it
+			if d.copyCardOut(c, vm, "no", "boot.switch-to-disk"); vm.CopyNote == "" {
+				steps = append(steps, "the network card for the copy taken out")
+			} else {
+				steps = append(steps, "HCI kept the network card for the copy: after a cutover it is disconnected, and has to be removed by hand")
+			}
+		}
 		// The network card of a system without the VirtIO network driver:
 		// from the copy's VirtIO to e1000, the VM powered off (BootDisk,
 		// nicModels). Not a failure of the destination when refused: the

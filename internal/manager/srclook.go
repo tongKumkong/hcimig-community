@@ -674,14 +674,14 @@ func (m *Manager) srcOffWord(j *Job, net bool) string {
 	if t := j.SrcOffSaid; t != nil {
 		said = " at " + clockAt(*t)
 	}
+	was := j.offBefore()
 	if j.GroupWait != nil && j.srcLooked == nil && j.srcLookUnsure == "" {
 		// Its application group tells its sources in order; its new VM
 		// starts later, in its tier's turn (srcLookBeforeStart).
-		what := "shut down"
 		if net {
-			what = "taken off the network"
+			was = "was taken off the network before the final copy" + said + ", as chosen"
 		}
-		return "the source was " + what + " before the final copy" + said + ", as chosen; its platform is asked again whether it is still " + offState(j) + " right before its new VM is started, in its tier's turn"
+		return "the source " + was + "; its platform is asked again whether it is still " + offState(j) + " right before its new VM is started, in its tier's turn"
 	}
 	if net {
 		switch {
@@ -694,9 +694,9 @@ func (m *Manager) srcOffWord(j *Job, net bool) string {
 	}
 	switch {
 	case j.srcLooked != nil:
-		return "the source is off: its platform said so at " + clockAt(j.srcLooked.At) + ". It was shut down before the final copy" + said + ", as chosen, so nothing was written on it after what the new VM holds"
+		return "the source is off: its platform said so at " + clockAt(j.srcLooked.At) + ". It " + was + ", so nothing was written on it after what the new VM holds"
 	case j.srcLookUnsure != "":
-		return "the source was shut down before the final copy" + said + ", as chosen; that it is still off could not be confirmed (" + j.srcLookUnsure + "), and a person let the cutover go on"
+		return "the source " + was + "; that it is still off could not be confirmed (" + j.srcLookUnsure + "), and a person let the cutover go on"
 	}
-	return "the source is off: it was shut down before the final copy" + said + ", as chosen, and " + m.goesOnWords(j) + ", so nothing was written on it after what the new VM holds"
+	return "the source is off: it " + was + ", and " + m.goesOnWords(j) + ", so nothing was written on it after what the new VM holds"
 }

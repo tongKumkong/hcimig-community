@@ -17,6 +17,7 @@ import (
 	"time"
 	"unsafe"
 
+	"hcimig/internal/platform"
 	"hcimig/internal/transfer"
 )
 
@@ -200,22 +201,34 @@ func TestRealKernelWithoutKernelFilter(t *testing.T) {
 	realKernelRun(t)
 }
 
-func realKernelRun(t *testing.T) {
+// realKernel skips where nothing can be traced. instances: where the kernel has
+// its tracing instances; "" for one that has only perf events (perf_linux.go).
+func realKernel(t *testing.T) (instances string) {
+	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
 	}
+	root, _, err := findTracefs(Config{})
+	if err == nil {
+		return filepath.Join(root, "instances")
+	}
+	if _, perr := os.Stat("/proc/sys/kernel/perf_event_paranoid"); perr != nil || !platform.OldLinux(readTrim("/proc/sys/kernel/osrelease")) {
+		t.Skipf("no tracefs: %v", err)
+	}
+	return ""
+}
+
+func realKernelRun(t *testing.T) {
+	instances := realKernel(t)
 	rel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
 	t.Logf("kernel %s", strings.TrimSpace(string(rel)))
 	name, node, partNode := testDisk(t)
 
-	// A leftover of a run that crashed is removed and made again.
-	root, _, err := findTracefs(Config{})
-	if err != nil {
-		t.Skipf("no tracefs: %v", err)
+	if instances != "" { // a leftover of a run that crashed is removed and made again
+		os.Mkdir(filepath.Join(instances, "hcimig-test"), 0o700)
 	}
-	os.Mkdir(filepath.Join(root, "instances", "hcimig-test"), 0o700)
 
-	tr, err := Start(Config{Instance: "hcimig-test", Logf: t.Logf})
+	tr, err := Start(Config{PerfEvents: true, Instance: "hcimig-test", Logf: t.Logf})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -289,13 +302,15 @@ func realKernelRun(t *testing.T) {
 	if e, err := tr.Since(name, t2); err != nil || len(e) != 0 {
 		t.Fatalf("a generation without writes: %v %v", e, err)
 	}
-	inst := filepath.Join(root, "instances", "hcimig-test")
 	if err := tr.Close(); err != nil {
 		t.Fatal(err)
 	}
 	closed = true
-	if _, err := os.Stat(inst); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(instances, "hcimig-test")); instances != "" && !os.IsNotExist(err) {
 		t.Fatalf("the instance is still there after Close: %v", err)
+	}
+	if n := perfFiles(); n != 0 {
+		t.Fatalf("%d perf events are still there after Close", n)
 	}
 }
 
@@ -303,15 +318,9 @@ func realKernelRun(t *testing.T) {
 // the disk, the buffer grows while something keeps writing, and the record goes
 // on. Current kernels record nothing while they enlarge a buffer.
 func TestRealKernelAfterALoss(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root")
-	}
+	instances := realKernel(t)
 	name, node, _ := testDisk(t)
-	root, _, err := findTracefs(Config{})
-	if err != nil {
-		t.Skipf("no tracefs: %v", err)
-	}
-	tr, err := Start(Config{Instance: "hcimig-test", BufferKB: 8, Logf: t.Logf})
+	tr, err := Start(Config{PerfEvents: true, Instance: "hcimig-test", BufferKB: 8, Logf: t.Logf})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -365,11 +374,20 @@ func TestRealKernelAfterALoss(t *testing.T) {
 	cut()
 	close(stop)
 	<-done
-	if _, err := tr.Since(name, t1); err == nil || !strings.Contains(err.Error(), "lost") {
+	why := "lost"
+	if tr.k.old() {
+		why = "did not show every write"
+	}
+	if _, err := tr.Since(name, t1); err == nil || !strings.Contains(err.Error(), why) {
 		t.Fatalf("events were lost: %v", err)
 	}
 	var kb int // the kernel rounds up
-	if fmt.Sscan(readTrim(filepath.Join(root, "instances", "hcimig-test", "buffer_size_kb")), &kb); kb < 32 {
+	if p, ok := tr.k.(*perfTrace); ok {
+		kb = p.kb
+	} else {
+		fmt.Sscan(readTrim(filepath.Join(instances, "hcimig-test", "buffer_size_kb")), &kb)
+	}
+	if kb < 32 {
 		t.Fatalf("the buffer has %d KiB for each CPU, want 32", kb)
 	}
 	cut() // the writer went on during the cut before: this generation may lack events too
@@ -389,14 +407,9 @@ func TestRealKernelAfterALoss(t *testing.T) {
 // in the areas up to that cut. The other passes cut and copy while the
 // writer runs, so writes also fall during and across cuts.
 func TestRealKernelCopyWhileWriting(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root")
-	}
-	if _, _, err := findTracefs(Config{}); err != nil {
-		t.Skipf("no tracefs: %v", err)
-	}
+	realKernel(t)
 	name, node, partNode := testDisk(t)
-	tr, err := Start(Config{Instance: "hcimig-test", Logf: t.Logf})
+	tr, err := Start(Config{PerfEvents: true, Instance: "hcimig-test", Logf: t.Logf})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -536,14 +549,9 @@ func TestRealKernelCopyWhileWriting(t *testing.T) {
 // holds the writes up to some moment and none after it: read out of it, the
 // numbers of the writes have no gap. How long a step takes is logged.
 func TestRealKernelStepsShowOneMoment(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root")
-	}
-	if _, _, err := findTracefs(Config{}); err != nil {
-		t.Skipf("no tracefs: %v", err)
-	}
+	realKernel(t)
 	name, node, _ := testDisk(t)
-	tr, err := Start(Config{Instance: "hcimig-test", Logf: t.Logf})
+	tr, err := Start(Config{PerfEvents: true, Instance: "hcimig-test", Logf: t.Logf})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}

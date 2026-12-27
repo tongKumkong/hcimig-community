@@ -32,7 +32,8 @@ func rcvSays(rcv *Node, phase, lastErr string) {
 // The reader enrolls again during a cutover's final pass: the pass ends
 // with the cause and is tried again by itself.
 func TestPassWatchReaderRestarted(t *testing.T) {
-	m, j, _, _ := watchSetup(t, true)
+	m, j, src, _ := watchSetup(t, true)
+	pollAs(t, m, src, "", &NodeRuns{}) // it has the order
 	if _, err := m.register(&RegisterReq{ID: "s", Secret: "a", Kind: "agent", Name: "src"}, "192.0.2.77"); err != nil {
 		t.Fatal(err)
 	}
@@ -254,5 +255,41 @@ func TestPassWatchSaysThatAFinalCopyWaitsForItsSource(t *testing.T) {
 	}
 	if err := m.stopPass(j); err != errReleasing || j.Stopping != nil {
 		t.Fatalf("a stop while the source is released: %v", err)
+	}
+}
+
+// A final copy that stands still under a reader of an older release, which does not
+// say what it runs: a person is told how to go on. Nobody is told so while the copy
+// is young, while the system is adapted, or where the reader's word would end it.
+func TestPassWatchSaysHowToEndACopyWhoseEndWasLost(t *testing.T) {
+	for name, c := range map[string]struct {
+		final  bool
+		still  time.Duration
+		reader func(j *Job, src *Node)
+		told   bool
+	}{
+		"an older reader":                       {true, 20 * time.Minute, nil, true},
+		"not for long":                          {true, 5 * time.Minute, nil, false},
+		"a copy before the cutover":             {false, 20 * time.Minute, nil, false},
+		"a reader that says what it runs":       {true, 20 * time.Minute, func(j *Job, src *Node) { src.runs = &NodeRuns{Job: j.ID, Pass: j.PassNo} }, false},
+		"the new VM prepares the copied system": {true, 20 * time.Minute, func(j *Job, _ *Node) { j.Progress = &transfer.Progress{Phase: "finalizing"} }, false},
+	} {
+		m, j, src, rcv := watchSetup(t, c.final)
+		m.mu.Lock()
+		j.Passes[len(j.Passes)-1].Start = time.Now().Add(-c.still)
+		rcvSays(rcv, "syncing", "")
+		if c.reader != nil {
+			c.reader(j, src)
+		}
+		m.passWatchTick()
+		if h := j.Heard; h == nil || h.Stop != c.told || strings.Contains(h.Text, "stop this copy and cut over again") != c.told {
+			t.Errorf("%s: %+v", name, h)
+		}
+		if c.told {
+			if err := m.stopPass(j); err != nil {
+				t.Errorf("%s: it cannot be done: %v", name, err)
+			}
+		}
+		m.mu.Unlock()
 	}
 }

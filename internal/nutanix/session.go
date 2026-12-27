@@ -16,6 +16,7 @@ import (
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/iscsi"
+	"hcimig/internal/platform"
 	"hcimig/internal/spaceguard"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
@@ -54,7 +55,8 @@ type Options struct {
 	// about stays (the pass may be run again with the same token); it goes
 	// with Client.RemoveKept when the VM is no longer read.
 	LastPass bool
-	// NoISCSI: read through the image download only, never over iSCSI.
+	// NoISCSI: read through the image download only, never over iSCSI, which has no
+	// encryption (manager.Command.EncryptedOnly).
 	NoISCSI bool
 	// ISCSIDial connects to an iSCSI portal or the controller VM it hands
 	// the session to (tests, tunnels); nil dials TCP directly.
@@ -90,6 +92,14 @@ func nameOwner(name, prefix string) string {
 	return ""
 }
 
+// Way: how the disks are read.
+func (s *Session) Way() platform.Way {
+	if s.clear {
+		return platform.Way{How: platform.WayISCSI, Clear: true, From: s.iscsiAt}
+	}
+	return platform.Way{How: platform.WayHTTPS}
+}
+
 // OtherManagerError: the VM has a snapshot or image of another manager.
 type OtherManagerError struct{ VM, Object, Owner string }
 
@@ -104,6 +114,8 @@ func (e *OtherManagerError) Error() string {
 type Session struct {
 	Machine *inventory.Machine
 	Disks   []transfer.SourceDisk
+	// WasOff: the VM was off when it was read, before its snapshot.
+	WasOff bool
 
 	c       *Client
 	vm      string
@@ -119,6 +131,7 @@ type Session struct {
 	// pdRoute: this pass reads a snapshot of protection domain pd (pd.go).
 	pdRoute     bool
 	iscsiAt     string     // where the volume groups are reached (iscsiAddress)
+	clear       bool       // the disks are read from there
 	pd          string     // the protection domain read through
 	pdForeign   bool       // pd is the VM's own domain, not hcimig's (PDExisting)
 	vmAlone     bool       // snap is one of this VM alone, not of pd (vmsnap.go)
@@ -285,11 +298,8 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		s.spaceDisks = v.disks
 	}
 	m := v.machine()
-	if c.upgrading(sctx) {
-		n := "the cluster is being upgraded: its controller VMs restart one after the other, and a copy waits for each of them. Wait for the end of the upgrade before the cutover"
-		logf("nutanix: %s", n)
-		m.Notes = append(m.Notes, n)
-	}
+	upgrading := make(chan bool, 1)
+	go func() { upgrading <- c.upgrading(sctx) }() // side by side with the lists of removeLeftovers
 
 	// 1. Snapshot (after removing our own leftovers).
 	stamp := o.Now().UTC().Format("20060102T150405Z")
@@ -309,10 +319,15 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 	if o.TrackChanges {
 		keepN = maxKept
 	}
-	n, kept, other := c.removeLeftovers(sctx, vm, s.snap.name, mine, keepN, c.confirmed(vm, o.Owner), o.Owner, logf, sp, o.TaskTimeout)
+	n, kept, other := c.removeLeftovers(sctx, v, vm, s.snap.name, mine, keepN, c.confirmed(vm, o.Owner), o.Owner, logf, sp, o.TaskTimeout)
 	if other != nil {
 		other.VM = v.cfg.Name
 		return nil, sp.End(other)
+	}
+	if <-upgrading {
+		n := "the cluster is being upgraded: its controller VMs restart one after the other, and a copy waits for each of them. Wait for the end of the upgrade before the cutover"
+		logf("nutanix: %s", n)
+		m.Notes = append(m.Notes, n)
 	}
 	if n != "" {
 		m.Notes = append(m.Notes, n)
@@ -372,7 +387,8 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		} else {
 			disks = pdDisks
 			s.kept, s.track = pdKept, true
-			route = fmt.Sprintf("iSCSI from temporary volume groups of snapshot %s %s (Data Services IP %s)", s.snap.uuid, s.snap.of(), s.iscsiAt)
+			s.clear = true
+			route = fmt.Sprintf("iSCSI, which is not encrypted, from temporary volume groups of snapshot %s %s (Data Services IP %s)", s.snap.uuid, s.snap.of(), s.iscsiAt)
 			if !s.vmAlone {
 				sp.Set("protection_domain", s.pd)
 			}
@@ -447,10 +463,10 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		// 4. Read the disks: over iSCSI from a volume group of the snapshot
 		// (vg.go) when that works, else through one temporary image per disk.
 		if o.NoISCSI {
-			route = "the image download (iSCSI turned off for this reader)"
+			route = "the image download over HTTPS (this connection is read encrypted only, and iSCSI is not)"
 		} else if vd, err := s.openVGs(sctx, o, v, snap, snapDisks, m.Disks); err == nil {
-			disks = vd
-			route = fmt.Sprintf("iSCSI from temporary volume groups (Data Services IP %s)", s.iscsiAt)
+			disks, s.clear = vd, true
+			route = fmt.Sprintf("iSCSI, which is not encrypted, from temporary volume groups (Data Services IP %s)", s.iscsiAt)
 		} else {
 			if sctx.Err() != nil {
 				return nil, sctx.Err()
@@ -527,7 +543,7 @@ func (c *Client) OpenContext(ctx context.Context, vm string, o Options) (*Sessio
 		dd.info = di
 		s.Disks = append(s.Disks, dd)
 	}
-	if strings.EqualFold(v.cfg.PowerState, "OFF") {
+	if s.WasOff = strings.EqualFold(v.cfg.PowerState, "OFF"); s.WasOff {
 		m.Notes = append(m.Notes, "VM is powered off; it was still read from a snapshot, so starting it meanwhile is harmless")
 	}
 	if s.pdRoute {
@@ -833,10 +849,21 @@ func (s *Session) Close() error {
 	return s.err
 }
 
-func (s *Session) cleanup() error {
-	s.closeISCSI() // before the volume groups are closed for it
+// Takes names what Close deletes on the cluster.
+func (s *Session) Takes() []inventory.Left {
 	s.objMu.Lock()
-	var objs []*object
+	defer s.objMu.Unlock()
+	objs, _ := s.goes()
+	var l []inventory.Left
+	for _, o := range objs {
+		l = append(l, o.left())
+	}
+	return l
+}
+
+// goes: what cleanup deletes, the images and volume groups first; so many they
+// are. s.objMu held.
+func (s *Session) goes() (objs []*object, images int) {
 	for _, o := range s.vgs {
 		if o.sent && !o.gone {
 			objs = append(objs, o)
@@ -847,7 +874,7 @@ func (s *Session) cleanup() error {
 			objs = append(objs, o)
 		}
 	}
-	nImages := len(objs)
+	images = len(objs)
 	if s.snap.sent && !s.snap.gone && !s.keep {
 		objs = append(objs, &s.snap) // images first: they were cloned from it
 	}
@@ -862,6 +889,13 @@ func (s *Session) cleanup() error {
 			}
 		}
 	}
+	return objs, images
+}
+
+func (s *Session) cleanup() error {
+	s.closeISCSI() // before the volume groups are closed for it
+	s.objMu.Lock()
+	objs, nImages := s.goes()
 	keep := s.keep
 	s.objMu.Unlock()
 	if keep {
@@ -1070,11 +1104,34 @@ func (c *Client) listImages(ctx context.Context) ([]imageDTO, error) {
 // returned, newest first: the snapshots earlier passes kept to compare with
 // (Options.TrackChanges). prefer (a snapshot uuid) is among them when it is
 // there; the rest are the newest.
-func (c *Client) removeLeftovers(ctx context.Context, vm, current string, mine map[string]bool, keepN int, prefer, owner string, logf func(string, ...interface{}), sp *trace.Span, timeout time.Duration) (string, []*object, *OtherManagerError) {
+//
+// v is what a copy has read of the VM just now, its list of volume groups with
+// it (nil: that list is read here).
+func (c *Client) removeLeftovers(ctx context.Context, v *vmInfo, vm, current string, mine map[string]bool, keepN int, prefer, owner string, logf func(string, ...interface{}), sp *trace.Span, timeout time.Duration) (string, []*object, *OtherManagerError) {
 	prefix := NamePrefix(vm)
 	var objs []*object
 	var problems []string
+	var (
+		wg         sync.WaitGroup
+		snaps      []snapshotDTO
+		vgs        []vgDTO
+		serr, verr error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		snaps, serr = c.listSnapshots(ctx, vm)
+	}()
+	go func() {
+		defer wg.Done()
+		if v != nil {
+			vgs, verr = v.vgs, v.vgErr
+		} else {
+			vgs, verr = c.listVGs(ctx)
+		}
+	}()
 	imgs, err := c.listImages(ctx)
+	wg.Wait()
 	if err != nil {
 		problems = append(problems, err.Error())
 	}
@@ -1091,9 +1148,8 @@ func (c *Client) removeLeftovers(ctx context.Context, vm, current string, mine m
 		}
 		objs = append(objs, &object{kind: "image", name: im.Name, uuid: im.UUID, found: true, sent: true})
 	}
-	vgs, err := c.listVGs(ctx)
-	if err != nil {
-		problems = append(problems, err.Error())
+	if verr != nil {
+		problems = append(problems, verr.Error())
 	}
 	for _, g := range vgs {
 		if g.UUID == "" || !strings.HasPrefix(g.Name, prefix) || g.Name == current {
@@ -1108,9 +1164,8 @@ func (c *Client) removeLeftovers(ctx context.Context, vm, current string, mine m
 		}
 		objs = append(objs, &object{kind: "volume group", name: g.Name, uuid: g.UUID, found: true, sent: true})
 	}
-	snaps, err := c.listSnapshots(ctx, vm)
-	if err != nil {
-		problems = append(problems, err.Error())
+	if serr != nil {
+		problems = append(problems, serr.Error())
 	}
 	for _, sn := range snaps {
 		if sn.Deleted || sn.UUID == "" || !strings.HasPrefix(sn.Name, prefix) || sn.Name == current {

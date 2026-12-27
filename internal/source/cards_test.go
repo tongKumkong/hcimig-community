@@ -1,7 +1,9 @@
 package source
 
 import (
+	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,6 +97,7 @@ func TestCardsOfAPhysicalServer(t *testing.T) {
 // The adapters of real PCs and servers with Windows, names changed.
 func TestCardsOfAWindowsMachine(t *testing.T) {
 	const pci, vwifi = `PCI\VEN_8086&DEV_15F3\3&1`, `{5D624F94-8850-40C3-A3FA-A4FD2080BAF3}\VWIFIMP_WFD\5&1`
+	const nvidia = `{1A3E09BE-1E45-494B-9174-D7385B45BBF5}\NVNET_DEV0373\4&1`
 	type a struct {
 		name, pnp string
 		typ       uint32
@@ -141,6 +144,11 @@ func TestCardsOfAWindowsMachine(t *testing.T) {
 			{"Ethernet1", `VMBUS\{F8615163}\{1}`, 6, false, true, "", ""},
 			{"OpenVPN TAP", `ROOT\NET\0000`, 6, false, true, "", ""},
 		}, "Ethernet0,Ethernet1"},
+		{"a workstation whose cards are behind NVIDIA's bus driver", true, []a{
+			{"LAN", nvidia, 6, true, false, "192.0.2.51", "192.0.2.1"},
+			{"Backup", nvidia, 6, true, false, "198.51.100.10", ""},
+			{"Hosted", vwifi, 71, true, false, "192.168.137.1", ""},
+		}, "LAN,Backup"},
 		{"nothing known of them", true, []a{{"A", "", 6, false, true, "", ""}, {"B", "", 6, false, true, "", ""}}, "A,B"},
 	} {
 		m := &inventory.Machine{Platform: "windows"}
@@ -151,10 +159,73 @@ func TestCardsOfAWindowsMachine(t *testing.T) {
 				n.Addrs = []string{x.ip + "/24"}
 			}
 			m.NICs = append(m.NICs, n)
-			facts = append(facts, winCard(x.pnp, x.typ, x.up, x.dhcp, []string{x.ip}, []string{x.gw}))
+			said := classKey{guid: "{" + x.name + "}", what: 0x09} // virtual, hidden
+			if x.pnp == nvidia {
+				said.what = 0x84 // physical, with settings of its own
+			}
+			facts = append(facts, winCard(x.pnp, inventory.SoftAdapter(said, said.guid, x.pnp), x.typ, x.up, x.dhcp, []string{x.ip}, []string{x.gw}))
 		}
 		if got := kept(m, facts, c.physical); got != c.want {
 			t.Errorf("%s: keeps %s, want %s", c.name, got, c.want)
+		}
+	}
+}
+
+// classKey is the registry of a Windows with one network adapter: what its driver says of it.
+type classKey struct {
+	guid string
+	what byte
+}
+
+func (classKey) Keys(string) []string  { return []string{"0007"} }
+func (classKey) Names(string) []string { return nil }
+func (k classKey) Value(key, name string) []byte {
+	switch {
+	case !strings.HasSuffix(key, `\0007`):
+	case name == "Characteristics":
+		return []byte{k.what, 0, 0, 0}
+	case name == "NetCfgInstanceId":
+		var b []byte
+		for _, c := range k.guid {
+			b = append(b, byte(c), 0)
+		}
+		return b
+	}
+	return nil
+}
+
+// By the id of its settings the adaptation finds the adapter that was this card.
+func TestCardNamesItsSettings(t *testing.T) {
+	nics, _ := goNICs(func(i net.Interface) (cardFacts, bool) { return cardFacts{guid: "{" + i.Name + "}"}, true })
+	if len(nics) == 0 {
+		t.Skip("this machine has no network card")
+	}
+	for _, n := range nics {
+		if n.GUID != "{"+n.Name+"}" {
+			t.Errorf("%s: id %q", n.Name, n.GUID)
+		}
+	}
+	nics, _ = goNICs(nil)
+	if b, _ := json.Marshal(nics[0]); strings.Contains(string(b), "guid") {
+		t.Errorf("a card without one names it: %s", b)
+	}
+}
+
+// Windows keeps the address of its last lease: also of a card that has none now, or one that
+// it made up itself.
+func TestTheAddressOfALease(t *testing.T) {
+	for _, c := range []struct {
+		addrs        []string
+		leased, want string
+	}{
+		{[]string{"fe80::1/64", "192.0.2.10/24"}, "192.0.2.10", "192.0.2.10"},
+		{[]string{"169.254.7.7/16"}, "192.0.2.10", ""},
+		{[]string{"192.0.2.10/24"}, "", ""},
+		{[]string{"192.0.2.10/24"}, "0.0.0.0", ""},
+		{nil, "192.0.2.10", ""},
+	} {
+		if got := leasedNow(c.addrs, c.leased); got != c.want {
+			t.Errorf("%v %q: %q, want %q", c.addrs, c.leased, got, c.want)
 		}
 	}
 }

@@ -86,21 +86,34 @@ type Settler interface {
 // written earlier and only reached the disk since, or may have. What was given
 // up since the step before (a discard) is in Begun alone: it need not be read
 // again, but where it was read since that step it is not what it was then.
-// Unseen: why something may be missing in Begun ("": nothing is).
+// Unseen: why something may be missing in Begun ("": nothing is). Late and
+// Soon: what was written while places were read around the step's moment (Looker).
 type StepAreas struct {
 	Written, Begun []Extent
 	Unseen         string
+	Late, Soon     [][]Extent
 }
 
 // NoRecordError: Settler.Step on a source whose writes are not recorded, or
 // not on every disk.
-type NoRecordError struct{ Why string }
+type NoRecordError struct {
+	Why string
+	// Lost: they were until now. The copy is one of different moments then, for
+	// a person to decide on, and is not made again by itself (RecordLostError):
+	// without the record the next one compares whole disks, which takes hours on
+	// a large Windows server.
+	Lost bool
+}
 
 func (e *NoRecordError) Error() string { return e.Why }
 
 // Moment says which moment of the source a final copy shows.
 type Moment struct {
 	At time.Time `json:"at"`
+	// Of: the volumes this is about, where it is not all that was read: those of
+	// a Windows machine that were read while it ran. The others are of an earlier
+	// moment, that of their shadow copies.
+	Of string `json:"of,omitempty"`
 	// Exact: every block is as it was at At. Else parts of the disks are up
 	// to SpanMS later than others, and Why says why.
 	Exact  bool   `json:"exact"`
@@ -136,8 +149,12 @@ const (
 )
 
 func (e *MixedError) Error() string {
-	return mixedText + ": " + e.Why + mixedMeans + ". Nothing was switched, and the source goes on as before. " +
-		"Have its writes paused for the end of the final copy, or stop the programs that write, and cut over again; or choose to go on as it is"
+	why := e.Why
+	if e.Of != "" {
+		why = e.Of + " (read without a shadow copy): " + why
+	}
+	return mixedText + ": " + why + mixedMeans + ". Nothing was switched, and the source goes on as before. " +
+		"Stop the programs that write, or on Linux have its writes paused for the end of the final copy, and cut over again; or choose to go on as it is"
 }
 
 // IsMixed reports whether err is (or carries the text of) a MixedError.
@@ -231,6 +248,8 @@ type settling struct {
 	whole bool               // the new VM takes whole blocks only (an older boot image)
 	mem   []map[int64][]byte // per disk: the pieces kept in memory, by number
 	held  int64              // bytes in mem
+	bufs  [settleReaders][]byte
+	look  looks
 	room  int64
 	m     Moment
 	stats []DiskStats // what the rounds sent, per disk
@@ -245,18 +264,28 @@ type settling struct {
 // settle brings the disks that a final pass has just sent to one moment.
 func (s *sender) settle(disks []SourceDisk, res *SendResult, done *int64) (bad []string, err error) {
 	z := &settling{s: s, st: s.o.Settle, disks: disks, whole: !s.again, done: done, room: s.o.Settle.Room(),
-		mem: make([]map[int64][]byte, len(disks)), stats: make([]DiskStats, len(disks))}
+		mem: make([]map[int64][]byte, len(disks)), stats: make([]DiskStats, len(disks)), m: Moment{Of: s.o.SettleOf}}
+	z.look.hot = make([]map[int64]hotPlace, len(disks))
 	for i := range z.mem {
-		z.mem[i] = map[int64][]byte{}
+		z.mem[i], z.look.hot[i] = map[int64][]byte{}, map[int64]hotPlace{}
+	}
+	if l, ok := z.st.(Looker); ok && l.Looks() && !z.whole {
+		z.look.st = l
 	}
 	began := time.Now()
 	z.sp = s.o.Trace.Step("source.moment", trace.F{"disks": len(disks), "room": z.room, "pause": z.st.WillPause(), "stop_services": z.st.WillStop()})
-	if err = z.run(); err == nil && z.m.Mixed() && s.o.RefuseMixed {
+	if err = z.run(); err == errUnknown {
+		err = nil
+	}
+	if err == nil && z.m.Mixed() && s.o.RefuseMixed {
 		err = Final(&MixedError{z.m})
 	}
 	m := z.m
 	res.Moment = &m
 	z.sp.Set("moment", m)
+	if z.look.n > 0 {
+		z.sp.Set("looks", z.look.n)
+	}
 	if z.notStopped {
 		z.sp.Skip("not every chosen service was stopped: this copy is not made")
 		return nil, err
@@ -289,11 +318,15 @@ func (m *Moment) words(took time.Duration) string {
 	if m.PausedMS > 0 {
 		what += fmt.Sprintf("; the writes were paused for %d ms", m.PausedMS)
 	}
+	one, mixed := "every disk as it was at", "the disks as they were at"
+	if m.Of != "" {
+		one, mixed = m.Of+" as of", m.Of+" as of"
+	}
 	at := m.At.UTC().Format("15:04:05.000")
 	if m.Exact {
-		return fmt.Sprintf("the final copy shows every disk as it was at one moment, %s UTC: %s", at, what)
+		return fmt.Sprintf("the final copy shows %s one moment, %s UTC: %s", one, at, what)
 	}
-	return fmt.Sprintf("the final copy shows the disks as they were at %s UTC, some places up to %s later: %s; %s", at, time.Duration(m.SpanMS)*time.Millisecond, m.Why, what)
+	return fmt.Sprintf("the final copy shows %s %s UTC, some places up to %s later: %s; %s", mixed, at, time.Duration(m.SpanMS)*time.Millisecond, m.Why, what)
 }
 
 // run reads again until the new VM and what is in memory show one moment.
@@ -324,7 +357,7 @@ func (z *settling) run() (err error) {
 	more := func() error {
 		t, l, err := z.st.Step(false)
 		if err != nil {
-			return &RecordLostError{err}
+			return z.lost(err, areas)
 		}
 		at = t
 		for i := range areas {
@@ -347,7 +380,7 @@ func (z *settling) run() (err error) {
 				return err
 			}
 			if at, areas, err = z.st.Step(false); err != nil {
-				return &RecordLostError{err}
+				return z.lost(err, nil)
 			}
 			z.m.Rounds++
 			if goOn, err = wait(); err != nil {
@@ -457,9 +490,9 @@ func (z *settling) run() (err error) {
 		if err != nil {
 			return err
 		}
-		next, l, err := z.st.Step(false)
+		next, l, err := z.step(big)
 		if err != nil {
-			return &RecordLostError{err}
+			return err
 		}
 		z.m.Rounds++
 		exact, span, unseen := true, next.Sub(at), ""
@@ -474,6 +507,9 @@ func (z *settling) run() (err error) {
 		if z.m.At = at; exact && !early {
 			z.m.Exact = true
 			return nil
+		}
+		if !big {
+			z.again(read, l)
 		}
 		if best == 0 || span < best {
 			best = span
@@ -607,9 +643,33 @@ func (z *settling) unknown(began time.Time, err error) error {
 	if !errors.As(err, &none) {
 		return &RecordLostError{err}
 	}
-	z.m.SpanMS = began.Sub(z.s.began).Milliseconds() + 1
-	z.m.Why = "programs went on writing while its disks were read, and what they wrote is not known: " + none.Why
+	z.unrecorded(began, none)
 	return nil
+}
+
+// unrecorded: every place read up to the time to is of a moment of its own.
+func (z *settling) unrecorded(to time.Time, none *NoRecordError) {
+	z.m.At, z.m.SpanMS = z.s.began, to.Sub(z.s.began).Milliseconds()+1
+	z.m.Why = "programs went on writing while its disks were read, and what they wrote is not known: " + none.Why
+}
+
+// errUnknown ends run without a moment (lost).
+var errUnknown = errors.New("what was written is not known")
+
+// lost: a step after the first does not know what was written. rest: what is
+// still to be read again of what is known.
+func (z *settling) lost(err error, rest []StepAreas) error {
+	var none *NoRecordError
+	if !errors.As(err, &none) || !none.Lost {
+		return &RecordLostError{err}
+	}
+	if rest != nil && !z.s.o.RefuseMixed {
+		if _, err := z.toWire(rest); err != nil {
+			return err
+		}
+	}
+	z.unrecorded(time.Now(), none)
+	return errUnknown
 }
 
 // over: why the pass has ended meanwhile (the connection lost, a stop).
@@ -745,31 +805,48 @@ func (z *settling) ended(sd *sendDisk) {
 	a.WriteMS += st.WriteMS
 	for _, off := range sd.bad {
 		if len(z.bad) < 5 {
-			z.bad = append(z.bad, fmt.Sprintf("disk %d at %d", sd.idx, off))
+			z.bad = append(z.bad, fmt.Sprintf("%s at %d", diskSaid(sd.idx, sd.src.Info().Name), off))
 		}
 	}
 }
 
 // toMemory reads areas into memory; read: what was read, per disk.
 func (z *settling) toMemory(areas []StepAreas) (read [][]Extent, err error) {
+	read = make([][]Extent, len(areas))
+	for i := range areas {
+		read[i] = z.wide(i, areas[i].Written, true)
+		if z.look.held != nil {
+			// What lies between two places and holds the moment already is not read again.
+			read[i] = SubtractExtents(read[i], SubtractExtents(z.look.held[i], normExtents(areas[i].Written, z.disks[i].Info().Size)))
+		}
+	}
+	fresh, err := z.readTo(z.mem, read)
+	if z.held += fresh; err != nil {
+		return nil, err
+	}
+	return read, nil
+}
+
+// readTo reads ext (whole pieces, per disk) into mem, which holds fresh bytes more
+// afterwards.
+func (z *settling) readTo(mem []map[int64][]byte, ext [][]Extent) (fresh int64, err error) {
 	type part struct {
 		sd     *sendDisk
 		off, n int64
 	}
 	var l []part
 	var sds []*sendDisk
-	read = make([][]Extent, len(areas))
-	for i := range areas {
-		if read[i] = z.wide(i, areas[i].Written, true); len(read[i]) == 0 {
+	for i := range ext {
+		if len(ext[i]) == 0 {
 			continue
 		}
 		sd := z.disk(i)
 		sds = append(sds, sd)
-		inBlocks(read[i], int64(z.s.bs), func(off, n int64) {
+		inBlocks(ext[i], int64(z.s.bs), func(off, n int64) {
 			l = append(l, part{sd, off, n})
 			var room []byte
 			for o := off; o < off+n; o += settleGrain {
-				if z.mem[i][o/settleGrain] != nil {
+				if mem[i][o/settleGrain] != nil {
 					continue
 				}
 				k := off + n - o
@@ -779,8 +856,8 @@ func (z *settling) toMemory(areas []StepAreas) (read [][]Extent, err error) {
 				if len(room) == 0 {
 					room = make([]byte, off+n-o)
 				}
-				z.mem[i][o/settleGrain], room = room[:k:k], room[k:]
-				z.held += k
+				mem[i][o/settleGrain], room = room[:k:k], room[k:]
+				fresh += k
 			}
 		})
 	}
@@ -788,10 +865,12 @@ func (z *settling) toMemory(areas []StepAreas) (read [][]Extent, err error) {
 	var failed atomic.Value
 	var wg sync.WaitGroup
 	for w := 0; w < settleReaders && w < len(l); w++ {
+		if z.bufs[w] == nil {
+			z.bufs[w] = AlignedBuf(z.s.bs)
+		}
 		wg.Add(1)
-		go func() {
+		go func(buf []byte) {
 			defer wg.Done()
-			buf := AlignedBuf(z.s.bs)
 			for k := atomic.AddInt64(&next, 1); k < int64(len(l)) && failed.Load() == nil; k = atomic.AddInt64(&next, 1) {
 				q := l[k]
 				if err := z.read(q.sd, buf[:q.n], q.off); err != nil {
@@ -799,19 +878,19 @@ func (z *settling) toMemory(areas []StepAreas) (read [][]Extent, err error) {
 					return
 				}
 				for o := int64(0); o < q.n; o += settleGrain {
-					copy(z.mem[q.sd.idx][(q.off+o)/settleGrain], buf[o:q.n])
+					copy(mem[q.sd.idx][(q.off+o)/settleGrain], buf[o:q.n])
 				}
 			}
-		}()
+		}(z.bufs[w])
 	}
 	wg.Wait()
 	for _, sd := range sds {
 		z.ended(sd)
 	}
 	if e, ok := failed.Load().(errBox); ok {
-		return nil, e.error
+		return fresh, e.error
 	}
-	return read, nil
+	return fresh, nil
 }
 
 // errBox: an atomic.Value takes values of one type only, and panics on the
@@ -831,7 +910,7 @@ func (z *settling) toWire(areas []StepAreas) (read [][]Extent, err error) {
 			}
 		}
 		if err := z.send(i, read[i], normExtents(kept, z.disks[i].Info().Size)); err != nil {
-			return nil, fmt.Errorf("disk %d (%s): %w", i, z.disks[i].Info().Name, err)
+			return nil, fmt.Errorf("%s: %w", diskSaid(i, z.disks[i].Info().Name), err)
 		}
 		z.mem[i] = map[int64][]byte{}
 	}
@@ -866,7 +945,7 @@ func (z *settling) send(i int, fresh, kept []Extent) error {
 		return err
 	}
 	atomic.AddInt64(&s.planTotal, sd.plan)
-	stop := s.progress([]*sendDisk{sd}, len(z.disks), *z.done)
+	_, stop := s.progress([]*sendDisk{sd}, len(z.disks), *z.done)
 	type part struct {
 		off, n int64
 		mem    bool

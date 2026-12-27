@@ -56,6 +56,8 @@ type paceFlow struct {
 	wholeAt time.Time // the last start of a copy of whole disks on top of Limit
 	share   float64   // of the last window that says something, and its end
 	shareAt time.Time
+	roomy   bool      // its copies hardly waited for it: each may read several disks at once (diskpace.go) ...
+	tight   time.Time // ... which was too much: not again before
 
 	flowAt, flowFrom time.Time // the last look; the start of the window
 	flowFull         time.Duration
@@ -116,7 +118,7 @@ func (m *Manager) flowTick(key string, hp *hostPace, js []*Job, now time.Time) {
 	f := &hp.paceFlow
 	dt := now.Sub(f.flowAt)
 	if f.flows == nil || dt < 0 || dt > flowWindow {
-		*f = paceFlow{extra: f.extra, idleAt: f.idleAt, wholeAt: f.wholeAt, flowFrom: now, flows: map[string]*flowCopy{}}
+		*f = paceFlow{extra: f.extra, idleAt: f.idleAt, wholeAt: f.wholeAt, tight: f.tight, flowFrom: now, flows: map[string]*flowCopy{}}
 		dt = 0
 	}
 	f.flowAt = now
@@ -182,12 +184,15 @@ func (m *Manager) flowTick(key string, hp *hostPace, js []*Job, now time.Time) {
 	}
 	f.share, f.shareAt = share, now
 	fields := trace.F{"gate": gateLabel(key), "copies": len(js), "waited_percent": int(share*100 + 0.5), "at_once": limit}
+	if share >= flowBusy && f.roomy {
+		f.roomy, f.tight = false, now.Add(paceBackoff)
+	}
 	switch {
 	case share >= flowBusy && f.extra > 0:
 		f.extra = 0
 		m.tr.Event(trace.Info, "copy.pace", fmt.Sprintf("the copies on %s waited for it %.0f%% of their time: those that run go on, and new ones wait until fewer than %d run", gateLabel(key), share*100, m.gateLimit(key)), fields)
 	case share < flowIdle && !fresh:
-		f.idleAt = now
+		f.idleAt, f.roomy = now, !now.Before(f.tight)
 		if full && !final && limit < m.gateCeil(key) && m.standsInLine(key) {
 			f.extra++
 			m.tr.Event(trace.Info, "copy.pace", fmt.Sprintf("%s is not what holds its copies back (they waited for it %.0f%% of their time): it takes %d at once from now on", gateLabel(key), share*100, limit+1), fields)
@@ -232,10 +237,10 @@ func (f *paceFlow) gateIdle(now time.Time) bool {
 	return !f.shareAt.IsZero() && now.Sub(f.shareAt) <= 2*flowWindow && f.share < flowIdle
 }
 
-// standsInLine: a machine waits for a place at gate key. m.mu held.
+// standsInLine: a machine waits for a place at gate key, and could take it. m.mu held.
 func (m *Manager) standsInLine(key string) bool {
 	for _, j := range m.Jobs {
-		if j.QueuedAt != nil && !j.Paused && j.queueKey == key {
+		if j.QueuedAt != nil && !j.Paused && j.queueKey == key && !m.notThere(j) {
 			return true
 		}
 	}

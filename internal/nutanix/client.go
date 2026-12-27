@@ -77,6 +77,8 @@ const Prefix = "hcimig-"
 const DefaultPort = "9440"
 
 const (
+	// v1Base has what the later versions leave out: a VM's figures (Load).
+	v1Base = "/PrismGateway/services/rest/v1"
 	v2Base = "/PrismGateway/services/rest/v2.0"
 	v3Base = "/api/nutanix/v3"
 	// v08Base is the older Prism Element API whose image upload takes the
@@ -175,6 +177,7 @@ type Client struct {
 	backoff     time.Duration
 	pollMin     time.Duration
 	pollMax     time.Duration
+	alertGrace  time.Duration // how long a snapshot is waited for although the cluster raised an alert (pdwait.go)
 	callTimeout time.Duration
 	readTimeout time.Duration
 	relogin     time.Duration // how long a lost iSCSI session is signed in to again
@@ -190,11 +193,14 @@ type Client struct {
 	confirmedSnap map[string]string
 	last          looked // under kmu (look.go)
 	iscsiAt       string // under kmu: the iSCSI address that answered (vg.go)
+	iscsiReads    bool   // under kmu: the last copy read its disks that way
 
 	// How changed regions are asked for (regions.go); crtDead: the last
 	// question ended because Prism answered nothing for its whole patience.
 	crt     crtTune
 	crtDead atomic.Bool
+	// crtWhole: this cluster is asked about a disk in one question (errCrtNoEnd).
+	crtWhole atomic.Bool
 
 	// pdDir: "<cluster id>-<incarnation id>", the directory part of a
 	// protection-domain snapshot's files (pd.go); "" when the cluster did
@@ -308,8 +314,6 @@ func newClient(cfg Config) (*Client, error) {
 		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
 		ForceAttemptHTTP2:     false,
-		// Byte ranges must be of the image itself.
-		DisableCompression: true,
 	}
 	tlscompat.Transport(tr, tc)
 	c := &Client{
@@ -321,6 +325,7 @@ func newClient(cfg Config) (*Client, error) {
 		backoff:     500 * time.Millisecond,
 		pollMin:     500 * time.Millisecond,
 		pollMax:     5 * time.Second,
+		alertGrace:  45 * time.Second,
 		callTimeout: 5 * time.Minute,
 		readTimeout: 10 * time.Minute,
 		relogin:     3 * time.Minute,
@@ -819,7 +824,7 @@ func (c *Client) flushReads(force bool) {
 		st.count, st.bytes, st.failures, st.reopens, st.slowest.Milliseconds(), secs),
 		trace.F{"requests": st.count, "bytes": st.bytes, "failures": st.failures, "stream_restarts": st.reopens,
 			"slowest_ms": st.slowest.Milliseconds(), "slowest_offset": st.slowOff, "seconds": int64(secs),
-			"mb_per_s": float64(int64(float64(st.bytes)/secs/1e4)) / 100})
+			"mb_per_s": trace.Round(float64(st.bytes)/secs/1e6, 2)})
 }
 
 // noteRead adds one read to the statistics; a failed read is also recorded

@@ -2,11 +2,20 @@ package hci
 
 import (
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
 	"hcimig/internal/dest"
 )
+
+// oddCores: what HCI refuses in an order with cores in it, 3 cores as well as two
+// processors with 5 each (the lab, 2026-12-27).
+func oddCores(form url.Values) bool {
+	n, _ := strconv.Atoi(form.Get("cores"))
+	return dest.EvenCores(n) != n
+}
 
 // The new VM copies with more cores where the cluster has them to spare and
 // has its system's own number at the switch, in the edit that is made anyway;
@@ -35,6 +44,10 @@ func TestCoresOfTheNewVM(t *testing.T) {
 		// Three nodes with two processors of 10 cores and one with two of 8 (the lab,
 		// 2026-12-25).
 		{"mixed nodes, 12", deb, "bios", 12, 65536, false, "", "", "2x6", "2x6"},
+		{"mixed nodes, 10", deb, "bios", 10, 65536, false, "", "", "1x10", "1x10"},
+		{"an odd number", deb, "bios", 3, 8192, false, "", "", "1x4", "1x4"},
+		{"an odd number and little memory", deb, "bios", 1, 3072, false, "", "", "1x2", "1x1"},
+		{"an odd number, no spare", deb, "uefi", 5, 8192, true, "", "", "1x6", "1x6"},
 		{"mixed nodes, 8", deb, "bios", 8, 65536, false, "", "", "1x8", "1x8"},
 	} {
 		s := newLostSite(t, "")

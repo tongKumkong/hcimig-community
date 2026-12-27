@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,8 +30,9 @@ func (d toolsDriver) ToolsRunning(*dest.VM) (bool, error) { return d.answer() }
 func TestToolsWatchAfterCutover(t *testing.T) {
 	var got dest.BootOptions
 	running, askErr := false, error(nil)
+	var ans sync.Mutex // the manager asks without its lock
 	dest.Register("tools-test", func(map[string]string) (dest.Driver, error) {
-		return toolsDriver{recDriver{&got}, func() (bool, error) { return running, askErr }}, nil
+		return toolsDriver{recDriver{&got}, func() (bool, error) { ans.Lock(); defer ans.Unlock(); return running, askErr }}, nil
 	})
 	dest.Register("tools-test-plain", func(map[string]string) (dest.Driver, error) { return recDriver{&got}, nil })
 	m, _ := collectorManager(t, t.TempDir())
@@ -108,23 +110,25 @@ func TestToolsWatchAfterCutover(t *testing.T) {
 	if j.Tools != "vm-gone" || !strings.Contains(j.Detail, "the new VM is no longer on the platform") || !strings.Contains(strings.Join(j.Log, "\n"), "Recycle Bin") {
 		t.Fatalf("a VM in the bin: %q %q %v", j.Tools, j.Detail, j.Log)
 	}
-	// The questions get rarer, and stop.
+	// The questions get rarer, and then come once a day (latelook.go).
 	if toolsGap(time.Minute) != toolsEvery || toolsGap(3*time.Hour) != 10*time.Minute || toolsGap(3*24*time.Hour) != 30*time.Minute {
 		t.Fatal("toolsGap")
 	}
 	old := time.Now().Add(-toolsStopAfter - time.Hour)
 	j = cut("old", "t", scheduled, true)
-	j.ToolsSince, j.toolsAsked = &old, time.Time{}
+	j.ToolsSince, j.toolsAsked = &old, time.Now().Add(-lateEvery+time.Minute)
 	m.toolsTick()
-	if j.toolsAsking {
-		t.Fatal("asked after toolsStopAfter")
+	if j.toolsAsking || m.lateDue(j, time.Now()) || !m.lateDue(j, time.Now().Add(2*time.Minute)) {
+		t.Fatal("after toolsStopAfter it is asked about once a day")
 	}
 	delete(m.Jobs, "old")
 
 	// The scheduler's round asks by itself, without holding the lock.
 	j = cut("tick", "t", scheduled, true)
 	j.toolsAsked = time.Time{}
+	ans.Lock()
 	running = true
+	ans.Unlock()
 	m.toolsTick()
 	m.mu.Unlock()
 	for i := 0; i < 200 && func() bool { m.mu.Lock(); defer m.mu.Unlock(); return j.Tools == "waiting" }(); i++ {

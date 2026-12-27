@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"hcimig/internal/dest"
+	"hcimig/internal/transfer"
 )
 
 // badSwitch is a destination that does not switch the new VM to its own disk
@@ -33,7 +34,7 @@ func (a *again) switchFails() *badSwitch {
 		a.t.Fatal(err)
 	}
 	drv := &badSwitch{d.(*lookDriver), errors.New("not enough memory on any node")}
-	dest.Register("group-test", func(map[string]string) (dest.Driver, error) { return drv, nil })
+	dest.Register(a.kind, func(map[string]string) (dest.Driver, error) { return drv, nil })
 	return drv
 }
 
@@ -105,10 +106,197 @@ func TestASwitchThatIsTriedAgainAfterTheSourceWentOn(t *testing.T) {
 			if c.then != nil {
 				a.with(func(*Manager) { c.then(a) })
 			}
+			// The page offers a new final copy first by the same rule (source_went_on, source_services_again).
+			a.with(func(m *Manager) {
+				if on := m.aheadViewOf(a.j).SourceWentOn; a.j.SrcSvcAgain == "" && !strings.Contains(on, c.says) {
+					t.Errorf("the page hears %q", on)
+				}
+			})
 			err := a.m.Action("db", "boot", "")
 			if st, _ := a.state(); err == nil || !strings.Contains(err.Error(), c.says) || !strings.Contains(err.Error(), "start it once more") || st != "failed" || len(a.drv.did("start")) != 0 {
 				t.Fatalf("nobody was told: %v, %s, started: %v", err, st, a.drv.did("start"))
 			}
+			go a.goesOffWhenTold(off)
+			a.do("boot", "")
+			if st, d := a.state(); st != "done" || !*off || len(a.drv.did("start")) != 1 {
+				t.Fatalf("%s %q; the source went off: %v; started: %v", st, d, *off, a.drv.did("start"))
+			}
+		})
+	}
+}
+
+// Soon after the final copy there is nothing to say, nor of a cutover that stopped elsewhere.
+func TestThePageHearsNothingOfASourceSoonAfterTheFinalCopy(t *testing.T) {
+	a, _ := notSwitched(t, "linux", nil)
+	a.with(func(m *Manager) {
+		if on := m.aheadViewOf(a.j).SourceWentOn; on != "" {
+			t.Errorf("soon after the final copy: %q", on)
+		}
+		p := &a.j.Passes[len(a.j.Passes)-1]
+		p.Start, a.j.FinalMoment, a.j.FinalLetGo = p.Start.Add(-40*time.Minute), nil, nil
+		if m.aheadViewOf(a.j).SourceWentOn == "" {
+			t.Error("40 minutes after it: nothing said")
+		}
+		p.Finalized = false
+		if on := m.aheadViewOf(a.j).SourceWentOn; on != "" {
+			t.Errorf("its final copy is not good: %q", on)
+		}
+	})
+}
+
+// unprepared: a cutover of a machine that its own agent copies. Its final copy is whole,
+// and the copied system could not be prepared for the new VM.
+func unprepared(t *testing.T, after string) (a *again, off *bool) {
+	t.Helper()
+	a = newAgain(t, "linux")
+	off = a.newVMOnlyAfterSource()
+	a.with(func(*Manager) {
+		a.src.VMRef, a.src.Knows = "", nil
+		a.j.setAfter(after)
+	})
+	a.do("cutover", "")
+	a.takes()
+	a.says(Report{Done: true, Result: &transfer.SendResult{FinalizeLog: "[finalize] initramfs FAILED: no space left on /boot"}})
+	if st, d := a.state(); st != "failed" || a.j.FailedStep != "finalize" || !strings.Contains(d, "or start the new VM from its own disk as it is") {
+		t.Fatalf("not the case that is meant: %s %q", st, d)
+	}
+	if told := a.takes(); told != "" {
+		t.Fatalf("the source, which works on, is told %q", told)
+	}
+	return a, off
+}
+
+// A person starts a new VM whose system could not be prepared for it. It may start all
+// the same, and then its source must not work on beside it: the cutover goes on with the
+// source as chosen, and the record and the check after it say on whose word.
+func TestASystemThatCouldNotBePreparedStartsAfterItsSourceIsOff(t *testing.T) {
+	for _, after := range []string{"shutdown", "disconnect", "keep"} {
+		t.Run(after, func(t *testing.T) {
+			a, off := unprepared(t, after)
+			if *off = after == "keep"; !*off { // else it may work on beside the new VM
+				go a.goesOffWhenTold(off)
+			}
+			a.do("boot", "")
+			if st, d := a.state(); st != "done" || !*off || len(a.drv.did("start")) != 1 {
+				t.Fatalf("%s %q; the source went off: %v; started: %v", st, d, *off, a.drv.did("start"))
+			}
+			a.with(func(*Manager) {
+				n := strings.Count(strings.Join(a.j.Log, "\n"), "started the new VM although the copied system could not be prepared")
+				r := a.j.Check.row(rowUp)
+				if n != 1 || r == nil || r.State != rowLook || !strings.Contains(r.Text, "could not be prepared for the new VM") {
+					t.Fatalf("on whose word: %d lines in the record, the check says %+v", n, r)
+				}
+			})
+		})
+	}
+	// It is told first what the source wrote meanwhile, as after any other stop.
+	a, off := unprepared(t, "shutdown")
+	a.with(func(*Manager) {
+		p := &a.j.Passes[len(a.j.Passes)-1]
+		p.Start = p.Start.Add(-40 * time.Minute)
+	})
+	if err := a.m.Action("db", "boot", ""); err == nil || !strings.Contains(err.Error(), "worked on for 40 min") || len(a.drv.did("start")) != 0 {
+		t.Fatalf("nobody was told: %v, started: %v", err, a.drv.did("start"))
+	}
+	go a.goesOffWhenTold(off)
+	a.do("boot", "")
+	if st, d := a.state(); st != "done" || !*off {
+		t.Fatalf("%s %q; the source went off: %v", st, d, *off)
+	}
+}
+
+// Where the source went off before the final copy it is started again at once, and works
+// on: the new VM is not started from that copy, so nobody is told to do it.
+func TestASystemThatCouldNotBePreparedBringsItsSourceBack(t *testing.T) {
+	a := newAgain(t, "vmware")
+	a.with(func(*Manager) { a.j.setAfter("shutdown") })
+	a.do("cutover", "")
+	a.says(Report{SourceOff: true})
+	a.says(Report{SourceOff: true, Done: true, Result: &transfer.SendResult{FinalizeLog: "[finalize] initramfs FAILED: no space left on /boot"}})
+	if st, d := a.state(); st != "failed" || a.j.FailedStep != "finalize" || !strings.Contains(d, "Fix that and cut over again") || strings.Contains(d, "as it is") {
+		t.Fatalf("%s %q", st, d)
+	}
+	if told := a.takes(); told != "start-source" {
+		t.Fatalf("the source is told %q", told)
+	}
+	if err := a.m.Action("db", "boot", ""); err == nil || !strings.Contains(err.Error(), "the source has worked on since") {
+		t.Fatalf("started from a copy that its source has gone past: %v", err)
+	}
+}
+
+// On a destination that a person operates the source is told the same, and first: what
+// is left to do with the new VM follows.
+func TestADestinationThatAPersonOperatesTakesTheSourceOffToo(t *testing.T) {
+	byHand := func(a *again) {
+		a.with(func(m *Manager) { m.Dests[a.j.Destination] = &Destination{Name: a.j.Destination, Driver: "manual"} })
+	}
+	ends := func(t *testing.T, a *again) {
+		t.Helper()
+		a.do("boot", "")
+		st, d := a.state()
+		if told := a.takes(); st != "done" || told != "shutdown-source" || !strings.Contains(d, "switches itself off") {
+			t.Fatalf("%s %q; the source is told %q", st, d, told)
+		}
+	}
+	t.Run("its system could not be prepared", func(t *testing.T) {
+		a, _ := unprepared(t, "shutdown")
+		byHand(a)
+		ends(t, a)
+	})
+	t.Run("the services on the source ran again", func(t *testing.T) {
+		a := newAgain(t, "linux")
+		a.with(func(*Manager) { a.src.VMRef, a.src.Knows = "", nil })
+		byHand(a)
+		a.do("cutover", "")
+		a.takes()
+		a.with(func(*Manager) { a.j.SrcSvcAgain = "its agent said so" })
+		a.says(Report{Done: true, Result: goodFinal()})
+		if st, d := a.state(); st != "failed" || !strings.Contains(d, "run again on the source") {
+			t.Fatalf("not the case that is meant: %s %q", st, d)
+		}
+		a.takes()
+		ends(t, a)
+	})
+}
+
+// The manager is not signed in to the new VM's platform when the final copy ends (it was
+// restarted meanwhile, and keeps no password). It can neither switch nor start the new VM:
+// nothing is done to the source, and the cutover goes on when somebody has signed in.
+func TestAFinalCopyThatEndsWithoutTheSignIn(t *testing.T) {
+	for _, how := range []string{"told after the copy", "off before the copy"} {
+		t.Run(how, func(t *testing.T) {
+			first := how == "off before the copy"
+			a := newAgain(t, map[bool]string{true: "vmware", false: "linux"}[first])
+			off := a.newVMOnlyAfterSource()
+			var was *Destination
+			a.with(func(m *Manager) {
+				if !first {
+					a.src.VMRef, a.src.Knows = "", nil
+				}
+				a.j.setAfter("shutdown")
+				was = m.Dests[a.j.Destination]
+			})
+			a.do("cutover", "")
+			if first {
+				a.says(Report{SourceOff: true})
+			} else {
+				a.takes()
+			}
+			a.with(func(m *Manager) {
+				m.Dests[a.j.Destination] = &Destination{Name: was.Name, Driver: was.Driver, Params: map[string]string{"connection": "hci1"}}
+				m.Conns["hci1"] = &Connection{Name: "hci1", Kind: "hci"}
+			})
+			a.says(Report{SourceOff: first, Done: true, Result: goodFinal()})
+			if st, d := a.state(); st != "failed" || a.j.FailedStep != "boot.switch-to-disk" || !strings.Contains(d, "sign in to hci1 again") {
+				t.Fatalf("%s at %q: %q", st, a.j.FailedStep, d)
+			}
+			if told, want := a.takes(), map[bool]string{true: "start-source"}[first]; told != want {
+				t.Fatalf("the source is told %q while nobody can start the new VM, not %q", told, want)
+			}
+			if first {
+				return
+			}
+			a.with(func(m *Manager) { m.Dests[a.j.Destination] = was })
 			go a.goesOffWhenTold(off)
 			a.do("boot", "")
 			if st, d := a.state(); st != "done" || !*off || len(a.drv.did("start")) != 1 {
@@ -293,7 +481,7 @@ func ranAfterSwitch(t *testing.T, a *again, err error) {
 	t.Helper()
 	runs := a.drv.power["db"] == "running"
 	a.with(func(*Manager) { a.src.VMRef, a.src.Knows = "", nil })
-	dest.Register("group-test", func(map[string]string) (dest.Driver, error) {
+	dest.Register(a.kind, func(map[string]string) (dest.Driver, error) {
 		return &noImage{&thenSwitch{a.drv, func() { a.with(func(*Manager) { a.j.SrcSvcAgain = "its agent said so" }) }}, err}, nil
 	})
 	a.do("cutover", "")

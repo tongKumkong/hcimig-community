@@ -3,6 +3,7 @@ package manager
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/transfer"
@@ -209,5 +210,43 @@ func TestEncryptionSaidWhenTheCopyStarts(t *testing.T) {
 	m.report(n.ID, n.Secret, rep)
 	if count() != 1 {
 		t.Fatalf("said again: %v", j.Log)
+	}
+}
+
+// What a machine is used for comes with its fresh inventory as well. It was taken with the
+// next copy only: until then the dialog spoke of what the machine had been, and a plan that
+// would be refused was not said, for as long as no copy ran.
+func TestWhatAMachineIsUsedForIsTakenAtOnce(t *testing.T) {
+	f := newGroupFix(t)
+	j := f.add("dc02", "", 1, "keep", "windows", "")
+	now := func(roles ...inventory.Role) (held string, said interface{}) {
+		t.Helper()
+		var mc inventory.Machine
+		var id, secret string
+		f.with(func(m *Manager) {
+			n := m.Nodes[j.SourceNode]
+			n.Secret, n.JobID, mc = "s", j.ID, *n.Machine
+			id, secret, mc.Roles = n.ID, n.Secret, roles
+			if len(mc.Disks) == 0 {
+				mc.Disks = []inventory.Disk{{Name: "disk0", Size: 1 << 30}}
+			}
+		})
+		f.m.noteMachine(id, secret, &mc)
+		f.with(func(m *Manager) { m.cutoverPlanTick(); held = j.PlanHeld })
+		_, out := asked(t, f.m, "GET", "/api/jobs/"+j.ID+"/cutover-check", "")
+		return held, out["roles"]
+	}
+	f.with(func(m *Manager) { at := time.Now().Add(6 * time.Hour); j.CutoverPlan = &at })
+	if held, said := now(); held != "" || len(said.([]interface{})) != 0 {
+		t.Fatalf("a plain server: %q, %v", held, said)
+	}
+	if held, said := now(inventory.Role{Kind: inventory.RoleDC}); !strings.Contains(held, "domain controller") || !has(said, "kind:domain-controller") {
+		t.Errorf("it became a domain controller, hours before its planned cutover: held %q, the dialog has %v", held, said)
+	}
+	if held, said := now(); held != "" || len(said.([]interface{})) != 0 {
+		t.Errorf("and is none any more: held %q, the dialog has %v", held, said)
+	}
+	if n := strings.Count(logOf(j), "guest.roles"); n > 2 {
+		t.Errorf("said %d times:\n%s", n, logOf(j))
 	}
 }

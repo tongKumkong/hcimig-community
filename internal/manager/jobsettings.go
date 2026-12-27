@@ -16,7 +16,12 @@ import (
 // A machine's settings after its set-up (action "settings", arg a JSON
 // object with only what changes):
 //
-//	limit_mbps         the speed limit of its copies, 0 = none
+//	times              how fast its copies go, and when (times.go), null =
+//	                   nothing of its own. It says all that limit_mbps and
+//	                   copy_priority say, so it is given without them
+//	first_copy_at      its first copy does not begin before, null = at once
+//	limit_mbps         the speed limit of its copies, 0 = none: with times,
+//	                   what holds in the time that no row of them names
 //	path               auto | direct | relay
 //	no_compress        send the blocks as they are (false: compressed while
 //	                   that gets more data through)
@@ -31,6 +36,9 @@ import (
 //	start_destination  start the new VM at the end of the cutover
 //	keep_agent         leave the agent on the source and the new VM
 //	keep_mac           the new VM gets the source's MAC addresses
+//	keep_uuid          the new VM gets the source's hardware id (BIOS UUID):
+//	                   on HCI until the cutover, through SCP until the new VM
+//	                   is made (hwid.go)
 //	virtio             the new VM starts from a VirtIO disk when its system
 //	                   has the driver (false: it stays on an IDE disk)
 //	cpus, memory_mb    the size the new VM is made with (until it is made)
@@ -40,25 +48,33 @@ import (
 //	tpm                source | on | off: whether the new VM gets a TPM 2.0
 //	                   (source: when the source has a TPM; job param tpm,
 //	                   absent = source). Until the new VM is made
-//	copy_priority      low | normal: how an agent on a running machine (or
-//	                   on a Hyper-V host) copies next to that machine's own
-//	                   programs (job param copy_priority, absent = low)
+//	copy_priority      low | normal: whether the copies give way to the own
+//	                   programs of the machine they are read on, and to what
+//	                   else goes over the link to the new VM (job param
+//	                   copy_priority, absent = low)
 //	net_shut           a Windows agent: auto | on | off, whether the network
 //	                   of a source that goes off at the cutover is shut for
 //	                   the final copy (job param net_shut, absent = auto)
+//	empty_disks        the disks that the new VM gets new and empty, by name,
+//	                   the whole list ([]: every disk is copied). Not while
+//	                   a copy runs (emptydisks.go)
+//	pair_wait          its cutover waits while a machine that stands in for
+//	                   it is away for its own (false: both can be off at the
+//	                   same time; job param pair_wait=off)
+//	start_by_hand      the new VM starts the services that run on the source
+//	                   and are set to start by hand (false: it does not; job
+//	                   param start_by_hand=off)
 //
 // All of them are read when a copy or the cutover starts, so a change
-// holds from the next copy. None can change once the cutover has started.
+// holds from the next copy. What says how fast a copy goes reaches one that
+// runs as well (timeshare.go). None can change once the cutover has started.
 // Nothing here touches the source or the new VM now: it is what hcimig will
 // do (nutanix_pd decides whether the next copy adds a protection domain on
 // the source cluster, or snapshots in the VM's own, or removes hcimig's).
 
-// settingsByKey: the HTTP layer adds who asks to a settings order under
-// this key (it is not a setting).
-const settingsByKey = "_by"
-
-// settingsBy adds who asks to a settings order's JSON object (arg as sent
-// is kept when it is not one).
+// settingsByKey, settingsZoneKey: the HTTP layer adds who asks to a settings
+// order, and by which clock they live, under these keys (they are no settings).
+const settingsByKey, settingsZoneKey = "_by", "_zone"
 
 // The bounds of a machine's copy settings, for a new job and a change.
 const (
@@ -68,6 +84,7 @@ const (
 
 var (
 	errLimitMbps   = errors.New("limit_mbps: a whole number of Mbit/s, 0 for no limit")
+	errTimesAlone  = errors.New("times: it says the limit and the priority too, so give it without limit_mbps and copy_priority")
 	errPath        = errors.New("path: auto, direct or relay")
 	errIntervalMin = fmt.Errorf("interval_min: the minutes between scheduled copies, a whole number from 1 to %d (30 days), or 0 for no scheduled copies", maxIntervalMin)
 )
@@ -95,10 +112,10 @@ func copyPriority(j *Job) string {
 	return "low"
 }
 
-// copyPriorityApplies: hcimig reads this source from within a running
+// readBesidePrograms: hcimig reads this source from within a running
 // machine that has other work: its own agent, or a Hyper-V host's. Other
 // readers run on a collector or the boot image, at normal priority always.
-func copyPriorityApplies(src *Node) bool {
+func readBesidePrograms(src *Node) bool {
 	if src == nil || src.Machine == nil || src.Machine.BootImage {
 		return false
 	}
@@ -106,15 +123,42 @@ func copyPriorityApplies(src *Node) bool {
 	return p == "linux" || p == "windows" || p == "hyperv"
 }
 
-func settingsBy(arg, by string) string {
+// settingsBy adds who asks to a settings order's JSON object (arg as sent
+// is kept when it is not one).
+func settingsBy(arg, by string, zone *time.Location) string {
 	var in map[string]json.RawMessage
 	if json.Unmarshal([]byte(arg), &in) != nil || in == nil {
 		return arg
 	}
-	b, _ := json.Marshal(by)
-	in[settingsByKey] = b
+	in[settingsByKey], _ = json.Marshal(by)
+	if zone != nil {
+		in[settingsZoneKey], _ = json.Marshal(zoneSaid(zone))
+	}
 	out, _ := json.Marshal(in)
 	return string(out)
+}
+
+// newTimes: how fast the copies of a machine are to go that is set up now, as somebody
+// gave it. nil: they said nothing, or with a limit and a priority. m.mu held.
+func (m *Manager) newTimes(t *Times, limitMbps int, params map[string]string, asked *time.Location) (*Times, error) {
+	if t == nil {
+		return nil, nil
+	}
+	if limitMbps != 0 || params["copy_priority"] != "" {
+		return nil, errTimesAlone
+	}
+	t, err := t.check(m.nameZone(asked), m.now())
+	if err != nil {
+		return nil, fmt.Errorf("times: %w", err)
+	}
+	return t, nil
+}
+
+// vmByHand: a person made the new VM of j, with the cards it has: its MAC addresses are
+// set on the platform. m.mu held.
+func (m *Manager) vmByHand(j *Job) bool {
+	d := m.Dests[j.Destination]
+	return j.VM != nil && (d == nil || d.Driver == "manual")
 }
 
 // setSettings applies arg to the job. m.mu held.
@@ -132,9 +176,16 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			by = clip(strings.TrimSpace(v), 80)
 		}
 		delete(in, settingsByKey)
-		if len(in) == 0 {
-			return errors.New(`settings: give a JSON object with what changes, e.g. {"limit_mbps": 200, "path": "relay"}`)
-		}
+	}
+	var asked *time.Location
+	if raw, ok := in[settingsZoneKey]; ok {
+		var v string
+		json.Unmarshal(raw, &v)
+		asked = zoneOf(v)
+		delete(in, settingsZoneKey)
+	}
+	if len(in) == 0 {
+		return errors.New(`settings: give a JSON object with what changes, e.g. {"limit_mbps": 200, "path": "relay"}`)
 	}
 	if j.State == "cutover" || j.State == "done" || j.ThenCutover {
 		return errors.New("the cutover has started or is over: these settings cannot change any more")
@@ -163,6 +214,26 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 		}
 		return nil
 	}
+	// How fast its copies go, and when. "Said" up to here holds for a copy that runs too.
+	times, newTimes := j.times(), false
+	if raw, ok := in["times"]; ok {
+		var t *Times
+		if err := json.Unmarshal(raw, &t); err != nil {
+			return fmt.Errorf("times: %w", err)
+		}
+		if in["limit_mbps"] != nil || in["copy_priority"] != nil {
+			return errTimesAlone
+		}
+		t, err := m.newTimes(t, 0, nil, asked)
+		if err != nil {
+			return err
+		}
+		if t.Words() != times.Words() {
+			times, newTimes = t, true
+			f["times"] = t
+			said = append(said, "times and speed: "+t.Words())
+		}
+	}
 	if raw, ok := in["limit_mbps"]; ok {
 		var v int
 		if err := json.Unmarshal(raw, &v); err != nil || v < 0 || v > maxLimitMbps {
@@ -175,6 +246,26 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 				said = append(said, "no speed limit")
 			} else {
 				said = append(said, fmt.Sprintf("speed limit %d Mbit/s", v))
+			}
+		}
+	}
+	speeds := len(said)
+	firstAt := j.FirstCopyAt
+	if raw, ok := in["first_copy_at"]; ok {
+		var v *time.Time
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return errors.New("first_copy_at: a time such as 2026-01-31T20:00:00Z, or null for at once")
+		}
+		if v != nil && len(j.Passes) > 0 {
+			return errors.New("first_copy_at: its first copy has begun already")
+		}
+		if (v == nil) != (firstAt == nil) || v != nil && !v.Equal(*firstAt) {
+			firstAt = v
+			f["first_copy_at"] = v
+			if v == nil {
+				said = append(said, "its first copy begins at once")
+			} else {
+				said = append(said, "its first copy does not begin before "+dayClock(*v, m.now()))
 			}
 		}
 	}
@@ -230,8 +321,23 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	if err := flag("shadow_set", &shadowSet, "a Windows agent reads all volumes from one shadow copy set of one point in time, with the applications' writers", "a Windows agent makes a shadow copy per volume, one after the other, without the applications' writers"); err != nil {
 		return err
 	}
+	pairWait, wasPairWait := j.Params["pair_wait"] != "off", j.Params["pair_wait"] != "off"
+	if err := flag("pair_wait", &pairWait, "the cutover waits while a machine that stands in for this one is being cut over or not checked yet", "the cutover does not wait for a machine that stands in for this one: both can be off at the same time"); err != nil {
+		return err
+	}
+	byHand, wasByHand := j.Params["start_by_hand"] != "off", j.Params["start_by_hand"] != "off"
+	if err := flag("start_by_hand", &byHand, "the new VM starts the services that run on the source and are set to start by hand", "the new VM does not start the services that are set to start by hand on the source"); err != nil {
+		return err
+	}
 	if err := flag("start_destination", &nj.StartDest, "the new VM is started at the end of the cutover", "the new VM is left off at the end of the cutover"); err != nil {
 		return err
+	}
+	if _, ok := in["start_destination"]; ok && nj.FoundOff != nil {
+		// A person's own word, which no longer goes by what the source does.
+		if nj.FoundOff = nil; !nj.StartDest {
+			f["start_destination"] = false
+			said = append(said, "the new VM is left off at the end of the cutover, also when the source runs by then")
+		}
 	}
 	if err := flag("keep_agent", &nj.KeepAgent, "the agent is left in place after the cutover", "the agent is removed after the cutover"); err != nil {
 		return err
@@ -242,10 +348,12 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	}
 	var nicMACs []string
 	if macs != nj.KeepMAC {
-		// The addresses are in the new VM's description. A VM a person made
-		// by hand has the cards it was made with.
-		if d := m.Dests[j.Destination]; j.VM != nil && (d == nil || d.Driver == "manual") {
+		// The addresses are in the new VM's description.
+		if m.vmByHand(j) {
 			return errors.New("keep_mac: the new VM was made by hand with its cards: set their MAC addresses on the platform")
+		}
+		if s := m.hciReadBy(j); macs && s != nil {
+			return hciKeepsMAC(s)
 		}
 		if j.Spec == nil {
 			return errors.New("keep_mac: this machine has no description of its new VM")
@@ -267,6 +375,17 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			}
 		}
 		nj.KeepMAC = macs
+	}
+	uuid := nj.KeepUUID
+	if err := flag("keep_uuid", &uuid, "the new VM gets the source's hardware id (BIOS UUID) when the source is shut down at the cutover", "the new VM has a hardware id of its own"); err != nil {
+		return err
+	}
+	if uuid != nj.KeepUUID {
+		// Switched off again also where it cannot be had.
+		if err := m.uuidCannot(j); err != nil && (uuid || j.VM != nil && j.VM.GivenUUID != "") {
+			return fmt.Errorf("keep_uuid: %w", err)
+		}
+		nj.KeepUUID = uuid
 	}
 	// The disk type after the cutover (the same choice as action "virtio").
 	virtio := j.Params["virtio"] != "off"
@@ -319,16 +438,20 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 		if err := json.Unmarshal(raw, &v); err != nil || (v != "low" && v != "normal") {
 			return errors.New("copy_priority: low or normal")
 		}
-		if v == "normal" && !copyPriorityApplies(m.Nodes[j.SourceNode]) {
-			return errors.New("copy_priority: only for a running machine with the hcimig agent on its own system, or a VM read on its Hyper-V host (other sources are read at normal priority already)")
-		}
 		if v != prio {
 			prio = v
 			f["copy_priority"] = v
-			if v == "normal" {
-				said = append(said, "copies run at normal priority on the source, next to its own programs (an agent older than this setting stays at low priority until it is updated)")
-			} else {
-				said = append(said, "copies run at low priority on the source, below its own programs (the final copy at normal priority)")
+			own := readBesidePrograms(m.Nodes[j.SourceNode])
+			speeds++
+			switch {
+			case v == "normal" && own:
+				said = append(said, "copies run at normal priority on the source, next to its own programs, and do not give way to other traffic on the link to the new VM (an agent older than this setting stays at low priority until it is updated)")
+			case v == "normal":
+				said = append(said, "copies do not give way to other traffic on the link to the new VM")
+			case own:
+				said = append(said, "copies run at low priority on the source, below its own programs (the final copy at normal priority), and give way to other traffic on the link to the new VM")
+			default:
+				said = append(said, "copies give way to other traffic on the link to the new VM")
 			}
 		}
 	}
@@ -440,6 +563,10 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	if err != nil {
 		return err
 	}
+	typed := nc
+	if nc != int64(cpus) {
+		nc = int64(m.takesCores(j.Destination, int(nc)))
+	}
 	nm, err := size("memory_mb", 512, 16<<20, memMB, fmt.Sprintf("%d MB of memory", memMB))
 	if err != nil {
 		return err
@@ -449,25 +576,50 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	}
 	if int(nc) != cpus {
 		f["cpus"] = nc
-		said = append(said, fmt.Sprintf("the new VM is made with %d CPU (the source has %d)", nc, cpus))
+		if nc != typed {
+			said = append(said, fmt.Sprintf("the new VM is made with %d CPU: %s takes only 1 or an even number", nc, platformWord(m.driverName(j))))
+		} else {
+			said = append(said, fmt.Sprintf("the new VM is made with %d CPU (was %d)", nc, cpus))
+		}
 	}
 	if nm != memMB {
 		f["memory_mb"] = nm
 		said = append(said, fmt.Sprintf("the new VM is made with %d MB of memory (was %d)", nm, memMB))
 	}
+	setEmpty := func() {}
+	if raw, ok := in["empty_disks"]; ok {
+		var l []string
+		if err := json.Unmarshal(raw, &l); err != nil {
+			return errors.New("empty_disks: a list with names of this machine's disks, [] for none")
+		}
+		what, apply, err := m.chosenEmpty(j, l)
+		if err != nil {
+			return err
+		}
+		if len(what) > 0 {
+			f["empty_disks"] = l
+			said, setEmpty = append(said, what...), apply
+		}
+	}
 	for k := range in {
 		switch k {
-		case "limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority", "net_shut", "no_compress":
+		case "times", "first_copy_at", "limit_mbps", "path", "empty_disks", "freeze", "start_destination", "keep_agent", "keep_mac", "keep_uuid", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority", "net_shut", "no_compress", "pair_wait", "start_by_hand":
 		default:
-			keys := []string{"limit_mbps", "path", "freeze", "start_destination", "keep_agent", "keep_mac", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority", "net_shut", "no_compress"}
+			keys := []string{"times", "first_copy_at", "limit_mbps", "path", "empty_disks", "freeze", "start_destination", "keep_agent", "keep_mac", "keep_uuid", "virtio", "cpus", "memory_mb", "nutanix_pd", "pause_hold", "stop_services", "shadow_set", "tpm", "display", "copy_priority", "net_shut", "no_compress", "pair_wait", "start_by_hand"}
 			sort.Strings(keys)
 			return fmt.Errorf("settings: %q cannot be changed here (these can: %s)", k, strings.Join(keys, ", "))
 		}
 	}
+	if _, asked := in["pair_wait"]; asked && pairWait {
+		m.pairOnAgain(j)
+	}
 	if len(said) == 0 {
 		return nil // as it was
 	}
-	j.LimitMbps, j.Path, j.NoCompress, j.Freeze, j.StartDest, j.KeepAgent, j.KeepMAC = nj.LimitMbps, nj.Path, nj.NoCompress, nj.Freeze, nj.StartDest, nj.KeepAgent, nj.KeepMAC
+	limited := nj.LimitMbps != j.LimitMbps
+	j.LimitMbps, j.Path, j.NoCompress, j.Freeze, j.StartDest, j.KeepAgent, j.KeepMAC, j.KeepUUID = nj.LimitMbps, nj.Path, nj.NoCompress, nj.Freeze, nj.StartDest, nj.KeepAgent, nj.KeepMAC, nj.KeepUUID
+	j.FoundOff, j.FirstCopyAt = nj.FoundOff, firstAt
+	setEmpty()
 	for i, mac := range nicMACs {
 		j.Spec.NICs[i].MAC = mac
 	}
@@ -495,14 +647,15 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			m.stopServicesCheck(j) // the source says in the record whether it has services of these names
 		}
 	}
-	if shadowSet != wasShadowSet {
+	for k, on := range map[string][2]bool{"shadow_set": {shadowSet, wasShadowSet}, "pair_wait": {pairWait, wasPairWait}, "start_by_hand": {byHand, wasByHand}} {
+		if on[0] == on[1] {
+			continue
+		}
 		if j.Params == nil {
 			j.Params = map[string]string{}
 		}
-		if shadowSet {
-			delete(j.Params, "shadow_set")
-		} else {
-			j.Params["shadow_set"] = "off"
+		if j.Params[k] = "off"; on[0] {
+			delete(j.Params, k)
 		}
 	}
 	if holdAsked && (hold != wasHold || j.Params["pause_hold"] == "") {
@@ -542,6 +695,12 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 			j.Params["copy_priority"] = prio
 		}
 	}
+	if newTimes {
+		j.setTimes(times)
+	} else {
+		j.restIs(limited, prio != wasPrio)
+	}
+	m.speedAnew()
 	if netShut != wasNetShut {
 		if netShut == "auto" {
 			delete(j.Params, "net_shut")
@@ -580,9 +739,17 @@ func (m *Manager) setSettings(j *Job, arg string) error {
 	}
 	when := "from the next copy"
 	if j.State == "syncing" {
-		when = "from the next copy (the one running goes on as it started)"
+		switch reaches := m.takesSpeed(j) && !j.final; {
+		case reaches && speeds == len(said):
+			when = "also for the copy that runs"
+		case reaches && speeds > 0:
+			when = "from the next copy (the one running goes on as it started, but for its speed)"
+		default:
+			when = "from the next copy (the one running goes on as it started)"
+		}
 	}
 	j.logStep(trace.Info, "job.option", trace.PhOK, "settings changed, "+when+": "+strings.Join(said, "; "), f)
+	m.startsThen(j)
 	m.save()
 	return nil
 }

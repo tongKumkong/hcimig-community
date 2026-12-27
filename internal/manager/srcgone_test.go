@@ -120,7 +120,7 @@ func goneTimes(t *testing.T) {
 		return
 	}
 	goneTimesOf = t
-	vars := []*time.Duration{&SourceOffWait, &AgentWordWait, &sourceOffPoll, &offLookEvery, &offLookQuick, &offLookHeld, &offGoneAfter, &offGoneHeld, &offOrderTime, &heldStartAgain, &cardsAgain, &heldAutoFor}
+	vars := []*time.Duration{&SourceOffWait, &AgentWordWait, &sourceOffPoll, &offLookEvery, &offLookQuick, &offLookHeld, &offGoneAfter, &offGoneHeld, &offOrderTime, &srcHeardWait, &heldStartAgain, &cardsAgain, &heldAutoFor}
 	var old []time.Duration
 	for _, v := range vars {
 		old = append(old, *v)
@@ -128,7 +128,7 @@ func goneTimes(t *testing.T) {
 	head := AgentHeadStart
 	SourceOffWait, AgentWordWait, sourceOffPoll = 150*time.Millisecond, 250*time.Millisecond, time.Millisecond
 	offLookEvery, offLookQuick, offLookHeld = 4*time.Millisecond, 2*time.Millisecond, 8*time.Millisecond
-	offGoneAfter, offGoneHeld, offOrderTime = 15*time.Millisecond, 50*time.Millisecond, 20*time.Millisecond
+	offGoneAfter, offGoneHeld, offOrderTime, srcHeardWait = 15*time.Millisecond, 50*time.Millisecond, 20*time.Millisecond, 40*time.Millisecond
 	heldStartAgain, cardsAgain = 2*time.Millisecond, time.Millisecond
 	AgentHeadStart = map[string]time.Duration{"linux": 60 * time.Millisecond, "windows": 60 * time.Millisecond}
 	t.Cleanup(func() {
@@ -189,6 +189,11 @@ func (r *goneRig) cut(look string) {
 	case "source":
 		l = addrLog("answered " + srcAt + "#0=" + srcMAC + "@eth0")
 	}
+	r.cutLog(l)
+}
+
+// cutLog: with this record of the adaptation.
+func (r *goneRig) cutLog(l string) {
 	r.end = make(chan struct{})
 	go func() {
 		defer close(r.end)
@@ -474,7 +479,7 @@ func TestNetworksThatDoNotMeetHoldNothingBack(t *testing.T) {
 	r.fetches()
 	r.says(false, 0)
 	r.ended()
-	r.want("done", "switch; start", "the source could not shut down. The new VM was started all the same")
+	r.want("done", "switch; start", "the source could not be shut down. The new VM was started all the same")
 	// Its word comes: the usual end, and nothing to look at.
 	r = newGoneRig(t, "linux", nil)
 	r.cut("clear")
@@ -905,50 +910,151 @@ func TestStartOfAHeldVMIsTriedAgain(t *testing.T) {
 	r.want("done", r.d.asked(), "It is tried again every", "HTTP 502")
 }
 
-// The manager is restarted while a cutover waits for its source: it waits
-// on, and goes on by itself.
-func TestRestartWhileTheSourceGoesOff(t *testing.T) {
+// restartedWhileItGoesOff: a manager that was started again while a cutover waited for its
+// source to go off (the first one goes on with its own and ends).
+func restartedWhileItGoesOff(t *testing.T) *goneRig {
 	setDial(t, answering("accepted"))
 	r := newGoneRig(t, "linux", nil)
 	AgentWordWait = 3 * time.Second
 	r.cut("source")
 	r.fetches()
 	r.wait("the wait", func() bool { return r.j.SrcWaitSince != nil })
-	data := r.m.cfg.DataDir
-	r.m.Flush()
-	copyTree(t, data, data+"-2")
-	m2, err := New(Config{DataDir: data + "-2", Advertise: "127.0.0.1", HTTPPort: 8443, RelayPort: 7443, DistDir: t.TempDir(), LogOut: io.Discard})
-	if err != nil {
-		t.Fatal(err)
-	}
+	r2 := r.nextManager()
 	setDial(t, nil)
 	r.says(true, 0) // the first manager's cutover ends
 	r.ended()
 	r.want("done", "switch; start")
-	t.Cleanup(m2.Close)
-	d := &goneDriver{}
-	r2 := &goneRig{t: t, m: m2, d: d, j: m2.Jobs["j"], src: m2.Nodes["src"]}
-	dest.Register(m2.Dests["g"].Driver, func(map[string]string) (dest.Driver, error) { return d, nil })
-	t.Cleanup(func() {
-		m2.mu.Lock()
-		r2.j.offWatch = nil
-		m2.mu.Unlock()
-		m2.offWG.Wait()
+	r2.see(func() {
+		h := r2.j.SourceHold
+		if r2.j.State != "failed" || h == nil || h.Why != "silent" || !h.SameNet || !h.Again || r2.j.SrcWaitSince != nil || !strings.Contains(r2.j.Detail, "It starts by itself when") {
+			t.Fatalf("after the restart: %s %+v %s", r2.j.State, h, r2.j.Detail)
+		}
 	})
-	m2.mu.Lock()
-	h := r2.j.SourceHold
-	if r2.j.State != "failed" || h == nil || h.Why != "silent" || !h.SameNet || !h.Again || r2.j.SrcWaitSince != nil || !strings.Contains(r2.j.Detail, "It starts by itself when") {
-		t.Fatalf("after the restart: %s %+v %s", r2.j.State, h, r2.j.Detail)
+	return r2
+}
+
+// nextManager is another manager on what r's has on disk.
+func (r *goneRig) nextManager() *goneRig {
+	t, data := r.t, r.m.cfg.DataDir
+	r.m.Flush()
+	copyTree(t, data, data+"-2")
+	m, err := New(Config{DataDir: data + "-2", Advertise: "127.0.0.1", HTTPPort: 8443, RelayPort: 7443, DistDir: t.TempDir(), LogOut: io.Discard})
+	if err != nil {
+		t.Fatal(err)
 	}
-	m2.upSince = time.Now().Add(-time.Hour) // the source had an hour to come back, and did not
-	r2.src.LastSeen = time.Now().Add(-2 * time.Hour)
-	h.At = time.Now().Add(-90 * time.Minute)
-	f := h.At
-	h.Final = &f
-	m2.offWatchTick()
-	m2.mu.Unlock()
+	t.Cleanup(m.Close)
+	d := &goneDriver{}
+	r2 := &goneRig{t: t, m: m, d: d, j: m.Jobs["j"], src: m.Nodes["src"]}
+	dest.Register(m.Dests["g"].Driver, func(map[string]string) (dest.Driver, error) { return d, nil })
+	t.Cleanup(func() {
+		m.mu.Lock()
+		r2.j.offWatch = nil
+		m.mu.Unlock()
+		m.offWG.Wait()
+	})
+	return r2
+}
+
+// The manager is restarted while a cutover waits for its source: it waits
+// on, and goes on by itself.
+func TestRestartWhileTheSourceGoesOff(t *testing.T) {
+	r2 := restartedWhileItGoesOff(t)
+	r2.see(func() {
+		r2.m.upSince = time.Now().Add(-time.Hour) // the source had an hour to come back, and did not
+		r2.src.LastSeen = time.Now().Add(-2 * time.Hour)
+		h := r2.j.SourceHold
+		h.At = time.Now().Add(-90 * time.Minute)
+		f := h.At
+		h.Final = &f
+		r2.m.offWatchTick()
+	})
 	r2.wait("started", func() bool { return r2.j.State == "done" })
 	r2.want("done", "switch; start", "goes on waiting", "The new VM that waited for this is started")
+}
+
+// reports: r's source, whose final copy ended that long ago, still reports to a manager that was
+// started again a minute ago.
+func (r *goneRig) reports(final time.Duration) {
+	r.see(func() {
+		r.m.upSince, r.src.LastSeen = time.Now().Add(-time.Minute), time.Now()
+		f := time.Now().Add(-final)
+		r.j.SourceHold.Final = &f
+		r.m.offWatchTick()
+		r.m.offWatchTick()
+	})
+}
+
+// Its source runs on and reports: the order was lost with the first manager's memory. It is
+// told again by itself, once, and the new VM starts when it says that it goes off.
+func TestASourceIsToldAgainAfterARestart(t *testing.T) {
+	r := restartedWhileItGoesOff(t)
+	r.see(func() {
+		booted := time.Now().Add(-time.Hour)
+		r.src.Booted = &booted
+	})
+	r.reports(time.Second)
+	r.wait("the order", func() bool { return len(r.src.queue) > 0 })
+	r.see(func() {
+		if len(r.src.queue) != 1 || !offOrder(r.j, &r.src.queue[0]) || r.d.asked() != "" {
+			t.Errorf("told %+v, the platform was asked %q", r.src.queue, r.d.asked())
+		}
+	})
+	r.fetches()
+	r.says(true, 0)
+	r.wait("started", func() bool { return r.j.State == "done" })
+	r.want("done", "start", "it is told again")
+}
+
+// Not one that has worked on for longer than a cutover goes on by itself after, or that is the
+// machine in use again: its services were started again, or it had gone off and somebody
+// started it (an agent says that once, at its own start: maybe to a manager that was started
+// again since). Nor one that had answered. And where the new VM runs without its network, a
+// person decides: how old the copy is stays known.
+func TestASourceInUseIsNotToldAgain(t *testing.T) {
+	for what, c := range map[string]struct {
+		final  time.Duration
+		change func(r *goneRig)
+	}{
+		"it worked on for long":              {heldAutoFor + time.Minute, func(*goneRig) {}},
+		"its services were started again":    {5 * time.Minute, (*goneRig).servicesAgain},
+		"it said that it stays on":           {5 * time.Minute, func(r *goneRig) { r.j.SourceHold.Why = "failed" }},
+		"it was kept on":                     {5 * time.Minute, func(r *goneRig) { r.j.SourceHold.Why = "answers" }},
+		"the new VM runs without a network":  {5 * time.Minute, func(r *goneRig) { r.j.VMCardsOff = &VMCardsOff{At: time.Now(), Runs: true} }},
+		"somebody started it since its copy": {5 * time.Minute, nil},
+	} {
+		r := restartedWhileItGoesOff(t)
+		if c.change != nil {
+			r.see(func() { c.change(r) })
+		} else {
+			r.see(func() {
+				booted := time.Now().Add(-2 * time.Minute)
+				r.src.Booted = &booted
+				r.m.save()
+			})
+			r = r.nextManager()
+		}
+		r.reports(c.final)
+		time.Sleep(30 * time.Millisecond)
+		r.see(func() {
+			if len(r.src.queue) != 0 || r.j.State != "failed" || r.j.SourceHold == nil || r.j.SourceHold.Final == nil || r.j.srcSvcTold {
+				t.Errorf("%s: %s, told %+v, held %+v, a person knows %v", what, r.j.State, r.src.queue, r.j.SourceHold, r.j.srcSvcTold)
+			}
+		})
+	}
+}
+
+// servicesAgain: the service that was stopped for the final copy runs again on r's source, by its
+// own word. m.mu held.
+func (r *goneRig) servicesAgain() {
+	const s = "postgresql.service"
+	r.src.Knows = []string{KnowsServices, KnowsServicesLook, KnowsServicesStay}
+	r.j.SrcServices, r.j.SrcSvcStopped = []string{s}, []string{s}
+	r.j.Passes[len(r.j.Passes)-1].OK = true
+	r.m.servicesHeldSaid(r.src, &ServicesHeld{Job: r.j.ID, Stage: ServicesStay, Services: []string{s}, Again: "something on this machine started them again: " + s})
+	r.src.queue = nil
+	if r.j.SrcSvcAgain == "" {
+		r.t.Error("the case: the word was not taken")
+	}
 }
 
 // The manager was stopped while the new VM was being started without its
@@ -1074,4 +1180,32 @@ func TestReportOfASourceThatWasNotKnownToBeOff(t *testing.T) {
 			t.Errorf("%s", k)
 		}
 	})
+}
+
+// The source was silent when its cutover was held, so that it could not be told again. It reports after
+// a restart of the manager: the record said "it is told again", and the order was refused.
+func TestASourceThatReportsAgainIsReallyTold(t *testing.T) {
+	r := restartedWhileItGoesOff(t)
+	r.see(func() {
+		r.j.SourceHold.Again = false
+		r.m.upSince, r.src.LastSeen = time.Now().Add(-time.Minute), time.Now()
+		f := time.Now().Add(-5 * time.Minute)
+		r.j.SourceHold.Final = &f
+		r.m.offWatchTick()
+	})
+	for i := 0; ; i++ {
+		told := false
+		r.see(func() {
+			for i := range r.src.queue {
+				told = told || offOrder(r.j, &r.src.queue[i])
+			}
+		})
+		if told {
+			break
+		}
+		if i == 500 {
+			r.see(func() { t.Fatalf("said %v, and not told: %q", r.logged("it is told again"), r.j.Log[len(r.j.Log)-1]) })
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }

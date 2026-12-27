@@ -240,7 +240,7 @@ func Shut(p Plan) (Block, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &block{rules: p.rules(program)}
+	b := &block{rules: p.rules(program), layer: key}
 	if b.engine, err = m.openEngine(true); err != nil {
 		return nil, err
 	}
@@ -272,7 +272,16 @@ func (m *memory) shut(engine uintptr, rules []rule, sublayer guid, key func(i in
 type block struct {
 	engine uintptr // the dynamic session
 	rules  []rule
+	layer  guid // the sublayer they lie in
 	stays  bool
+}
+
+// Holds: Windows deletes neither the sublayer nor the filters in it while the
+// session lives, and its filtering service forgets both when it is started anew.
+func (b *block) Holds() error {
+	m := &memory{}
+	defer runtime.KeepAlive(m)
+	return m.findSublayer(b.engine, b.layer)
 }
 
 func (b *block) Stay() error {

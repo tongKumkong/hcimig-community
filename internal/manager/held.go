@@ -53,6 +53,10 @@ const retryWhyHeld = "held"
 
 const heldWaits = "waits: another program is at work on the source"
 
+// mergeSays is the same wait when what is at work is Hyper-V itself
+// (transfer.MergeText): nobody has to look for a backup that is not there.
+const mergeSays = "Hyper-V is still merging a checkpoint of this VM"
+
 // heldBackoff: the waits before the tries of a copy, together 11 hours (a
 // night's backup window); heldFinalBackoff: those of a cutover, together an
 // hour. First values.
@@ -65,12 +69,13 @@ var (
 const soonerEvery = 5 * time.Minute
 
 // trySooner: the time of a planned cutover has come, and the machine's copy
-// waits for something on its source that passes (a backup, for one). Its own
+// waits for something on its source that passes (a backup, for one), or for
+// its next try after it did not get through (notThrough). Its own
 // tries can be hours apart by then, and the plan is dropped after an hour
 // (cutoverPlanGrace), also when what the copy waited for was over long before.
 // m.mu held.
 func (m *Manager) trySooner(j *Job) {
-	if j.State != "failed" || waitOf(j.RetryWhy) == nil || j.RetryFinal || j.RetryAt == nil {
+	if j.State != "failed" || waitOf(j.RetryWhy) == nil && !j.notThrough() || j.RetryFinal || j.RetryAt == nil {
 		return
 	}
 	at := m.now()
@@ -80,11 +85,17 @@ func (m *Manager) trySooner(j *Job) {
 	if !j.RetryAt.After(at) {
 		return
 	}
-	j.Detail = strings.Replace(j.Detail, "trying again at "+clockAt(*j.RetryAt), "trying again at "+clockAt(at), 1)
-	j.RetryAt, j.soonerAt = &at, at
-	if j.RetryNo > 1 {
+	j.nextTryAt(at)
+	j.soonerAt = at
+	if j.RetryNo > 1 && !j.notThrough() {
 		j.RetryNo-- // a try made sooner does not shorten the copy's own wait
 	}
+}
+
+// nextTryAt puts the next try of j forward to at, in its line too. m.mu held.
+func (j *Job) nextTryAt(at time.Time) {
+	j.Detail = strings.Replace(j.Detail, "trying again at "+clockAt(*j.RetryAt), "trying again at "+clockAt(at), 1)
+	j.RetryAt = &at
 }
 
 var heldWait = &retryWait{
@@ -94,10 +105,10 @@ var heldWait = &retryWait{
 		}
 		return heldBackoff
 	},
-	still:    "another program is still at work on the source",
+	still:    "something is still at work on the source",
 	again:    "try again when it has finished",
-	over:     "the other program has finished with the source",
-	notFinal: "not tried again by itself: the source went off for this cutover, and it does not stay off while another program is at work on it. Cut over again when that program has finished",
+	over:     "the source is free again",
+	notFinal: "not tried again by itself: the source went off for this cutover, and it does not stay off while something else is at work on it. Cut over again when that has finished",
 	unheard:  transfer.HeldText,
 }
 
@@ -199,9 +210,12 @@ func waitAsked(errText string) *retryWait {
 	return nil
 }
 
+// mergeLine: the job's line says that it waits for Hyper-V's merge.
+func mergeLine(detail string) bool { return strings.HasPrefix(detail, "waits: "+mergeSays) }
+
 // waitLine: the job's line says that it waits for one of these.
 func waitLine(detail string) bool {
-	return strings.HasPrefix(detail, spaceWaits) || strings.HasPrefix(detail, heldWaits) || strings.HasPrefix(detail, goneWaits) || strings.HasPrefix(detail, scpSilentWaits) || strings.HasPrefix(detail, recordWaits) || strings.HasPrefix(detail, movedWaits) || strings.HasPrefix(detail, awayWaits)
+	return strings.HasPrefix(detail, spaceWaits) || strings.HasPrefix(detail, heldWaits) || mergeLine(detail) || strings.HasPrefix(detail, goneWaits) || strings.HasPrefix(detail, scpSilentWaits) || strings.HasPrefix(detail, recordWaits) || strings.HasPrefix(detail, movedWaits) || strings.HasPrefix(detail, awayWaits)
 }
 
 // scheduleWait runs after a copy that ended with the reason w. m.mu held.
@@ -239,9 +253,13 @@ func (m *Manager) scheduleWait(j *Job, w *retryWait, final bool, errText string)
 	}
 	at := m.now().Add(wait)
 	j.RetryNo, j.RetryMax, j.RetryAt, j.RetryFinal, j.RetryWhy = next, of, &at, final, w.why
-	said := fmt.Sprintf("%s — trying again at %s (%s)", w.waits, clockAt(at), tryOf(next, of))
+	waits := w.waits
+	if w == heldWait && strings.Contains(errText, transfer.MergeText) {
+		waits = "waits: " + mergeSays
+	}
+	said := fmt.Sprintf("%s"+againAt+"%s (%s)", waits, clockAt(at), tryOf(next, of))
 	if of == 0 {
-		said = fmt.Sprintf("%s — trying again at %s (try %d; it is not given up)", w.waits, clockAt(at), next)
+		said = fmt.Sprintf("%s"+againAt+"%s (try %d; it is not given up)", waits, clockAt(at), next)
 	}
 	j.Detail = said + ". " + errText
 	if w == awayWait {

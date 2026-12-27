@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"hcimig/internal/manager"
+	"hcimig/internal/source"
 )
 
 // exitUpdated: the agent replaced its program and exits for the service to
@@ -60,7 +61,7 @@ func fetchBuild(c *mgrClient, prog, want, kernel string) (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", c.base+"/dl/auto?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", c.at()+"/dl/auto?"+q.Encode(), nil)
 	if err != nil {
 		return "", err
 	}
@@ -130,6 +131,29 @@ func replaceProgram(prog, tmp string) error {
 		return nil
 	}
 	return os.Rename(tmp, prog)
+}
+
+// stopRecord ends the record of writes, for which an update waits so long at the most.
+// Replaced in tests.
+var stopRecord, recordEnds = source.StopTracking, 10 * time.Second
+
+// endForUpdate ends this program: the new one is in place. Services that are being
+// started again (startServicesBack) are up first, and no start of them begins now.
+// The record of writes ends with it: a session of Windows, or a tracing instance of
+// Linux, would go on for nobody until the next copy, which may never come.
+func endForUpdate(exit func(int)) {
+	svcMu.Lock()
+	ended, stop := make(chan struct{}), stopRecord
+	go func() {
+		stop()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(recordEnds): // the new program stops what is left (managedAgent)
+	}
+	restartLater()
+	exit(exitUpdated)
 }
 
 // restartLater: on Windows the startup task is started again a few

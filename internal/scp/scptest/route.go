@@ -147,11 +147,25 @@ func (f *Fake) Record(id string) map[string]interface{} {
 	return out
 }
 
+// SetField sets one field of a VM's record, as a change that somebody makes in SCP.
+func (f *Fake) SetField(id, field string, v interface{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s := f.server(id); s != nil {
+		s[field] = v
+	}
+}
+
 // SetNoPolicyList sets NoPolicyList while the fake is being asked.
 func (f *Fake) SetNoPolicyList(on bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.NoPolicyList = on
+}
+
+// noTools: a VM of a Windows type without the platform's tools.
+func noTools(s map[string]interface{}) bool {
+	return s["_kernel"] == "windows" && fmt.Sprint(s["vtool_installed"]) != "1"
 }
 
 // SetTools sets a VM's vtool_installed (1 once the tools run in it).
@@ -214,6 +228,8 @@ func (f *Fake) route(w http.ResponseWriter, r *http.Request, p string, parts []s
 			"visibility": "private", "disk_format": "ISO", "os_type": in["os_type"], "owner_id": in["owner_id"], "azs": azs, "description": in["description"]})
 		t := f.newTask("finish", "已上传镜像"+fmt.Sprint(in["name"]))
 		f.reply(w, 201, 0, "", map[string]interface{}{"id": id, "task_id": t["task_id"]})
+	case r.Method == "PUT" && len(parts) == 6 && parts[1] == "files" && parts[3] == "images" && parts[5] == "upload":
+		return f.route(w, r, p, append([]string{"janus"}, parts[2:]...), in, q, body)
 	case r.Method == "PUT" && len(parts) == 5 && parts[2] == "images" && parts[4] == "upload":
 		for _, im := range f.images {
 			if im["id"] == parts[3] {
@@ -257,6 +273,9 @@ func (f *Fake) route(w http.ResponseWriter, r *http.Request, p string, parts []s
 		}
 		if o, ok := in["os_option"].(map[string]interface{}); ok {
 			s["os_type"], s["os_name"], s["_kernel"] = osType(o), fmt.Sprint(o["distribution_name"]), o["kernel_name"]
+			if ap, ok := s["advance_param"].(map[string]interface{}); ok && noTools(s) {
+				ap["use_vblk"] = 0 // and its disks stay on VirtIO (seen 2026-12-27)
+			}
 		}
 		if adv, ok := in["advanced_option"].(map[string]interface{}); ok {
 			s["_kvmclock"], s["_ple"] = adv["kvm_clock_enabled"], adv["ple_enabled"]
@@ -267,6 +286,10 @@ func (f *Fake) route(w http.ResponseWriter, r *http.Request, p string, parts []s
 			if cpu, ok := hw["cpu"].(map[string]interface{}); ok && cpu["cores"] != nil {
 				if f.FailCores != "" {
 					f.reply(w, 400, -1, f.FailCores, nil)
+					return true
+				}
+				if n := int64(toF(cpu["cores"])); n > 1 && n%2 != 0 {
+					f.reply(w, 200, 0, "", f.newTask("failure", OddCores))
 					return true
 				}
 				s["cores"] = cpu["cores"]
@@ -377,6 +400,11 @@ func (f *Fake) createFromConfig(w http.ResponseWriter, in map[string]interface{}
 		fail(f.FailCreate)
 		return
 	}
+	given := fmt.Sprint(u["enable"]) == "1"
+	if given && f.RefuseUUID {
+		fail("The UUID is not allowed.")
+		return
+	}
 	policy, _ := in["storage_policy_id"].(string)
 	if policy != "" {
 		known := false
@@ -430,6 +458,9 @@ func (f *Fake) createFromConfig(w http.ResponseWriter, in map[string]interface{}
 		if id := fmt.Sprint(cm["id"]); id == "ide0" || id == "ide1" {
 			fail("The disk tag of the CD/DVD drive cannot be " + strings.ToUpper(id) + ".")
 			return
+		} else if id != "ide2" && id != "ide3" { // as it answers for ide4 and ide5 (seen 2026-12-26)
+			fail("The device ID is not in the range of 1 to %v. Device ID: %v")
+			return
 		}
 		cd := map[string]interface{}{"id": cm["id"], "image_id": "", "location": "", "image_name": ""}
 		if dr, ok := cm["drive"].(map[string]interface{}); ok {
@@ -456,7 +487,7 @@ func (f *Fake) createFromConfig(w http.ResponseWriter, in map[string]interface{}
 		nm := n.(map[string]interface{})
 		mac, _ := nm["mac_address"].(string)
 		if mac == "" {
-			mac = fmt.Sprintf("FE:FC:FE:00:%02X:%02X", f.nextID%256, i)
+			mac = fmt.Sprintf("fe:fc:fe:00:%02x:%02x", f.nextID%256, i)
 		}
 		name := ""
 		for _, sw := range f.switches {
@@ -470,19 +501,27 @@ func (f *Fake) createFromConfig(w http.ResponseWriter, in map[string]interface{}
 	bios, _ := hw["bios"].(map[string]interface{})
 	mem, _ := hw["memory"].(map[string]interface{})
 	cpu, _ := hw["cpu"].(map[string]interface{})
+	if n := int64(toF(cpu["cores"])); n > 1 && n%2 != 0 {
+		fail(OddCores)
+		return
+	}
 	vblk := 0
 	if vb, _ := adv["virtio"].(map[string]interface{}); vb != nil && fmt.Sprint(vb["vblk_enabled"]) == "1" {
 		vblk = 1
 	}
 	group, _ := in["group_id"].(string)
+	params := map[string]interface{}{"boot_order": bios["boot_order"], "boot_disk": bios["boot_disk"], "use_vblk": vblk, "tpm": tpmOr0(adv["tpm_enabled"]), "use_uuid": 0,
+		"bios": map[string]interface{}{"bios_type": bios["bios_type"], "path": "", "boot_delay_seconds": 0}}
+	if given {
+		params["use_uuid"], params["uuid"] = 1, u["uuid"]
+	}
 	f.servers = append(f.servers, map[string]interface{}{
 		"id": id, "name": in["name"], "description": in["description"], "az_id": in["az_id"], "project_id": AdminID, "project_name": "admin", "group_id": group, "group_name": "",
 		"status": "stopped", "power_state": "off", "host_name": "<自动选择>", "cores": cpu["cores"], "_sockets": cpu["sockets"], "_numa": cpu["numa_enabled"], "_kvmclock": adv["kvm_clock_enabled"], "_ple": adv["ple_enabled"], "memory_mb": num(mem["size_gb"]) * 1024,
 		"os_type": osType(osv), "os_name": osv["distribution_name"], "_kernel": osv["kernel_name"], "vtool_installed": 0,
 		"disks": rec, "networks": nets, "cdroms": cds, "_made": "config", "storage_policy_id": policy, "_tpm": adv["tpm_enabled"],
 		// SCP 6.12 reads a TPM given at the create back as advance_param.tpm.
-		"advance_param": map[string]interface{}{"boot_order": bios["boot_order"], "boot_disk": bios["boot_disk"], "use_vblk": vblk, "tpm": tpmOr0(adv["tpm_enabled"]),
-			"bios": map[string]interface{}{"bios_type": bios["bios_type"], "path": "", "boot_delay_seconds": 0}},
+		"advance_param": params,
 	})
 	t := f.newTask("finish", "")
 	f.reply(w, 201, 0, "", map[string]interface{}{"uuid": id, "task_id": t["task_id"]})

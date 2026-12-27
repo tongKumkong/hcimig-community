@@ -135,6 +135,70 @@ func TestReadLeftOfTheDisksToCome(t *testing.T) {
 	}
 }
 
+// freeImage is a disk of a running system: it says how much of it is free and, when its
+// turn comes, where.
+type freeImage struct {
+	*FileDisk
+	free []Extent
+}
+
+func (d freeImage) FreeAreas() []Extent { return d.free }
+
+// Free space is not read, and the time left of a first copy counted it as if it were: with
+// 100 GB on a disk of 1 TB it began ten times too long.
+func TestFreeSpaceIsNotLeftToRead(t *testing.T) {
+	const bs, mb = 64 << 10, int64(1 << 20)
+	sd := &sendDisk{size: 100 * mb, free: []Extent{{Offset: 10*mb + 1, Length: 50 * mb}, {Offset: 90 * mb, Length: 10 * mb}}}
+	s := &sender{bs: bs}
+	sd.readsOnly(nil, false, bs)
+	for from, want := range map[int64]int64{0: 40*mb + bs, 50 * mb: 30 * mb, 80 * mb: 10 * mb, 95 * mb: 0} {
+		if got, ok := s.readLeft(sd, from); !ok || got != want {
+			t.Errorf("from %d MB: %d left, want %d", from/mb, got, want)
+		}
+	}
+	// The platform says as well what was never written: only of that a share is read.
+	sd.readsOnly([]Extent{{Offset: 0, Length: 30 * mb}}, true, bs)
+	if got, _ := s.readLeft(sd, 0); got != 10*mb+bs+30*mb/allocCheckEvery {
+		t.Errorf("both say something: %d left", got)
+	}
+
+	dir := t.TempDir()
+	var disks []SourceDisk
+	r := &Receiver{Finalize: func(*inventory.Machine, []TargetInfo, map[string]string) (string, error) { return "", nil }}
+	for i, d := range []struct{ size, free int64 }{{4 * mb, 0}, {64 * mb, 56 * mb}} {
+		p := filepath.Join(dir, string(rune('a'+i)))
+		if err := os.WriteFile(p, make([]byte, d.size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := OpenImage(p, i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { fd.Close() })
+		fd.DiskInfo.Free = d.free
+		td, err := OpenImageTarget(p+".new", d.size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { td.Close() })
+		disks, r.Disks = append(disks, freeImage{fd, []Extent{{Offset: d.size - d.free, Length: d.free}}}), append(r.Disks, td)
+	}
+	// Where the reader looked into the file systems from outside, it knows the places.
+	s = &sender{bs: bs, o: SendOptions{Free: freeAre([][]Extent{nil, {{Offset: 32 * mb, Length: 32 * mb}}})}}
+	if s.planReads(disks, []int64{4 * mb, 64 * mb}, make([]*[]Extent, 2)); s.reads[1] != 32*mb {
+		t.Errorf("seen from outside: %d to read of the disk to come, want %d", s.reads[1], 32*mb)
+	}
+	left := map[int]int64{}
+	passDisks(t, r, disks, SendOptions{BlockSize: bs, Workers: 2, Progress: func(p Progress) {
+		if p.Phase == "syncing" {
+			left[p.Disk] = p.ReadLeft
+		}
+	}})
+	if left[0] != 8*mb || left[1] != 0 {
+		t.Errorf("left as the disks end: %v, want %d and 0", left, 8*mb)
+	}
+}
+
 // The time left of such a pass follows from what is still to read.
 func TestReadLeft(t *testing.T) {
 	s := &sender{bs: 1 << 20}

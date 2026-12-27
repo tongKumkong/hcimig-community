@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"time"
 
+	"hcimig/internal/askonce"
+	"hcimig/internal/platform"
 	"hcimig/internal/trace"
 )
 
@@ -39,6 +42,9 @@ func (e *TaskError) Error() string {
 type TaskLostError struct {
 	ID  string
 	Err error
+	// NotBegun: SCP knew nothing of the task all the time, and what it was to change is as
+	// it was (proof.begin).
+	NotBegun bool
 }
 
 func (e *TaskLostError) Error() string { return fmt.Sprintf("following SCP task %s: %v", e.ID, e.Err) }
@@ -114,6 +120,10 @@ type proof struct {
 	// still at work on.
 	still time.Duration
 	held  bool // it ended the wait
+	// begin: SCP says for so long that it knows no such task, and the thing does not show
+	// the change: the order was not begun. For one that can be given twice (0: it is
+	// waited for as long as for any other).
+	begin time.Duration
 }
 
 // soon is still for what SCP shows as it is (a VM's power), settled for what
@@ -130,6 +140,86 @@ var taskStill = 2 * time.Minute
 // a *TaskError carrying SCP's description.
 func (c *Client) Wait(ctx context.Context, taskID string) (string, error) {
 	return c.follow(ctx, taskID, nil)
+}
+
+// taskState is how SCP shows a task, by itself and in its list.
+type taskState struct {
+	ID          str `json:"id"` // in the list
+	Status      str `json:"status"`
+	Progress    num `json:"progress"`
+	Description str `json:"description"`
+	Action      str `json:"action"`
+}
+
+func (t taskState) failed() bool { return t.Status == "failure" || t.Progress.Int() == -1 }
+
+// newestTasks is SCP's list of the 100 tasks that began last.
+type newestTasks struct {
+	asked time.Time
+	took  time.Duration
+	all   map[string]taskState
+}
+
+// taskReader reads the task of an order that is waited for. An order alone asks for its own
+// every two seconds. As soon as a second one waits, they read SCP's list of its newest tasks
+// together: one question for all of them, however many there are.
+type taskReader struct {
+	c      *Client
+	id     string
+	asked  time.Time     // when the last look was asked for, and how long SCP took for it
+	took   time.Duration //
+	missed int           // so often the list did not have a task that SCP knows
+}
+
+// noTasksFor: for so long nobody asks for the list after it failed or took too long.
+const noTasksFor = 10 * time.Minute
+
+// next is the task as SCP shows it now. The reason of one that failed is asked for by its id.
+func (r *taskReader) next(ctx context.Context) (t taskState, err error) {
+	c := r.c
+	listed := c.waiting.Load() > 1 && r.missed < 3 && time.Now().UnixNano() >= c.noTasks.Load()
+	if listed {
+		l, err := c.tasks.Get(ctx, "", func(age, took time.Duration) bool { return age+took < time.Since(r.asked) }, 0, func() (newestTasks, error) { return c.newest(ctx) })
+		if t = l.all[r.id]; err == nil && t.Status != "" && !t.failed() {
+			r.asked, r.took, r.missed = l.asked, l.took, 0
+			return t, nil
+		}
+	}
+	r.asked, t = time.Now(), taskState{}
+	err = c.call(ctx, http.MethodGet, "/janus/20180725/tasks/"+url.PathEscape(r.id), nil, nil, &t)
+	if r.took = time.Since(r.asked); err == nil {
+		c.taskTook.Store(int64(r.took))
+		if listed {
+			r.missed++
+		}
+	}
+	return t, err
+}
+
+// pause is how long to wait after a look before the next one. The orders that share an answer
+// look again at the same time, and share the next one.
+func (r *taskReader) pause() time.Duration {
+	return askonce.Pause(r.c.pollEvery, r.took) - (time.Since(r.asked) - r.took)
+}
+
+// newest reads the list. One that fails, or twice in a row takes much longer than a task by
+// itself, would keep the orders waiting: they ask for their own again for a while.
+func (c *Client) newest(ctx context.Context) (newestTasks, error) {
+	var l struct {
+		Data []taskState `json:"data"`
+	}
+	n := newestTasks{asked: time.Now(), all: map[string]taskState{}}
+	err := c.call(ctx, http.MethodGet, "/janus/20180725/tasks", url.Values{"page_size": {"100"}, "page_num": {"0"}}, nil, &l)
+	n.took = time.Since(n.asked)
+	one := time.Duration(c.taskTook.Load())
+	slow := one > 0 && n.took > c.pollEvery+2*one
+	if again := c.tasksSlow.Swap(slow); err != nil && ctx.Err() == nil || slow && again {
+		c.noTasks.Store(time.Now().Add(noTasksFor).UnixNano())
+	}
+	for _, t := range l.Data {
+		n.all[string(t.ID)] = t
+	}
+	return n, err
 }
 
 // follow is Wait for an order that SCP shows elsewhere, too. SCP 6.12 was seen
@@ -149,6 +239,9 @@ func (c *Client) follow(ctx context.Context, taskID string, there *proof) (strin
 	defer cancel()
 	one := singly(ctx)
 	start := time.Now()
+	c.waiting.Add(1)
+	defer c.waiting.Add(-1)
+	reader := taskReader{c: c, id: taskID, asked: start}
 	lastProg, moved, tellAt := start, start, taskStill
 	var looked, unreadSince time.Time
 	word, status, desc, seen, agree, unread := "", "", "", "", 0, 0
@@ -194,13 +287,9 @@ func (c *Client) follow(ctx context.Context, taskID string, there *proof) (strin
 		return agree == 1 && time.Since(moved) >= there.still && sleep(ctx, 2*c.pollEvery) == nil && shown(true)
 	}
 	for {
-		var t struct {
-			Status      str `json:"status"`
-			Progress    num `json:"progress"`
-			Description str `json:"description"`
-			Action      str `json:"action"`
-		}
-		if err := c.call(one, http.MethodGet, "/janus/20180725/tasks/"+url.PathEscape(taskID), nil, nil, &t); err != nil {
+		t, err := reader.next(one)
+		pause := reader.pause()
+		if err != nil {
 			if ctx.Err() == context.DeadlineExceeded {
 				return "", limit()
 			}
@@ -218,6 +307,9 @@ func (c *Client) follow(ctx context.Context, taskID string, there *proof) (strin
 			if blindly() {
 				return desc, nil
 			}
+			if there != nil && there.begin > 0 && agree == 0 && !away && !looked.IsZero() && time.Since(unreadSince) >= there.begin && logLost(err.Error()) {
+				return "", &TaskLostError{ID: taskID, Err: err, NotBegun: true}
+			}
 			give := c.taskUnread()
 			if p := patience(ctx); p > give && Unanswered(err) && (there == nil || away) {
 				give = p
@@ -225,7 +317,7 @@ func (c *Client) follow(ctx context.Context, taskID string, there *proof) (strin
 			if agree == 0 && unread > 2 && time.Since(unreadSince) >= give {
 				return "", &TaskLostError{ID: taskID, Err: err}
 			}
-			if sleep(ctx, c.pollEvery) == context.DeadlineExceeded {
+			if sleep(ctx, pause) == context.DeadlineExceeded {
 				return "", limit()
 			}
 			continue
@@ -239,7 +331,7 @@ func (c *Client) follow(ctx context.Context, taskID string, there *proof) (strin
 			c.leaves.Store(false)
 			c.tr.Event(trace.Debug, "api.scp", fmt.Sprintf("SCP task %s finished after %s", taskID, time.Since(start).Round(time.Second)), f)
 			return desc, nil
-		case t.Status == "failure" || t.Progress.Int() == -1:
+		case t.failed():
 			c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("SCP task %s failed after %s: %s", taskID, time.Since(start).Round(time.Second), desc), f)
 			status = "failure"
 			lost := logLost(desc)
@@ -280,7 +372,7 @@ func (c *Client) follow(ctx context.Context, taskID string, there *proof) (strin
 			c.tr.Log(trace.Event{Level: trace.Debug, Step: "api.scp", Ph: trace.PhProgress,
 				Msg: fmt.Sprintf("SCP task %s at %d%%", taskID, t.Progress.Int()), F: f})
 		}
-		if err := sleep(ctx, c.pollEvery); err != nil {
+		if err := sleep(ctx, pause); err != nil {
 			if ctx.Err() == context.DeadlineExceeded {
 				return "", limit()
 			}
@@ -288,6 +380,89 @@ func (c *Client) follow(ctx context.Context, taskID string, there *proof) (strin
 		}
 	}
 }
+
+// NotBegunError: SCP takes orders and does not begin them. On the lab's 6.12
+// (2026-12-26, for an hour and more) it answered 200 with a task id, said of that task
+// "the task log was not found" from then on, and changed nothing; its own list showed
+// seven tasks that had not ended for up to three and a half hours, and none that was newer
+// than them. A VM was still switched on at that time.
+type NotBegunError struct {
+	For time.Duration // it was waited for so long, for two orders
+	// Open: so many of its tasks have not ended (-1: not known), the oldest since Oldest, as
+	// SCP writes it.
+	Open   int
+	Oldest string
+	Err    error
+}
+
+func (e *NotBegunError) Error() string {
+	open := ""
+	if e.Open > 0 {
+		open = fmt.Sprintf(" %d of its tasks have not ended, the oldest since %s by SCP's clock.", e.Open, e.Oldest)
+	}
+	return fmt.Sprintf("SCP took this order twice and in %s did not begin it.%s Look at the tasks in SCP: it carries out no change of a VM as long as they stand still. It may carry out this one later", e.For.Round(time.Second), open)
+}
+func (e *NotBegunError) Unwrap() error { return e.Err }
+
+// notBegun is the error for an order that SCP did not begin at the second try either.
+func (c *Client) notBegun(ctx context.Context, since time.Time, err error) error {
+	n, oldest, lerr := c.OpenTasks(ctx)
+	if lerr != nil {
+		n = -1
+	}
+	return &NotBegunError{For: time.Since(since), Open: n, Oldest: oldest, Err: err}
+}
+
+// OpenTasks: how many of the newest 100 tasks of SCP have not ended, and when the oldest of
+// them began, as SCP writes it.
+func (c *Client) OpenTasks(ctx context.Context) (n int, oldest string, err error) {
+	var l struct {
+		Data []struct {
+			Status str `json:"status"`
+			Began  str `json:"begin_time"`
+		} `json:"data"`
+	}
+	if err := c.call(singly(ctx), http.MethodGet, "/janus/20180725/tasks", url.Values{"page_size": {"100"}, "page_num": {"0"}}, nil, &l); err != nil {
+		return 0, "", err
+	}
+	for _, t := range l.Data {
+		if t.Status == "doing" || t.Status == "waiting" {
+			if n++; oldest == "" || string(t.Began) < oldest {
+				oldest = string(t.Began)
+			}
+		}
+	}
+	return n, oldest, nil
+}
+
+// Begins gives SCP an order that changes nothing, a VM's own description once more, and
+// returns nil once SCP knows its task: it began it. (Its own group is no such order: SCP 6.12
+// refuses the default one, which has no id.)
+func (c *Client) Begins(ctx context.Context, s Server) error {
+	var r struct {
+		TaskID str `json:"task_id"`
+	}
+	same := map[string]string{"description": s.Description}
+	if s.Description == "" {
+		same = map[string]string{"name": s.Name}
+	}
+	if err := c.call(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(s.ID), nil, same, &r); err != nil || r.TaskID == "" {
+		return err
+	}
+	for end := time.Now().Add(c.begins()); ; {
+		err := c.call(singly(ctx), http.MethodGet, "/janus/20180725/tasks/"+url.PathEscape(string(r.TaskID)), nil, nil, nil)
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(end) || sleep(ctx, c.pollEvery) != nil {
+			return &TaskLostError{ID: string(r.TaskID), Err: err, NotBegun: true}
+		}
+	}
+}
+
+// begins: how long an order that can be given twice may take to be begun. SCP 6.12 was seen
+// not to know a task for the first 15 s.
+func (c *Client) begins() time.Duration { return 20 * c.pollEvery }
 
 // logLost: a task that ended as failed because SCP no longer finds its record
 // ("the task log was not found, please check the task id"). That says nothing
@@ -382,6 +557,7 @@ func (c *Client) runOnce(ctx context.Context, method, path string, body interfac
 		if err == nil && r.TaskID != "" { // without one: done at once
 			said, err = c.follow(ctx, string(r.TaskID), there)
 		}
+		c.lately.ordered(path) // what was read of the VM meanwhile may be half of it
 		if method != http.MethodPut || !Later(err) || time.Since(began) >= limit {
 			return said, err
 		}
@@ -454,6 +630,8 @@ func (c *Client) power(ctx context.Context, serverID, order string, body interfa
 	other := false
 	if len(was) > 0 {
 		other = !done(was[0])
+	} else if s, known := c.Known(serverID, time.Minute); known {
+		other = !done(s)
 	} else if s, err := c.Server(singly(ctx), serverID); err == nil {
 		other = !done(s)
 	}
@@ -550,9 +728,13 @@ func (c *Client) Place(ctx context.Context, serverID, groupID string, cards []Ca
 		}
 		body["networks"] = nets
 	}
-	return c.runShown(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), body, c.vmEdited(serverID, func(s Server) bool {
+	desc, err := c.runShown(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), body, c.vmEdited(serverID, func(s Server) bool {
 		return (groupID == "" || s.GroupID == groupID) && cardsAre(s, cards)
 	}))
+	if Refused(err) {
+		c.placeAlone.Store(false) // it was not for the switch that SCP refused them: they may be gone
+	}
+	return desc, err
 }
 
 // SetCardsConnected switches network cards of a VM off the network
@@ -737,7 +919,25 @@ func (c *Client) Start(ctx context.Context, serverID string, was ...Server) erro
 	if serverID == "" {
 		return errors.New("scp: Start needs the VM id")
 	}
-	return c.power(ctx, serverID, "start", nil, Server.On, was)
+	err := c.power(ctx, serverID, "start", nil, Server.On, was)
+	if !Unsure(err) || ctx.Err() != nil {
+		return err
+	}
+	// The lab, 2026-12-26: SCP 6.12 answers "500, <attribute 'message' ...>" to the start of
+	// a VM whose CD drive holds an image that is gone from the storage, each time.
+	if s, serr := c.Server(ctx, serverID); serr == nil && s.Off() {
+		for _, cd := range s.CDs {
+			if cd.ImageID == "" && cd.Location == "" {
+				continue
+			}
+			disc := "an image"
+			if f := path.Base(cd.Location); strings.HasSuffix(f, ".iso") {
+				disc = "the image " + f
+			}
+			return fmt.Errorf("%w. The VM is still off, and its CD drive holds %s: SCP does not start a VM when that is gone from the storage. Take it out of the drive in the VM's settings and try again", err, disc)
+		}
+	}
+	return err
 }
 
 // Stop shuts a VM down (POST /janus/20180725/servers/{id}/stop); force
@@ -758,11 +958,15 @@ func (c *Client) Stop(ctx context.Context, serverID string, force bool, was ...S
 // middle of its shutdown, and nobody may read its disks as those of a VM that
 // goes on running. So the VM is watched for up to wait, and asked once more when
 // it still runs after a fifth of that. An error that SCP answered with is most
-// often a no: it gets a fifth of the time.
+// often a no: it gets a fifth of the time. A no that comes at once is
+// platform.NotAsked.
 func (c *Client) ShutDown(ctx context.Context, serverID string, wait time.Duration) error {
 	began := time.Now()
 	err := c.Stop(ctx, serverID, false)
 	if !Unsure(err) {
+		if err != nil && time.Since(began) < platform.SaysNoWithin {
+			return platform.NotAsked{Err: err}
+		}
 		return err
 	}
 	if !Unanswered(err) {
@@ -770,12 +974,13 @@ func (c *Client) ShutDown(ctx context.Context, serverID string, wait time.Durati
 	}
 	c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("SCP does not say whether it asked the VM to shut down (%v): the VM is watched for up to %s", err, wait), trace.F{"server": serverID})
 	for again := false; ; {
+		asked := time.Now()
 		s, serr := c.Server(ctx, serverID)
 		if serr == nil && s.Off() {
 			return nil
 		}
 		gone := time.Since(began)
-		if gone >= wait || sleep(ctx, c.pollEvery) != nil {
+		if gone >= wait || sleep(ctx, askonce.Pause(c.pollEvery, time.Since(asked))) != nil {
 			return err
 		}
 		if serr == nil && !again && gone >= wait/5 {

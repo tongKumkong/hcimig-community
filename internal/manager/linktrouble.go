@@ -43,6 +43,29 @@ type LinkTrouble struct {
 	// said it takes before its next attempt (0: it did not say).
 	Pass  int `json:"pass,omitempty"`
 	WaitS int `json:"wait_s,omitempty"`
+	// Long: nothing got through for lineLong. The tries go on; by now somebody is told (lineOut).
+	Long bool `json:"long,omitempty"`
+}
+
+// lineLong: a line that is down for longer is told of, once. The tries of a copy are over later than
+// that where each of them first waits for an answer that does not come (20 minutes a try). A cutover
+// that waits for that copy stands still with its source, or will be late: lineLongCut.
+const (
+	lineLong    = time.Hour
+	lineLongCut = 10 * time.Minute
+)
+
+// lineOut: the copy of j is tried again and again, by its reader or by this manager, and nothing has
+// got through for long, or in all of its tries. m.mu held.
+func (j *Job) lineOut() bool {
+	t := j.LinkTrouble
+	return j.notThrough() || t != nil && t.Long && (passRunning(j) || j.triesOn() && j.RetryWhy == "")
+}
+
+// lineDownWords: what is said of a running copy whose reader does not get through.
+func lineDownWords(j *Job) string {
+	t := j.LinkTrouble
+	return fmt.Sprintf("the source has not reached %s, where its data goes, since %s; it tries again by itself (%s)", orText(t.Target, "the new VM"), clockAt(t.Since), attemptText(t))
 }
 
 // linkWaitDefault: the pause assumed between a reader's attempts when it
@@ -71,9 +94,8 @@ func (m *Manager) readerRetrying(j *Job, now time.Time) bool {
 	return now.Sub(t.Last) < 2*wait+linkAttemptAllow
 }
 
-// readerAttemptText: "attempt N of M at <time>".
-func (m *Manager) readerAttemptText(j *Job) string {
-	t := j.LinkTrouble
+// attemptText: "attempt N of M at <time>".
+func attemptText(t *LinkTrouble) string {
 	s := "its latest attempt"
 	switch {
 	case t.Attempt > 0 && t.Of > 0:
@@ -81,7 +103,7 @@ func (m *Manager) readerAttemptText(j *Job) string {
 	case t.Attempt > 0:
 		s = fmt.Sprintf("attempt %d", t.Attempt)
 	}
-	return s + " at " + m.shownClock(t.Last)
+	return s + " at " + clockAt(t.Last)
 }
 
 // retryingIn: "retrying in 1m0s" in an older reader's warning.
@@ -142,9 +164,12 @@ func fieldInt(f map[string]interface{}, k string) int {
 
 // linkTroubleText: what a group's page says of a member whose copy cannot
 // reach its new VM.
-func (m *Manager) linkTroubleText(j *Job, what string) string {
+func (m *Manager) linkTroubleText(j *Job, final bool) string {
 	t := j.LinkTrouble
-	s := fmt.Sprintf("%s cannot reach the new VM, retrying since %s", what, m.shownClock(t.Since))
+	s := "its copy before the cutover cannot reach the new VM, retrying since " + m.shownClock(t.Since)
+	if final {
+		s = "its final copy cannot reach the new VM, retrying since " + m.shownClock(t.Since)
+	}
 	switch {
 	case t.Attempt > 0 && t.Of > 0:
 		s += fmt.Sprintf(", attempt %d of %d", t.Attempt, t.Of)
@@ -210,13 +235,13 @@ func (m *Manager) groupCopyStuck(g *AppGroup, j *Job, mem *GroupMember, now time
 	if mem.TroubleSaid == nil || !mem.TroubleSaid.Equal(t.Since) {
 		since := t.Since
 		mem.TroubleSaid = &since
-		m.groupLog(g, trace.Warn, trace.PhFail, j.Name+": "+m.linkTroubleText(j, "its copy before the cutover"), trace.F{"job": j.ID})
+		m.groupLog(g, trace.Warn, trace.PhFail, j.Name+": "+m.linkTroubleText(j, false), trace.F{"job": j.ID})
 	}
 	from := stuckFrom(g.Cut, j, mem)
 	if now.Sub(from) < holdAfter(g) {
 		return false
 	}
-	text := fmt.Sprintf("%s; no progress for %s (the group's hold time is %s)", m.linkTroubleText(j, "its copy before the cutover"), now.Sub(from).Round(time.Second), holdAfter(g))
+	text := fmt.Sprintf("%s; no progress for %s (this group waits %s at most)", m.linkTroubleText(j, false), durWords(now.Sub(from).Seconds(), nil), durWords(holdAfter(g).Seconds(), nil))
 	m.groupHold(g, "copy-stuck", j, text, []string{"retry", "start-good", "give-up"})
 	return true
 }

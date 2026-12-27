@@ -22,6 +22,7 @@ import (
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/proto"
+	"hcimig/internal/sockets"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -100,20 +101,24 @@ func (m *Manager) Run() error {
 	go m.watchReset(make(chan struct{}))
 	m.applyWAN()
 
-	// The admin listener: the console certificate for browsers when one is
-	// set, the built-in one for every hcimig program (consolecert.go).
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", m.cfg.HTTPPort), Handler: m.Handler(), TLSConfig: m.AdminTLS(),
-		ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10,
-		ErrorLog: log.New(&adminErrLog{m: m}, "", 0)}
+	srv := m.adminServer()
 	m.logf("console  https://%s:%d   (certificate sha256 %s)", m.advertise(), m.cfg.HTTPPort, fp)
 	m.logf("relay    %s", m.relayAddr())
-	ln, err := net.Listen("tcp", srv.Addr)
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", m.cfg.HTTPPort))
 	if err != nil {
 		return err
 	}
 	tlsSide, plainSide := splitPort(ln, srv.ReadHeaderTimeout)
 	go m.plainServer(srv.ReadHeaderTimeout, srv.ErrorLog).Serve(plainSide)
 	return srv.ServeTLS(tlsSide, "", "")
+}
+
+// adminServer is that of the admin listener: the console certificate for browsers
+// when one is set, the built-in one for every hcimig program (consolecert.go).
+func (m *Manager) adminServer() *http.Server {
+	return &http.Server{Handler: m.Handler(), TLSConfig: m.AdminTLS(),
+		ReadHeaderTimeout: 20 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10,
+		ConnContext: withConn, ErrorLog: log.New(&adminErrLog{m: m}, "", 0)}
 }
 
 // setCert remembers the certificate (for the public listener and the pinned
@@ -154,9 +159,11 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("/api/connections", m.admin(m.hConnections))
 	mux.HandleFunc("/api/me", m.admin(m.hMe))
 	mux.HandleFunc("/api/me/password", m.admin(m.hMePassword))
+	mux.HandleFunc("/api/me/second-factor", m.admin(m.hMeFactor))
 	mux.HandleFunc("/api/capabilities", m.admin(m.hCapabilities))
 	mux.HandleFunc("/api/manager/network", m.admin(m.hNetwork))
 	mux.HandleFunc("/api/manager/network/confirm", m.admin(m.hNetwork))
+	mux.HandleFunc("/api/manager/address", m.admin(m.hAddress))
 	mux.HandleFunc("/api/accounts", m.admin(m.hAccounts))
 	mux.HandleFunc("/api/accounts/", m.admin(m.hAccounts))
 	mux.HandleFunc("/api/archive", m.admin(m.hArchive))
@@ -176,12 +183,15 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("/api/app-groups", m.admin(m.hAppGroups))
 	mux.HandleFunc("/api/app-groups/", m.admin(m.hAppGroups))
 	mux.HandleFunc("/api/mappings/resolve", m.admin(m.hResolve))
+	mux.HandleFunc("/api/mappings/networks", m.admin(m.hMappingNets))
 	mux.HandleFunc("/api/jobs/batch", m.admin(m.hBatch))
 	mux.HandleFunc("/api/jobs/batch/", m.admin(m.hBatch))
 	mux.HandleFunc("/api/plans", m.admin(m.hPlans))
 	mux.HandleFunc("/api/plans/", m.admin(m.hPlans))
 	mux.HandleFunc("/api/summary", m.admin(m.hSummary))
 	mux.HandleFunc("/api/options", m.admin(m.hOptions))
+	mux.HandleFunc("/api/times", m.admin(m.hTimes))
+	mux.HandleFunc("/api/times/ask", m.admin(m.hTimesAsk))
 	mux.HandleFunc("/api/wan/codes", m.admin(m.hWANCodes))
 	mux.HandleFunc("/api/wan/codes/", m.admin(m.hWANCodes))
 	mux.HandleFunc("/api/node/register", m.hRegisterOn(false))
@@ -191,12 +201,16 @@ func (m *Manager) Handler() http.Handler {
 	mux.HandleFunc("/api/node/report", m.hReport)
 	mux.HandleFunc("/api/node/install", m.hNodeInstall)
 	mux.HandleFunc("/api/node/logs", m.hNodeLogs)
+	mux.HandleFunc(ToolsPath, m.hNodeTools)
 	mux.HandleFunc("/api/node/role", m.hRoleOn(false))
+	mux.HandleFunc("/api/node/look", m.hNodeLook)
 	mux.HandleFunc("/dl/site.iso", m.admin(m.hSiteISO))
 	mux.HandleFunc("/dl/auto", m.hAutoDownload)
 	mux.HandleFunc("/dl/", m.hDownload)
 	mux.HandleFunc("/api/bundle", m.admin(m.hManagerBundle))
 	mux.HandleFunc("/api/migration-report", m.admin(m.hMigrationReport))
+	mux.HandleFunc("/api/migration-report/open", m.admin(m.hReportOpen))
+	mux.HandleFunc("/api/migration-report/marks", m.admin(m.hReportMarks))
 	mux.HandleFunc("/api/report-settings", m.admin(m.hReportSettings))
 	mux.HandleFunc("/api/notifications", m.admin(m.hNotifications))
 	mux.HandleFunc("/api/notifications/", m.admin(m.hNotifications))
@@ -275,6 +289,7 @@ func (m *Manager) relayConnThen(c net.Conn, via string, hsTimeout time.Duration,
 		return
 	}
 	var r *parked
+	var how proto.Manner
 	for i := 0; i < 40 && r == nil; i++ {
 		m.mu.Lock()
 		if !still() {
@@ -291,6 +306,7 @@ func (m *Manager) relayConnThen(c net.Conn, via string, hsTimeout time.Duration,
 			return
 		}
 		if r = m.parked[job]; r != nil {
+			how = relayShares(m.takesAll(m.Jobs[job]), hello)
 			delete(m.parked, job)
 		}
 		m.mu.Unlock()
@@ -306,12 +322,63 @@ func (m *Manager) relayConnThen(c net.Conn, via string, hsTimeout time.Duration,
 	}
 	sp := lt.Step("relay", trace.F{"sender_addr": c.RemoteAddr().String(), "receiver_addr": r.pc.RemoteAddr().String(), "via": via})
 	m.logf("relay: job %s sender %s <-> receiver %s", job, c.RemoteAddr(), r.pc.RemoteAddr())
+	r.pc.ShareLine(how, 0)
+	over := make(chan struct{})
+	go func() {
+		// The sender goes another way when Times and speed say so; this end of its
+		// way does then too.
+		t := time.NewTicker(relayLook)
+		defer t.Stop()
+		for !saysFinal(hello) { // that one keeps to what it began with
+			select {
+			case <-over:
+				return
+			case <-t.C:
+			}
+			m.mu.Lock()
+			now := relayShares(m.takesAll(m.Jobs[job]), hello)
+			m.mu.Unlock()
+			if now != how {
+				how = now
+				r.pc.ShareLine(how, 0)
+			}
+		}
+	}()
 	r.pc.WriteFrame(typ, hello) // when that fails, the copying below ends at once
 	fwd, back, why := splice(pc, r.pc, relayIdle, func(said string) { sp.Event(trace.Debug, said, nil) })
+	close(over)
+	if l := r.pc.LineShare(); l.Gave > 0 {
+		sp.Set("gave_way_s", int64(l.Gave.Seconds()))
+	}
 	sp.Set("bytes_to_receiver", fwd)
 	sp.Set("bytes_to_sender", back)
 	sp.Set("ended_by", why)
 	sp.EndMsg(nil, fmt.Sprintf("relay session closed after %s (%s): %s to the destination VM, %s back", sp.Elapsed().Round(time.Second), why, humanBytes(fwd), humanBytes(back)))
+}
+
+// relayLook: how often the relay looks whether a copy goes another way now.
+const relayLook = 5 * time.Second
+
+// relayShares: how a copy that begins with hello shares the link from here to
+// the new VM, which can be the narrow one. The sender does the same on its way to
+// here. full: nobody else comes first (takesAll).
+func relayShares(full bool, hello []byte) proto.Manner {
+	switch {
+	case full:
+		return proto.TakeAll
+	case saysFinal(hello):
+		return proto.GiveHalf
+	}
+	return proto.GiveWay
+}
+
+// saysFinal: the copy that begins with hello is a final one.
+func saysFinal(hello []byte) bool {
+	var h struct {
+		Final bool `json:"final"`
+	}
+	json.Unmarshal(hello, &h)
+	return h.Final
 }
 
 // relayPendingMax, relayPendingPerAddr: how many connections to the relay
@@ -405,21 +472,21 @@ func splice(snd, rcv *proto.Conn, idle time.Duration, said func(string)) (fwd, b
 			case <-stop:
 				return
 			case <-look.C:
-				if s := link.Step(time.Duration(atomic.LoadInt64(&sending))); s != "" {
+				if s := link.Step(time.Duration(atomic.LoadInt64(&sending)) - rcv.LineShare().Turn); s != "" { // not what it was held back
 					said(s)
 				}
 			case <-t.C:
 				if time.Since(time.Unix(0, atomic.LoadInt64(&last))) > idle {
-					snd.Raw().Close()
-					rcv.Raw().Close()
+					snd.Close()
+					rcv.Close()
 					return
 				}
 			}
 		}
 	}()
 	first := <-done
-	snd.Raw().Close()
-	rcv.Raw().Close()
+	snd.Close()
+	rcv.Close()
 	second := <-done
 	close(stop)
 	for _, r := range []res{first, second} {
@@ -573,6 +640,18 @@ func (s *statusWriter) Write(b []byte) (int, error) {
 	s.n += int64(n)
 	return n, err
 }
+
+// why: what a refused call was answered with, "" for another.
+func (s *statusWriter) why() string {
+	var e struct {
+		Error string `json:"error"`
+	}
+	if s.code < 400 || json.Unmarshal(s.errBody, &e) != nil {
+		return ""
+	}
+	return truncRunes(e.Error, 400)
+}
+
 func (s *statusWriter) Flush() {
 	if f, ok := s.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
@@ -586,7 +665,7 @@ const quietReadUnder = time.Second
 // status, duration, remote address. Never tokens or bodies. Requests that
 // change something are info (who/what/when); reads are debug, and only
 // the slow or refused ones are kept.
-func (m *Manager) accessLog(r *http.Request, code int, n int64, d time.Duration) {
+func (m *Manager) accessLog(r *http.Request, code int, n int64, d time.Duration, why string) {
 	if code == 0 {
 		code = 200
 	}
@@ -617,9 +696,10 @@ func (m *Manager) accessLog(r *http.Request, code int, n int64, d time.Duration)
 	}
 	lt := m.tr
 	// State-changing requests on a job also go to the job's trail.
-	if lvl != trace.Debug && strings.HasPrefix(r.URL.Path, "/api/jobs/") {
+	order := ""
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && strings.HasPrefix(r.URL.Path, "/api/jobs/") {
 		if p := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/jobs/"), "/"); len(p) == 2 {
-			lt = m.tr.With(p[0], m.passOf(p[0]))
+			lt, order = m.tr.With(p[0], m.passOf(p[0])), p[1]
 		}
 	}
 	// Who: the account that signed in (round 10: it said "admin" for all);
@@ -629,7 +709,11 @@ func (m *Manager) accessLog(r *http.Request, code int, n int64, d time.Duration)
 		who = ri.actor
 	}
 	f["actor"] = who
-	lt.Log(trace.Event{Level: lvl, Step: "api", Msg: fmt.Sprintf("%s %s %s -> %d (%dms) from %s", who, r.Method, r.URL.Path, code, d.Milliseconds(), r.RemoteAddr), F: f})
+	msg := fmt.Sprintf("%s %s %s -> %d (%dms) from %s", who, r.Method, r.URL.Path, code, d.Milliseconds(), r.RemoteAddr)
+	if order != "" && why != "" { // in a machine's record: which order, and why not
+		msg = fmt.Sprintf("an order of %s was refused (%s): %s", who, order, why)
+	}
+	lt.Log(trace.Event{Level: lvl, Step: "api", Msg: msg, F: f})
 }
 
 func (m *Manager) admin(h http.HandlerFunc) http.HandlerFunc {
@@ -637,11 +721,16 @@ func (m *Manager) admin(h http.HandlerFunc) http.HandlerFunc {
 		start := time.Now()
 		ri := m.whoami(r)
 		if ri == nil {
-			m.accessLog(r, http.StatusUnauthorized, 0, time.Since(start))
+			m.accessLog(r, http.StatusUnauthorized, 0, time.Since(start), "")
 			fail(w, http.StatusUnauthorized, errors.New("sign in with the admin token"))
 			return
 		}
 		r = withReq(r, ri)
+		if ri.setup && !whileSetup(r) {
+			m.accessLog(r, http.StatusForbidden, 0, time.Since(start), "")
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": "second_factor_setup", "error": "this manager asks for a second factor: set it up first (POST /api/me/second-factor)"})
+			return
+		}
 		if err := m.allowed(ri, r); err != nil {
 			code := http.StatusForbidden
 			if err == errNotFound {
@@ -650,14 +739,14 @@ func (m *Manager) admin(h http.HandlerFunc) http.HandlerFunc {
 			if r.Method != http.MethodGet {
 				m.auditResult(r, "refused", r.URL.Path, err.Error(), trace.F{"method": r.Method})
 			}
-			m.accessLog(r, code, 0, time.Since(start))
+			m.accessLog(r, code, 0, time.Since(start), "")
 			fail(w, code, err)
 			return
 		}
 		// Changes must come from our own page or an API client, not from a
 		// form on another site.
 		if r.Method != http.MethodGet && r.Header.Get("X-Hcimig") == "" {
-			m.accessLog(r, http.StatusForbidden, 0, time.Since(start))
+			m.accessLog(r, http.StatusForbidden, 0, time.Since(start), "")
 			fail(w, http.StatusForbidden, errors.New("missing X-Hcimig header"))
 			return
 		}
@@ -670,7 +759,7 @@ func (m *Manager) admin(h http.HandlerFunc) http.HandlerFunc {
 			m.auditFallback(r, ri, sw)
 		}
 		if r.URL.Path != "/api/state" && r.URL.Path != "/api/events" || sw.code >= 400 {
-			m.accessLog(r, sw.code, sw.n, time.Since(start))
+			m.accessLog(r, sw.code, sw.n, time.Since(start), sw.why())
 		}
 		if r.Method != http.MethodGet {
 			atomic.StoreInt32(&m.mc.stale, 1) // lists show it at once
@@ -694,6 +783,19 @@ func (m *Manager) hState(w http.ResponseWriter, r *http.Request) {
 	writeEncoded(w, 200, append(b, '\n'))
 }
 
+// askedJob is what a request may say of a new migration (POST /api/jobs in the API
+// reference); nothing else of it is taken. A test holds it against that list: from
+// 24 to 26 December 2026 the choice of network cards was read there and not here, so
+// the console and ctl asked for it and every new VM got all the cards.
+func askedJob(j *Job) *Job {
+	return &Job{
+		Name: j.Name, AppGroup: j.AppGroup, AppTier: j.AppTier, SourceNode: j.SourceNode, Disks: j.Disks, Cards: j.Cards, EmptyDisks: j.EmptyDisks, RaidAsIs: j.RaidAsIs,
+		Destination: j.Destination, Params: j.Params, Path: j.Path, IntervalMin: j.IntervalMin, KeepMAC: j.KeepMAC, KeepUUID: j.KeepUUID, Freeze: j.Freeze,
+		ShutdownSrc: j.ShutdownSrc, SourceAfter: j.SourceAfter, StartDest: j.StartDest, OffStaysOff: j.OffStaysOff, LimitMbps: j.LimitMbps, Times: j.Times, FirstCopyAt: j.FirstCopyAt, NoCompress: j.NoCompress,
+		KeepAgent: j.KeepAgent, AutoStart: j.AutoStart, Target: j.Target, Wave: j.Wave,
+	}
+}
+
 func (m *Manager) hJobs(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		wrongMethod(w, "POST")
@@ -711,10 +813,9 @@ func (m *Manager) hJobs(w http.ResponseWriter, r *http.Request) {
 	// A source read through its platform: its reader looks at the VM now,
 	// so that the job has every disk added since its last look.
 	seen := m.freshLook(j.SourceNode)
-	nj, err := m.CreateJob(&Job{Name: j.Name, AppGroup: j.AppGroup, AppTier: j.AppTier, SourceNode: j.SourceNode, Disks: j.Disks, RaidAsIs: j.RaidAsIs, Destination: j.Destination, Params: j.Params,
-		Path: j.Path, IntervalMin: j.IntervalMin, KeepMAC: j.KeepMAC, Freeze: j.Freeze, ShutdownSrc: j.ShutdownSrc, SourceAfter: j.SourceAfter, StartDest: j.StartDest,
-		LimitMbps: j.LimitMbps, NoCompress: j.NoCompress, KeepAgent: j.KeepAgent, AutoStart: j.AutoStart, Target: j.Target, Wave: j.Wave,
-		acct: acctOf(r), Account: actorAccount(r), zone: reqZone(r)})
+	ask := askedJob(&j)
+	ask.acct, ask.Account, ask.zone = acctOf(r), actorAccount(r), reqZone(r)
+	nj, err := m.CreateJob(ask)
 	if err != nil {
 		m.auditResult(r, "job.create", j.SourceNode, err.Error(), trace.F{"destination": j.Destination})
 		fail(w, statusOf(err, 400), err) // 403 outside the account's scope, 409 a source that has a job
@@ -744,28 +845,50 @@ func (m *Manager) jobNodes(j *Job) []jobNodeRow {
 	out := []jobNodeRow{}
 	for _, id := range []string{j.SourceNode, j.Receiver} {
 		if n := m.Nodes[id]; id != "" && n != nil {
-			out = append(out, jobNodeRow{nodeRow: nodeRowOf(n), IPs: n.IPs, MACs: n.MACs, Machine: n.Machine, Status: n.Status})
+			row := m.nodeRowOf(n)
+			row.IPs = n.IPs
+			if len(n.MACs) > 0 {
+				row.MACs = n.MACs
+			}
+			out = append(out, jobNodeRow{nodeRow: row, Machine: n.Machine, Status: n.Status, WAN: n.WAN, Service: n.Service, Knows: n.Knows, AgentFiles: n.AgentFiles, Updating: n.Updating, Removal: n.Removal,
+				UninstallCommand: ManualCommand(n.AgentFiles), SetBack: n.SetBack, SignedIn: n.SignedIn, OpenFiles: n.OpenFiles, Power: n.Power, Rest: n.Rest,
+				ClockOffMS: n.ClockOffMS, ClockAt: n.ClockAt})
 		}
 	}
 	return out
 }
 
 // jobNodeRow: a job's own node in GET /api/jobs/{id}: the /api/nodes row
-// plus what the machine page shows of it (addresses, inventory, status).
+// plus all that the machine page reads of it. The console has the node from
+// nowhere else: with less, the page said of every agent that it was too old to
+// be removed, and its Cut over dialog offered no services of a Linux machine to
+// stop.
 type jobNodeRow struct {
 	nodeRow
-	IPs     []string           `json:"ips,omitempty"`
-	MACs    []string           `json:"macs,omitempty"`
-	Machine *inventory.Machine `json:"machine,omitempty"`
-	Status  json.RawMessage    `json:"status,omitempty"`
+	Machine          *inventory.Machine    `json:"machine,omitempty"`
+	Status           json.RawMessage       `json:"status,omitempty"`
+	WAN              bool                  `json:"wan,omitempty"`
+	Service          bool                  `json:"service,omitempty"`
+	Knows            []string              `json:"knows,omitempty"`
+	AgentFiles       *inventory.AgentFiles `json:"agent_files,omitempty"`
+	Updating         *AgentUpdate          `json:"updating,omitempty"`
+	Removal          *Removal              `json:"removal,omitempty"`
+	UninstallCommand string                `json:"uninstall_command,omitempty"`
+	SetBack          *SetBack              `json:"set_back,omitempty"`
+	SignedIn         *NodePeople           `json:"signed_in,omitempty"`
+	OpenFiles        *OpenFiles            `json:"open_files,omitempty"`
+	Power            string                `json:"power,omitempty"`
+	Rest             *time.Time            `json:"reader_ended,omitempty"`
+	ClockOffMS       int64                 `json:"clock_off_ms,omitempty"`
+	ClockAt          *time.Time            `json:"clock_at,omitempty"`
 }
 
 // jobActions: the names POST /api/jobs/{id}/{action} takes, each one a
 // case of Action (a test holds the two together).
 var jobActions = []string{"sync", "cutover", "provision", "resume", "start", "stop", "stop-retry", "handover", "start-anyway", "set-wave", "set-app-group",
-	"pause", "takeover", "remove-half-made", "tidy-source", "reimage", "test-start", "accept-role", "accept-live", "accept-stay-behind", "accept-clock", "test-end", "claim-take", "claim-keep", "claim-recreate", "bind",
-	"verify", "reset-tracking", "update-agent", "cutover-at", "interval", "source-after", "settings", "rename", "virtio", "accept-unreadable", "change-record", "boot", "source-off",
-	"start-vm", "connect-cards", "go-back", "delete"}
+	"pause", "takeover", "remove-half-made", "tidy-source", "reimage", "test-start", "accept-role", "accept-live", "accept-stay-behind", "accept-address", "accept-clock", "test-end", "source-take", "claim-take", "claim-keep", "claim-recreate", "bind",
+	"verify", "reset-tracking", "update-agent", "cutover-at", "interval", "source-after", "settings", "rename", "virtio", "accept-unreadable", "change-record", "boot", "source-off", "cut-power", "old-off",
+	"start-vm", "connect-cards", "start-from-copy", "see-why", "see-why-end", "mark-checked", "go-back", "delete"}
 
 func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/jobs/"), "/")
@@ -773,8 +896,21 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 		m.hJobTarget(w, r, parts[0])
 		return
 	}
+	if len(parts) == 2 && parts[1] == "addresses" {
+		m.hJobAddresses(w, r, parts[0])
+		return
+	}
 	if len(parts) == 2 && parts[1] == "cutover-check" && r.Method == http.MethodGet {
 		m.hCutoverCheck(w, r, parts[0])
+		return
+	}
+	if len(parts) == 2 && parts[1] == "cutover-time" && r.Method == http.MethodGet {
+		m.hCutoverTime(w, r, false, func() ([]*Job, *Wave, error) {
+			if j := m.Jobs[parts[0]]; j != nil {
+				return []*Job{j}, nil, nil
+			}
+			return nil, nil, errNoSuchJob
+		})
 		return
 	}
 	if len(parts) == 1 && r.Method == http.MethodGet {
@@ -801,10 +937,13 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 				*Job
 				Token      string           `json:"token,omitempty"`
 				ToolsKey   *struct{}        `json:"tools_key,omitempty"` // the hashed tools report code: never shown, as in /api/state
+				NoStartKey *struct{}        `json:"no_start_key,omitempty"`
+				Hourly     *struct{}        `json:"hourly,omitempty"` // the same
 				FailedStep string           `json:"failed_step,omitempty"`
 				Adapting   bool             `json:"adapting,omitempty"`
 				Forecast   *CutoverForecast `json:"cutover_forecast,omitempty"`
-				Log        []string         `json:"log,omitempty"` // the whole log (the job keeps its end)
+				LeftS      int64            `json:"left_s,omitempty"` // as in /api/state
+				Log        []string         `json:"log,omitempty"`    // the whole log (the job keeps its end)
 				passSummary
 				// Nodes: the job's source and new VM as GET /api/nodes
 				// lists them, so the machine page needs no other call.
@@ -816,14 +955,24 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 				Handoff *Handoff `json:"handoff,omitempty"`
 				// PauseHold: as in /api/state (pausehold.go); hcimig ctl
 				// cutover reads it from here.
-				PauseHold *PauseHoldView `json:"pause_hold"`
-				NetShut   bool           `json:"net_shut"`            // as in /api/state (netshut.go)
-				NextSync  *time.Time     `json:"next_sync,omitempty"` // left out when there is none
-				VMOlder   string         `json:"vm_older,omitempty"`  // the build of the new VM's boot image, when older than this manager
-				// CutoverWaits, CutoverOrdered: as orderView says them.
-				CutoverWaits   string     `json:"cutover_waits,omitempty"`
-				CutoverOrdered *time.Time `json:"cutover_ordered,omitempty"`
-			}{CutoverWaits: ordered.CutoverWaits, CutoverOrdered: ordered.CutoverOrdered, VMOlder: m.receiverOlder(j), NextSync: nextSyncOf(j), PauseHold: pauseHoldViewOf(j, m.Nodes[j.SourceNode]), NetShut: netShutWanted(j), Job: j, FailedStep: fs, Adapting: m.adapting(j), Forecast: m.forecastFor(j), Log: m.fullLog(j), passSummary: summarizePasses(j), Nodes: m.jobNodes(j), Handoff: ho})
+				PauseHold  *PauseHoldView `json:"pause_hold"`
+				NetShut    bool           `json:"net_shut"`              // as in /api/state (netshut.go)
+				NextSync   *time.Time     `json:"next_sync,omitempty"`   // left out when there is none
+				QueueUntil *time.Time     `json:"queue_until,omitempty"` // as in /api/state
+				Times      *Times         `json:"times,omitempty"`       // the same
+				SpeedNow   *SpeedNow      `json:"speed_now,omitempty"`
+				VMOlder    string         `json:"vm_older,omitempty"` // the build of the new VM's boot image, when older than this manager
+				// CutoverWaits, WaitsFor, CutoverOrdered: as orderView says them.
+				CutoverWaits   string        `json:"cutover_waits,omitempty"`
+				WaitsFor       *PairWait     `json:"cutover_waits_for,omitempty"`
+				CutoverOrdered *time.Time    `json:"cutover_ordered,omitempty"`
+				GroupPlan      *time.Time    `json:"group_plan,omitempty"` // as in /api/state
+				LastCopy       *LastCopy     `json:"last_copy,omitempty"`  // as in /api/state
+				OldNow         *OldNow       `json:"old_now,omitempty"`    // as in /api/state
+				Addresses      []addressView `json:"addresses,omitempty"`  // newaddr.go
+				aheadView                    // as in /api/state (attached.go)
+				SourceOff      *bool         `json:"source_off,omitempty"`
+			}{aheadView: m.aheadViewOf(j), Addresses: m.addressViews(j), GroupPlan: m.groupPlanOf(j), LastCopy: m.lastCopyOf(j), OldNow: m.oldNow(j), SourceOff: m.srcOffSaid(j), CutoverWaits: ordered.CutoverWaits, WaitsFor: ordered.WaitsFor, CutoverOrdered: ordered.CutoverOrdered, VMOlder: m.receiverOlder(j), NextSync: m.nextSyncOf(j), QueueUntil: m.queueUntil(j), Times: j.times(), SpeedNow: m.speedNow(j), PauseHold: pauseHoldViewOf(j, m.Nodes[j.SourceNode]), NetShut: netShutWanted(j), Job: j, FailedStep: fs, Adapting: m.adapting(j), Forecast: m.forecastFor(j), LeftS: m.leftFor(j, m.now()), Log: m.fullLog(j), passSummary: summarizePasses(j), Nodes: m.jobNodes(j), Handoff: ho})
 		}
 		m.mu.Unlock()
 		if j == nil {
@@ -844,6 +993,12 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 		case "vm-state":
 			m.hVMState(w, parts[0])
 			return
+		case "used-by":
+			m.hJobUsers(w, parts[0])
+			return
+		case "calls":
+			m.hJobCalls(w, parts[0])
+			return
 		}
 	}
 	// What is left: an action (POST), else a wrong method or a path that
@@ -852,11 +1007,11 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 	case len(parts) == 1:
 		wrongMethod(w, "GET")
 		return
-	case len(parts) == 2 && (parts[1] == "trail" || parts[1] == "bundle" || parts[1] == "vm-state" || parts[1] == "cutover-check"):
+	case len(parts) == 2 && listHas([]string{"trail", "bundle", "vm-state", "used-by", "calls", "cutover-check", "cutover-time"}, parts[1]):
 		wrongMethod(w, "GET")
 		return
 	case len(parts) != 2 || !listHas(jobActions, parts[1]):
-		noSuchCall(w, r, "a job has GET /api/jobs/{id}, its trail, bundle, vm-state and cutover-check, PUT .../target and POST .../{action}")
+		noSuchCall(w, r, "a job has GET /api/jobs/{id}, its trail, bundle, vm-state, used-by, calls, cutover-check and cutover-time, PUT .../target, POST .../addresses and POST .../{action}")
 		return
 	case r.Method != http.MethodPost:
 		wrongMethod(w, "POST")
@@ -895,8 +1050,17 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 	}
 	arg := r.URL.Query().Get("arg")
 	if parts[1] == "settings" {
-		arg = settingsBy(arg, whoOf(r)) // recorded with the choices that say who made them
+		arg = settingsBy(arg, whoOf(r), reqZone(r)) // recorded with the choices that say who made them
 	}
+	if parts[1] == "cutover" {
+		m.platFirst(parts[0])
+	}
+	about := trace.F{"arg": r.URL.Query().Get("arg")}
+	m.mu.Lock()
+	if j := m.Jobs[parts[0]]; j != nil {
+		about["name"] = j.Name // of a machine that is removed now, only the record knows it afterwards
+	}
+	m.mu.Unlock()
 	err := m.Action(parts[0], parts[1], arg)
 	if err == nil {
 		m.noteCutoverBy(parts[0], parts[1], r.URL.Query().Get("arg"), whoOf(r)) // for the hand-off record
@@ -906,7 +1070,7 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		res = err.Error()
 	}
-	m.auditResult(r, "job."+parts[1], parts[0], res, trace.F{"arg": r.URL.Query().Get("arg")})
+	m.auditResult(r, "job."+parts[1], parts[0], res, about)
 	if err != nil {
 		code := 400
 		if errors.Is(err, errNoSuchJob) {
@@ -917,12 +1081,18 @@ func (m *Manager) hJobAction(w http.ResponseWriter, r *http.Request) {
 	}
 	out := map[string]interface{}{"ok": true}
 	switch parts[1] {
-	case "sync", "verify", "start":
+	case "sync", "verify", "start", "reset-tracking", "accept-clock":
 		m.sayInLine(parts[0], out)
 	case "cutover":
 		m.sayCutover(parts[0], out)
 	case "stop", "pause":
 		m.sayTookBack(parts[0], out)
+	case "provision":
+		m.mu.Lock()
+		if j := m.Jobs[parts[0]]; j != nil && j.ordered() {
+			out["creating"], out["detail"] = true, j.Detail // it is not there yet, and comes by itself
+		}
+		m.mu.Unlock()
 	}
 	writeJSON(w, 200, out)
 }
@@ -985,13 +1155,18 @@ func (m *Manager) hDestinations(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	d.Check, d.Image = nil, nil // the client does not set these: the check below does
+	if err := m.checkCopyNet(&d); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error(), "code": "copy_network"})
+		return
+	}
+	d.Check, d.Image, d.Times = nil, nil, nil // the client does not set these here: the check below does, and /api/times
 	m.mu.Lock()
 	// The audit record: added or changed, and which settings differ (their
 	// names: the values are in the destination itself).
 	if was := m.Dests[d.Name]; was == nil {
 		m.auditAs(r, "destination.add", d.Name, trace.F{"driver": d.Driver})
 	} else {
+		d.Times = was.Times
 		var changed []string
 		for k, v := range d.Params {
 			if was.Params[k] != v {
@@ -1061,7 +1236,12 @@ func (m *Manager) hNodeDelete(w http.ResponseWriter, r *http.Request) {
 			*Node
 			Online           bool   `json:"online"`
 			UninstallCommand string `json:"uninstall_command,omitempty"`
-		}{&c, n.online(), ManualCommand(n.AgentFiles)})
+			SeeTo            string `json:"see_to,omitempty"`
+			BoundToID        string `json:"bound_to_id,omitempty"`
+			Off              bool   `json:"off,omitempty"` // nodeRow.Off
+			// Far: of a source at another site (farsource.go).
+			Far *FarSource `json:"far,omitempty"`
+		}{&c, n.online(), ManualCommand(n.AgentFiles), m.seeToOf(n), boundToID(n), m.offNow(n), m.farOf(n)})
 		return
 	}
 	if n == nil {
@@ -1136,7 +1316,7 @@ func (m *Manager) hEnrollInfo(w http.ResponseWriter, r *http.Request) {
 		acct = a.Name
 	}
 	m.mu.Lock()
-	code, jc, err := m.installCode(acct, valid, life)
+	code, jc, err := m.installCode(r, acct, valid, life)
 	if err != nil {
 		m.mu.Unlock()
 		fail(w, 500, err)
@@ -1168,6 +1348,7 @@ func (m *Manager) hEnrollInfo(w http.ResponseWriter, r *http.Request) {
 			m.save()
 			hv = installCode{code: code, id: jc.ID}
 			m.hvCodes[key] = hv
+			m.auditMany(r, "code.created", jc.ID, "", trace.F{"for": "hyperv", "hosts": hosts, "account": acct, "expires": jc.Expires})
 		}
 	}
 	if c := m.Codes[hv.id]; c != nil {
@@ -1187,8 +1368,9 @@ func (m *Manager) hEnrollInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 // installCode: the caller's install code for this life (memory: the code
-// itself is shown, only its hash is kept on disk). m.mu held.
-func (m *Manager) installCode(acct, valid string, life time.Duration) (string, *JoinCode, error) {
+// itself is shown, only its hash is kept on disk). r: who asks, for the record
+// (nil: the manager's own command). m.mu held.
+func (m *Manager) installCode(r *http.Request, acct, valid string, life time.Duration) (string, *JoinCode, error) {
 	key := acct + "|" + valid
 	if ic, ok := m.installCodes[key]; ok {
 		// Not the same code again once a cutover ended after it was made:
@@ -1215,7 +1397,7 @@ func (m *Manager) installCode(acct, valid string, life time.Duration) (string, *
 		m.installCodes = map[string]installCode{}
 	}
 	m.installCodes[key] = installCode{code: code, id: c.ID}
-	m.auditNode("", "code.created", c.ID, "", trace.F{"for": "agent", "valid": valid, "account": acct, "expires": c.Expires})
+	m.auditMany(r, "code.created", c.ID, "", trace.F{"for": "agent", "valid": valid, "account": acct, "expires": c.Expires})
 	return code, c, nil
 }
 
@@ -1371,6 +1553,8 @@ func (m *Manager) hPoll(w http.ResponseWriter, r *http.Request) {
 		// ClockOffMS: how far the node measured its clock behind the
 		// manager's (clock.go).
 		ClockOffMS *int64 `json:"clock_off_ms"`
+		// HWClockOffMS: the same of its hardware clock, from the boot image.
+		HWClockOffMS *int64 `json:"hw_clock_off_ms"`
 		// Machine: an agent's inventory, sent again when it changed
 		// since the agent enrolled (freshinv.go).
 		Machine *inventory.Machine `json:"machine"`
@@ -1382,10 +1566,17 @@ func (m *Manager) hPoll(w http.ResponseWriter, r *http.Request) {
 		ServicesHeld *ServicesHeld `json:"services_held"`
 		// SignedIn: who works on this Windows now (signedin.go).
 		SignedIn *SignedIn `json:"signed_in"`
+		// OpenFiles: what others have open in its shared folders.
+		OpenFiles *OpenFiles `json:"open_files"`
+		// Talks: with whom an agent's machine was connected, one hour (talks.go).
+		Talks *sockets.Talks `json:"talks"`
 	}
 	json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in)
 	if in.ClockOffMS != nil {
 		m.noteClock(id, secret, time.Duration(*in.ClockOffMS)*time.Millisecond)
+	}
+	if in.HWClockOffMS != nil {
+		m.noteHWClock(id, secret, time.Duration(*in.HWClockOffMS)*time.Millisecond)
 	}
 	if in.Machine != nil {
 		m.noteMachine(id, secret, in.Machine)
@@ -1397,7 +1588,20 @@ func (m *Manager) hPoll(w http.ResponseWriter, r *http.Request) {
 		m.noteServicesHeld(id, secret, in.ServicesHeld)
 	}
 	m.noteSignedIn(id, secret, in.SignedIn)
-	cmds, err := m.pollCtx(r.Context(), id, secret, in.nodeWord, PollWait)
+	m.noteOpenFiles(id, secret, in.OpenFiles)
+	m.noteTalks(id, secret, in.Talks)
+	wait := PollWait
+	if m.roundSeen(id, secret, r) {
+		w.Header().Set("Connection", "close")
+		if wait > roundWait {
+			wait = roundWait
+		}
+	}
+	m.calledAt(id, secret, r)
+	if m.addrNews(in.Managers) != nil {
+		wait = 0
+	}
+	cmds, err := m.pollCtx(r.Context(), id, secret, in.nodeWord, wait)
 	if err != nil && r.Context().Err() != nil {
 		return // the node is gone; what is queued waits for its next poll
 	}
@@ -1408,6 +1612,18 @@ func (m *Manager) hPoll(w http.ResponseWriter, r *http.Request) {
 	out := map[string]interface{}{"commands": cmds}
 	if o := m.copiesOver(id); o != nil {
 		out["over"] = o
+	}
+	if a := m.addrNews(in.Managers); a != nil {
+		out["managers"] = a
+	}
+	if m.asksTalks(id) {
+		out["talks"] = true
+	}
+	if m.keepsAwake(id) {
+		out["awake"] = true
+	}
+	if s := m.lookEvery(id); s > 0 {
+		out["look_every"] = s
 	}
 	writeJSON(w, 200, out)
 }
@@ -1423,7 +1639,7 @@ func (m *Manager) hReport(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, err)
 		return
 	}
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	writeJSON(w, 200, m.reportAnswer(&rep))
 }
 
 // AdminToken is printed once at start-up by the command.
@@ -1438,7 +1654,7 @@ func (m *Manager) InstallCode(valid string) (string, time.Time, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	code, jc, err := m.installCode("", valid, life)
+	code, jc, err := m.installCode(nil, "", valid, life)
 	if err != nil {
 		return "", time.Time{}, err
 	}

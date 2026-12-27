@@ -1,9 +1,11 @@
 package manager
 
 import (
+	"context"
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,7 +22,7 @@ func keptRig(t *testing.T) (m *Manager, url string, clk *fakeClock, say *error, 
 	m.Tune(Tuning{Now: clk.now})
 	say, tries = new(error), make(chan string, 20)
 	was := nutanixGiveBack
-	nutanixGiveBack = func(m *Manager, c *Connection, ref string) error {
+	nutanixGiveBack = func(_ context.Context, m *Manager, c *Connection, ref string) error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		tries <- c.Name + "/" + ref + "/" + c.password
@@ -185,4 +187,89 @@ func TestKeptOnTheClusterWhenTheConnectionGoes(t *testing.T) {
 		defer m.ntf.mu.Unlock()
 		return len(m.ntf.queue) == 1 && strings.Contains(m.ntf.queue[0].Text, "for VM web01 is not all removed")
 	})
+}
+
+// The VM is migrated again while what its earlier migration kept is being taken
+// away: that ends, the first copy waits for its end and then starts by itself. The
+// same for the tries that go on after the connection was removed.
+func TestKeptOnTheClusterGivesWayToACopy(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		t.Run(map[bool]string{false: "connection there", true: "connection removed"}[gone], func(t *testing.T) {
+			was := keptWaits
+			keptWaits = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+			t.Cleanup(func() { keptWaits = was })
+			m, url, clk, _, _ := keptRig(t)
+			runs, ended := make(chan bool, 5), make(chan bool)
+			var once sync.Once
+			end := func() { once.Do(func() { close(ended) }) }
+			t.Cleanup(end)
+			nutanixGiveBack = func(ctx context.Context, m *Manager, c *Connection, ref string) error {
+				runs <- true
+				<-ctx.Done()
+				<-ended
+				return ctx.Err()
+			}
+			if gone {
+				if code, body := callAs(t, url+"/api/connections/pe", "DELETE", m.Admin, ""); code != 200 {
+					t.Fatalf("%d %s", code, body)
+				}
+			} else {
+				clk.add(time.Hour)
+				m.mu.Lock()
+				m.keptTick()
+				m.mu.Unlock()
+			}
+			<-runs
+			m.mu.Lock()
+			now := time.Now()
+			m.Nodes["r1"].LastSeen = now
+			m.Nodes["v1"] = &Node{ID: "v1", Name: "web01-new", Kind: "receiver", JobID: "j1", LastSeen: now}
+			j := &Job{ID: "j1", Name: "web01", SourceNode: "r1", Receiver: "v1", State: "ready"}
+			m.Jobs["j1"] = j
+			err := m.startPass(j, false)
+			state, detail := j.State, j.Detail
+			m.mu.Unlock()
+			if err != nil || state != "ready" || !strings.HasPrefix(detail, "waits: hcimig is still removing the snapshot") {
+				t.Fatalf("%v; %s: %s", err, state, detail)
+			}
+			end()
+			waitFor(t, "the copy to start", func() bool {
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				m.keptTick()
+				m.sourceWaitTick()
+				return j.State == "syncing"
+			})
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			if len(runs) != 0 {
+				t.Fatal("taken away under the new migration")
+			}
+			for _, c := range m.Conns {
+				if len(c.Kept) != 0 {
+					t.Fatalf("still %d tasks", len(c.Kept))
+				}
+			}
+		})
+	}
+}
+
+// The reader still removes what the last copy made on the cluster: what was kept for a
+// next copy goes after it.
+func TestKeptOnTheClusterWaitsForTheRemoval(t *testing.T) {
+	m, _, clk, _, tries := keptRig(t)
+	m.mu.Lock()
+	m.Nodes["r1"].LastSeen = time.Now()
+	j := &Job{ID: "j1", SourceNode: "r1", State: "done", LeftAgain: &LeftAgain{Going: true}}
+	m.Jobs["j1"] = j
+	m.mu.Unlock()
+	if n := keptRound(t, m, clk, tries, time.Hour); n != 0 {
+		t.Fatal("removed beside the reader")
+	}
+	m.mu.Lock()
+	j.LeftAgain = nil
+	m.mu.Unlock()
+	if n := keptRound(t, m, clk, tries, time.Minute); n != 1 {
+		t.Fatalf("%d tries after it", n)
+	}
 }

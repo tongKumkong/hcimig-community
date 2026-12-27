@@ -49,9 +49,32 @@ type AppGroup struct {
 	Plan       *time.Time `json:"cutover_plan"`
 	PlanWait   string     `json:"plan_wait"`
 	PlanMissed *PlanMiss  `json:"plan_missed"`
+	// PlanBy: who ordered it, where it is a cutover for now that waits, or the next
+	// part of one (GroupCut.Later); PlanUntil: until when that may start by itself;
+	// PlanWaitFor: the machine that it waits for, where PlanWait is about one (pairs.go).
+	PlanBy      string     `json:"plan_by,omitempty"`
+	PlanUntil   *time.Time `json:"plan_until,omitempty"`
+	PlanWaitFor *PairWait  `json:"plan_wait_for,omitempty"`
+	// CutoverBy: who ordered the group's cutover or set its time, in the words of its
+	// machines' records (Job.CutoverBy).
+	CutoverBy string `json:"cutover_by,omitempty"`
 	// Cut: the group's cutover that runs, or the last one (appgroupcut.go).
 	Cut     *GroupCut `json:"cutover,omitempty"`
 	Created time.Time `json:"created"`
+}
+
+// planFor gives the cutover of g another time, or none.
+func (g *AppGroup) planFor(at *time.Time) {
+	g.Plan, g.PlanWait, g.PlanBy, g.PlanUntil, g.PlanWaitFor = at, "", "", nil, nil
+}
+
+// groupCutoverBy: the cutover of g has begun, and who ordered it, or set its time, is noted
+// for its machines and for its next part. m.mu held.
+func (m *Manager) groupCutoverBy(g *AppGroup, who string) {
+	g.CutoverBy = who
+	for id := range g.Cut.Members {
+		m.Jobs[id].CutoverBy = who
+	}
 }
 
 // appGroupMaxTier: more tiers than this is a typing mistake, not a service.
@@ -145,7 +168,7 @@ func (m *Manager) assignAppGroup(j *Job, name string, tier int, create bool) err
 		return fmt.Errorf("a tier is a number from 1 to %d (1 starts first)", appGroupMaxTier)
 	}
 	if old := m.AppGroups[j.AppGroup]; old != nil && old.Cut.active() && old.Cut.Members[j.ID] != nil {
-		return fmt.Errorf("application group %s is cutting over: its machines stay as they are until that is over", old.Name)
+		return fmt.Errorf("application group %s %s: its machines stay as they are until that is over", old.Name, old.Cut.busyWith())
 	}
 	if name == "" {
 		if j.AppGroup != "" {
@@ -169,7 +192,7 @@ func (m *Manager) assignAppGroup(j *Job, name string, tier int, create bool) err
 		m.AppGroups[name] = g
 	}
 	if g.Cut.active() {
-		return fmt.Errorf("application group %s is cutting over: nothing is added to it until that is over", g.Name)
+		return fmt.Errorf("application group %s %s: nothing is added to it until that is over", g.Name, g.Cut.busyWith())
 	}
 	if j.State == "done" && j.AppGroup != name {
 		return errors.New("this machine is cut over already: a group orders cutovers that are still to come")
@@ -201,7 +224,7 @@ func (m *Manager) appGroupCheck(name string, tier int) error {
 		return fmt.Errorf("a tier is a number from 1 to %d (1 starts first)", appGroupMaxTier)
 	}
 	if g := m.AppGroups[name]; g != nil && g.Cut.active() {
-		return fmt.Errorf("application group %s is cutting over: nothing is added to it until that is over", name)
+		return fmt.Errorf("application group %s %s: nothing is added to it until that is over", name, g.Cut.busyWith())
 	}
 	return nil
 }
@@ -306,7 +329,7 @@ func (m *Manager) wavePlansGroup(wave string, g *AppGroup, at time.Time) error {
 		return nil // planned a moment ago, by another machine of the group
 	}
 	if g.Cut.active() {
-		return fmt.Errorf("its application group %s is cutting over", g.Name)
+		return fmt.Errorf("its application group %s %s", g.Name, g.Cut.busyWith())
 	}
 	if !at.After(time.Now()) {
 		return errors.New("that time is in the past")
@@ -328,7 +351,8 @@ func (m *Manager) wavePlansGroup(wave string, g *AppGroup, at time.Time) error {
 		}
 	}
 	p := at
-	g.Plan, g.PlanWait, g.PlanMissed = &p, "", nil
+	g.planFor(&p)
+	m.groupMissedOver(g)
 	m.groupSaid(js)
 	m.groupDropOwnPlans(g, js, "the cutover of its application group "+g.Name+" was planned with wave "+wave)
 	for _, j := range js {
@@ -353,7 +377,7 @@ func (m *Manager) waveUnplansGroup(wave string, g *AppGroup) error {
 			return fmt.Errorf("it is in application group %s, and %s of that group is not in this wave: take the planned cutover back on the group's page", g.Name, j.Name)
 		}
 	}
-	g.Plan, g.PlanWait = nil, ""
+	g.planFor(nil)
 	for _, j := range js {
 		if j.State != "done" {
 			j.logStep(trace.Info, "cutover.plan", trace.PhSkip, "the cutover planned with its application group "+g.Name+" was cancelled with wave "+wave, nil)
@@ -460,7 +484,7 @@ func groupCountsOf(js []*Job) groupCounts {
 	return c
 }
 
-// groupStateOf: empty | copying | ready | cutting-over | held | done |
+// groupStateOf: empty | copying | ready | cutting-over | held | going-back | done |
 // partly-done (some of its machines are cut over, the others not) |
 // stopped (machines failed, and none copies) |
 // went-back (a person went back from the cutover of some of its machines,
@@ -469,6 +493,8 @@ func groupStateOf(g *AppGroup, c groupCounts) string {
 	switch {
 	case g.Cut.active() && g.Cut.Hold != nil:
 		return "held"
+	case g.Cut.active() && g.Cut.Phase == "going-back":
+		return "going-back"
 	case g.Cut.active():
 		return "cutting-over"
 	case c.Machines == 0:
@@ -502,6 +528,8 @@ type groupMemberView struct {
 	Name  string `json:"name"`
 	Tier  int    `json:"tier"`
 	State string `json:"state"`
+	// WentBack: its state is "failed" because a person went back from its cutover.
+	WentBack bool `json:"went_back,omitempty"`
 	// Status: where it stands in the group's cutover that runs or ran
 	// last ("" when it has no part in one): see memberStatus.
 	Status string `json:"status"`
@@ -531,20 +559,29 @@ type groupMemberView struct {
 	MomentHow string     `json:"moment_how,omitempty"`
 }
 
+// groupPartsView: a cutover of the group ordered now is made in parts, because machines
+// of it stand in for each other (pairs.go).
+type groupPartsView struct {
+	First  []string `json:"first"`
+	Later  []string `json:"later"`
+	AtOnce bool     `json:"at_once"` // a person switched that off: it is made in one
+}
+
 // groupDetail is GET /api/app-groups/{name}. m.mu held.
 func (m *Manager) groupDetail(g *AppGroup, js []*Job) map[string]interface{} {
+	defer m.pairsForPage()()
 	c := groupCountsOf(js)
 	members := make([]groupMemberView, 0, len(js))
 	sources := map[string]int{"keep": 0, "disconnect": 0, "shutdown": 0}
 	for _, j := range js {
 		src := m.Nodes[j.SourceNode]
-		v := groupMemberView{ID: j.ID, Name: j.Name, Tier: tierOf(j), State: j.State, SourceAfter: j.after(), SourceFirst: shutdownFirst(j, src) || disconnectFirst(j, src),
+		v := groupMemberView{ID: j.ID, Name: j.Name, Tier: tierOf(j), State: j.State, WentBack: wentBackNow(j), SourceAfter: j.after(), SourceFirst: shutdownFirst(j, src) || disconnectFirst(j, src),
 			Wave: j.Wave, Detail: truncRunes(j.Detail, 300), WritesPaused: j.WritesPaused}
 		if pauseHoldMachine(src) {
 			v.PauseHold = pauseHoldViewOf(j, src)
 		}
 		if g.Cut != nil {
-			if mem := g.Cut.Members[j.ID]; mem != nil {
+			if mem := g.Cut.member(j.ID); mem != nil {
 				v.Status, v.Note = memberStatus(g.Cut, mem, j), mem.Out+m.memberWaits(g.Cut, mem, j)
 				if mem.Err != "" {
 					v.Note = mem.Err
@@ -554,7 +591,7 @@ func (m *Manager) groupDetail(g *AppGroup, js []*Job) map[string]interface{} {
 			}
 		}
 		if j.State != "done" {
-			sources[j.after()]++
+			m.countSource(sources, j)
 		}
 		members = append(members, v)
 	}
@@ -563,16 +600,24 @@ func (m *Manager) groupDetail(g *AppGroup, js []*Job) map[string]interface{} {
 	cp := *g
 	cp.Cut = nil
 	out := map[string]interface{}{"group": &cp, "state": groupStateOf(g, c), "counts": c, "members": members, "sources": sources,
-		"not_ready": []groupRefusal{}, "cutover": nil}
+		"not_ready": []groupRefusal{}, "cutover": nil, "go_back": m.groupWayBack(g, js), "bring_back": m.groupBringBack(js)}
+	m.putRight(out, js)
 	if !g.Cut.active() {
 		// What a cutover chosen now would be refused for, machine by
 		// machine (empty: it can start, or one runs).
 		if nr := m.groupNotReady(g, js); nr != nil {
 			out["not_ready"] = nr
 		}
+		if first, later := m.groupParts(js, true); len(later) > 0 {
+			_, waits := m.groupParts(js, false)
+			out["parts"] = groupPartsView{First: jobNames(first), Later: jobNames(later), AtOnce: len(waits) == 0}
+		}
 	}
 	if g.Cut != nil {
-		out["cutover"] = g.Cut.view(m)
+		out["cutover"] = m.groupCutOf(g)
+	}
+	if f := m.finishOf(js, time.Time{}); f != nil {
+		out["finish"] = f
 	}
 	return out
 }
@@ -591,7 +636,7 @@ func (m *Manager) renameAppGroup(old, to string) (int, error) {
 	case m.AppGroups[to] != nil:
 		return 0, existsErr{fmt.Errorf("there is already an application group called %q", to)}
 	case g.Cut.active():
-		return 0, fmt.Errorf("application group %s is cutting over: rename it when that is over", old)
+		return 0, fmt.Errorf("application group %s %s: rename it when that is over", old, g.Cut.busyWith())
 	}
 	delete(m.AppGroups, old)
 	g.Name = to
@@ -638,7 +683,7 @@ func (m *Manager) hAppGroups(w http.ResponseWriter, r *http.Request) {
 			c := groupCountsOf(js)
 			v := groupView{AppGroup: g, State: groupStateOf(g, c), Counts: c}
 			if g.Cut != nil {
-				v.Cutover = g.Cut.view(m)
+				v.Cutover = m.groupCutOf(g)
 			}
 			cp := *g
 			v.AppGroup = &cp // read after the lock is released
@@ -649,7 +694,7 @@ func (m *Manager) hAppGroups(w http.ResponseWriter, r *http.Request) {
 		rows := make([]map[string]interface{}, 0, len(out))
 		for _, v := range out {
 			rows = append(rows, map[string]interface{}{"name": v.Name, "note": v.Note, "account": v.Account, "tier_wait_seconds": v.TierWaitSec, "hold_after_minutes": v.HoldAfterMin,
-				"cutover_plan": v.Plan, "plan_wait": v.PlanWait, "plan_missed": v.PlanMissed, "created": v.Created, "state": v.State, "counts": v.Counts, "cutover": v.Cutover})
+				"cutover_plan": v.Plan, "plan_wait": v.PlanWait, "plan_by": v.PlanBy, "cutover_by": v.CutoverBy, "plan_until": v.PlanUntil, "plan_missed": v.PlanMissed, "created": v.Created, "state": v.State, "counts": v.Counts, "cutover": v.Cutover})
 		}
 		writeJSON(w, 200, map[string]interface{}{"groups": rows})
 	case rest == "" && r.Method == http.MethodPost, len(parts) == 1 && r.Method == http.MethodPut:
@@ -734,7 +779,7 @@ func (m *Manager) hAppGroups(w http.ResponseWriter, r *http.Request) {
 			return
 		case g.Cut.active():
 			m.mu.Unlock()
-			fail(w, 400, errors.New("the group is cutting over: remove it when that is over"))
+			fail(w, 400, errors.New("the group "+g.Cut.busyWith()+": remove it when that is over"))
 			return
 		}
 		for _, j := range js {
@@ -746,12 +791,32 @@ func (m *Manager) hAppGroups(w http.ResponseWriter, r *http.Request) {
 		m.mu.Unlock()
 		m.audit(r, "app-group.remove", parts[0], trace.F{"machines": len(js)})
 		writeJSON(w, 200, map[string]interface{}{"ok": true, "machines": len(js)})
+	case len(parts) == 2 && parts[1] == "together" && r.Method == http.MethodGet:
+		m.mu.Lock()
+		g := m.AppGroups[parts[0]]
+		ok := g != nil && m.groupSees(a, g, m.groupJobs(g.Name))
+		m.mu.Unlock()
+		if !ok {
+			fail(w, 404, errors.New("no such application group"))
+			return
+		}
+		m.hTogether(w, r, parts[0], func(j *Job) string { return j.AppGroup })
+	case len(parts) == 2 && parts[1] == "cutover-time" && r.Method == http.MethodGet:
+		m.hCutoverTime(w, r, true, func() ([]*Job, *Wave, error) {
+			g, js := m.AppGroups[parts[0]], m.groupJobs(parts[0])
+			if g == nil || !m.groupSees(a, g, js) {
+				return nil, nil, errors.New("no such application group")
+			}
+			return js, nil, nil
+		})
 	case len(parts) == 2 && r.Method == http.MethodPost:
 		m.hAppGroupAction(w, r, parts[0], parts[1])
 	case rest == "":
 		wrongMethod(w, "GET or POST")
 	case len(parts) == 1:
 		wrongMethod(w, "GET, PUT or DELETE")
+	case parts[1] == "together" || parts[1] == "cutover-time":
+		wrongMethod(w, "GET")
 	case listHas(appGroupActions, parts[1]):
 		wrongMethod(w, "POST")
 	default:
@@ -760,16 +825,22 @@ func (m *Manager) hAppGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 // appGroupActions: the actions hAppGroupAction takes.
-var appGroupActions = []string{"rename", "add", "remove", "set-tier", "cutover", "plan", "start-good", "retry", "give-up"}
+var appGroupActions = []string{"rename", "add", "remove", "set-tier", "cutover", "plan", "start-good", "retry", "give-up", "go-back"}
 
 // hAppGroupAction: rename, add, remove, set-tier (machines); cutover, plan,
-// start-good, retry, give-up (the group's cutover).
+// start-good, retry, give-up (the group's cutover), go-back (after it).
 func (m *Manager) hAppGroupAction(w http.ResponseWriter, r *http.Request, name, action string) {
 	var in struct {
 		IDs  []string   `json:"ids"`
 		Tier int        `json:"tier"`
 		To   string     `json:"to"`
 		At   *time.Time `json:"at"`
+		// AtOnce, with cutover and plan: machines that stand in for each other are cut
+		// over together (true) or one after the other (false); absent: as it is set.
+		AtOnce *bool `json:"at_once"`
+		// Confirm, with give-up once new VMs were started: cutover.give_up.confirm;
+		// with go-back: go_back.confirm.
+		Confirm string `json:"confirm"`
 	}
 	json.NewDecoder(io.LimitReader(r.Body, 8<<20)).Decode(&in)
 	a := acctOf(r)
@@ -831,24 +902,39 @@ func (m *Manager) hAppGroupAction(w http.ResponseWriter, r *http.Request, name, 
 		// Now. A planned time is dropped: a person chose now.
 		var miss []groupRefusal
 		m.groupSaid(js)
-		if miss, err = m.startGroupCutover(g, who); err == nil && g.Plan != nil {
-			g.Plan, g.PlanWait = nil, ""
+		if in.AtOnce != nil {
+			m.groupAtOnce(js, *in.AtOnce, who)
+		}
+		miss, err = m.startGroupCutover(g, who, false)
+		if waits := (errPairWait{}); errors.As(err, &waits) {
+			m.groupWaits(g, m.now(), who, waits.PairWait)
+			g.CutoverBy = whoOf(r)
+			out["cutover_waits"], out["until"], err = waits.why, g.PlanUntil, nil
+		} else if err == nil {
+			g.planFor(nil)
+			m.groupCutoverBy(g, whoOf(r))
 		}
 		refused = miss
 	case "plan":
 		// A time for the group's cutover; no time takes the plan back.
 		switch {
-		case in.At == nil:
-			g.Plan, g.PlanWait, g.PlanMissed = nil, "", nil
 		case g.Cut.active():
-			err = errors.New("the group is cutting over")
+			err = g.Cut.busy()
+		case in.At == nil:
+			g.planFor(nil)
+			m.groupMissedOver(g)
 		case !in.At.After(time.Now()):
 			err = errors.New("that time is in the past")
 		case in.At.After(time.Now().Add(60 * 24 * time.Hour)):
 			err = errors.New("that time is more than 60 days away")
 		default:
 			at := *in.At
-			g.Plan, g.PlanWait, g.PlanMissed = &at, "", nil
+			g.planFor(&at)
+			g.CutoverBy = whoOf(r) + " (planned)"
+			m.groupMissedOver(g)
+			if in.AtOnce != nil {
+				m.groupAtOnce(js, *in.AtOnce, who)
+			}
 			m.groupSaid(js)
 			n := m.groupDropOwnPlans(g, js, "the cutover of its application group "+g.Name+" was planned")
 			out["at"], out["own_plans_dropped"] = at, n
@@ -861,7 +947,9 @@ func (m *Manager) hAppGroupAction(w http.ResponseWriter, r *http.Request, name, 
 	case "retry":
 		err = m.groupRetry(g, who)
 	case "give-up":
-		err = m.groupGiveUp(g, who)
+		err = m.groupGiveUp(g, who, in.Confirm)
+	case "go-back":
+		err = m.groupGoBack(g, who, in.Confirm)
 	default:
 		m.mu.Unlock()
 		noSuchCall(w, r, "an application group's actions are "+andList(appGroupActions))
@@ -871,7 +959,7 @@ func (m *Manager) hAppGroupAction(w http.ResponseWriter, r *http.Request, name, 
 		m.save()
 	}
 	if g2 := m.AppGroups[orText(strings.TrimSpace(in.To), name)]; g2 != nil && g2.Cut != nil {
-		out["cutover"] = g2.Cut.view(m)
+		out["cutover"] = m.groupCutOf(g2)
 	}
 	m.mu.Unlock()
 	m.Flush() // a person's order is on disk before the answer
@@ -886,7 +974,7 @@ func (m *Manager) hAppGroupAction(w http.ResponseWriter, r *http.Request, name, 
 	if in.At != nil {
 		af["at"] = *in.At
 	}
-	m.auditResult(r, "app-group."+action, name, res, af)
+	m.auditResult(r, auditOnMembers("app-group", action), name, res, af)
 	if refused == nil {
 		refused = []groupRefusal{} // [] when none, not null
 	}

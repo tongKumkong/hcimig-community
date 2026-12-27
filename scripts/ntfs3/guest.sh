@@ -6,8 +6,9 @@ ok() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS+1)); }
 is() { if [ "$1" = "$2" ]; then ok "$3"; else fail "$3: \"$1\", expected \"$2\""; fi; }
 like() { case "$1" in $2) ok "$3" ;; *) fail "$3: \"$1\"" ;; esac; }
-eval "$(sed -n '/^win_sd_hex() {/,/^}/p; /^win_lock_tree() {/,/^}/p; /^umount_windows() {/,/^}/p; /^win_sds_gaps() {/,/^}/p' /t/finalize.sh)"
+eval "$(sed -n '/^win_sd_hex() {/,/^}/p; /^win_lock_tree() {/,/^}/p; /^umount_windows() {/,/^}/p; /^win_sds_gaps() {/,/^}/p; /^win_count_on() {/,/^}/p' /t/finalize.sh)"
 log() { echo "   LOG $*"; }; warn() { echo "   WARN $*"; WARNED=$*; }; fact() { FACTS="$FACTS|$*"; echo "   FACT $*"; }
+hive_session_end() { :; } # no registry file is open here
 P=/tmp/p; WIN_JOURNAL=""; HCIMIG_BIN=/t/hcimig; PATH=/t:$PATH; mkdir -p "$P"
 rubbish() { python3 /t/sdslist.py rubbish "$1" || fail "nothing was put behind the last entry of $1"; }
 # whole DEV: every part of the list has its place on the disk, as Windows has it.
@@ -64,6 +65,29 @@ FACTS=""; WARNED=""; umount_windows /dev/vdb; look /dev/vdb
 is "$WRONG|$GAPS|$WARNED" "||" "after umount_windows the list is right"
 like "$FACTS" "*unmount*zeroed *" "and the record says what was written"
 is "$(audit /dev/vdb)" "${ENTRIES%/*}/0 ${ENTRIES#*/}/0 " "ntfssecaudit finds every entry in both copies, and no error"
+
+echo "== the mark for the numbers of the journal, and a second adaptation of the same volume"
+# number DEV N: file record 30 gets the number of a change, as Windows gives them.
+number() {
+  python3 - "$1" "$2" <<'PY'
+import struct, sys
+with open(sys.argv[1], "r+b") as d:
+    b = d.read(512); cs = struct.unpack_from("<H", b, 11)[0] * b[13]; at = struct.unpack_from("<Q", b, 48)[0] * cs + 30 * 1024
+    d.seek(at); assert d.read(4) == b"FILE"; d.seek(at + 8); d.write(struct.pack("<Q", int(sys.argv[2], 16)))
+PY
+  blockdev --flushbufs "$1"
+}
+windows /dev/vda 4096 "" 30 3; number /dev/vda 0x1027f88
+for d in ntfs3 ntfs-3g ntfs3; do
+  FACTS=""; WARNED=""; a=$(sum /dev/vda)
+  like "$(hcimig ntfs-journal /dev/vda 2>&1)" "nothing to do: *" "nothing is waiting in its journal"; is "$(sum /dev/vda)" "$a" "and nothing is written"
+  mount -t "$d" -o rw,noatime /dev/vda "$P" && ok "$d opens it for writing" || { dmesg | tail -n 5 | sed 's/^/   /'; fail "$d does not open it"; continue; }
+  grep " $P " /proc/mounts | grep -q " rw," && echo "$d" > "$P/Windows/Temp/by-$d" && ok "and writes to it" || fail "$d does not write to it"
+  umount_windows /dev/vda; is "$(ntfscat -f -i 2 /dev/vda 2>/dev/null | head -c 4)|$WARNED" "CHKD|" "its journal has the mark after that"
+  # (ntfs-3g leaves a mark where it is, ntfs3 empties the journal again)
+  [ "$d" = ntfs-3g ] || like "$FACTS" "*|unmount journal marked: Windows counts its changes on from 1067f88*" "and the record says it"
+done
+ntfs-3g -o ro /dev/vda "$P"; is "$(cat "$P/Windows/Temp/by-ntfs3" "$P/Windows/Temp/by-ntfs-3g" | tr '\n' ' ')" "ntfs3 ntfs-3g " "what was written is there"; closed /dev/vda
 
 echo "== a list in so many pieces that two file records say where it lies"
 windows /dev/vdb 512 32768 300 51; whole /dev/vdb; rubbish /dev/vdb; python3 /t/sdslist.py gap /dev/vdb 51; look /dev/vdb

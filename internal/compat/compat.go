@@ -250,6 +250,7 @@ type Spec struct {
 	Core      bool
 	Blocks    string // default sentence for a failure
 	Fix       string // default advice for a failure
+	Late      string // the advice when it gives no answer in time ("": Fix)
 	Timeout   time.Duration
 }
 
@@ -296,7 +297,7 @@ func (r *Runner) Run(s Spec, fn func(c *Check) error) Check {
 			}
 		}
 	case <-time.After(to):
-		c = Check{ID: s.ID, Title: s.Title, Status: Fail, Detail: fmt.Sprintf("no answer within %s", to.Round(time.Second))}
+		c = Check{ID: s.ID, Title: s.Title, Status: Fail, Detail: fmt.Sprintf("no answer within %s", to.Round(time.Second)), Fix: s.Late}
 	}
 	c.ID, c.Title = s.ID, s.Title
 	if c.Status == "" {

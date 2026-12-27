@@ -38,9 +38,9 @@ type ifreqFlags struct {
 	_     [22]byte
 }
 
-// cardsDown takes the cards down through the kernel, here, with no program
-// started and nothing written to a disk: it is called while every file
-// system is frozen. left: the cards that are still up afterwards.
+// cardsDown takes the cards down through the kernel, here: it is called while
+// every file system is frozen, when a program that is started may hang. left:
+// the cards that are still up afterwards.
 func cardsDown(cards []string) (left []string) {
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, 0)
 	if err != nil {

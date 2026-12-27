@@ -199,6 +199,7 @@ type rehearsal struct {
 	publicURL  string
 	logsCap    *bytes.Buffer
 	agentFlags agentFlags
+	source     func(*passSource) // changes the source before its agent starts; nil: nothing
 }
 
 const e2eSize = 12 << 20
@@ -308,6 +309,9 @@ func (r *rehearsal) startNodes(t *testing.T) {
 	a.images = multi{r.srcImg}
 	a.log.noSpool = true
 	src := localSource(source.Options{Images: a.images})
+	if r.source != nil {
+		r.source(src)
+	}
 	go managedAgent(&a, src)
 
 	c := newMgrClient(r.publicURL, rcvCode)
@@ -438,6 +442,29 @@ func TestWANRehearsal(t *testing.T) {
 	}
 	if retryEvents < 2 {
 		t.Fatalf("retry not in the trail (%d events)", retryEvents)
+	}
+
+	// The next copy would take a minute and a half. A person lifts its limit: it hears of that with the
+	// answer to a report, and goes on at once.
+	set := func(times string) {
+		r.api(t, "POST", "/api/jobs/"+r.jobID+"/settings?arg="+url.QueryEscape(`{"times":`+times+`}`), nil)
+	}
+	for i := 1 << 20; i < len(a); i++ {
+		a[i] ^= 0x5a
+	}
+	if err := os.WriteFile(r.srcImg, a, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set(`{"rest":"limit","mbps":1}`)
+	r.api(t, "POST", "/api/jobs/"+r.jobID+"/sync", nil)
+	r.waitFor(t, "a report of the copy", 20*time.Second, func() bool {
+		s, _ := r.job(t)["speed_now"].(map[string]interface{})
+		return s["do"] == "limit" && s["mbps"] == 1.0 && s["later"] == nil && r.rc.Status().Phase == "syncing"
+	})
+	set(`null`)
+	r.waitFor(t, "the copy without its limit", 30*time.Second, func() bool { return r.job(t)["state"] == "synced" })
+	if !bytes.Equal(a, mustRead(r.dstImg)) {
+		t.Fatal("the copy whose limit was lifted differs from the source")
 	}
 
 	// Cutover; the link breaks while the guest is being adapted. The

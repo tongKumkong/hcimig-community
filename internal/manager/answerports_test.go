@@ -110,6 +110,85 @@ func TestCheckedMeansTheServicesAnswerAgain(t *testing.T) {
 	}
 }
 
+// What was silent to the last look is asked again for a day. Until 2026-12-27 nobody did,
+// and the finding stood, with the wave that waited for it, although the service had been
+// put right: only a person's word took it away.
+func TestAPortThatIsPutRightAfterTheLastLook(t *testing.T) {
+	r := newCheckRig(t)
+	m := r.m
+	r.source("src-web", "192.0.2.50", false, "Ubuntu 16.04")
+	at := func(open ...string) {
+		how := map[string]string{}
+		for _, p := range open {
+			how["192.0.2.50:"+p] = "accepted"
+		}
+		setDial(t, how)
+	}
+	at("22")
+	m.mu.Lock()
+	j := r.cut(t, "web", "", func(j *Job) {
+		j.SourceAfter = "shutdown"
+		j.AnswerBefore = &AnswerLook{Addr: "192.0.2.50", Port: 22, How: "accepted", At: time.Now().UTC(), Open: []AnswerPort{{Port: 22}, {Port: 80, By: "apache2"}, {Port: 443, By: "apache2"}}}
+	})
+	m.checkUp(j, "its first-start script reported")
+	j.Check.Since = time.Now().Add(-answerAt[len(answerAt)-1] - time.Second)
+	m.mu.Unlock()
+	tickUntil(t, m, "the last look", func() bool { return j.Check.State == checkLook })
+	// asks: the next of the later looks, as if its time had come.
+	asks := func(what string, ok func() bool) {
+		t.Helper()
+		m.mu.Lock()
+		if !j.lateOpen(time.Now()) || j.Check.Closed {
+			t.Fatalf("%s: it is not asked again: %+v", what, j.Check)
+		}
+		j.checkNext = time.Time{}
+		m.mu.Unlock()
+		tickUntil(t, m, what, func() bool { return !j.checkLooking && !j.checkNext.IsZero() && ok() })
+	}
+	m.mu.Lock()
+	rowIs(t, j, rowAnswers, rowLook, "does not accept connections on ports 80 (apache2) and 443 (apache2),")
+	if next := time.Until(j.checkNext); next < openAgain/2 || next > openAgain {
+		t.Errorf("the first later look is in %s", next)
+	}
+	lines := len(j.Log)
+	m.mu.Unlock()
+	asks("a look that finds the same", func() bool { return true })
+	m.mu.Lock()
+	if len(j.Log) != lines || j.Check.State != checkLook || time.Until(j.checkNext) < openAgain/2 {
+		t.Fatalf("nothing is new: %q, %s, the next look in %s", j.Log[lines:], j.Check.State, time.Until(j.checkNext))
+	}
+	m.mu.Unlock()
+	at("22", "80")
+	asks("a look that finds one of the two", func() bool {
+		return strings.Contains(j.Check.row(rowAnswers).Text, "connections on port 443 (apache2),")
+	})
+	at("22", "80", "443")
+	asks("a look that finds all", func() bool { return j.Check.State == checkOK })
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rowIs(t, j, rowAnswers, rowChecked, "That is every port on which the source accepted before the cutover")
+	if j.lateOpen(time.Now()) {
+		t.Error("it is asked for ever")
+	}
+	// For a day, and not where a person has said that this is right. A check that an
+	// earlier version had closed is taken up again.
+	j.Check.set(rowAnswers, rowLook, notAccepted+"port 80 (apache2), as the source did", time.Now().Add(-time.Hour))
+	j.Check.Closed, m.checkOpen = true, nil
+	if m.checkOpenFill(); j.Check.Closed || !m.checkOpen[j.ID] {
+		t.Error("a check that was closed with this finding stays closed")
+	}
+	if p := latePause(j, time.Now().Add(time.Minute)); p != openAgainLate {
+		t.Errorf("an hour after the finding: every %s", p)
+	}
+	if j.lateOpen(j.Check.Since.Add(checkStopAfter + time.Second)) {
+		t.Error("after a day")
+	}
+	j.Check.Person = &CheckWord{By: "admin", At: time.Now(), Rows: []string{rowAnswers}}
+	if j.lateOpen(time.Now()) {
+		t.Error("a person said that it is right")
+	}
+}
+
 // A manager that has no way into the new VM's network does not keep a
 // machine unchecked, or a tier waiting, for longer than a few looks.
 func TestAMuteAddressDoesNotKeepTheCheckOpen(t *testing.T) {
@@ -154,18 +233,20 @@ func TestPortsBeforeTheCutover(t *testing.T) {
 	src := r.source("src-p", "192.0.2.50", true, "Windows Server 2019")
 	j := &Job{ID: "p", SourceNode: src.ID, GuestRoles: &GuestRoles{Roles: []inventory.Role{
 		{Kind: inventory.RoleSQL, Name: "MSSQLSERVER"}, {Kind: inventory.RoleSQL, Name: "ERP"}, {Kind: inventory.RoleCluster}}}}
-	if got, want := portList(m.portsBefore(j)), "3389 445 135 5985 443 80 1433 (SQL Server (default instance))"; got != want {
+	ports, _ := m.portsBefore(j)
+	if got, want := portList(ports), "3389 445 135 5985 443 80 1433 (SQL Server (default instance))"; got != want {
 		t.Fatalf("read through its platform: %q, want %q", got, want)
 	}
 	src.Machine.Listens = []inventory.Listen{{Port: 1433, By: "sqlservr"}, {Port: 445, By: "System"}}
-	if got, want := portList(m.portsBefore(j)), "3389 445 (System) 135 5985 443 80 1433 (sqlservr)"; got != want {
+	ports, _ = m.portsBefore(j)
+	if got, want := portList(ports), "3389 445 (System) 135 5985 443 80 1433 (sqlservr)"; got != want {
 		t.Fatalf("with an agent: %q, want %q", got, want)
 	}
 	for p := 2000; p < 2100; p++ {
 		src.Machine.Listens = append(src.Machine.Listens, inventory.Listen{Port: p})
 	}
-	if got := m.portsBefore(j); len(got) != answerPortsMost {
-		t.Fatalf("%d ports", len(got))
+	if got, usual := m.portsBefore(j); len(got) != answerPortsMost || usual != 7 {
+		t.Fatalf("%d ports, %d of them the usual ones", len(got), usual)
 	}
 	// A look from before this version, or none: the usual ports, and the
 	// first that accepts is enough, as it was.

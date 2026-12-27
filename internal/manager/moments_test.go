@@ -44,7 +44,7 @@ func TestPauseHoldPreselected(t *testing.T) {
 	if l, held := pauseHoldLine(j, src); !strings.Contains(l, "preselected") || !held {
 		t.Fatalf("line %q held %v", l, held)
 	}
-	if err := m.setSettings(j, settingsBy(`{"pause_hold": false}`, "anna")); err != nil {
+	if err := m.setSettings(j, settingsBy(`{"pause_hold": false}`, "anna", nil)); err != nil {
 		t.Fatal(err)
 	}
 	if holdPause(j, src) || j.PauseHoldBy != "anna" {

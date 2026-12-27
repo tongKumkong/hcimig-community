@@ -18,9 +18,17 @@ import (
 
 func newDriver(t *testing.T, params map[string]string) (*Driver, *scptest.Fake) {
 	t.Helper()
+	return driverAsking(t, params, 2*time.Millisecond)
+}
+
+// driverAsking is newDriver with another beat of its questions. hcimig takes an SCP for silent
+// after five of them and then looks once more: a test that counts the questions needs a beat
+// that is longer than a pause of the test machine.
+func driverAsking(t *testing.T, params map[string]string, every time.Duration) (*Driver, *scptest.Fake) {
+	t.Helper()
 	f := scptest.New(t)
 	c, err := scp.New(scp.Config{URL: f.URL(), Fingerprint: f.Fingerprint(), AccessKey: scptest.AccessKey, SecretKey: scptest.SecretKey,
-		PollEvery: 2 * time.Millisecond, ReadsPerMinute: 6000000, WritesPerMinute: 6000000, BlockWait: 50 * time.Millisecond})
+		PollEvery: every, ReadsPerMinute: 6000000, WritesPerMinute: 6000000, BlockWait: 50 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,11 +40,12 @@ func newDriver(t *testing.T, params map[string]string) (*Driver, *scptest.Fake) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldPoll := pollEvery
-	pollEvery = 2 * time.Millisecond
+	oldPoll, oldShown, oldBeside := pollEvery, shownWait, beside
+	pollEvery, shownWait, beside = 2*time.Millisecond, 10*time.Millisecond, func(f func()) { f() }
 	t.Cleanup(func() {
-		pollEvery = oldPoll
+		pollEvery, shownWait, beside = oldPoll, oldShown, oldBeside
 		plainSCPs.Delete(d.key + "|" + d.pool()) // the port may come again
+		lateTypes.Delete(d.key + "|" + d.pool())
 	})
 	content := []byte("hcimig boot image " + strings.Repeat("x", 4096))
 	dest.SetSiteImage(func() (*dest.Image, error) {
@@ -55,6 +64,62 @@ func cdsOf(rec map[string]interface{}) map[string]string {
 		out[cm["id"].(string)] = cm["location"].(string)
 	}
 	return out
+}
+
+// onVirtIO: every disk of the VM says that it is a VirtIO disk.
+func onVirtIO(rec map[string]interface{}) bool {
+	for _, d := range rec["disks"].([]interface{}) {
+		if fmt.Sprint(d.(map[string]interface{})["use_virtio"]) != "1" {
+			return false
+		}
+	}
+	return true
+}
+
+// SCP takes a CD drive on ide2 and ide3 only. While the second one came after the disks, no
+// machine with three disks or more got its new VM (the lab, 2026-12-26).
+func TestBothCDDrivesHaveTheirPlaceBesideManyDisks(t *testing.T) {
+	for _, c := range []struct {
+		disks       int
+		bus         string
+		onIDE       bool
+		want, tools string
+		seen        int
+	}{
+		{1, "virtio", false, "ide0", scptest.ToolsISO, 0},
+		{2, "virtio", false, "ide0 ide1", scptest.ToolsISO, 0},
+		{3, "virtio", false, "ide0 ide1 ide4", scptest.ToolsISO, 2},
+		{4, "virtio", false, "ide0 ide1 ide4 ide5", scptest.ToolsISO, 2},
+		{9, "virtio", false, "ide0 ide1 ide4 ide5 ide6 ide7 ide8 ide9 ide10", scptest.ToolsISO, 2},
+		{2, "ide", true, "ide0 ide1", scptest.ToolsISO, 0},
+		// On IDE a system sees ide0 to ide3: the third disk comes before the tools.
+		{3, "ide", true, "ide0 ide1 ide3", "", 0},
+		{3, "virtio", true, "ide0 ide1 ide3", "", 0},
+	} {
+		d, f := newDriver(t, nil)
+		spec := &dest.VMSpec{Name: "hcimig-mig-disks", CPUs: 1, MemoryMB: 1024, Firmware: "bios", DiskBus: c.bus, OnIDE: c.onIDE, OS: "Ubuntu 22.04",
+			NICs: []dest.NICSpec{{Model: "virtio", Connect: true}}}
+		for i := 0; i < c.disks; i++ {
+			spec.DiskMB = append(spec.DiskMB, int64(1024*(i+1)))
+		}
+		vm, err := d.Create(spec)
+		if err != nil {
+			t.Errorf("%d disks, %s: %v", c.disks, c.bus, err)
+			continue
+		}
+		rec := f.Record(vm.ID)
+		var ids []string
+		for _, x := range rec["disks"].([]interface{}) {
+			ids = append(ids, x.(map[string]interface{})["id"].(string))
+		}
+		cds := cdsOf(rec)
+		if got := strings.Join(ids, " "); got != c.want || cds["ide3"] != c.tools || !strings.Contains(cds["ide2"], "hcimig-site-") {
+			t.Errorf("%d disks, %s: disks %s, want %s; CD drives %v", c.disks, c.bus, got, c.want, cds)
+		}
+		if vm.NoTools != (c.tools == "") || vm.IDESeen != c.seen {
+			t.Errorf("%d disks, %s: no tools %v, seen on IDE %d, want %d", c.disks, c.bus, vm.NoTools, vm.IDESeen, c.seen)
+		}
+	}
 }
 
 // The whole life of a VM made through SCP alone, as a Windows migration
@@ -105,7 +170,7 @@ func TestSCPRouteWholeVM(t *testing.T) {
 		}
 	}
 	ap := rec["advance_param"].(map[string]interface{})
-	if rec["_kernel"] != "windows" || ap["boot_order"] != "dc" || ap["use_vblk"] != 1.0 || ap["bios"].(map[string]interface{})["bios_type"] != "UEFI" {
+	if rec["_kernel"] != "windows" || ap["boot_order"] != "dc" || !onVirtIO(rec) || ap["bios"].(map[string]interface{})["bios_type"] != "UEFI" {
 		t.Fatalf("after the switch: %v %v", rec["_kernel"], ap)
 	}
 	if got := f.Server("hcimig-mig-win"); !strings.EqualFold(got.MAC, "00:50:56:aa:bb:cc") || got.Status != "running" {
@@ -123,6 +188,13 @@ func TestSCPRouteWholeVM(t *testing.T) {
 	}
 	if f.Record(vm.ID) != nil {
 		t.Fatal("not removed")
+	}
+	// Asked about its tools SCP says 404: the VM is gone, and SCP is there.
+	if ok, err := d.ToolsRunning(vm); ok || !errors.Is(err, dest.ErrVMGone) {
+		t.Fatalf("a VM that was deleted: %v %v", ok, err)
+	}
+	if err := d.Remove(vm); !errors.Is(err, dest.ErrVMGone) {
+		t.Fatalf("deleting a VM that was deleted: %v", err)
 	}
 }
 
@@ -143,16 +215,22 @@ func TestSCPRouteOneDiskCDs(t *testing.T) {
 // A second VM finds the image already there: no second upload.
 func TestSCPRouteImageOnce(t *testing.T) {
 	d, f := newDriver(t, nil)
-	spec := &dest.VMSpec{Name: "a", CPUs: 1, MemoryMB: 2048, DiskMB: []int64{2048}, DiskBus: "virtio", NICs: []dest.NICSpec{{Connect: true}}}
+	var said []int
+	spec := &dest.VMSpec{Name: "a", CPUs: 1, MemoryMB: 2048, DiskMB: []int64{2048}, DiskBus: "virtio", NICs: []dest.NICSpec{{Connect: true}},
+		ImageUp: func(percent int) { said = append(said, percent) }}
 	if _, err := d.Create(spec); err != nil {
 		t.Fatal(err)
 	}
-	spec.Name = "b"
+	// The first VM waits for it, and hears so.
+	if n := len(said); n < 3 || said[0] != 0 || said[n-2] != 100 || said[n-1] != -1 {
+		t.Fatalf("said while the image went up: %v", said)
+	}
+	spec.Name, said = "b", nil
 	if _, err := d.Create(spec); err != nil {
 		t.Fatal(err)
 	}
-	if n := len(f.Calls("PUT /janus/20180725/images/")); n != 1 {
-		t.Fatalf("%d uploads", n)
+	if n := len(f.Calls("PUT /janus/20180725/images/")); n != 1 || len(said) != 0 {
+		t.Fatalf("%d uploads, said %v", n, said)
 	}
 }
 
@@ -279,6 +357,66 @@ func TestSCPRouteOldImagesRemoved(t *testing.T) {
 	}
 	if ims := f.Images(); ims["hcimig-site-v1"] == "" || ims["hcimig-site-v2"] == "" || ims["hcimig-site-w0"] == "" {
 		t.Fatalf("after v2: %v", ims)
+	}
+}
+
+// For that every VM that hcimig made in the pool is read, those that were migrated long ago
+// too, and SCP takes seconds for each: no new VM waits for it. One that is deleted meanwhile
+// holds no image.
+func TestNoNewVMWaitsForTheOlderImages(t *testing.T) {
+	d, f := newDriver(t, map[string]string{"_manager": "m1"})
+	create := func(name string) *dest.VM {
+		t.Helper()
+		spec := ownSpec()
+		spec.Name = name
+		vm, err := d.Create(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return vm
+	}
+	was, gone := create("hcimig-mig-was"), create("hcimig-mig-gone")
+	f.SetImage(f.AddImage("hcimig-site-older", scptest.PoolA), scptest.AdminID, 1, imageDesc("m1"))
+	b := []byte("a newer boot image")
+	dest.SetSiteImage(func() (*dest.Image, error) {
+		return &dest.Image{Name: "hcimig-site-newer.iso", Size: int64(len(b)), Open: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }}, nil
+	})
+	removed := make(chan struct{})
+	beside = func(f func()) {
+		go func() {
+			defer close(removed)
+			f()
+		}()
+	}
+	reading, made := make(chan struct{}, 9), make(chan struct{})
+	f.Under = func(method, path string) {
+		if method != "GET" || !strings.HasSuffix(path, "/servers/"+was.ID) {
+			return
+		}
+		reading <- struct{}{}
+		select {
+		case <-made:
+		case <-time.After(time.Second):
+			t.Error("the VMs from before are read first")
+		}
+	}
+	wait := func(c <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-c:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the older images are not looked after beside the creation")
+		}
+	}
+	create("hcimig-mig-next")
+	wait(reading)
+	if err := d.Remove(gone); err != nil {
+		t.Error(err)
+	}
+	close(made)
+	wait(removed)
+	if ims := f.Images(); ims["hcimig-site-older"] != "" || ims["hcimig-site-abc123"] == "" || ims["hcimig-site-newer"] == "" {
+		t.Fatalf("images %v: only the one that no VM holds goes", ims)
 	}
 }
 
@@ -658,15 +796,29 @@ func TestPowerOffRefusedBySCPIsAskedAgain(t *testing.T) {
 		t.Fatalf("%d power-offs, want 1", stops(f))
 	}
 
-	// Refused every time: an error after three tries, and nothing was switched.
+	// Refused because SCP moves the VM to another node: asked again when it has arrived there,
+	// and not before.
+	poll := pollEvery
+	pollEvery = time.Millisecond
+	defer func() { pollEvery = poll }()
+	d, f, vm = mk()
+	f.Moves = 9
+	if err := d.BootDisk(vm, dest.BootOptions{Virtio: true, OS: "Ubuntu 22.04"}); err != nil {
+		t.Fatalf("refused during a move: %v", err)
+	}
+	if st, _ := d.Power(vm); st != "stopped" || stops(f) != 2 {
+		t.Fatalf("a move: power %q after %d power-offs, want stopped after 2", st, stops(f))
+	}
+
+	// Refused every time: an error after four tries, and nothing was switched.
 	d, f, vm = mk()
 	f.FailStops = 99
 	err := d.BootDisk(vm, dest.BootOptions{Virtio: true, OS: "Ubuntu 22.04"})
-	if err == nil || !strings.Contains(err.Error(), "powering off: SCP refused it 3 times") || !strings.Contains(err.Error(), "BaseException") {
+	if err == nil || !strings.Contains(err.Error(), "powering off: SCP refused it 4 times") || !strings.Contains(err.Error(), "BaseException") {
 		t.Fatalf("always refused: %v", err)
 	}
-	if stops(f) != 3 {
-		t.Fatalf("%d power-offs, want 3", stops(f))
+	if stops(f) != 4 {
+		t.Fatalf("%d power-offs, want 4", stops(f))
 	}
 	if st, _ := d.Power(vm); st != "running" {
 		t.Fatalf("power %q", st)
@@ -815,13 +967,20 @@ func TestVMLargerThanAProcessor(t *testing.T) {
 // 2026-12-06) and gets its one core at the switch to its own disk. SCP
 // refusing that edit never stops the cutover: it is said, with what to set
 // by hand. The edit itself has not been run on a real SCP.
+// For a system that gets its guest type at the switch both are one order; the type is
+// there also when SCP refuses the cores.
 func TestUEFIOneCoreCopiesWithTwo(t *testing.T) {
-	for _, refuse := range []bool{false, true} {
+	const windows = "Microsoft Windows Server 2019 Standard"
+	for _, c := range []struct {
+		os     string
+		refuse bool
+	}{{"Debian GNU/Linux 12", false}, {"Debian GNU/Linux 12", true}, {windows, false}, {windows, true}} {
+		refuse := c.refuse
 		d, f := newDriver(t, nil)
 		tr := trace.New(trace.Options{Node: "test", Role: "manager"})
 		d.SetTrace(tr)
 		spec := &dest.VMSpec{Name: "hcimig-mig-u1", CPUs: 1, MemoryMB: 2048, Firmware: "uefi", DiskMB: []int64{4096}, DiskBus: "virtio",
-			OS: "Debian GNU/Linux 12", NICs: []dest.NICSpec{{Model: "e1000", Connect: true}}}
+			OS: c.os, NICs: []dest.NICSpec{{Model: "e1000", Connect: true}}}
 		vm, err := d.Create(spec)
 		if err != nil {
 			t.Fatal(err)
@@ -841,6 +1000,9 @@ func TestUEFIOneCoreCopiesWithTwo(t *testing.T) {
 		}
 		if got := f.Record(vm.ID)["cores"]; got != want {
 			t.Errorf("refuse=%v: %v core(s) after the switch, want %v", refuse, got, want)
+		}
+		if got := fmt.Sprint(f.Record(vm.ID)["os_type"]); vm.GuestOS != scp.GuestOSFor(c.os).String() || strings.HasPrefix(got, "l") != (c.os != windows) {
+			t.Errorf("%s, refuse=%v: guest type %q, in SCP %q", c.os, refuse, vm.GuestOS, got)
 		}
 		warned := false
 		for _, e := range tr.Recent(200) {
@@ -947,4 +1109,13 @@ func TestSCPRouteSetCards(t *testing.T) {
 		t.Fatalf("on: %v %v, on the network %v", back, err, on())
 	}
 	var _ dest.CardSwitcher = d
+}
+
+// The first pause after a refusal is short, and none is longer than stopAgainWait.
+func TestARefusedOrderIsGivenAgainSoonAtFirst(t *testing.T) {
+	for since, want := range map[time.Duration]time.Duration{0: 2 * time.Second, 7 * time.Second: 3500 * time.Millisecond, 20 * time.Second: 10 * time.Second, time.Hour: 15 * time.Second} {
+		if got := againIn(since); got != want {
+			t.Errorf("after %v again in %v, want %v", since, got, want)
+		}
+	}
 }

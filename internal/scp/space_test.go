@@ -3,10 +3,12 @@ package scp_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"hcimig/internal/inventory"
 	"hcimig/internal/scp"
 	"hcimig/internal/spaceguard"
 )
@@ -70,6 +72,48 @@ func TestSourceKeepsTheDatastoreFree(t *testing.T) {
 		t.Errorf("a VM that is off: %+v %v", now, err)
 	}
 	s.Close()
+}
+
+// Every VM kept in sync has a reader that looks at it while it waits. One look is
+// one request: with a second one for the firmware and the pool's datastores each
+// time, a few hundred readers took a good part of SCP's time (the lab, 2026-12-27).
+func TestALookAsksSCPOnce(t *testing.T) {
+	ctx := context.Background()
+	r := newDisks(t, 2)
+	r.f.SetDatastore(r.vm, "vs-prod", 1000<<10, 980<<10)
+	r.f.SetField(r.vm, "advance_param", map[string]interface{}{"bios": map[string]interface{}{"bios_type": "UEFI"}})
+	r.c.SetSpace(&spaceguard.Config{})
+	asked := func(f func(context.Context, string) (*inventory.Machine, error)) (*inventory.Machine, string) {
+		t.Helper()
+		n := len(r.f.Calls(""))
+		m, err := f(ctx, r.vm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var l []string
+		for _, c := range r.f.Calls("")[n:] {
+			l = append(l, strings.TrimPrefix(strings.SplitN(c, "?", 2)[0], "GET /janus/"))
+		}
+		return m, strings.Join(l, " ")
+	}
+	one, stores := "20220725/servers/"+r.vm, "20180725/storages"
+	was, got := asked(r.c.SourceInventory)
+	if got != one+" "+stores || was.Firmware != "uefi" || len(was.Disks) != 2 || !strings.Contains(strings.Join(was.Notes, "\n"), "vs-prod") {
+		t.Errorf("the whole description asked %q: %+v", got, was)
+	}
+	for i := 0; i < 3; i++ {
+		if now, got := asked(r.c.SourceLook); got != one || !reflect.DeepEqual(now, was) {
+			t.Errorf("a look asked %q: %+v", got, now)
+		}
+	}
+	r.f.AddDisk(r.vm, 1)
+	r.f.SetDatastore(r.vm, "vs-prod", 1000<<10, 400<<10)
+	if now, got := asked(r.c.SourceLook); got != one || len(now.Disks) != 3 {
+		t.Errorf("a look after a disk was added asked %q: %+v", got, now)
+	}
+	if now, got := asked(r.c.SourceInventory); got != one+" "+stores || strings.Contains(strings.Join(now.Notes, "\n"), "vs-prod") {
+		t.Errorf("a look that somebody asked for takes the free space as it was: %q, %+v", got, now)
+	}
 }
 
 // SCP does not say where the disks are, or only by a name, without the pool, and

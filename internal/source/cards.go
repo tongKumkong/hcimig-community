@@ -30,6 +30,9 @@ type cardFacts struct {
 	// gateway; team: a virtual adapter that stands for the cards under it.
 	fixed, team bool
 	master      string // the bond or team it is a port of
+	guid        string // under which its Windows keeps its settings
+	leased      string // Windows: the address that a DHCP server gave it last
+	gateway     string // NIC.Gateway, from a system that says it here (Windows)
 }
 
 // proposeCards sets NIC.Left. physical: the machine is a computer, not a VM:
@@ -111,6 +114,17 @@ func proposeCards(m *inventory.Machine, facts []cardFacts, physical bool) {
 	}
 }
 
+// leasedNow: leased, where it is among the card's addresses now: Windows keeps the last one also
+// of a card that has lost it.
+func leasedNow(addrs []string, leased string) string {
+	for _, a := range addrs {
+		if ip, _, err := net.ParseCIDR(a); err == nil && leased != "" && ip.Equal(net.ParseIP(leased)) {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
 // addrKinds: whether one of the addresses can be reached from elsewhere, and
 // whether there are only IPv4 addresses that a system without DHCP makes up.
 func addrKinds(addrs []string) (usable, automatic bool) {
@@ -167,9 +181,10 @@ func sysCard(sys, name string) cardFacts {
 }
 
 // winCard makes the facts of a Windows adapter from its settings: the id of
-// its device (PnPInstanceID), its interface type, whether it has a link,
-// whether DHCP is on, its fixed addresses and gateways.
-func winCard(pnp string, typ uint32, up, dhcp bool, ips, gws []string) cardFacts {
+// its device (PnPInstanceID), whether it is made by software
+// (inventory.SoftAdapter), its interface type, whether it has a link, whether
+// DHCP is on, its fixed addresses and gateways.
+func winCard(pnp string, soft bool, typ uint32, up, dhcp bool, ips, gws []string) cardFacts {
 	f := cardFacts{link: "down"}
 	if up {
 		f.link = "up"
@@ -188,8 +203,7 @@ func winCard(pnp string, typ uint32, up, dhcp bool, ips, gws []string) cardFacts
 		return cardFacts{}
 	case strings.HasPrefix(pnp, `COMPOSITEBUS\MS_IMPLAT_MP`):
 		f.kind, f.team = "virtual", true
-	case strings.HasPrefix(pnp, `ROOT\`), strings.HasPrefix(pnp, `SWD\`), strings.HasPrefix(pnp, `SW\`), strings.HasPrefix(pnp, `BTH\`),
-		strings.HasPrefix(pnp, `COMPOSITEBUS\`), strings.HasPrefix(pnp, `{`):
+	case soft:
 		f.kind = "virtual"
 	case typ == 71 || typ == 243 || typ == 244: // Wi-Fi, mobile broadband
 		f.kind = "wifi"

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/proto"
 	"hcimig/internal/trace"
 )
 
@@ -73,11 +74,14 @@ type sideRig struct {
 	said  func(e *trace.Event)
 }
 
-func newSideRig(t *testing.T) *sideRig {
+func newSideRig(t *testing.T) *sideRig { return sideRigOf(t, sideN, sideN, sideN, sideN, sideN) }
+
+// sideRigOf: disks of so many blocks.
+func sideRigOf(t *testing.T, blocks ...int64) *sideRig {
 	g := &sideRig{t: t, r: &Receiver{Workers: 2}}
-	for i := 0; i < sideDisksN; i++ {
-		s := &memSource{data: make([]byte, sideN*sideBS)}
-		for b := int64(i); b < sideN; b += 7 { // zeros between them: quick to read
+	for i, n := range blocks {
+		s := &memSource{data: make([]byte, n*sideBS)}
+		for b := int64(i); b < n; b += 7 { // zeros between them: quick to read
 			s.write(b*sideBS+5, []byte(fmt.Sprint("disk ", i, " block ", b)))
 		}
 		g.srcs = append(g.srcs, s)
@@ -138,9 +142,15 @@ func (g *sideRig) open(own bool, before func(disk int, off int64)) (disks []Sour
 	return disks
 }
 
+// pass copies them. o.Workers: 0: four; below 0: none is chosen.
 func (g *sideRig) pass(disks []SourceDisk, o SendOptions) (*SendResult, error) {
 	g.t.Helper()
-	o.BlockSize, o.Workers, o.Last = sideBS, 4, g.memo
+	if o.Workers == 0 {
+		o.Workers = 4
+	} else if o.Workers < 0 {
+		o.Workers = 0
+	}
+	o.BlockSize, o.Last = sideBS, g.memo
 	o.Trace = trace.New(trace.Options{Stderr: io.Discard, Sink: func(e *trace.Event) {
 		if g.said != nil {
 			g.said(e)
@@ -222,7 +232,7 @@ func TestTheDisksOfAFinalCopyAreOpenSideBySide(t *testing.T) {
 
 // The record of one disk is proven wrong while others are copied by theirs:
 // those are compared whole as well, also when they are through by then, and
-// nobody's miss stays.
+// nobody's miss stays. They need a place for it: one is read after another.
 func TestAWrongRecordBesideOtherDisks(t *testing.T) {
 	check, missed := int64(-1), int64(-1) // in a check block, and in one that is not looked at
 	for b, l := int64(100), checkBlocks(sideN); b < 200; b++ {
@@ -242,11 +252,16 @@ func TestAWrongRecordBesideOtherDisks(t *testing.T) {
 		}
 		g.srcs[wrong].write(check, []byte("in a check block, and not in the record"))
 		g.hidden[wrong][check] = true
-		proven := make(chan struct{})
+		proven, at := make(chan struct{}), 0
 		var once sync.Once
 		g.said = func(e *trace.Event) {
 			if strings.Contains(e.Msg, "comparing everything") {
-				once.Do(func() { close(proven) })
+				once.Do(func() {
+					g.mu.Lock()
+					at = len(g.order)
+					g.mu.Unlock()
+					close(proven)
+				})
 			}
 		}
 		var reads [sideDisksN]int32
@@ -276,6 +291,18 @@ func TestAWrongRecordBesideOtherDisks(t *testing.T) {
 				t.Errorf("the record of disk %d was wrong; disk %d: %+v", wrong, i, st)
 			}
 		}
+		if wrong != 0 {
+			continue // the others were still read by their records
+		}
+		turns, last := 0, -1
+		for _, disk := range g.order[at:] {
+			if disk != last {
+				turns, last = turns+1, disk
+			}
+		}
+		if n := len(g.order) - at; n < sideDisksN*sideN/2 || turns > sideDisksN+4*sideMost { // some blocks were in work
+			t.Errorf("of %d reads after the record was proven wrong %d were of another disk than the one before", n, turns)
+		}
 	}
 }
 
@@ -300,7 +327,7 @@ func TestADiskThatFailsBesideOthers(t *testing.T) {
 	if after > 2*unchangedCheck {
 		t.Errorf("the others were read %d times more", after)
 	}
-	if err == nil || !strings.Contains(err.Error(), "disk 1 (disk1)") || errors.Is(err, errAside) || !strings.Contains(err.Error(), "lost") {
+	if err == nil || !strings.Contains(err.Error(), "disk1: ") || errors.Is(err, errAside) || !strings.Contains(err.Error(), "lost") {
 		t.Fatalf("%v", err)
 	}
 	if len(res.Partial) == 0 || len(res.Partial) > sideMost {
@@ -382,7 +409,7 @@ func TestTheLastDiskWaitsForTheOthers(t *testing.T) {
 			g.until(flush, "the flush of the other disk")
 		}
 	}), SendOptions{Final: true})
-	if err == nil || !strings.Contains(err.Error(), "disk 0 (disk0)") || !strings.Contains(err.Error(), "input/output error") {
+	if err == nil || !strings.Contains(err.Error(), "disk0: ") || !strings.Contains(err.Error(), "input/output error") {
 		t.Fatalf("%v", err)
 	}
 	if len(res.Disks) != 0 || len(res.Partial) != 2 {
@@ -488,35 +515,186 @@ func TestDisksAreAddedUp(t *testing.T) {
 }
 
 // What is left to read (Progress.ReadLeft) counts every disk that is open, and
-// those to come by what they hold; 0 when all of it is read in full.
+// those to come by what they hold; 0 when all of it is read in full. The one with the
+// most is told apart (Progress.Longest).
 func TestWhatIsLeftOfSeveralDisks(t *testing.T) {
 	for _, c := range []struct {
 		name  string
 		third int64 // what will be read of a disk of 6400 that comes after the two (0: there is none)
 		skip  bool  // the first of the two is compared whole, and holds 640 of its 6400
 		want  int64
+		most  int64
 	}{
-		{"both by the record", 0, false, 0},
-		{"a disk to come that holds little", 500, false, 60 + 150 + 500},
-		{"a disk to come that is read in full", 6400, false, 0},
-		{"one is compared whole", 0, true, 640 + 5760/allocCheckEvery + 150},
+		{"both by the record", 0, false, 0, 150},
+		{"a disk to come that holds little", 500, false, 60 + 150 + 500, 500},
+		{"a disk to come that is read in full", 6400, false, 0, 6400},
+		{"one is compared whole", 0, true, 640 + 5760/allocCheckEvery + 150, 640 + 5760/allocCheckEvery},
 	} {
-		a, b := &sendDisk{size: 6400, plan: 100, scan: 40}, &sendDisk{idx: 1, size: 6400, plan: 200, scan: 50}
+		over := &sendDisk{size: 6400, plan: 1000, scan: 1000, begun: true, at: sideEnds}
+		a, b := &sendDisk{idx: 1, size: 6400, plan: 100, scan: 40, begun: true}, &sendDisk{idx: 2, size: 6400, plan: 200, scan: 50, begun: true, at: sideWaits}
 		if c.skip {
 			a.plan, a.scan, a.skip, a.haveSkip = 6400, 0, []Extent{{Offset: 0, Length: 640}}, true
 		}
-		s := &sender{planTotal: 1000 + a.plan + b.plan, reads: []int64{a.plan, b.plan}} // 1000: a disk before them
+		s, all := &sender{reads: []int64{1000, a.plan, b.plan}}, []*sendDisk{over, a, b}
 		if c.third > 0 {
-			s.planTotal, s.reads = s.planTotal+6400, append(s.reads, c.third)
+			s.reads, all = append(s.reads, c.third), append(all, &sendDisk{idx: 3, size: 6400, plan: 6400})
 		}
-		if got := s.leftOf([]*sendDisk{a, b}, 1000); got != c.want {
-			t.Errorf("%s: %d left, want %d", c.name, got, c.want)
+		if got, most := s.leftOf(all); got != c.want || most != c.most {
+			t.Errorf("%s: %d left, %d of one disk, want %d and %d", c.name, got, most, c.want, c.most)
 		}
 	}
 	// In the last rounds of a final copy nothing is planned any more.
-	s := &sender{planTotal: 1100}
-	if got := s.leftOf([]*sendDisk{{size: 6400, plan: 50, scan: 10}}, 1000); got != 0 {
+	if got, _ := (&sender{}).leftOf([]*sendDisk{{size: 6400, plan: 50, scan: 10}}); got != 0 {
 		t.Errorf("in the last rounds: %d left, want 0", got)
+	}
+}
+
+// Each disk with a place brings the blocks that its workers have in work, and takes them
+// with it. Where a person chose a number, it is for all disks together.
+func TestBlocksInWorkFollowTheDisksThatAreRead(t *testing.T) {
+	for _, chosen := range []bool{false, true} {
+		s := &sender{bs: sideBS, workers: chosen, hands: make(chan *hand, 20)}
+		disk := func(i, at, workers int) *sendDisk {
+			sd := &sendDisk{idx: i, at: at, workers: int32(workers)}
+			s.take(sd)
+			return sd
+		}
+		a, b, c := disk(0, sideReads, 4), disk(1, sideWaits, 6), disk(2, sideWaits, 8)
+		is := func(when string, want, wantChosen int) {
+			t.Helper()
+			if chosen {
+				want = wantChosen
+			}
+			s.countHands()
+			var out []*hand
+			for len(s.hands) > 0 { // those that are too many go when they come back
+				out = append(out, s.hand())
+			}
+			for _, h := range out {
+				s.handBack(h)
+			}
+			if len(s.hands) != want || s.disks.hands != want {
+				t.Errorf("chosen %v, %s: %d blocks in work, counted %d, want %d", chosen, when, len(s.hands), s.disks.hands, want)
+			}
+		}
+		is("one is read, and has fewer workers than another", 8, 8)
+		b.at = sideReads
+		is("two are read", 10, 8)
+		c.at = sideReads
+		is("three are read", 18, 8)
+		b.workers = 16
+		is("more than there is room for", 20, 16)
+		b.at, b.workers = sideEnds, 6
+		is("one is through", 12, 8)
+		c.at = sideEnds
+		is("one is left", 4, 4)
+		a.at = sideEnds
+		is("none is left", 1, 1)
+	}
+}
+
+// The new VM writes as many blocks at a time as for one disk, for each that is written to.
+func TestTheNewVMWritesToEachDiskAsToOne(t *testing.T) {
+	for _, c := range []struct{ each, bs, most int }{{4, 1 << 20, 16}, {4, 8 << 20, 8}, {12, 8 << 20, 12}, {1, 64 << 10, 4}} {
+		w := newWriters(c.each, c.bs)
+		if w.most != c.most {
+			t.Errorf("%d for a disk, blocks of %d: %d in all, want %d", c.each, c.bs, w.most, c.most)
+		}
+	}
+	w, a, b := newWriters(2, 1<<20), &recvDisk{}, &recvDisk{}
+	take := func(d *recvDisk) chan struct{} {
+		c := make(chan struct{})
+		go func() { w.take(d); close(c) }()
+		return c
+	}
+	comes := func(what string, c chan struct{}) {
+		t.Helper()
+		select {
+		case <-c:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s waits", what)
+		}
+	}
+	stays := func(what string, c chan struct{}) {
+		t.Helper()
+		select {
+		case <-c:
+			t.Fatalf("%s does not wait", what)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	comes("the first block of a", take(a))
+	comes("the second", take(a))
+	third := take(a)
+	stays("the third, with one disk", third)
+	w.done(a)
+	comes("the third, after one was written", third)
+	comes("the first of b, beside two of a", take(b))
+	comes("the second of b", take(b))
+	fifth := take(b)
+	stays("a fifth", fifth)
+	w.done(a)
+	comes("it, after one of a was written", fifth)
+	w.done(a) // b has three now, and is alone
+	stays("the next of b", take(b))
+	w.done(b)
+	w.done(b)
+
+	w = newWriters(4, 8<<20)
+	for i := 0; i < 4; i++ {
+		comes("large blocks of a", take(a))
+		comes("large blocks of b", take(b))
+	}
+	ninth := take(&recvDisk{})
+	stays("the block for which there is no memory", ninth)
+	w.done(b)
+	comes("it, after one of b was written", ninth)
+}
+
+// A disk without a place is at rest when none of its blocks is in work, and when the new VM
+// has told all that it was asked for of it: it reads its disk for that.
+func TestADiskIsBusyUntilTheNewVMHasToldAll(t *testing.T) {
+	const n = 1000
+	now := time.Unix(1e9, 0)
+	for _, c := range []struct {
+		name   string
+		pieces bool
+		ask    func(s *sender, sd *sendDisk) // for all of it, in the end
+	}{
+		{"all at once", false, func(s *sender, sd *sendDisk) { s.ask(sd, nil); s.ask(sd, nil) }},
+		{"by the record, and then the others in pieces", true, func(s *sender, sd *sendDisk) {
+			s.ask(sd, []int64{3, 4, 700})
+			for b := int64(0); b < n; b++ {
+				s.piece(sd, b, now)
+			}
+			s.ask(sd, []int64{5})
+		}},
+		{"an older new VM", false, func(s *sender, sd *sendDisk) { s.asks = false; s.ask(sd, []int64{3}); s.ask(sd, []int64{4}) }},
+	} {
+		s, sd := &sender{bs: sideBS, asks: true}, &sendDisk{bs: sideBS, n: n, size: n * sideBS, at: sideWaits, dst: newHashList(n)}
+		s.disks.pieces, sd.cond = c.pieces, sync.NewCond(&sd.mu)
+		is := func(when string, want bool) {
+			t.Helper()
+			if _, busy := sd.needs(); busy != want {
+				t.Errorf("%s, %s: busy %v (%d not told yet)", c.name, when, busy, sd.owed)
+			}
+		}
+		is("nothing was asked", false)
+		c.ask(s, sd)
+		is("asked", true)
+		if !sd.tell(1, make([]byte, (n-1)*proto.HashSize)) {
+			t.Fatal("the answer is not taken")
+		}
+		is("but for one block", true)
+		sd.tell(0, make([]byte, proto.HashSize))
+		is("all is told", false)
+		sd.at = sideReads
+		if err := sd.goesOn(); err != nil {
+			t.Fatal(err)
+		}
+		is("a block is in work", true)
+		sd.blockDone()
+		is("it is done", false)
 	}
 }
 

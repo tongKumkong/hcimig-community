@@ -75,22 +75,22 @@ func (m *Manager) hostColName(n *Node) string {
 // held.
 func (m *Manager) hostKeep(n *Node) string {
 	via := m.hostColName(n)
-	now := time.Now()
 	for _, j := range m.Jobs {
 		s := m.Nodes[j.SourceNode]
 		if s == nil || s.Via != via || j.State == "done" {
 			continue
 		}
+		soon := m.cutoverSoon(j)
 		switch {
 		case j.State == "cutover" || m.forCutover(j):
 			return "the cutover of " + j.Name + " runs"
 		case j.State == "syncing":
 			return "a copy of " + j.Name + " runs through it"
-		case j.CutoverPlan != nil && j.CutoverPlan.Before(now.Add(cutoverSoonWindow)):
-			return fmt.Sprintf("the cutover of %s is planned for %s", j.Name, clockAt(*j.CutoverPlan))
+		case soon != nil:
+			return fmt.Sprintf("the cutover of %s is planned for %s", j.Name, clockAt(*soon))
 		case cutoverHeld(j) && (j.SrcOffFinal != "" || m.leftOff(j) != "") && !j.SrcWasOff:
 			return "the cutover of " + j.Name + " waits, and the host brings its source back if it is given up"
-		case j.State == "failed" && j.LostPass != 0 && j.RetryAt != nil:
+		case j.State == "failed" && j.LostPass != 0 && (j.RetryAt != nil && !j.notThrough() || m.mayGoOn(j)):
 			return "a copy of " + j.Name + " may still run through it (the manager lost sight of it)"
 		}
 		if s.ordered("sync") {

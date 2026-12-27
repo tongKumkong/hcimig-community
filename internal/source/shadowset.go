@@ -109,6 +109,13 @@ type ShadowNote struct {
 	// shadow copy does not last through a long copy (shadowloss.go): the
 	// final copy reads what was written since from one. By label ("D:").
 	Later []string `json:"later,omitempty"`
+	// ByRecord: volumes that this copy read while Windows ran because it was
+	// ordered so (Options.ReadLive); none of them is among Live.
+	ByRecord []string `json:"by_record,omitempty"`
+	// Settles: the volumes among Live ("D:") that the end of the final copy brings
+	// to one moment (livesettle.go), so that no person has to accept how they are
+	// read. At a final copy: those it set out to; its Moment says whether it did.
+	Settles []string `json:"settles,omitempty"`
 	// At: when the first of its shadow copies was made, by this machine's
 	// clock. What was written here after it is on no shadow copy.
 	At time.Time `json:"-"`
@@ -148,7 +155,7 @@ func (n *ShadowNote) readLive(label, why string) {
 	}
 	n.Volumes, n.Apart = drop(n.Volumes), drop(n.Apart)
 	for _, v := range n.Live {
-		if v == label || strings.HasPrefix(v, label+" (") {
+		if liveIs(v, label) {
 			return // said once
 		}
 	}
@@ -192,6 +199,9 @@ type vssSession interface {
 	// program ended is not among them. The session of the set may still
 	// report such a writer as it last was.
 	WritersNow() ([]string, error)
+	// Kept: every shadow copy that Windows holds, whoever made it, asked in a
+	// session of its own (versions.go).
+	Kept() ([]keptShadow, error)
 	// End tells the writers the copy is over and was no backup of theirs
 	// (an abort), then asks them their state once more (what they say at
 	// the end, for the record; nil when they could not be asked).
@@ -278,6 +288,40 @@ func (s *shadowSet) of(name string) (madeShadow, bool) {
 	return m, ok
 }
 
+// holds: each of vols is in the set. One without a letter or a folder does not
+// count: no program keeps its files there, and the start-up volume of many a
+// machine has no room for a shadow copy (shadowroom.go).
+func (s *shadowSet) holds(vols []shadowVol) bool {
+	for _, v := range vols {
+		if _, ok := s.of(v.name); !ok && v.path {
+			return false
+		}
+	}
+	return true
+}
+
+// errOpenAgain: Options.Apart was called when some volumes had their shadow
+// copies already. Those show what it stopped as it still wrote, so all are made
+// anew.
+var errOpenAgain = errors.New("the source is opened again")
+
+// notOneMoment calls Options.Apart, once: not every volume comes from set.
+func (o *Options) notOneMoment(set *shadowSet) error {
+	f := o.Apart
+	if f == nil {
+		return nil
+	}
+	o.Apart = nil
+	if err := f(); err != nil {
+		return err
+	}
+	if len(set.ids()) > 0 {
+		o.logf("the shadow copies made before that are given up, and every volume gets a new one")
+		return errOpenAgain
+	}
+	return nil
+}
+
 // ids of the shadow copies in the set, for the record of what to clean up.
 func (s *shadowSet) ids() []string {
 	var out []string
@@ -304,17 +348,19 @@ func (s *shadowSet) release() (said string) {
 	sess := s.session
 	s.session = nil
 	var errs []string
-	end := ""
+	end, told := "", false
 	if s.writers {
 		ws, err := sess.End()
-		if err != nil {
+		if told = err == nil; !told {
 			errs = append(errs, "telling the writers that the copy is over: "+err.Error())
 		}
 		end = endWritersLine(ws)
 	}
 	said = "shadow copy set released"
 	if err := sess.Delete(); errors.Is(err, errShadowsGone) {
-		said += " (" + err.Error() + ")"
+		if !told { // (when they are told, Windows removes the set itself)
+			said += " (" + err.Error() + ")"
+		}
 	} else if err != nil {
 		gone := "when this program ends"
 		if noAnswer(err) {
@@ -645,6 +691,11 @@ func (s timedSession) WritersNow() ([]string, error) {
 	t0 := time.Now()
 	defer s.t.took("writers asked again", t0)
 	return s.vssSession.WritersNow()
+}
+func (s timedSession) Kept() ([]keptShadow, error) {
+	t0 := time.Now()
+	defer s.t.took("list", t0)
+	return s.vssSession.Kept()
 }
 func (s timedSession) End() ([]VSSWriter, error) {
 	t0 := time.Now()

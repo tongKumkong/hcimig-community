@@ -50,6 +50,7 @@ func (v *overVM) hello(pass int) (snd *proto.Conn, answer chan Msg, over chan st
 	if err != nil {
 		v.t.Fatal(err)
 	}
+	v.t.Cleanup(func() { snd.Close() }) // held until then: a connection nobody holds is closed by the garbage collector, in the middle of a test
 	over, answer = make(chan struct{}), make(chan Msg, 1)
 	go func() { defer close(over); defer rcv.Close(); v.r.Serve(rcv) }()
 	m := &inventory.Machine{Hostname: "t", OS: "test", Firmware: "bios", Disks: []inventory.Disk{{Name: "sda", Size: overDisk}}}

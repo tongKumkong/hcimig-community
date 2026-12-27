@@ -124,7 +124,7 @@ func TestAnErrorOfSCPsOwnMakingIsNotItsNo(t *testing.T) {
 		how   string
 		cores int
 		calls int // that reached SCP
-	}{{"done-500", 2, 1}, {"500", 3, 1}, {"done-502", 4, 1}, {"done-late", 6, 1}, {"late", 5, 1}} {
+	}{{"done-500", 2, 1}, {"500", 12, 1}, {"done-502", 4, 1}, {"done-late", 6, 1}, {"late", 10, 1}} {
 		before := edits()
 		how = k.how
 		if err := c.SetCores(ctx, vm.ID, k.cores, 1); err != nil || edits()-before != k.calls {

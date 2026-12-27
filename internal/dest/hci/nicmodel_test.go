@@ -51,22 +51,17 @@ func TestNICModelAtTheSwitchToDisk(t *testing.T) {
 		t.Fatalf("VirtIO kept: %d edits, model %q note %q", len(f.edits), vm.NICModel, vm.NICNote)
 	}
 
-	// No driver, and the source's addresses: the switch (cards as they
-	// were), then the model (naming the disk type, as every later edit of
-	// the switch does), then the addresses.
+	// No driver, and the source's addresses: both in the edit of the switch.
 	f.edits = nil
 	if err := d.BootDisk(vm, dest.BootOptions{OS: spec.OS, NICModel: "e1000", MACs: []string{"00:50:56:aa:bb:01", ""}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.edits) != 3 || f.edits[0].Get("net0") != n0 || f.edits[0].Get("boot") != "cd" {
+	if len(f.edits) != 1 {
 		t.Fatalf("edits: %v", f.edits)
 	}
-	e := f.edits[1]
-	if e.Get("net0") != "e1000="+strings.TrimPrefix(n0, "virtio=") || e.Get("net1") != "e1000="+strings.TrimPrefix(n1, "virtio=") || e.Get("use_vblk") != "no" || e.Get("boot") != "cd" {
-		t.Fatalf("model edit: net0=%q net1=%q use_vblk=%q", e.Get("net0"), e.Get("net1"), e.Get("use_vblk"))
-	}
-	if m := f.edits[2].Get("net0"); !strings.HasPrefix(m, "e1000=00:50:56:AA:BB:01,") {
-		t.Fatalf("MAC edit: %q", m)
+	e := f.edits[0]
+	if e.Get("net0") != "e1000=00:50:56:AA:BB:01"+strings.TrimPrefix(n0, "virtio=FE:FC:FE:12:34:00") || e.Get("net1") != "e1000="+strings.TrimPrefix(n1, "virtio=") || e.Get("use_vblk") != "no" || e.Get("boot") != "cd" {
+		t.Fatalf("net0=%q net1=%q use_vblk=%q", e.Get("net0"), e.Get("net1"), e.Get("use_vblk"))
 	}
 	if got := f.vms[vm.ID]["net1"].(string); !strings.HasPrefix(got, "e1000=FE:FC:FE:12:34:01,") || !strings.Contains(got, "connect=off") {
 		t.Fatalf("card 2 after: %q", got)

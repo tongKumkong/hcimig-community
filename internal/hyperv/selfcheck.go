@@ -88,7 +88,10 @@ func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 	var s *psSelf
 	rn.Run(compat.Spec{ID: "powershell", Title: "PowerShell answers", Core: true,
 		Blocks: "nothing can be read on this host",
-		Fix:    "run the hcimig host agent on the Hyper-V host itself, in a PowerShell window opened with Run as administrator"},
+		Fix:    "run the hcimig host agent on the Hyper-V host itself, in a PowerShell window opened with Run as administrator",
+		// The host agent is there, and Hyper-V does not answer it (a real host
+		// whose disk driver hung, 2026-12-26).
+		Late: "look at this host in Hyper-V Manager. If its VMs are not shown there either, Hyper-V itself hangs: look for disk errors in the host's System log. If they are shown, check again in a few minutes"},
 		func(ck *compat.Check) error {
 			var x psSelf
 			if err := c.run(ctx, nil, "selfcheck", scriptSelfCheck(), &x); err != nil {
@@ -256,9 +259,9 @@ func (c *Client) SelfCheck(ctx context.Context, target string) *compat.Report {
 				}
 				sort.Strings(slots)
 				for _, s := range slots {
-					reach = append(reach, fmt.Sprintf("disk %s up to %s", s, transfer.Human(p.Reach[s])))
+					reach = append(reach, fmt.Sprintf("disk %s at %s", s, transfer.Human(p.Reach[s])))
 				}
-				unParts = append(unParts, fmt.Sprintf("%s (job %s, %s, a copy %s part way; compared %s)", n, p.Job, p.Made.UTC().Format("2006-01-02 15:04 UTC"), p.Unfinished, strings.Join(reach, ", ")))
+				unParts = append(unParts, fmt.Sprintf("%s (job %s, %s, a copy %s part way; last block compared: %s)", n, p.Job, p.Made.UTC().Format("2006-01-02 15:04 UTC"), p.Unfinished, strings.Join(reach, ", ")))
 			} else {
 				parts = append(parts, fmt.Sprintf("%s (job %s, %s)", n, p.Job, p.Made.UTC().Format("2006-01-02 15:04 UTC")))
 			}

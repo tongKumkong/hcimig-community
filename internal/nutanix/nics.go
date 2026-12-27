@@ -33,27 +33,37 @@ func (k Card) text(field string) string {
 	return s
 }
 
-// cards reads the cards of a VM.
+// cards reads the cards of a VM, with the names of their networks.
 func (c *Client) cards(ctx context.Context, vm string) ([]Card, error) {
+	l, err := c.cardsNow(ctx, vm)
+	if err != nil {
+		return nil, err
+	}
+	if nets, err := c.networks(ctx); err == nil { // for the words only
+		for i := range l {
+			for _, n := range nets {
+				if n.UUID == l[i].Network && n.Name != "" {
+					l[i].Network = n.Name
+					break
+				}
+			}
+		}
+	}
+	return l, nil
+}
+
+// cardsNow is cards with the uuid of each network in place of its name.
+func (c *Client) cardsNow(ctx context.Context, vm string) ([]Card, error) {
 	var l struct {
 		Entities []map[string]interface{} `json:"entities"`
 	}
 	if _, err := c.call(ctx, "GET", v2Base, "/vms/"+url0(vm)+"/nics", nil, nil, &l); err != nil {
 		return nil, fmt.Errorf("nutanix: reading the network cards of VM %s: %w", vm, err)
 	}
-	name := map[string]string{}
-	if nets, err := c.networks(ctx); err == nil { // for the words only
-		for _, n := range nets {
-			name[n.UUID] = n.Name
-		}
-	}
 	var out []Card
 	for _, e := range l.Entities {
 		k := Card{spec: e, On: true}
 		k.MAC, k.Network = k.text("mac_address"), k.text("network_uuid")
-		if n := name[k.Network]; n != "" {
-			k.Network = n
-		}
 		if on, ok := e["is_connected"].(bool); ok {
 			k.On = on
 		}
@@ -191,7 +201,7 @@ func (c *Client) connect(ctx context.Context, vm string, l []Card, on bool) (don
 			return nil, failed
 		}
 	}
-	now, err := c.cards(ctx, vm)
+	now, err := c.cardsNow(ctx, vm)
 	if err != nil {
 		if failed == nil {
 			failed = err

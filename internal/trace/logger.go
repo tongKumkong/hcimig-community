@@ -210,6 +210,26 @@ func (l *Logger) renew(stream string, known uint64) bool {
 	return true
 }
 
+// ClockSet: this machine's clock was moved by d after the line seq. The lines up to that one
+// which the manager does not have yet are put on the new clock: it takes the time of a line
+// for that of the clock at the sending.
+func (l *Logger) ClockSet(seq uint64, d time.Duration) {
+	c := l.c
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.buf {
+		b := &c.buf[i]
+		var e Event
+		if b.seq > seq || b.dropped || jsonUnmarshal(b.line, &e) != nil {
+			continue
+		}
+		e.T = e.T.Add(d)
+		line := MarshalLine(&e)
+		c.nbytes += int64(len(line) - len(b.line))
+		b.line = line
+	}
+}
+
 // SetNode changes the node name stamped on new events (after enrollment).
 func (l *Logger) SetNode(name string) {
 	if l == nil {

@@ -26,27 +26,46 @@ import (
 	"hcimig/internal/manager"
 	"hcimig/internal/proto"
 	"hcimig/internal/receiver"
+	"hcimig/internal/sockets"
 	"hcimig/internal/source"
 	"hcimig/internal/trace"
 	"hcimig/internal/track"
 	"hcimig/internal/transfer"
+	"hcimig/internal/wintrack"
 )
 
 // mgrClient talks to the manager's node API. The manager URL carries the
 // fingerprint of its certificate (https://host:8443#sha256=...), which is
 // pinned: the enrollment secret is never sent to anything else.
 type mgrClient struct {
-	base, enroll string
-	// pinned: the manager URL with its fingerprint (kept in the node file,
-	// so that "agent --uninstall" can report over a pinned connection).
+	// base: the address in use (mgraddr.go: at). pin: the manager's key.
+	base, enroll, pin string
+	// pinned: base with that key (kept in the node file, so that
+	// "agent --uninstall" can report over a pinned connection).
 	pinned string
+	// places: the addresses the manager is known at; heard: when it last
+	// answered at the one in use; moved: is told of another one. The rest is
+	// used by the goroutine of loop only: when the others were asked last; the
+	// question at the address this node belongs to (homeward); the node file is
+	// to be written when this machine's writes go on.
+	places      mgrPlaces
+	waits       addrWaits
+	heard       time.Time
+	moved       func(string)
+	askedOthers time.Time
+	homeSaid    chan string
+	askingHome  bool
+	homeNext    time.Time
+	homeWait    time.Duration
+	homeSince   time.Time
+	laterPlaces bool
 	// nodeFile: where the node's id and secret are kept (a service); after
 	// the first enrolment afterEnrol runs once (installing the service).
 	nodeFile, name string
 	afterEnrol     func()
 	hc             *http.Client
 	logs           *http.Client // log shipping: no overall timeout, the context decides
-	names          *lastAddr    // the manager's address when its name is not found any more (nil in tests)
+	names          lastAddr     // the manager's address when its name is not found any more
 	mu             sync.Mutex
 	id, secret     string
 	// accepted: the manager took this run of the program for the node it says
@@ -76,8 +95,10 @@ type mgrClient struct {
 	runs      func() manager.NodeRuns
 	record    func() string
 	cards     func() []string // set for an agent inside its machine: cardsNow
-	// people: set for an agent inside a Windows: who is signed in there.
-	people func() *manager.SignedIn
+	// people: set for an agent inside a Windows: who works with it.
+	people *peopleHere
+	// talks: set for an agent inside its machine: with whom that is connected.
+	talks *talkWatch
 	// over: set for a new VM: takes the manager's word on the copies that are
 	// over, which every answer to a poll carries.
 	over func(manager.CopiesOver)
@@ -86,7 +107,7 @@ type mgrClient struct {
 func newMgrClient(url, enroll string) *mgrClient {
 	pin := ""
 	if i := strings.Index(url, "#sha256="); i >= 0 {
-		pin, url = url[i+8:], url[:i]
+		pin, url = strings.ToLower(url[i+8:]), url[:i]
 	} else {
 		logf("WARNING: manager URL has no #sha256= fingerprint; the manager's identity is not verified")
 	}
@@ -98,14 +119,15 @@ func newMgrClient(url, enroll string) *mgrClient {
 	// (pollSlack), so 60 s without an answer means the link is dead. The proxy comes
 	// from --proxy or HTTPS_PROXY/NO_PROXY; TLS runs inside the tunnel, so
 	// the fingerprint is still checked end to end.
-	names := &lastAddr{dial: (&net.Dialer{Timeout: 20 * time.Second, KeepAlive: 15 * time.Second}).DialContext}
-	dial := names.DialContext
+	c := &mgrClient{base: strings.TrimRight(url, "/"), enroll: enroll, pin: pin, clock: newNodeClock(bootImage()), heard: time.Now(), waits: usualWaits, homeSaid: make(chan string, 1)}
+	c.names.dial = (&net.Dialer{Timeout: 20 * time.Second, KeepAlive: 15 * time.Second}).DialContext
+	dial := c.names.DialContext
 	tr := &http.Transport{TLSClientConfig: proto.PinnedTLS(pin), Proxy: proxyForURL, DialContext: dial, TLSHandshakeTimeout: 20 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second, IdleConnTimeout: 60 * time.Second}
 	ltr := &http.Transport{TLSClientConfig: proto.PinnedTLS(pin), Proxy: proxyForURL, DialContext: dial, TLSHandshakeTimeout: 20 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second, MaxIdleConnsPerHost: 2, IdleConnTimeout: 60 * time.Second}
-	c := &mgrClient{base: strings.TrimRight(url, "/"), enroll: enroll, hc: &http.Client{Transport: tr, Timeout: 60 * time.Second}, logs: &http.Client{Transport: ltr},
-		clock: newNodeClock(bootImage()), names: names}
+	c.hc, c.logs = &http.Client{Transport: tr, Timeout: 60 * time.Second}, &http.Client{Transport: ltr}
+	c.places.given = c.base
 	if pin != "" {
 		c.pinned = c.base + "#sha256=" + pin
 	}
@@ -123,7 +145,7 @@ func (c *mgrClient) sendLogs(ctx context.Context, body []byte) (uint64, error) {
 	c.mu.Lock()
 	id, secret := c.id, c.secret
 	c.mu.Unlock()
-	req, err := http.NewRequestWithContext(ctx, "POST", c.base+"/api/node/logs", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", c.at()+"/api/node/logs", bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
@@ -183,7 +205,7 @@ func (c *mgrClient) poll(in, out interface{}) error {
 
 func (c *mgrClient) postCtx(ctx context.Context, path string, in, out interface{}, enroll bool) error {
 	b, _ := json.Marshal(in)
-	req, err := http.NewRequestWithContext(ctx, "POST", c.base+path, bytes.NewReader(b))
+	req, err := http.NewRequestWithContext(ctx, "POST", c.at()+path, bytes.NewReader(b))
 	if err != nil {
 		return err
 	}
@@ -201,6 +223,7 @@ func (c *mgrClient) postCtx(ctx context.Context, path string, in, out interface{
 	if err != nil {
 		return err
 	}
+	c.heardIt()
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	c.clock.sample(t0, time.Now(), resp.Header)
@@ -243,7 +266,7 @@ func pause(err error, b *backoff) time.Duration {
 func (e errUnauthorized) Error() string { return "manager refused: " + e.msg }
 
 func (c *mgrClient) register(req *manager.RegisterReq) {
-	f := trace.F{"manager": c.base, "kind": req.Kind, "name": req.Name, "version": req.Version, "join_code": proto.IsJoinCode(c.enroll)}
+	f := trace.F{"manager": c.at(), "kind": req.Kind, "name": req.Name, "version": req.Version, "join_code": proto.IsJoinCode(c.enroll)}
 	if p := proxyNow(); p != "" {
 		u, _ := url.Parse(p)
 		f["proxy"] = proto.ProxyLabel(u)
@@ -265,13 +288,16 @@ func (c *mgrClient) register(req *manager.RegisterReq) {
 		err := c.post("/api/node/register", req, &out, true)
 		if err == nil {
 			trace.Secret(out.Secret)
+			ns := &nodeState{ID: out.ID, Secret: out.Secret, Name: req.Name}
 			c.mu.Lock()
 			c.id, c.secret = out.ID, out.Secret
+			c.putPlaces(ns)
 			c.mu.Unlock()
 			c.accepted.Store(true)
 			tl().SetNode(req.Name)
 			if c.nodeFile != "" {
-				if err := writeNodeState(c.nodeFile, &nodeState{Manager: firstNonEmpty(c.pinned, c.base), ID: out.ID, Secret: out.Secret, Name: req.Name, On: machineHere()}); err != nil {
+				ns.On = machineHere()
+				if err := writeNodeState(c.nodeFile, ns); err != nil {
 					logf("keeping this agent's identity in %s: %v", c.nodeFile, err)
 				}
 			}
@@ -305,8 +331,12 @@ func (c *mgrClient) register(req *manager.RegisterReq) {
 			tl().SyncFiles(3 * time.Second)
 			os.Exit(exitExpired)
 		}
+		c.homeward()
+		if c.elsewhere() {
+			continue
+		}
 		wait := pause(err, b)
-		logf("enrolling with %s: %v (retrying in %s)", c.base, err, wait.Round(time.Second))
+		logf("enrolling with %s: %v (retrying in %s)", c.at(), err, wait.Round(time.Second))
 		if attempt == 1 || attempt%30 == 0 {
 			sp.Event(trace.Warn, fmt.Sprintf("enrolling failed (attempt %d), retrying in %s", attempt, wait.Round(time.Second)), trace.F{"error": err.Error(), "attempt": attempt})
 		}
@@ -321,11 +351,21 @@ func (c *mgrClient) loop(reg func() *manager.RegisterReq, status func() interfac
 	b := &backoff{min: time.Second, max: time.Minute}
 	fails := 0
 	for {
+		c.homeward()
 		var out struct {
 			Commands []manager.Command
 			Over     *manager.CopiesOver
+			Managers *manager.Addresses
+			Talks    bool
+			Awake    bool
+			// LookEvery: how long, in seconds, a reader waits between two looks
+			// that nobody asked for (0: an older manager; invwatch.go).
+			LookEvery int `json:"look_every"`
 		}
 		in := map[string]interface{}{"order": c.lastOrder}
+		if p := c.knownPlaces(); p != nil {
+			in["managers"] = p
+		}
 		if c.runs != nil {
 			in["runs"] = c.runs()
 		}
@@ -333,8 +373,18 @@ func (c *mgrClient) loop(reg func() *manager.RegisterReq, status func() interfac
 			in["record"] = c.record()
 		}
 		if c.people != nil {
-			if w := c.people(); w != nil {
+			if w := c.people.word(time.Now()); w != nil {
 				in["signed_in"] = w
+			}
+			if w := c.people.files(time.Now()); w != nil {
+				in["open_files"] = w
+			}
+		}
+		var talksSaid func()
+		if c.talks != nil {
+			var t *sockets.Talks
+			if t, talksSaid = c.talks.word(time.Now()); t != nil {
+				in["talks"] = t
 			}
 		}
 		if status != nil {
@@ -342,6 +392,9 @@ func (c *mgrClient) loop(reg func() *manager.RegisterReq, status func() interfac
 		}
 		if off := c.clock.report(); off != nil {
 			in["clock_off_ms"] = *off
+		}
+		if off := c.clock.hardware(); off != nil {
+			in["hw_clock_off_ms"] = *off
 		}
 		if h := servicesHeld(); h != nil {
 			in["services_held"] = h
@@ -371,7 +424,11 @@ func (c *mgrClient) loop(reg func() *manager.RegisterReq, status func() interfac
 				continue
 			}
 			managerSilent()
+			stayAwake.toCome(false, tl())
 			fails++
+			if c.elsewhere() {
+				continue
+			}
 			wait := pause(err, b)
 			if fails == 1 || fails%20 == 0 {
 				tl().Event(trace.Warn, "connection", fmt.Sprintf("cannot reach the manager (%d failure(s)); trying again in %s", fails, wait.Round(time.Second)),
@@ -385,8 +442,23 @@ func (c *mgrClient) loop(reg func() *manager.RegisterReq, status func() interfac
 			fails = 0
 		}
 		b.reset()
+		if c.talks != nil {
+			if talksSaid != nil {
+				talksSaid()
+			}
+			c.talks.wanted(out.Talks)
+		}
 		managerAnswered()
+		stayAwake.toCome(out.Awake, tl())
+		if c.inv != nil {
+			c.inv.pace(time.Duration(out.LookEvery) * time.Second)
+		}
 		c.takeSecret("")
+		if out.Managers != nil {
+			c.told(*out.Managers)
+		} else if c.laterPlaces || c.names.news() {
+			c.keepPlaces()
+		}
 		if out.Over != nil && c.over != nil {
 			c.over(*out.Over) // before an order opens this machine to a source
 		}
@@ -452,7 +524,8 @@ func (c *mgrClient) rekey(secret string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.nodeFile != "" {
-		ns := &nodeState{Manager: firstNonEmpty(c.pinned, c.base)}
+		ns := &nodeState{}
+		c.putPlaces(ns)
 		if old, err := readNodeState(c.nodeFile); err == nil {
 			ns = old
 		}
@@ -507,7 +580,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 		netClear()
 	}
 	// What an agent before this one could not close (killed, or its update).
-	if was, err := track.StopLeftover(track.Config{}); was && err == nil {
+	if was, err := track.StopLeftover(track.Config{}); was && err == nil || !wintrack.Held() && wintrack.StopLeftover() {
 		tl().Event(trace.Info, "track.left", "an earlier hcimig had left the kernel's record of this machine's writes running: it is stopped", nil)
 	}
 	enroll := a.enroll
@@ -539,8 +612,11 @@ func managedAgent(a *agentFlags, src *passSource) {
 		go agentTask.refresh()
 	}
 	c := newMgrClient(a.manager, enroll)
+	c.startAt(os.Getenv("HCIMIG_MANAGER_AT"))
+	c.besideManager(os.Getenv(manager.ManagerHereEnv))
 	if ns != nil {
 		c.id, c.secret, c.nodeFile = ns.ID, ns.Secret, a.nodeFile
+		c.placesFrom(ns)
 	}
 	if a.wantService() {
 		if !isAdmin() {
@@ -560,6 +636,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 		}
 	}
 	dataDial = c.dialer().Dial
+	src.report = func(r manager.Report) { c.post("/api/node/report", r, nil, false) }
 	files := a.agentFiles(tl().SpoolDir())
 	reg := func() *manager.RegisterReq {
 		sp := tl().Step("inventory", nil)
@@ -579,6 +656,9 @@ func managedAgent(a *agentFlags, src *passSource) {
 				sp.Set("cpus", m.CPUs)
 				sp.Set("memory_mb", m.MemoryMB)
 				sp.Set("disks", disks)
+				if len(m.USBDisks) > 0 {
+					sp.Set("usb_disks", transfer.DiskRefs(m.USBDisks))
+				}
 				sp.Set("nics", len(m.NICs))
 				sp.Set("notes", m.Notes)
 				sp.EndMsg(nil, fmt.Sprintf("inventory: %s, %s, %d disk(s)", m.OS, m.Firmware, len(m.Disks)))
@@ -588,7 +668,10 @@ func managedAgent(a *agentFlags, src *passSource) {
 				req := &manager.RegisterReq{Kind: "agent", Name: nodeName(a.name), Version: Version, Machine: m, Via: a.via, AgentFiles: files,
 					Service: a.nodeFile != "" && a.via == "" && a.vsphere == "" && a.nutanix == "" && a.scp == "" && !a.hyperv}
 				if ownDisks(a) {
-					req.Up = int64(upFor() / time.Second)
+					req.Up = int64(source.UpFor() / time.Second)
+				}
+				if m.BootImage {
+					req.Board = boardUUID()
 				}
 				if c.inv != nil {
 					// It looks at its machine again when the manager asks
@@ -596,8 +679,12 @@ func managedAgent(a *agentFlags, src *passSource) {
 					req.Knows = append(req.Knows, manager.KnowsInventoryNow)
 				}
 				// It keeps what a pass that did not end had compared, for
-				// the job's next pass (unfinished.go).
-				req.Knows = append(req.Knows, manager.KnowsGoOn)
+				// the job's next pass (unfinished.go). It goes faster or slower
+				// while a copy runs (copyspeed.go).
+				req.Knows = append(req.Knows, manager.KnowsGoOn, manager.KnowsEmptyDisks, manager.KnowsSpeed)
+				if src.platform == "nutanix" || src.platform == "scp" {
+					req.Knows = append(req.Knows, manager.KnowsEncryptedOnly)
+				}
 				if src.look != nil {
 					// It says what the platform says of its VM now (before
 					// a cutover that waited with the source off goes on).
@@ -621,14 +708,14 @@ func managedAgent(a *agentFlags, src *passSource) {
 					req.Knows = append(req.Knows, manager.KnowsMomentGo)
 				}
 				if canStopServices(src) {
-					req.Knows = append(req.Knows, manager.KnowsServices, manager.KnowsServicesLook, manager.KnowsServicesStay)
+					req.Knows = append(req.Knows, manager.KnowsServices, manager.KnowsServicesLook, manager.KnowsServicesStay, manager.KnowsServiceNames)
 					if src.opensStop {
 						// ... and it stops them at the end of its copy.
 						req.Knows = append(req.Knows, manager.KnowsLateStop)
 					}
 				}
 				if canShutNet(src) {
-					req.Knows = append(req.Knows, manager.KnowsNetShut)
+					req.Knows = append(req.Knows, manager.KnowsNetShut, manager.KnowsDirectoryLast)
 				}
 				// A reader of a VM says which, so the manager knows the
 				// VM's place on its platform.
@@ -654,7 +741,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 	st := &agentBusy{}
 	c.runs = st.runs
 	if ownDisks(a) {
-		c.record, c.cards = source.RecordSession, cardsNow
+		c.record, c.cards, c.talks = source.RecordSession, cardsNow, watchTalks()
 		if runtime.GOOS == "windows" {
 			c.people = watchPeople()
 		}
@@ -675,7 +762,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 			idle: func() bool {
 				st.mu.Lock()
 				defer st.mu.Unlock()
-				return !st.running && !st.uninstalling && !st.updating
+				return !st.running && !st.uninstalling && !st.updating && src.removing() == nil
 			},
 		}
 		if src.lightLook != nil {
@@ -690,21 +777,13 @@ func managedAgent(a *agentFlags, src *passSource) {
 		switch cmd.Cmd {
 		case "sync":
 			st.mu.Lock()
-			if st.running || st.uninstalling || st.updating || st.tidying {
-				why := manager.SourceBusy + busyWhat(st.since)
-				switch {
-				case st.uninstalling:
-					why = "hcimig is being removed from this source"
-				case st.tidying && !st.running:
-					why = manager.SourceBusy + ": what an earlier copy left on it is being removed"
-				case !st.running:
-					why = manager.SourceBusy + ": hcimig on it is updating itself"
-				}
+			if why := st.notNow(src); why != "" {
 				st.mu.Unlock()
 				c.notTaken(cmd, why)
 				return
 			}
 			st.running, st.since = true, time.Now()
+			src.removal.Store(nil)
 			if c.inv != nil {
 				c.inv.copyStarts()
 			}
@@ -767,14 +846,15 @@ func managedAgent(a *agentFlags, src *passSource) {
 					rep.Services = servicesStopped(cmd.Job) // once more, for a word that was lost
 				}
 				src.powerReport(&rep)
-				if rep.SourceLeft = src.left.Swap(nil); rep.SourceLeft == nil {
-					rep.SourceLeft = leftOnSource(err) // it could not even begin because of it
+				rep.SourceWay = src.wayReport()
+				later := src.removal.Load() // this copy did not wait for the end of it
+				if later == nil {
+					if rep.SourceLeft = src.left.Swap(nil); rep.SourceLeft == nil {
+						rep.SourceLeft = leftOnSource(err) // it could not even begin because of it
+					}
 				}
-				if n := src.shadow; n != nil {
-					// How a Windows machine's volumes were held for this copy.
-					rep.Shadow = &manager.ShadowNote{Mode: n.Mode, Volumes: n.Volumes, Apart: n.Apart, Writers: n.Writers, Failed: n.Failed, Why: n.Why, Live: n.Live, Later: n.Later}
-				}
-				rep.Moment = src.recordSaid()
+				rep.Shadow, rep.Moment, rep.Stood = src.shadowSaid(), src.recordSaid(), src.stood.Swap(nil)
+				rep.Versions = src.versions
 				if err != nil {
 					rep.TrackingReset = src.trackingReset // done although the copy failed: not a second time
 				}
@@ -783,6 +863,9 @@ func managedAgent(a *agentFlags, src *passSource) {
 					tl().With(cmd.Job, cmd.Pass).Event(trace.Info, "pass.stop", stopEndLine(ctl), trace.F{"paused": ctl.pausedStop()})
 				} else if err != nil {
 					rep.Error, rep.HostClock = err.Error(), src.hostClock
+					if no := (*source.CannotBeEmpty)(nil); errors.As(err, &no) {
+						rep.NotEmpty = &inventory.DiskNeed{Disk: no.Disk, Need: no.Need}
+					}
 					tl().With(cmd.Job, cmd.Pass).Errorf("pass failed: %v", err)
 					if c.inv != nil && strings.Contains(rep.Error, transfer.DiskSetChanged) {
 						// The manager learns the set that was refused now,
@@ -829,9 +912,16 @@ func managedAgent(a *agentFlags, src *passSource) {
 					rep.Paused = rep.Paused && pauseIsKept(cmd.Job)
 					rep.NetShutMS = netShutMS(cmd.Job)
 					rep.Services = servicesSince(rep.Services, cmd.Job)
+					going := false
+					if later != nil {
+						rep.SourceLeft, going = later.word()
+					}
 					err := c.post("/api/node/report", rep, nil, false)
 					if err == nil {
-						renewIfIdle(c, st) // asked for while this copy ran
+						if going {
+							go c.tellRemoved(st, src, cmd, later)
+						}
+						renewIfIdle(c, st, src) // asked for while this copy ran
 						return
 					}
 					var ua errUnauthorized
@@ -845,8 +935,8 @@ func managedAgent(a *agentFlags, src *passSource) {
 			// Between copies only: the manager asks when none runs, and a
 			// copy that starts meanwhile wins.
 			st.mu.Lock()
-			if st.running || st.uninstalling || st.updating {
-				why, copying := manager.SourceBusy+busyWhat(st.since), st.running
+			if removing := src.removing() != nil; st.running || st.uninstalling || st.updating || removing {
+				why, copying := manager.SourceBusy+busyWhat(st.since), st.running || removing
 				st.mu.Unlock()
 				logf("an update to %s was asked for while a copy runs: not now", cmd.Options["version"])
 				if copying {
@@ -875,8 +965,7 @@ func managedAgent(a *agentFlags, src *passSource) {
 				}
 				logf("updated to %s: starting again", cmd.Options["version"])
 				c.flushLogs(5 * time.Second)
-				restartLater()
-				os.Exit(exitUpdated)
+				endForUpdate(os.Exit)
 			}()
 		case manager.CmdHoldLooks:
 			// Another reader of this connection, or the manager, was
@@ -896,13 +985,15 @@ func managedAgent(a *agentFlags, src *passSource) {
 			st.mu.Lock()
 			st.renew = true
 			st.mu.Unlock()
-			renewIfIdle(c, st)
+			renewIfIdle(c, st, src)
 		case manager.CmdInventoryNow:
 			// The manager makes a job for this machine: look now, and
 			// send what is seen with the next poll, changed or not.
 			if c.inv != nil {
 				c.inv.now()
 			}
+		case manager.CmdRecordOff:
+			recordOff(c, st, source.EndRecord)
 		case "abort":
 			abortPass(c, st, cmd)
 		case manager.CmdMomentGo:
@@ -967,8 +1058,24 @@ func managedAgent(a *agentFlags, src *passSource) {
 			if pausedOffHere(c, st, files, src, cmd, false) {
 				break
 			}
-			shutdownSource(src, cmd)
-			c.flushLogs(10 * time.Second)
+			if src.shutdown == nil {
+				shutdownSource(src, cmd)
+				c.flushLogs(10 * time.Second)
+				break
+			}
+			if w := src.wait.Load(); w != nil && w.cmd.Job == cmd.Job && w.cmd.Cmd == cmd.Cmd {
+				break // it is at it, and answers when it is off
+			}
+			// Its system may take long: this program goes on hearing the manager.
+			go func() {
+				shutdownSource(src, cmd)
+				c.flushLogs(10 * time.Second)
+			}()
+		case manager.CmdCutPower:
+			go func() {
+				cutPower(src, cmd)
+				c.flushLogs(10 * time.Second)
+			}()
 		case manager.CmdTidySource:
 			go c.tidySource(st, src, cmd)
 		case manager.CmdSourceLook:
@@ -1050,6 +1157,21 @@ type agentBusy struct {
 	since                           time.Time // when the running pass began
 }
 
+// notNow: why no copy can begin on this source ("": one can). st.mu held.
+func (st *agentBusy) notNow(src *passSource) string {
+	switch {
+	case st.uninstalling:
+		return "hcimig is being removed from this source"
+	case st.running || src.removing() != nil:
+		return manager.SourceBusy + busyWhat(st.since)
+	case st.tidying:
+		return manager.SourceBusy + ": what an earlier copy left on it is being removed"
+	case st.updating:
+		return manager.SourceBusy + ": hcimig on it is updating itself"
+	}
+	return ""
+}
+
 // runs is what each poll says of this reader: the copy it runs, until the
 // manager has its report of the end.
 func (st *agentBusy) runs() manager.NodeRuns {
@@ -1061,11 +1183,23 @@ func (st *agentBusy) runs() manager.NodeRuns {
 	return manager.NodeRuns{Job: st.ctl.job, Pass: st.ctl.pass}
 }
 
+// recordOff ends the record of what is written on this machine, but not during a copy,
+// which goes by it: the manager says it again after that one. (None can begin meanwhile:
+// that is an order too.)
+func recordOff(c *mgrClient, st *agentBusy, end func()) {
+	if st.runs().Job != "" || c.record == nil || c.record() == "" {
+		return
+	}
+	end()
+	tl().Event(trace.Info, "track.off", "what is written on this machine is no longer recorded, as the manager says", nil)
+	go c.flushLogs(10 * time.Second)
+}
+
 // renewIfIdle ends this reader so that it is started again with its
 // connection's new sign-in, when that was asked for and no copy runs.
-func renewIfIdle(c *mgrClient, st *agentBusy) {
+func renewIfIdle(c *mgrClient, st *agentBusy, src *passSource) {
 	st.mu.Lock()
-	go1 := st.renew && !st.running && !st.uninstalling && !st.updating
+	go1 := st.renew && !st.running && !st.uninstalling && !st.updating && src.removing() == nil
 	st.mu.Unlock()
 	if !go1 {
 		return
@@ -1278,12 +1412,28 @@ func shutThisComputerDown(goos string, haveSystemd bool, run func(name string, a
 func shutdownSource(src *passSource, cmd manager.Command) (offIn time.Duration, err error) {
 	sp := tl().With(cmd.Job, cmd.Pass).Step("power.source-off", trace.F{"os": runtime.GOOS})
 	if src.shutdown != nil {
-		what := "off"
-		if err = src.shutdown(); err != nil {
+		takePower()
+		defer srcPower.Unlock()
+		what, cut := "off", (*manager.PowerCut)(nil)
+		w := newOffWait(src, cmd, nil)
+		err = src.beside(sp, w.givesWay, func() (err error) {
+			cut, err = w.shutDown(sp)
+			return err
+		})
+		if errors.Is(err, errStopped) {
+			src.off.stillAt(cmd.Job, cmd.Pass, w.since)
+			sp.Skip("the source was still shutting down when another order about it came")
+			return 0, err
+		} else if err != nil {
 			logf("shutting the source down failed: %v", err)
 			what = "unsure" // its guest may be at it all the same (startSourceAgain)
+			src.holdOff()
 		}
-		src.off.done(cmd.Job, cmd.Pass, what, nil)
+		src.off.done(cmd.Job, cmd.Pass, what, nil, cut)
+		if cut != nil && err == nil {
+			sp.Set("cut", cut)
+			return 0, sp.EndMsg(nil, "the source is off: "+cut.String())
+		}
 	} else if !shutsDownThisMachine(src) {
 		// The source is a VM read through its platform and this build has no
 		// way to power it off there. "shutdown" here would switch off the
@@ -1366,18 +1516,10 @@ func (c *mgrClient) sourceLook(src *passSource, cmd manager.Command) {
 }
 
 // goesOffFor: a source that was told to shut down, and nobody heard what became
-// of that, is watched for so long before it counts as running, every goesOffLook.
-// Shorter than the manager waits before it gives the order to start it again.
+// of that, is watched for so long before it counts as running, every goesOffLook
+// (offwait.go: for longer while it works). Shorter than the manager waits before
+// it gives the order to start it again.
 var goesOffFor, goesOffLook = 4 * time.Minute, 5 * time.Second
-
-func goesOff(src *passSource) bool {
-	for end := time.Now().Add(goesOffFor); time.Now().Before(end); time.Sleep(goesOffLook) {
-		if off, err := src.isOff(); err == nil && off {
-			return true
-		}
-	}
-	return false
-}
 
 // startSourceAgain carries out the manager's "start-source": the source VM
 // was shut down before a final copy and the cutover did not happen.
@@ -1394,7 +1536,7 @@ func startSourceAgain(st *agentBusy, src *passSource, cmd manager.Command) error
 	}
 	// Not while a shutdown of it is still going on: started then, it would
 	// be reported as running and go off after.
-	srcPower.Lock()
+	takePower()
 	defer srcPower.Unlock()
 	// A source somebody started outside hcimig meanwhile is not started:
 	// the record must not say it was (the lab, release 148: "started the
@@ -1402,9 +1544,13 @@ func startSourceAgain(st *agentBusy, src *passSource, cmd manager.Command) error
 	// tells the manager; a reader that cannot tell starts it as before.
 	if src.isOff != nil {
 		off, err := src.isOff()
-		if err == nil && !off && src.off.mayGoOff(cmd.Job) {
-			sp.Infof("the source runs, and nothing said that it went off after the order to shut it down: its guest may still be at it, so the source is watched for up to %s", goesOffFor)
-			off = goesOff(src)
+		if err == nil && !off && (src.off.mayGoOff(cmd.Job) || cmd.OffWait != 0) {
+			sp.Infof("the source runs, and nothing said that it went off after the order to shut it down: its guest may still be at it, so the source is watched for %s, and for longer while its system works", goesOffFor)
+			over := false
+			if off, over = newOffWait(src, cmd, nil).goesOff(); !over {
+				sp.Skip("the source runs, and another order about it came: it is not watched any more")
+				return nil
+			}
 		}
 		if err == nil && !off {
 			said := "the source VM runs: there was nothing to start"
@@ -1412,6 +1558,9 @@ func startSourceAgain(st *agentBusy, src *passSource, cmd manager.Command) error
 				said = "the source VM was running already (started outside hcimig): nothing was started" // it had been off
 			}
 			src.off.back()
+			if src.worksAgain != nil {
+				src.worksAgain()
+			}
 			sp.Set("was_running", true)
 			return sp.EndMsg(nil, said)
 		}
@@ -1419,7 +1568,7 @@ func startSourceAgain(st *agentBusy, src *passSource, cmd manager.Command) error
 	if src.start == nil {
 		return sp.End(fmt.Errorf("hcimig cannot start a %s source: start the VM on its platform by hand", src.platform))
 	}
-	if err := src.start(); err != nil {
+	if err := src.beside(sp, never, src.start); err != nil {
 		return sp.End(fmt.Errorf("%v: the source is still off, start it on its own platform", err))
 	}
 	src.off.back()
@@ -1476,7 +1625,7 @@ func reconnectSource(st *agentBusy, src *passSource, cmd manager.Command) error 
 	if why := endCopyStillRunning(st); why != "" {
 		return sp.End(fmt.Errorf("the source's network cards are not connected again: a final copy of it is still running here and is past the point where it can be stopped (%s)", why))
 	}
-	srcPower.Lock()
+	takePower()
 	defer srcPower.Unlock()
 	if len(cmd.Cards) == 0 {
 		sp.Skip("no network card was disconnected for the cutover: nothing to connect again")
@@ -1485,7 +1634,11 @@ func reconnectSource(st *agentBusy, src *passSource, cmd manager.Command) error 
 	if src.reconnect == nil {
 		return sp.End(fmt.Errorf("hcimig cannot connect the network cards of a %s source: connect them on its platform by hand", src.platform))
 	}
-	did, err := src.reconnect(cmd.Cards)
+	did := ""
+	err := src.beside(sp, never, func() (err error) {
+		did, err = src.reconnect(cmd.Cards)
+		return err
+	})
 	if err != nil {
 		if did != "" {
 			sp.Infof("%s", did)
@@ -1506,7 +1659,7 @@ func reconnectSource(st *agentBusy, src *passSource, cmd manager.Command) error 
 func disconnectSourceFirst(c *mgrClient, lt *trace.Logger, src *passSource, cmd manager.Command) error {
 	cards, ok, err := disconnectFirst(lt, src)
 	if ok {
-		c.tell(src, cmd, "net-off", cards)
+		c.tell(src, cmd, "net-off", cards, nil)
 	} else if src.off.netOffFor(cmd.Job) {
 		// The manager has the word of an earlier try, and would start the new
 		// VM as if the source were off the network.
@@ -1527,7 +1680,7 @@ func disconnectSourceFirst(c *mgrClient, lt *trace.Logger, src *passSource, cmd 
 func disconnectFirst(lt *trace.Logger, src *passSource) (cards []manager.NetCard, ok bool, err error) {
 	sp := lt.Step("power.source-off", trace.F{"before_final": true, "how": "disconnect"})
 	sp.Infof("the source is taken off the network before the final copy, as chosen: nothing can then reach it that the copy would miss")
-	srcPower.Lock()
+	takePower()
 	did, cards, err := src.disconnect()
 	srcPower.Unlock()
 	if err != nil && len(cards) > 0 {
@@ -1555,28 +1708,29 @@ var srcPower sync.Mutex
 // is off. A source that cannot be shut down is read running, as before; the
 // manager then has it shut down after the cutover. An error ends this copy
 // (shutFirst).
-func shutSourceFirst(c *mgrClient, lt *trace.Logger, src *passSource, cmd manager.Command) error {
-	did, wasOff, err := shutFirst(lt, src, cmd.Job)
+func shutSourceFirst(c *mgrClient, lt *trace.Logger, src *passSource, cmd manager.Command, ctl *passCtl) error {
+	w := newOffWait(src, cmd, ctl.stopped)
+	did, wasOff, cut, err := shutFirst(lt, w)
 	switch {
 	case did:
-		c.tell(src, cmd, "off", nil)
+		c.tell(src, cmd, "off", nil, cut)
 	case wasOff:
 		// A source that was off already is said too, as such: the final copy
 		// is taken with it off, so the manager looks at it while the cutover
 		// waits and before the new VM starts, and still never starts it (the
 		// lab, release 144: started by hand during a held cutover, no word, and
 		// the new VM was started beside it).
-		c.tell(src, cmd, "was-off", nil)
+		c.tell(src, cmd, "was-off", nil, nil)
 	case err != nil:
 		// Said with this copy's end: the manager's order stands then, and it
 		// has the source started again if it is off (manager.SrcOffOrder).
-		src.off.done(cmd.Job, cmd.Pass, "unknown", nil)
+		src.off.stillAt(cmd.Job, cmd.Pass, w.since)
 	default:
 		// It runs, and may go off all the same: the answer was lost, or its
 		// guest takes longer than its platform waits (updates). The manager
 		// keeps its order then, and has it started again if the cutover does
 		// not happen.
-		src.off.done(cmd.Job, cmd.Pass, "unsure", nil)
+		src.off.done(cmd.Job, cmd.Pass, "unsure", nil, nil)
 	}
 	return err
 }
@@ -1591,32 +1745,43 @@ func shutSourceFirst(c *mgrClient, lt *trace.Logger, src *passSource, cmd manage
 // An error: the platform did not say whether the source went off. It may be in
 // the middle of its shutdown, and a copy that reads it then lacks its last
 // writes, so none begins. The next try finds out.
-func shutFirst(lt *trace.Logger, src *passSource, job string) (did, wasOff bool, err error) {
+func shutFirst(lt *trace.Logger, w *offWait) (did, wasOff bool, cut *manager.PowerCut, err error) {
+	src, job := w.src, w.cmd.Job
 	sp := lt.Step("power.source-off", trace.F{"before_final": true})
 	// Not while the source is just being started again for a cutover before
 	// this one: "off already" would be read while it runs.
-	srcPower.Lock()
+	takePower()
 	defer srcPower.Unlock()
 	if src.isOff != nil {
 		if off, err := src.isOff(); err == nil && off {
 			if src.off.shutFor(job) {
-				sp.EndMsg(nil, "the source is off already: this reader shut it down for an earlier try of this cutover. The final copy reads its disks as they are")
-				return true, false, nil
+				src.holdOff()
+				sp.EndMsg(nil, "the source is off already, by an earlier try of this cutover: the final copy reads its disks as they are")
+				return true, false, nil, nil
 			}
 			sp.Set("was_off", true)
 			sp.EndMsg(nil, "the source was off already: nothing is shut down, the final copy reads its disks as they are. If this cutover does not happen it stays off: it is started again only when it was shut down for the cutover")
-			return false, true, nil
+			return false, true, nil, nil
 		}
 	}
 	sp.Infof("the source is shut down before the final copy, as chosen: nothing it writes can then be missed")
-	if err := src.shutdown(); err != nil {
+	cut, err = w.shutDown(sp)
+	switch {
+	case errors.Is(err, errStopped):
+		sp.Skip("the cutover was stopped while the source was shutting down: its power is not cut")
+		return false, false, nil, err
+	case errors.Is(err, errOffOver):
+		return false, false, nil, sp.End(fmt.Errorf("the source was still shutting down %s after it was told to, when the time of this cutover was over: the final copy did not begin", minutes(time.Since(w.since))))
+	case errors.Is(err, errOffSilent):
+		return false, false, nil, sp.End(fmt.Errorf("the final copy did not begin: the source was told to shut down; %w", err))
+	case err != nil:
 		off := false
 		if src.isOff != nil {
 			// What the VM does counts: an order whose answer was lost may
 			// have been carried out.
 			var e error
 			if off, e = src.isOff(); e != nil {
-				return false, false, sp.End(fmt.Errorf("the final copy did not begin: not known whether the source went off when it was told to shut down (%w), and its platform does not say (%v)", err, e))
+				return false, false, nil, sp.End(fmt.Errorf("the final copy did not begin: not known whether the source went off when it was told to shut down (%w), and its platform does not say (%v)", err, e))
 			}
 		}
 		if !off {
@@ -1625,21 +1790,48 @@ func shutFirst(lt *trace.Logger, src *passSource, job string) (did, wasOff bool,
 			}
 			sp.Warnf("the source could not be shut down before the final copy (%v): the copy reads it while it runs, and it is shut down after the cutover", err)
 			sp.Skip("not shut down before the final copy")
-			return false, false, nil
+			return false, false, nil, nil
 		}
 		sp.Infof("the order to shut the source down ended with an error (%v), and the source is off", err)
+		src.holdOff()
 	}
-	sp.EndMsg(nil, "the source is off; the final copy reads its disks as they are")
-	return true, false, nil
+	how := ""
+	if cut != nil {
+		sp.Set("cut", cut)
+		how = ": " + cut.String()
+	}
+	sp.EndMsg(nil, "the source is off"+how+"; the final copy reads its disks as they are")
+	return true, false, cut, nil
+}
+
+// tellProgress reports how far a copy is. The manager's answer says how many disks it may
+// read at once from now on, as other copies use the same host and link: disks (atomic).
+// And how fast it goes: speed.
+func tellProgress(c *mgrClient, rep manager.Report, disks *int32, speed *copySpeed) {
+	var a manager.ReportAnswer
+	n := speed.says(&rep)
+	if c.post("/api/node/report", rep, &a, false) != nil {
+		return
+	}
+	if a.DisksAtOnce > 0 {
+		atomic.StoreInt32(disks, int32(a.DisksAtOnce))
+	}
+	speed.hears(n, a.Speed)
 }
 
 func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Command, ctl *passCtl) (*transfer.SendResult, error) {
 	trace.Secret(cmd.Token)
-	if cmd.Final {
+	var speed *copySpeed
+	switch {
+	case cmd.Final:
 		// The applications wait for this pass: normal priority (prio.go).
 		defer prioNormal("the final pass")()
-	} else if cmd.NormalPriority {
-		// Chosen for this machine (its setting copy_priority).
+	case cmd.Speed != nil:
+		speed = newCopySpeed(cmd.Speed, a.onProduction())
+		defer speed.end()
+	case cmd.NormalPriority:
+		// A manager from before Speed: chosen for this machine (its setting
+		// copy_priority).
 		defer prioNormal("this copy, as chosen for this machine")()
 	}
 	lt := tl().With(cmd.Job, cmd.Pass)
@@ -1649,6 +1841,11 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 		defer warm.drop()
 	}
 	cs := lt.Step("connect", trace.F{"targets": cmd.Targets, "relay": cmd.Relay})
+	if ctl != nil {
+		if ctl.ways, ctl.relay = append([]string(nil), cmd.Targets...), cmd.Relay; cmd.Relay != "" {
+			ctl.ways = append(ctl.ways, cmd.Relay)
+		}
+	}
 	target := ""
 	var tried []string
 	for _, t := range cmd.Targets {
@@ -1666,7 +1863,7 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 	}
 	if target == "" {
 		if cmd.Relay == "" {
-			return nil, cs.End(fmt.Errorf("cannot reach the destination VM at %s and no relay is allowed for this job", strings.Join(cmd.Targets, ", ")))
+			return nil, cs.End(fmt.Errorf("cannot reach the destination VM at %s and no relay is allowed for this job: open that port from the source to the new VM, or set its data path to auto (then the copy may go through the manager)", strings.Join(cmd.Targets, ", ")))
 		}
 		target = cmd.Relay
 		reason := "the job is set to always use the relay"
@@ -1686,6 +1883,7 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 	fl.normalPrio = cmd.NormalPriority
 	last := time.Time{}
 	var encSaid map[string]string
+	disks := int32(1) // to be read at once, until the manager says more (an older one never does)
 	o := fl.sendOptions(func(p transfer.Progress) {
 		if p.Phase == "finalizing" {
 			ctl.markFinalizing() // from here on the pass is not stopped
@@ -1700,9 +1898,10 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 			if e := src.encFound(); !reflect.DeepEqual(e, encSaid) {
 				rep.SourceEncrypted, encSaid = e, e
 			}
-			go c.post("/api/node/report", rep, nil, false)
+			go tellProgress(c, rep, &disks, speed)
 		}
 	})
+	o.DisksAtOnce = func() int { return int(atomic.LoadInt32(&disks)) }
 	for k, v := range cmd.Options {
 		o.FinalizeOptions[k] = v
 	}
@@ -1728,11 +1927,12 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 	o.Earlier = cmd.Earlier
 	o.Expect, o.ExpectNames = cmd.Expect, cmd.ExpectNames
 	src.plain, src.plainIDs, src.places, src.leftPlaces = cmd.PlainDisks, cmd.PlainIDs, cmd.DiskPlaces, cmd.LeftPlaces
+	src.empty = cmd.EmptyDisks
 	src.readBefore = nil
 	for _, d := range cmd.Expect {
 		src.readBefore = append(src.readBefore, d.Name)
 	}
-	src.pd = cmd.ProtectionDomain
+	src.pd, src.encryptedOnly, src.way = cmd.ProtectionDomain, cmd.EncryptedOnly, nil
 	if cmd.Space != nil {
 		src.spaceCfg = *cmd.Space // the manager's floor, and what this VM is expected to write
 	} else {
@@ -1743,10 +1943,15 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 	// Nor does the pause wait for the end once the record it needs has failed
 	// in this machine's last final copy: that one is paused as a whole.
 	src.lateMoment = cmd.Moment != "" && !(quiesce && src.lostRecord == cmd.Job)
+	src.liveRounds, src.needMoment = cmd.LiveRounds, cmd.NeedMoment
 	o.RefuseMixed = cmd.Final && cmd.Moment == manager.MomentOne
 	src.turn = ctl.turnFirst(lt)
-	src.noShadowSet, src.readOnlySet, src.needShadow = cmd.NoShadowSet, cmd.ReadOnlySet, cmd.NeedShadow
-	src.hostCopies = cmd.HostCopies
+	src.noShadowSet, src.readOnlySet, src.needShadow, src.perfEvents = cmd.NoShadowSet, cmd.ReadOnlySet, cmd.NeedShadow, cmd.PerfEvents
+	src.readLive = cmd.ReadLive && !cmd.Final
+	src.hostCopies, src.full = cmd.HostCopies, nil
+	if speed != nil {
+		src.full = speed.full
+	}
 	src.resetTracking, src.trackingReset = cmd.ResetTracking, ""
 	src.askClock, src.hostClock = cmd.AskClock, nil
 	if ctl.stopped() {
@@ -1760,23 +1965,40 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 		servicesBack(c, lt, cmd.Job, cmd.Pass, "another copy was ordered, so the cutover they were stopped for did not happen")
 	}
 	stops := cmd.Final && len(cmd.StopServices) > 0
-	src.stopServices, src.stopLate = nil, false
+	src.stopServices, src.stopLate, src.apart, src.stored = nil, false, nil, nil
+	first, directory := cmd, (*runningDirectory)(nil) // first: what is stopped before the copy
+	if stops && canStopServices(src) {
+		first.StopServices = servicesNamed(servicesHere(lt), cmd.StopServices)
+	}
+	names := first.StopServices
 	if stops {
 		// Those of an earlier try may be being started again right now. Whether
 		// they ran in between is known only after that.
 		svcMu.Lock()
 		servicesLook(lt, false)
-		still := servicesStillStopped(cmd.Job)
+		still, why := servicesStillStopped(cmd.Job), "the chosen services ran in between"
+		if still && directoryInDoubt(names) {
+			still, why = false, "it is not known that this domain controller's directory service has been stopped since that one ended well"
+		}
 		svcMu.Unlock()
+		if warm != nil {
+			if directory = takeDirectory(c, lt, src, ctl, &first, o.FinalizeOptions); directory != nil {
+				src.apart, src.stored = directory.apart, directory.ahead
+				still = false // it runs: no earlier copy has what it wrote since
+			}
+		}
 		src.stopServices = func() error {
 			if turn := ctl.turnFirst(lt); turn != nil {
 				if err := turn(); err != nil {
 					return err
 				}
 			}
+			if len(first.StopServices) == 0 {
+				return nil // the directory service alone (directory.go)
+			}
 			ctl.servicesStop(true)
 			defer ctl.servicesStop(false)
-			return stopForFinal(c, lt, src, cmd, o.FinalizeOptions, ctl.stopped)
+			return stopForFinal(c, lt, src, first, o.FinalizeOptions, ctl.stopped, true)
 		}
 		// They run on until little is left to read (settling.go), unless the
 		// record that needs has failed in this machine's last final copy, or
@@ -1798,14 +2020,23 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 		}
 		if o.ResumeFinal && !still {
 			o.ResumeFinal = false
-			lt.Event(trace.Warn, "source.services", "the final copy is made again from the start, although an earlier try of this cutover may have finished one: the chosen services ran in between. What they wrote is copied now, with the services stopped, and the new VM is adapted again", nil)
+			lt.Event(trace.Warn, "source.services", "the final copy is made again from the start, although an earlier try of this cutover may have finished one: "+why+". What was written since is copied now, and the new VM is adapted again", nil)
 		}
+	}
+	if cmd.Final && cmd.OwnServices != "" && canStopServices(src) {
+		ranBefore(lt, cmd, o.FinalizeOptions)
 	}
 	src.netReady, src.shutNet = nil, nil
 	if warm != nil {
 		warm.tell = o.Progress
 		src.netReady = warm.wait
-		src.shutNet = func() { shutNetwork(c, lt, cmd, target, warm) }
+		src.shutNet = func() error {
+			shutNetwork(c, lt, cmd, target, warm)
+			if directory == nil || ctl.stopped() {
+				return nil
+			}
+			return directory.begin()
+		}
 		if o.ResumeFinal && !netSameSince(cmd.Job) {
 			o.ResumeFinal = false
 			lt.Event(trace.Warn, "source.net-shut", "the final copy is made again from the start, although an earlier try of this cutover may have finished one: this machine was on its network in between. What reached it is copied now, with its network shut, and the new VM is adapted again", nil)
@@ -1820,8 +2051,18 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 			return nil, lt.Step("source.open", trace.F{"before_final": true}).End(err)
 		}
 	}
+	src.disksSeen = false
+	if cmd.Final && (cmd.ShutdownFirst || cmd.DisconnectFirst) {
+		// Nor for one that is refused because a disk was added to the VM. And
+		// the platform's answer is waited for while the source still serves.
+		if err := diskSetFirst(lt, src, cmd.Disks, o); err != nil {
+			cs.Skip("the final copy did not start: the source's disks are not the ones the earlier copies read, so nothing was done to it")
+			return nil, err
+		}
+		src.disksSeen = true
+	}
 	if cmd.Final && cmd.ShutdownFirst && src.shutdown != nil {
-		err := shutSourceFirst(c, lt, src, cmd)
+		err := shutSourceFirst(c, lt, src, cmd, ctl)
 		if ctl.stopped() {
 			// Stopped while the guest shut down: the manager has the word
 			// that the source is off and has it started again.
@@ -1829,7 +2070,7 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 			return nil, errStopped
 		}
 		if err != nil {
-			cs.Skip("the final copy did not start: not known whether the source is off")
+			cs.Skip("the final copy did not start: the source is not known to be off")
 			return nil, err
 		}
 	}
@@ -1857,12 +2098,26 @@ func managedPass(c *mgrClient, a *agentFlags, src *passSource, cmd manager.Comma
 			return nil, err
 		}
 	}
-	o.Yield = o.Yield && !quiesce
+	src.freeLater = cmd.FreeLater && src.off.didFirst(cmd)
+	o.Yield, o.Line = o.Yield && !quiesce, fl.shares(quiesce)
+	if speed != nil {
+		o.Speed = speed.now
+	}
+	if stops && !src.stopLate && canStopServices(src) {
+		o.Watch = (&directoryWatch{lt: lt, d: directory, names: names, job: cmd.Job}).look
+	}
 	res, err := runPassCtl(lt, src, target, cmd.Job, cmd.Token, quiesce, cmd.Disks, o, a.retries, cs, ctl)
-	if stops && err == nil {
-		if err = directoryRanAgain(servicesHere(lt), cmd.StopServices); err != nil {
-			res, err = nil, lt.Step("source.services", nil).End(err)
+	good := err == nil
+	switch {
+	case directory != nil && directory.net != nil:
+		err = directory.end(err)
+	case stops && good:
+		if err = directoryRanAgain(servicesHere(lt), append(names[:len(names):len(names)], servicesStopped(cmd.Job).Stopped...)); err != nil {
+			err = lt.Step("source.services", nil).End(err)
 		}
+	}
+	if good && err != nil {
+		res = nil // nothing may be cut over from it
 	}
 	if src.shutNet != nil {
 		netAfterFinal(err) // before the services: some need the network to start
@@ -1895,6 +2150,26 @@ func localIPs() []string {
 	return out
 }
 
+// localNets: the network that each network card of this machine is on.
+func localNets() []manager.CardNet {
+	var out []manager.CardNet
+	routers := source.DefaultRouters()
+	cards, _ := net.Interfaces()
+	for _, i := range cards {
+		if len(i.HardwareAddr) != 6 {
+			continue
+		}
+		addrs, _ := i.Addrs()
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && n.IP.IsGlobalUnicast() {
+				out = append(out, manager.CardNet{MAC: i.HardwareAddr.String(), Addr: n.String(), GW: routers[i.Name]})
+				break
+			}
+		}
+	}
+	return out
+}
+
 func managedReceiver(r *receiverFlags, rc *transfer.Receiver) {
 	c := newMgrClient(r.manager, r.enroll)
 	// This machine's memory is lost when the manager switches the VM to its
@@ -1911,15 +2186,21 @@ func managedReceiver(r *receiverFlags, rc *transfer.Receiver) {
 		}
 	}()
 	go srv.Relay("")
+	tools := newToolsCourier(c)
+	go tools.run(nil)
 	reg := func() *manager.RegisterReq {
 		// Wait for an address: the manager tells sources where to connect.
 		for i := 0; i < 20 && len(localIPs()) == 0; i++ {
 			time.Sleep(3 * time.Second)
 		}
 		_, macs, _ := receiver.LocalInfo()
-		req := &manager.RegisterReq{Kind: "receiver", Name: nodeName(r.name), Version: Version, MACs: macs, IPs: localIPs()}
+		req := &manager.RegisterReq{Kind: "receiver", Name: nodeName(r.name), Version: Version, MACs: macs, IPs: localIPs(), Nets: localNets(), Knows: []string{manager.KnowsNewAddress, manager.KnowsOwnServices}}
+		if len(receiver.NewDiskTools(exec.LookPath)) == 0 {
+			req.Knows = append(req.Knows, manager.KnowsEmptyDisks)
+		}
 		if runtime.GOOS == "linux" {
 			req.Hardware = inventory.ReadHardware("")
+			req.Board = boardUUID()
 		}
 		if req.Name == "hcimig" && len(req.IPs) > 0 {
 			req.Name = "vm-" + req.IPs[0]
@@ -1931,6 +2212,7 @@ func managedReceiver(r *receiverFlags, rc *transfer.Receiver) {
 			// choosing it.
 			req.DiskData = append(req.DiskData, transfer.HoldsData(d, d.Size()))
 		}
+		req.USBDisks = rc.OnUSB
 		return req
 	}
 	c.over = func(o manager.CopiesOver) { rc.SetOver(o.Job, o.Pass) }
@@ -1947,6 +2229,7 @@ func managedReceiver(r *receiverFlags, rc *transfer.Receiver) {
 			}
 			srv.SetPass(cmd.Pass)
 			srv.SetJob(cmd.Job, cmd.Token, cmd.Relay)
+			tools.ordered(cmd.Job, cmd.Tools)
 		case "drop":
 			// The operator stopped the copy, or the manager paused it (to go
 			// on later): end its session (never while the guest is being
@@ -1966,23 +2249,31 @@ func managedReceiver(r *receiverFlags, rc *transfer.Receiver) {
 				lt.Event(trace.Info, "pass.stop", fmt.Sprintf("%s: %d connection(s) of this job closed; blocks already written are kept", who, n), trace.F{"closed": n, "paused": cmd.Paused, "person_pause": cmd.PersonPause})
 			}
 		case "adapt":
-			// A test start: this machine is a clone of a migration's new VM.
-			// Adapt the copied system on its disks; the manager reads the
-			// result from the status and then starts the clone from them.
-			lt := tl().With(cmd.Job, 0)
-			lt.Event(trace.Info, "bind", "this machine is a test copy of the new VM of job "+cmd.Job+": adapting the copied system, no copy is made", nil)
+			// Adapt the copied system on this machine's disks, without a copy;
+			// the manager reads the result from the status and then starts the
+			// machine from them. A test start: it is a clone of a migration's
+			// new VM. Final: it is the new VM itself, whose source is gone.
+			lt, what, order := tl().With(cmd.Job, cmd.Pass), "the copied system", cmd.Pass
+			if cmd.Final {
+				lt.Event(trace.Info, "bind", "the manager starts this new VM from its last copy, because its source is gone: adapting the copied system, no copy is made", nil)
+			} else {
+				what, order = "the test copy", 0
+				lt.Event(trace.Info, "bind", "this machine is a test copy of the new VM of job "+cmd.Job+": adapting the copied system, no copy is made", nil)
+			}
 			go func(cmd manager.Command) {
-				if _, _, err := rc.Adapt(lt, cmd.Machine, cmd.Options); err != nil {
-					lt.Event(trace.Error, "finalize", "the test copy could not be adapted: "+err.Error(), nil)
+				tools.need(cmd.Job, cmd.Tools, 5*time.Minute)
+				if _, _, err := rc.Adapt(lt, cmd.Machine, cmd.Options, order); err != nil {
+					lt.Event(trace.Error, "finalize", what+" could not be adapted: "+err.Error(), nil)
 				}
 			}(cmd)
 		case "addr-probe":
 			// A cutover waits because an address of the source answered
 			// on this machine's network: look again (only asking; nothing
-			// is changed). The manager reads the answer from the status.
+			// is changed). Or the manager wants to know which network this
+			// is ("for"). It reads the answer from the status.
 			lt := tl().With(cmd.Job, cmd.Pass)
 			go func(cmd manager.Command) {
-				res := receiver.LookAgain(lt, addrlook.System(), cmd.Options["addrs"], cmd.Options["cards"], receiver.OwnIPs)
+				res := receiver.LookAgain(lt, addrlook.System(), cmd.Options, receiver.OwnIPs)
 				rc.SetAddrLook(cmd.Options["id"], res)
 			}(cmd)
 		case "finished":

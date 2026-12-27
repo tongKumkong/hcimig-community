@@ -76,6 +76,7 @@ type Disk struct {
 	layers []layer
 	files  []File // of the layers, in the same order
 	paths  []string
+	ends   []int64 // of the files, as they were opened
 	format string
 	kind   string
 	lss    int
@@ -160,6 +161,11 @@ func OpenWith(path string, o Options) (*Disk, error) {
 		d.layers = append(d.layers, l)
 		d.files = append(d.files, file)
 		d.paths = append(d.paths, found)
+		end, err := file.Size()
+		if err != nil {
+			return nil, fmt.Errorf("vhdx: the size of %s: %w", found, err)
+		}
+		d.ends = append(d.ends, end)
 		if depth == 0 {
 			d.format, d.kind, d.lss, d.pss, d.bs = info.format, info.kind, info.lss, info.pss, info.blockSize
 		}
@@ -239,6 +245,21 @@ func (d *Disk) BlockSize() int64 { return d.bs }
 
 // Chain lists the files opened, the one given to Open first, the base last.
 func (d *Disk) Chain() []string { return append([]string(nil), d.paths...) }
+
+// MergedAway names a file of the chain that no longer holds what it held when it
+// was opened; "" while every file does. When a checkpoint is removed, Hyper-V
+// merges its file into the one below, cuts it to its first 4 MB and deletes it.
+// That it is open here keeps nothing: every read past the cut says "end of
+// file" (seen on Windows Server 2022). A file that is read has no other reason
+// to become shorter.
+func (d *Disk) MergedAway() string {
+	for i, f := range d.files {
+		if n, err := f.Size(); err != nil || n < d.ends[i] {
+			return d.paths[i]
+		}
+	}
+	return ""
+}
 
 // Close closes every file of the chain.
 func (d *Disk) Close() error {

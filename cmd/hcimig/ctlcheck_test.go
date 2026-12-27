@@ -101,3 +101,34 @@ func TestCtlCheckWithAHostClockBehind(t *testing.T) {
 		t.Fatalf("said of the old report: %q", l)
 	}
 }
+
+// An HCI and its sign-in have the same name as a rule: the check is the one of the destination,
+// which has its settings (on the lab the network for the copies was never looked at). Where the
+// destination cannot be checked, or what an old check left is to be removed, it is the
+// connection's.
+func TestCtlCheckTakesTheDestination(t *testing.T) {
+	for _, c := range []struct {
+		driver string
+		left   bool
+		want   string
+	}{{"hci", false, "destinations"}, {"scp", false, "destinations"}, {"manual", false, "connections"}, {"hci", true, "connections"}} {
+		asked := ""
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/state" {
+				json.NewEncoder(w).Encode(map[string]interface{}{"options": map[string]interface{}{"version": Version}, "connections": []interface{}{map[string]interface{}{"name": "hci-a", "kind": "hci"}},
+					"destinations": []interface{}{map[string]interface{}{"name": "hci-a", "driver": c.driver}}})
+				return
+			}
+			asked = r.URL.Path
+			json.NewEncoder(w).Encode(map[string]interface{}{"report": map[string]interface{}{"kind": "hci", "target": "hci-a", "verdict": "ready", "when": time.Now().UTC().Format(time.RFC3339Nano), "checks": []interface{}{}}})
+		}))
+		stdout := os.Stdout
+		os.Stdout, _ = os.Open(os.DevNull)
+		(&ctl{base: srv.URL, hc: srv.Client()}).check("hci-a", false, "", 1, c.left)
+		os.Stdout = stdout
+		srv.Close()
+		if asked != "/api/"+c.want+"/hci-a/check" {
+			t.Errorf("%+v: asked %s", c, asked)
+		}
+	}
+}

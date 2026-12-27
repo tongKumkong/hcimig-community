@@ -53,6 +53,7 @@ type vgDTO struct {
 	Description string `json:"description"`
 	Target      string `json:"iscsi_target"`
 	Disks       []struct {
+		Index      int    `json:"index"`
 		VMDiskUUID string `json:"vmdisk_uuid"`
 		Size       *num   `json:"vmdisk_size_bytes"`
 		Path       string `json:"vmdisk_path"`
@@ -214,16 +215,22 @@ func (s *Session) openVGs(ctx context.Context, o Options, v *vmInfo, snap *snaps
 		}
 	}
 	// The first disk shows whether this works at all; the others follow
-	// together.
+	// together. All together when the copy before was read this way.
+	c.kmu.Lock()
+	works := c.iscsiReads
+	c.kmu.Unlock()
 	for i := range v.disks {
 		wg.Add(1)
-		if i == 0 {
+		if i == 0 && !works {
 			open(i, vgTries)
 		} else {
 			go open(i, vgTriesMore)
 		}
 	}
 	wg.Wait()
+	c.kmu.Lock()
+	c.iscsiReads = first == nil
+	c.kmu.Unlock()
 	if first != nil {
 		s.objMu.Lock()
 		vgs := s.vgs
@@ -524,7 +531,13 @@ type vgReader struct {
 	mu  sync.Mutex
 	cur *vgDisk
 	err error // no way back: every further read fails with it
+	// broke: so often a new volume group was made because a read ended connection
+	// after connection. At most vgBrokeMost: a place of the disk that does so with
+	// each of them is reported as one that cannot be read.
+	broke int
 }
+
+const vgBrokeMost = 2
 
 func (r *vgReader) ReadAt(p []byte, off int64) (int, error) {
 	for try := 0; ; try++ {
@@ -536,19 +549,29 @@ func (r *vgReader) ReadAt(p []byte, off int64) (int, error) {
 		}
 		n, err := cur.ReadAt(p, off)
 		var lost *iscsi.LostError
-		if !errors.As(err, &lost) || try > 0 {
+		var broke *iscsi.BrokenError
+		if try > 0 || !errors.As(err, &lost) && !errors.As(err, &broke) {
 			return n, err
 		}
-		r.renew(cur, lost)
+		if !r.renew(cur, err, lost == nil) {
+			return n, err
+		}
 	}
 }
 
-// renew opens the disk anew unless another reader did so meanwhile.
-func (r *vgReader) renew(old *vgDisk, lost *iscsi.LostError) {
+// renew opens the disk anew unless another reader did so meanwhile. broke: the
+// session is there still, and one read ended its connections; false then: that was
+// tried often enough, or cannot be done now, and the old one goes on.
+func (r *vgReader) renew(old *vgDisk, lost error, broke bool) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.cur != old || r.err != nil {
-		return
+		return true
+	}
+	if broke {
+		if r.broke++; r.broke > vgBrokeMost {
+			return false
+		}
 	}
 	r.logf("nutanix: %v; making a new volume group of the same snapshot", lost)
 	// The old volume group goes at Close, with the others: the cluster may
@@ -556,12 +579,17 @@ func (r *vgReader) renew(old *vgDisk, lost *iscsi.LostError) {
 	ctx, cancel := context.WithTimeout(r.ctx, vgRenewWithin)
 	defer cancel()
 	d, err := r.again(ctx)
+	if err != nil && broke {
+		r.logf("nutanix: a new volume group could not be read either: %v", err)
+		return false
+	}
 	if err != nil {
 		r.err = fmt.Errorf("%w; and a new volume group could not be read either: %v", lost, err)
-		return
+		return true
 	}
 	r.logf("nutanix: reading on %s", d.from)
 	r.cur = d
+	return true
 }
 
 // readBlock serves a ReadAt of a disk read over iSCSI.

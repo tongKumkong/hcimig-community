@@ -147,6 +147,49 @@ func TestGuardForecast(t *testing.T) {
 	}
 }
 
+// A store with much room that loses next to nothing is centuries away from its
+// floor. That time did not fit into the number it was put in, came out as one in
+// the past, and the copy was ended.
+func TestGuardQuietStore(t *testing.T) {
+	at := time.Unix(1700000000, 0)
+	for _, c := range []struct {
+		what                 string
+		capacity, free, lost int64
+	}{
+		{"one cluster of a host's volume", 4000 * gib, 1000 * gib, 4 << 10},
+		{"one step of a snapshot on a large datastore", 400000 * gib, 200000 * gib, 16 << 20},
+	} {
+		g := NewGuard(Config{}, "web01")
+		g.Look(at, []Store{{Name: "v", Capacity: c.capacity, Free: c.free}}, 5*time.Hour, 0)
+		low, next := g.Look(at.Add(14*time.Minute), []Store{{Name: "v", Capacity: c.capacity, Free: c.free - c.lost}}, 5*time.Hour, 0)
+		if low != nil || next != Interval {
+			t.Errorf("%s in 14 minutes: next look in %s, ended with: %v", c.what, next, low)
+		}
+	}
+}
+
+// At the worst all that a VM writes goes where its disk file has nothing yet: the
+// merge needs as much as the checkpoint holds, and what the VM writes until it
+// is over comes on top. The copy has to end while there is room for both.
+func TestGuardMergeFitsAtTheWorst(t *testing.T) {
+	const merges = 100 << 20 // a second
+	for _, free := range []int64{60 * gib, 500 * gib, 3000 * gib} {
+		for _, writes := range []int64{1 << 20, 10 << 20, 40 << 20} { // a second
+			g, now, held := NewGuard(Config{}, "log01"), time.Unix(1700000000, 0), int64(0)
+			for {
+				low, next := g.Look(now, []Store{{Name: `D:\`, Kind: "volume", Capacity: 5 * free, Free: free - held, Merge: held}}, 100*time.Hour, 0)
+				if low != nil {
+					break
+				}
+				now, held = now.Add(next), held+writes*int64(next/time.Second)
+			}
+			if left := free - 2*held - writes*(held/merges); left < 0 {
+				t.Errorf("%s free, %s new a second: the copy ended with a checkpoint of %s, and its merge lacks %s", Human(free), Human(writes), Human(held), Human(-left))
+			}
+		}
+	}
+}
+
 func TestGuardSlowPlatform(t *testing.T) {
 	g := NewGuard(Config{}, "db01")
 	_, next := g.Look(time.Unix(1700000000, 0), []Store{{Name: "ds1", Capacity: 1000 * gib, Free: 900 * gib}}, 0, 12*time.Second)
@@ -192,6 +235,45 @@ func TestFloorAboveReadOnly(t *testing.T) {
 		}
 		if low, _ := NewGuard(Config{}, "db01").Look(time.Now(), []Store{st}, 0, 0); (low != nil) != tc.short {
 			t.Fatalf("%d TiB free while a snapshot is held: %v", tc.free/tib, low)
+		}
+	}
+}
+
+// The checkpoint's file has grown to more than is free: merged into a disk file
+// that grows on demand it can need as much again before it goes. The copy ends
+// while there is room for that, unless it is through in a moment anyway.
+func TestGuardRoomForTheMerge(t *testing.T) {
+	at := time.Unix(1700000000, 0)
+	vol := Store{Name: `D:\`, Kind: "volume", Capacity: 4000 * gib, Free: 300 * gib, Merge: 210 * gib}
+	for _, c := range []struct {
+		what string
+		s    func(Store) Store
+		left time.Duration
+		when string
+	}{
+		{"it fits, but not with what the VM writes meanwhile", func(s Store) Store { return s }, 5 * time.Hour, Merge},
+		{"nobody knows how long the copy needs", func(s Store) Store { return s }, 0, Merge},
+		{"the copy is through before that matters", func(s Store) Store { return s }, Lead - time.Minute, ""},
+		{"there is room for it", func(s Store) Store { s.Merge = 190 * gib; return s }, 5 * time.Hour, ""},
+		{"a disk file that is at its full size", func(s Store) Store { s.Merge = 0; return s }, 5 * time.Hour, ""},
+		{"under the floor as well", func(s Store) Store { s.Free = 150 * gib; return s }, 5 * time.Hour, During},
+	} {
+		low, _ := NewGuard(Config{}, "erp01").Look(at, []Store{{Name: `C:\`, Kind: "volume", Capacity: 1000 * gib, Free: 500 * gib}, c.s(vol)}, c.left, 0)
+		if (low == nil) != (c.when == "") || low != nil && (low.When != c.when || low.Store.Name != vol.Name) {
+			t.Errorf("%s: %+v, want %q", c.what, low, c.when)
+		}
+		if c.when != Merge || low == nil {
+			continue
+		}
+		low.SnapWord = "checkpoint"
+		msg := low.Error()
+		for _, want := range []string{`volume "D:\" has 300.0 GiB free of 3.9 TiB`, "its checkpoint is removed", "can need up to 210.0 GiB of that, besides what the VM writes", "What was copied is kept", "Free space on the volume", "tried again by itself"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("%s: the reason must say %q:\n%s", c.what, want, msg)
+			}
+		}
+		if !IsShort(msg) || !IsStopped(msg) || strings.Contains(msg, "floor") {
+			t.Errorf("%s: a lower floor in Settings changes nothing here: %s", c.what, msg)
 		}
 	}
 }

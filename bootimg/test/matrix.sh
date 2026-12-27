@@ -83,6 +83,13 @@ hw hw-megaraid2-uefi        megasas-gen2 e1000e  megaraid_sas e1000e --uefi
 hw hw-nvme-igb-uefi         nvme         igb     nvme         igb --uefi
 hw hw-ahci-vmxnet3          ahci         vmxnet3 ahci         vmxnet3
 hw hw-lsisas-e1000e        mptsas       e1000e  mptsas       e1000e
+# A disk in a USB case is somebody's backup: the receiver opens the machine's own
+# disk (8 GB) and leaves that one (4 GB) alone, whatever the case speaks.
+for p in storage uas; do
+  run "usb-disk-$p"         --iso "$d/hcimig-boot.iso" --bus ide --disk-bus ahci --usb-disk "$p" --expect "$receiver" \
+    --after 'journalctl -fu hcimig-receiver -n 50 -o cat' \
+    --after-expect '(?s)on USB: sd. \(4\.0 GiB\).*destination disk 0: /dev/sd. \(8\.0 GiB\).*\D1 destination disk\(s\) ready'
+done
 # A physical server's ports are often a trunk or a port-channel: the image's
 # settings can carry a VLAN tag and a bond (load-config, net-files). Here
 # two cards become bond0 (active-backup: the emulator's network speaks no

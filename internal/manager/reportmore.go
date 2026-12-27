@@ -3,19 +3,15 @@ package manager
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
-	"io"
-	"net/http"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"hcimig/internal/trace"
 )
@@ -28,9 +24,16 @@ type reportOptions struct {
 	// Customer: whose machines these are, for the first page. Logo: a
 	// picture for the first page (a data URL, PNG or JPEG), "" for none.
 	Customer, Logo string
+	// Paper: the project, who prepared it, the remark, who signs, and the sheet for
+	// the owners' test (reportpaper.go).
+	Paper ReportPaper
 	// Groups: the application groups of the machines in the report, with
 	// what their cutover did (reportGroups).
 	Groups []reportGroup
+	// Only: which machines the report was asked for, for its head: the list's
+	// filters (reportPickOf). Done: only those that are cut over.
+	Only []reportOnly
+	Done bool
 	// Solo: the report of one machine alone (job=). Kind, Name: what a
 	// report of several is of (wave | group | all, and the wave's or
 	// group's name). Brief: only the machines that are not closed get a page
@@ -48,8 +51,10 @@ type reportGroup struct {
 	Asked      time.Time
 	By         string
 	Ended      time.Time
-	// Result: done | given-up | not-started | held | run.
+	// Result: done | given-up | taken-back (given up after new VMs were started) |
+	// went-back (the whole group, after its cutover) | not-started | held | run.
 	Result, Why string
+	Skipped     []string // of one that is done: not waited for, as a person chose
 	Decisions   []string
 	Machines    []reportGroupMachine
 	// Holds: when it was held for a person, and for how long.
@@ -107,7 +112,7 @@ type reportGroupMachine struct {
 func awayFrom(j *Job, mem *GroupMember) time.Time {
 	switch {
 	case j.SvcDownAt != nil && len(j.SrcSvcStopped)+len(j.SvcLeftStopped) > 0:
-		return *j.SvcDownAt
+		return svcAwaySince(j)
 	case j.RanOn != nil && j.RanOn.Kept:
 		return j.RanOn.From
 	case j.RanOn != nil && !j.RanOn.To.IsZero():
@@ -136,11 +141,17 @@ func (m *Manager) reportGroups(ms []*reportMachine) []reportGroup {
 			if ag := m.AppGroups[r.AppGroup]; ag != nil {
 				g.Note = ag.Note
 				if c := ag.Cut; c != nil {
-					g.Asked, g.By, g.Why, g.Decisions, g.Holds = c.Asked, c.By, c.Why, c.Decisions, c.Holds
+					g.Asked, g.By, g.Why, g.Decisions, g.Holds = c.begun(), c.By, c.Why, c.Decisions, c.Holds
 					g.Result = "run"
 					switch {
 					case c.Ended != nil:
 						g.Ended, g.Result = *c.Ended, c.Phase
+						if c.Phase == "given-up" && len(c.tookOff()) > 0 {
+							g.Result = "taken-back"
+						}
+						if c.Phase == "done" {
+							g.Skipped = c.skipped()
+						}
 					case c.Hold != nil:
 						g.Result, g.Why = "held", c.Hold.Text
 						if c.Hold.Name != "" {
@@ -151,11 +162,17 @@ func (m *Manager) reportGroups(ms []*reportMachine) []reportGroup {
 			}
 		}
 		rm := reportGroupMachine{ID: r.ID, Name: r.Name, State: r.State, Tier: r.AppTier}
+		switch { // the job's own state is "failed" for both
+		case r.Back != nil:
+			rm.State = "back"
+		case r.Waits:
+			rm.State = "waits"
+		}
 		if rm.Tier < 1 {
 			rm.Tier = 1
 		}
 		if ag := m.AppGroups[r.AppGroup]; ag != nil && ag.Cut != nil {
-			if mem, j := ag.Cut.Members[r.ID], m.Jobs[r.ID]; mem != nil && j != nil {
+			if mem, j := ag.Cut.member(r.ID), m.Jobs[r.ID]; mem != nil && j != nil {
 				rm.Status, rm.Note, rm.UpHow = memberStatus(ag.Cut, mem, j), mem.Out, mem.UpHow
 				if mem.Err != "" {
 					rm.Note = mem.Err
@@ -176,7 +193,7 @@ func (m *Manager) reportGroups(ms []*reportMachine) []reportGroup {
 				if mem.Moment != nil && mem.MomentHow == momentSteps["source.freeze"] || j.RanOn != nil && j.RanOn.Kept && !j.RanOn.Net {
 					rm.PausedSecs = pausedSecs(j)
 				}
-				if from := awayFrom(j, mem); !from.IsZero() && mem.Up != nil && memberStatus(ag.Cut, mem, j) == "up" {
+				if from := awayFrom(j, mem); !mem.Covered && !from.IsZero() && mem.Up != nil && memberStatus(ag.Cut, mem, j) == "up" {
 					g.Away.widen(from, *mem.Up)
 					t := g.tier(mem.Tier)
 					t.Away.widen(from, *mem.Up)
@@ -304,7 +321,7 @@ type reportFact struct {
 
 var reportFactSteps = map[string]bool{
 	"finalize.starts": true, "address.look": true, "source.space": true, "hook.before-cutover": true, "hook.before-start": true, "hook.after-cutover": true,
-	"group.wait": true, "group.hold": true, "group.start": true, "group.up": true, "group.give-up": true,
+	"group.wait": true, "group.hold": true, "group.start": true, "group.up": true, "group.give-up": true, "group.go-back": true,
 	"power.source-on": true, // a source put back after its final copy (reportMachine.ranAgain)
 }
 
@@ -570,11 +587,7 @@ func adaptText(l string, w map[string]string) string {
 }
 
 // ---------------------------------------------------------------------------
-// The customer's name and logo on the first page: set once (Settings), used
-// by every report.
-//
-//	GET  /api/report-settings              {"customer": "...", "logo": "data:image/png;base64,..."}
-//	POST /api/report-settings              {"customer": "..."} and/or {"logo": "data:..." | ""}
+// The logo on the first page: set once, used by every report (reportpaper.go).
 
 const reportLogoMax = 200 << 10 // of the data URL
 
@@ -602,50 +615,6 @@ func checkLogo(s string) error {
 		return errors.New("the picture is not a PNG or a JPEG file")
 	}
 	return nil
-}
-
-func (m *Manager) hReportSettings(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost {
-		var in struct {
-			Customer *string `json:"customer"`
-			Logo     *string `json:"logo"`
-		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, reportLogoMax+4096)).Decode(&in); err != nil {
-			fail(w, 400, errors.New("the request could not be read (a picture larger than allowed?)"))
-			return
-		}
-		if in.Customer != nil {
-			c := strings.TrimSpace(*in.Customer)
-			if utf8.RuneCountInString(c) > 120 || strings.ContainsAny(c, "\r\n") {
-				fail(w, 400, errors.New("the name is too long (120 characters at most, one line)"))
-				return
-			}
-			in.Customer = &c
-		}
-		if in.Logo != nil {
-			if err := checkLogo(*in.Logo); err != nil {
-				fail(w, 400, err)
-				return
-			}
-		}
-		m.mu.Lock()
-		if in.Customer != nil {
-			m.Options.ReportCustomer = *in.Customer
-		}
-		if in.Logo != nil {
-			m.Options.ReportLogo = *in.Logo
-		}
-		m.save()
-		m.mu.Unlock()
-		m.tr.Event(trace.Info, "api", "the report's customer name or logo was changed", trace.F{"customer": in.Customer != nil, "logo": in.Logo != nil})
-	} else if r.Method != http.MethodGet {
-		wrongMethod(w, "GET or POST")
-		return
-	}
-	m.mu.Lock()
-	out := map[string]interface{}{"customer": m.Options.ReportCustomer, "logo": m.Options.ReportLogo}
-	m.mu.Unlock()
-	writeJSON(w, 200, out)
 }
 
 // logoURL marks a checked logo as safe to put into the page's img element.
@@ -707,6 +676,12 @@ func pausedSecs(j *Job) float64 {
 // names no person ("an admin": the console's admin; "account noi"). The
 // Thai report said "by an admin" in English (the lab, release 141).
 func whoText(s string, w map[string]string) string {
+	if s == "planned" || s == "its planned time" {
+		return w["g.who.plan"] // who planned it is not known
+	}
+	if t := w["g.who.planned"]; t != "" {
+		s = strings.Replace(s, "(planned)", t, 1)
+	}
 	if t := w["g.who.admin"]; t != "" {
 		s = strings.Replace(s, "an admin", t, 1)
 	}
@@ -726,6 +701,7 @@ func whoText(s string, w map[string]string) string {
 var groupPhrases = []string{
 	"its new VM was not started: its source has not confirmed that the services stopped on it stay stopped (see the machine's page). It starts by itself when the source has",
 	"its new VM runs without its network: its source is not confirmed off (see the machine's page). It is connected by itself when the source is off",
+	". No source is brought back before it is off. hcimig tries again every minute; or shut it down on its platform, then choose Try again",
 	"its new VM was not started: its source is not confirmed off (see the machine's page). It starts by itself when the source is off",
 	"its source worked on for too long after the final copy, so its new VM does not go on by itself: decide on the machine's page",
 	"), and what they write is not on the new VM. Go on without it, and cut it over again when the group is through",
@@ -736,14 +712,18 @@ var groupPhrases = []string{
 	"; or start it from that copy anyway, on the machine's page",
 	"its cutover did not go on: the machine's log says why",
 	". The machines after it were not started",
+	"its new VM could not be powered off: ",
+	"its new VM could not be powered off",
 	" after the first machine was: ",
 	". The machines after it wait",
-	" ago and is not up yet: ",
+	" ago and is not ready yet: ",
 	"its new VM was started ",
+	"it stays on its new VM: ",
 	"; see the machine's page)",
 	"^not ready ",
 
 	"its new VM was NOT started: its source is not confirmed off (see the machine's page). It starts by itself when the source's word comes; the tiers after it wait",
+	" ago and is not up yet: ",
 	"its cutover did not go on: see the machine's record",
 	"its copy before the cutover cannot reach the new VM, retrying since ",
 	"its copy before the cutover could not reach the new VM",
@@ -759,6 +739,10 @@ var groupPhrases = []string{
 	" (the group's hold time is ",
 	"; hcimig tries again at ",
 	"it was not ready (",
+	"it was not ready in time",
+	"its cutover had failed",
+	" (this group waits ",
+	" at most)",
 	"; no progress for ",
 	" (failing for ",
 	" by itself)",

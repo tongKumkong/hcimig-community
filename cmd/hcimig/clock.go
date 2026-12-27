@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,11 +69,13 @@ func (k *nodeClock) sample(t0, t1 time.Time, h http.Header) {
 	from := k.now()
 	to := from.Add(off)
 	k.stepped = time.Now()
+	before := tl().LastSeq()
 	if err := k.set(to); err != nil {
 		tl().Event(trace.Warn, "node.clock", fmt.Sprintf("this appliance's clock is %s off the manager's and could not be set: %v", abs.Round(time.Second), err), trace.F{"clock_off_ms": off.Milliseconds()})
 		return
 	}
 	k.off = 0
+	tl().ClockSet(before, off)
 	tl().Event(trace.Info, "node.clock", fmt.Sprintf("set this appliance's clock from the manager's: %s -> %s (it was %s %s)",
 		from.UTC().Format("2006-01-02 15:04:05 UTC"), to.UTC().Format("2006-01-02 15:04:05 UTC"), abs.Round(time.Second), map[bool]string{true: "behind", false: "ahead"}[off > 0]),
 		trace.F{"from": from.UTC(), "to": to.UTC(), "clock_off_ms": off.Milliseconds()})
@@ -88,6 +92,31 @@ func (k *nodeClock) report() *int64 {
 		return nil
 	}
 	ms := k.off.Milliseconds()
+	return &ms
+}
+
+// hwClockFile: what the hardware clock of this machine shows, in seconds since 1970,
+// read as UTC. Tests replace it.
+var hwClockFile = "/sys/class/rtc/rtc0/since_epoch"
+
+// hardware: how far the hardware clock is behind the manager's, for the poll; nil when it
+// is not known, and on a source. For a VM that clock is its host's (in local time when its
+// guest type is a Windows), and the system of a new VM begins with it: this appliance sets
+// only its own (sample).
+func (k *nodeClock) hardware() *int64 {
+	off := k.report()
+	if off == nil || !k.step {
+		return nil
+	}
+	b, err := os.ReadFile(hwClockFile)
+	if err != nil {
+		return nil
+	}
+	s, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	if err != nil {
+		return nil
+	}
+	ms := *off + k.now().Sub(time.Unix(s, 0)).Milliseconds()
 	return &ms
 }
 

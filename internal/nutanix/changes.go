@@ -389,7 +389,7 @@ func (c *Client) RemoveKept(ctx context.Context, vm, owner string) error {
 	delete(c.confirmedSnap, confirmKey(vm, owner))
 	c.kmu.Unlock()
 	mine := map[string]bool{owner: true, "": true}
-	note, _, other := c.removeLeftovers(ctx, vm, "", mine, 0, "", owner, c.logf, nil, 30*time.Minute)
+	note, _, other := c.removeLeftovers(ctx, nil, vm, "", mine, 0, "", owner, c.logf, nil, 30*time.Minute)
 	if other != nil {
 		return other
 	}

@@ -25,7 +25,7 @@ func TestRealKernelADiskMadeLarger(t *testing.T) {
 	if _, _, err := findTracefs(Config{}); err != nil {
 		t.Skipf("no tracefs: %v", err)
 	}
-	tr, err := Start(Config{Instance: "hcimig-test-grown", Logf: t.Logf})
+	tr, err := Start(Config{PerfEvents: true, Instance: "hcimig-test-grown", Logf: t.Logf})
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}

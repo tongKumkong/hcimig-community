@@ -54,10 +54,29 @@ func (m *Manager) siteImageWith(key string) (*dest.Image, error) {
 	if p := m.imagePublicURL(); p != "" {
 		id += "|" + p
 	}
+	if p := m.ipURL(); p != "" {
+		id += "|" + p
+	}
+	return m.namedImage(base, id, fi.Size(), map[string]string{"enroll": key}), nil
+}
+
+// namedImage: the base image with extra in its slot; its name stands for id, which says
+// everything that is in it.
+func (m *Manager) namedImage(base, id string, size int64, extra map[string]string) *dest.Image {
 	h := sha256.Sum256([]byte(id))
-	name := "hcimig-site-" + hex.EncodeToString(h[:5]) + ".iso"
-	extra := map[string]string{"enroll": key}
-	return &dest.Image{Name: name, Size: fi.Size(), Open: func() (io.ReadCloser, error) { return m.siteISOStream(base, extra) }}, nil
+	return &dest.Image{Name: "hcimig-site-" + hex.EncodeToString(h[:5]) + ".iso", Size: size,
+		Open: func() (io.ReadCloser, error) { return m.siteISOStream(base, extra) },
+		With: func(more map[string]string) *dest.Image {
+			all := map[string]string{}
+			for k, v := range extra {
+				all[k] = v
+			}
+			for k, v := range more {
+				all[k] = v
+			}
+			js, _ := json.Marshal(more)
+			return m.namedImage(base, id+"|"+string(js), size, all)
+		}}
 }
 
 // slotJSON is the configuration written into the image's slot. It holds no
@@ -76,6 +95,10 @@ func (m *Manager) slotJSON(extra map[string]string) ([]byte, error) {
 	// address, and the machine uses whichever answers (hcimig role).
 	if p := m.imagePublicURL(); p != "" && p != cfg["manager"] && (cfg["mode"] == "" || cfg["mode"] == "receiver" || cfg["mode"] == "source") {
 		cfg["manager_public"] = p
+	}
+	// A network without a DNS server does not lead to a name.
+	if p := m.ipURL(); p != "" && cfg["manager"] == m.ManagerURL() {
+		cfg["manager_ip"] = p
 	}
 	js, _ := json.Marshal(cfg)
 	if len(js) > slotSize {

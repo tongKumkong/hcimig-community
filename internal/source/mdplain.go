@@ -169,8 +169,10 @@ func mdPlain(sys string, sets []mdSet, disks []inventory.Disk, f mdFacts) *inven
 		if f.names != nil {
 			pd.Plain.Names = f.names(s.Name)
 		}
+		pd.Aside = true // when all its disks do
 		for _, m := range s.Members {
 			disk := wholeDiskOf(sys, m)
+			pd.Aside, pd.Shares = pd.Aside && have[disk].Aside, have[disk].Shares
 			if disk == m {
 				whole[disk] = true
 			} else {
@@ -201,7 +203,9 @@ func mdPlain(sys string, sets []mdSet, disks []inventory.Disk, f mdFacts) *inven
 		switch {
 		case whole[sn], len(mine) > 0 && len(mine) == len(all) && !d.Boot && !d.Bootable:
 			gone[sn] = true
-			plan.Dropped = append(plan.Dropped, d.Name)
+			if !d.Aside {
+				plan.Dropped = append(plan.Dropped, d.Name)
+			}
 			continue
 		}
 		var names []string

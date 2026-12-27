@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/trace"
 )
 
@@ -38,8 +39,23 @@ type SwitchOptions struct {
 	// DisplaySet: a person chose it, so it also replaces one set in SCP.
 	Display    string
 	DisplaySet bool
+	// NICModel, MACs: the model of the network cards and their addresses (by card), as the
+	// migrated system gets them; "" = as it is. They go with the same order: one of their own
+	// takes 12 to 14 s, with the source already off (SCP 6.12, the lab, 2026-12-26 and -27).
+	NICModel string
+	MACs     []string
+	// GroupID, Nets: the group and the networks (by card) that the VM is to be in, for one
+	// that stays in its project; "" and a Network without a Kind = as it is. They would be
+	// another order of the same call (Place). Not a subnet of a VPC, which has an address to
+	// agree on.
+	GroupID string
+	Nets    []Network
 
-	cdFirst bool // SwitchToCD
+	// CDFirst: from the CD drive again (SwitchToCD).
+	CDFirst bool
+	// Refused is asked when SCP says no to the edit: true when the VM was changed so that the
+	// same edit is worth another try. nil: there is nothing to change.
+	Refused func(error) bool
 }
 
 // SwitchToCD takes the boot order of SwitchToDisk back, for a stopped VM that is
@@ -47,7 +63,7 @@ type SwitchOptions struct {
 // the disks on VirtIO. It empties the drives too: the image goes in after it
 // (SetCDImage).
 func (c *Client) SwitchToCD(ctx context.Context, serverID string) (string, error) {
-	return c.SwitchToDisk(ctx, serverID, SwitchOptions{cdFirst: true})
+	return c.SwitchToDisk(ctx, serverID, SwitchOptions{CDFirst: true})
 }
 
 // SwitchToDisk makes a stopped VM made through SCP boot from its own disk,
@@ -62,40 +78,96 @@ func (c *Client) SwitchToCD(ctx context.Context, serverID string) (string, error
 //     (use_virtio on the disk alone left HCI's use_vblk "no"); for a UEFI
 //     VM with the Cirrus display adapter, graphic_type "std" (see
 //     switchBody).
+//   - networks: only where a card gets another model, address or network
+//     (switchCards); group_id: only for another group.
 //
 // On HCI the VM then matches one hcimig cut over itself (boot "cd",
 // bootdisk ide0, ide2 none, use_vblk yes). Returns SCP's task text, which
 // lists every change. Refuses a VM that is not stopped.
+//
+// Of a VM with a Windows type (6.12, the lab, 2026-12-27): what its disks are on is what each
+// of them says itself, use_virtio. Without the platform's tools use_vblk stays 0 although the
+// edit asks for 1, and real_use_vblk is 0 while the VM runs, but it runs on virtio-blk, as its
+// host shows. Two migrated Windows with the tools had 0 in one of these fields as well, and ran
+// on VirtIO. Without the tools the edit is refused when the VM has more than four disks and CD
+// drives in all, VirtIO disks or not: "A Windows VM supports only up to 4 non-VirtIO disks
+// (including CDs/DVDs). You can delete unused non-VirtIO disks or install vmTools. Please check
+// and try again."
 func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOptions) (string, error) {
+	desc, _, err := c.SwitchAndRead(ctx, serverID, opt)
+	return desc, err
+}
+
+// SwitchAndRead is SwitchToDisk for a caller that needs the VM's record after it: SCP takes
+// up to 13 s to show one (6.12, the lab, 2026-12-26), with the source already off. nil: it
+// was not read back.
+func (c *Client) SwitchAndRead(ctx context.Context, serverID string, opt SwitchOptions) (string, *Server, error) {
 	if serverID == "" {
-		return "", errors.New("scp: SwitchToDisk needs the VM id")
+		return "", nil, errors.New("scp: SwitchToDisk needs the VM id")
 	}
-	// Read the record loosely: fields this package does not know must go
+	// Whoever ordered the VM off has just seen that in its record.
+	rec, st := c.known(serverID, time.Minute)
+	off := func() bool { return st.Status == "stopped" || st.PowerState == "off" }
+	if !off() {
+		var err error
+		if rec, st, err = c.record(ctx, serverID); err != nil {
+			return "", nil, err
+		}
+	}
+	if !off() {
+		return "", nil, fmt.Errorf("VM %q is %s: shut it down before its boot order is changed", st.Name, orText(st.Status, st.PowerState))
+	}
+	// The record is taken loosely: fields this package does not know must go
 	// back to SCP unchanged.
 	var raw map[string]json.RawMessage
-	if err := c.call(ctx, http.MethodGet, "/janus/20220725/servers/"+url.PathEscape(serverID), nil, nil, &raw); err != nil {
-		return "", err
-	}
-	var st struct {
-		Name       str `json:"name"`
-		Status     str `json:"status"`
-		PowerState str `json:"power_state"`
-	}
-	b, _ := json.Marshal(raw)
-	json.Unmarshal(b, &st)
-	if st.Status != "stopped" && st.PowerState != "off" {
-		return "", fmt.Errorf("VM %q is %s: shut it down before its boot order is changed", string(st.Name), orText(string(st.Status), string(st.PowerState)))
-	}
+	json.Unmarshal(rec, &raw)
 	body, err := switchBody(raw, opt)
 	if err != nil {
-		return "", fmt.Errorf("VM %q: %v", string(st.Name), err)
+		return "", nil, fmt.Errorf("VM %q: %v", st.Name, err)
 	}
+	// along: what goes with the switch; place: with the group and the networks, too.
+	along := func(place bool) {
+		delete(body, "networks")
+		delete(body, "group_id")
+		o := opt
+		if !place {
+			o.GroupID, o.Nets = "", nil
+		}
+		if nets := switchCards(raw, o); nets != nil {
+			body["networks"] = nets
+		}
+		if o.GroupID != "" && o.GroupID != st.GroupID {
+			body["group_id"] = o.GroupID
+		}
+	}
+	place := (opt.GroupID != "" || len(opt.Nets) > 0) && !c.placeAlone.Load()
+	along(place)
+	refused := false
 	before := biosType(raw)
 	var desc string
+	began := time.Now()
 	for try := 1; ; try++ {
-		desc, err = c.runOnce(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), body, &proof{still: c.editStill(), look: func(ctx context.Context) (bool, string, error) {
+		desc, err = c.runOnce(ctx, http.MethodPut, "/janus/20210725/servers/"+url.PathEscape(serverID), body, &proof{still: c.editStill(), begin: time.Duration(try) * c.begins(), look: func(ctx context.Context) (bool, string, error) {
 			return c.switchShown(ctx, serverID, opt)
 		}})
+		if err != nil && !Unanswered(err) && opt.Refused != nil && opt.Refused(err) {
+			try--
+			continue
+		}
+		if err != nil && !Unanswered(err) && (body["networks"] != nil || body["group_id"] != nil) {
+			// It may be the group, the networks or the cards that SCP does not take, and the
+			// system starts without that: they follow in an order of their own, which says
+			// what is refused.
+			c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("SCP refused the switch of VM %q with its network cards or its group in the same order (%v): ordered without them", st.Name, err), trace.F{"server": serverID})
+			if refused = place; place {
+				place = false
+				along(false)
+			} else {
+				delete(body, "networks")
+			}
+			try--
+			continue
+		}
 		if !Unanswered(err) {
 			break
 		}
@@ -105,7 +177,11 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 		// nothing is changed twice) is sent once more when it does not show.
 		lost := &TaskLostError{ID: "(no id)", Err: err}
 		errors.As(err, &lost)
-		seen, what, rerr := c.switchSeen(ctx, serverID, opt)
+		watch := c.switchSeen
+		if lost.NotBegun {
+			watch = c.switchShown // it was watched all the time
+		}
+		seen, what, rerr := watch(ctx, serverID, opt)
 		if seen {
 			desc, err = fmt.Sprintf("SCP could not show the record of its own task %s, and the VM's record shows the change (%s).", lost.ID, what), nil
 			c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("SCP lost the record of task %s (%v); the VM's record shows the edit was made (%s): carried on", lost.ID, lost.Err, what),
@@ -115,6 +191,10 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 		if rerr != nil {
 			what = "its record could not be read: " + rerr.Error()
 		}
+		if try >= 2 && lost.NotBegun {
+			err = c.notBegun(ctx, began, err)
+			break
+		}
 		if try >= 2 {
 			err = fmt.Errorf("%w. The VM's record does not show the change after two tries (%s): look at the VM in SCP before trying again", err, what)
 			break
@@ -122,26 +202,31 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 		c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("SCP lost the record of task %s (%v) and the VM's record does not show the edit (%s): sent once more", lost.ID, lost.Err, what),
 			trace.F{"task": lost.ID, "server": serverID, "try": try})
 	}
+	if err == nil && refused {
+		c.placeAlone.Store(true) // the next VM is not switched with them
+	}
 	if err != nil || before == "" {
 		// The record names no firmware: whether this edit keeps a UEFI VM
 		// UEFI is not known (on HCI an edit without uefi_bios made the VM
 		// BIOS without a word). Not run on SCP: the HCI route is the one
 		// offered, and there the HCI driver reads the firmware back.
-		return desc, err
+		return desc, nil, err
 	}
 	// Read back: the firmware must be what it was (round 11, K).
-	var after map[string]json.RawMessage
-	if err := c.call(ctx, http.MethodGet, "/janus/20220725/servers/"+url.PathEscape(serverID), nil, nil, &after); err != nil {
-		return desc, fmt.Errorf("VM %q: its boot order was changed, but its firmware could not be read back (%v): check on SCP that it is still %s before starting it", string(st.Name), err, before)
+	rec, now, err := c.record(ctx, serverID)
+	if err != nil {
+		return desc, nil, fmt.Errorf("VM %q: its boot order was changed, but its firmware could not be read back (%v): check on SCP that it is still %s before starting it", st.Name, err, before)
 	}
-	if now := biosType(after); !strings.EqualFold(now, before) {
-		return desc, fmt.Errorf("VM %q: the change of its boot order changed its firmware from %s to %s: set it back to %s on SCP before starting it", string(st.Name), before, orText(now, "none"), before)
+	var after map[string]json.RawMessage
+	json.Unmarshal(rec, &after)
+	if is := biosType(after); !strings.EqualFold(is, before) {
+		return desc, nil, fmt.Errorf("VM %q: the change of its boot order changed its firmware from %s to %s: set it back to %s on SCP before starting it", st.Name, before, orText(is, "none"), before)
 	}
 	if recordTPM(raw["advance_param"]) == "2.0" && recordTPM(after["advance_param"]) == "none" {
-		c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("VM %q: its record said it has a TPM before its boot order was changed and says it has none after it: switch its TPM 2.0 on again on SCP before starting it", string(st.Name)),
+		c.tr.Event(trace.Warn, "api.scp", fmt.Sprintf("VM %q: its record said it has a TPM before its boot order was changed and says it has none after it: switch its TPM 2.0 on again on SCP before starting it", st.Name),
 			trace.F{"server": serverID})
 	}
-	return desc, nil
+	return desc, &now, nil
 }
 
 // switchSeen reads the VM's record until it shows the edit of SwitchToDisk
@@ -151,13 +236,14 @@ func (c *Client) SwitchToDisk(ctx context.Context, serverID string, opt SwitchOp
 func (c *Client) switchSeen(ctx context.Context, serverID string, opt SwitchOptions) (seen bool, what string, err error) {
 	deadline := time.Now().Add(c.taskUnread())
 	for {
+		asked := time.Now()
 		if seen, what, err = c.switchShown(ctx, serverID, opt); seen {
 			return true, what, nil
 		}
 		if time.Now().After(deadline) {
 			return false, what, err
 		}
-		if serr := sleep(ctx, c.pollEvery); serr != nil {
+		if serr := sleep(ctx, askonce.Pause(c.pollEvery, time.Since(asked))); serr != nil {
 			return false, what, serr
 		}
 	}
@@ -183,15 +269,14 @@ func switchedIn(raw map[string]json.RawMessage, opt SwitchOptions) (bool, string
 	}
 	json.Unmarshal(raw["cdroms"], &drives)
 	var adv struct {
-		Order str             `json:"boot_order"`
-		VBlk  json.RawMessage `json:"use_vblk"`
+		Order str `json:"boot_order"`
 	}
 	json.Unmarshal(raw["advance_param"], &adv)
 	var disks []struct {
 		VirtIO json.RawMessage `json:"use_virtio"`
 	}
 	json.Unmarshal(raw["disks"], &disks)
-	bus := len(adv.VBlk) == 0 || truthy(adv.VBlk) != opt.KeepIDE
+	bus := true
 	for _, d := range disks {
 		bus = bus && (len(d.VirtIO) == 0 || truthy(d.VirtIO) != opt.KeepIDE)
 	}
@@ -213,19 +298,22 @@ func switchedIn(raw map[string]json.RawMessage, opt SwitchOptions) (bool, string
 	if !bus {
 		parts = append(parts, "the disks still on their old bus")
 	}
-	ok := len(full) == 0 && bus && (adv.Order == "" || string(adv.Order) == bootOrder(opt.cdFirst))
+	ok := len(full) == 0 && bus && (adv.Order == "" || string(adv.Order) == bootOrder(opt.CDFirst))
 	return ok, strings.Join(parts, ", ")
 }
 
 // biosType: advance_param.bios.bios_type of a server record ("" when the
 // record does not say).
-func biosType(raw map[string]json.RawMessage) string {
+func biosType(raw map[string]json.RawMessage) string { return recordBIOS(raw["advance_param"]) }
+
+// recordBIOS is biosType from the record's advance_param.
+func recordBIOS(param json.RawMessage) string {
 	var adv struct {
 		BIOS struct {
 			Type string `json:"bios_type"`
 		} `json:"bios"`
 	}
-	json.Unmarshal(raw["advance_param"], &adv)
+	json.Unmarshal(param, &adv)
 	return adv.BIOS.Type
 }
 
@@ -235,6 +323,41 @@ const (
 	displayCirrus = "cirrus"
 	displayStd    = "std"
 )
+
+// switchCards: the network cards for the edit of SwitchToDisk, all of them, where one gets
+// another model, address or network; nil: none does, or SCP's record has one that cannot be
+// sent back.
+func switchCards(raw map[string]json.RawMessage, opt SwitchOptions) []map[string]interface{} {
+	var row serverRow
+	if b, err := json.Marshal(raw); err != nil || json.Unmarshal(b, &row) != nil {
+		return nil
+	}
+	var out []map[string]interface{}
+	change := false
+	for i, cd := range row.server().Cards {
+		if opt.NICModel != "" && cd.Model != "" && !strings.EqualFold(cd.Model, opt.NICModel) {
+			cd.Model, change = opt.NICModel, true
+		}
+		if i < len(opt.MACs) && opt.MACs[i] != "" && !strings.EqualFold(cd.MAC, opt.MACs[i]) {
+			cd.MAC, change = strings.ToLower(opt.MACs[i]), true // it takes small letters only
+		}
+		if i < len(opt.Nets) && opt.Nets[i].Kind != "" && opt.Nets[i].Kind != "vpc" {
+			to := opt.Nets[i].Apply(cd)
+			if to.Connected = true; !cd.Connected || to.SwitchID != cd.SwitchID || to.PortID != "" && to.PortID != cd.PortID {
+				cd, change = to, true
+			}
+		}
+		n, err := cardBody(cd, true)
+		if err != nil {
+			return nil
+		}
+		out = append(out, n)
+	}
+	if !change {
+		return nil
+	}
+	return out
+}
 
 // switchBody builds the edit of SwitchToDisk from the record as read.
 func switchBody(raw map[string]json.RawMessage, opt SwitchOptions) (map[string]interface{}, error) {
@@ -279,7 +402,7 @@ func switchBody(raw map[string]json.RawMessage, opt SwitchOptions) (map[string]i
 	if len(cdroms) == 0 {
 		cdroms = append(cdroms, map[string]string{"id": cdromID})
 	}
-	adv := map[string]interface{}{"boot_order": bootOrder(opt.cdFirst), "boot_disk": first}
+	adv := map[string]interface{}{"boot_order": bootOrder(opt.CDFirst), "boot_disk": first}
 	// The firmware goes back as it was read: an edit of advance_param
 	// without it may make a UEFI VM BIOS (as HCI's edit does).
 	var was map[string]json.RawMessage

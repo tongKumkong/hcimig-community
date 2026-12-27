@@ -115,10 +115,18 @@ func TestRealKernelFreeSpace(t *testing.T) {
 				defer func() { fsmapRecs[k.fs] = recs }()
 				fsmapRecs[k.fs] = 1 + r.Intn(9) // each answer goes on where the last one ended
 			}
-			free := freeOn(filepath.Base(loop), func(f string, a ...interface{}) { lines = append(lines, fmt.Sprintf(f, a...)) })
+			disk := filepath.Base(loop)
+			free := freeOn(disk, func(f string, a ...interface{}) { lines = append(lines, fmt.Sprintf(f, a...)) })
 			t.Log(strings.Join(lines, "\n"))
-			if n := extentBytes(free); n < k.least {
+			n := extentBytes(free)
+			if n < k.least {
 				t.Errorf("only %s named as free", transfer.Human(n))
+			}
+			// What a person is told before the first copy is about that (freecount.go): XFS
+			// counts what it keeps for itself as used, and all of them count gaps that are
+			// shorter than a block of a copy: with the small files here up to a tenth of the disk.
+			if told := localFree([]string{disk, "sdnone"}); len(told) != 1 || told[disk] < n-size/8 || told[disk] > n+size/8 {
+				t.Errorf("told before the copy: %s free; the copy leaves out %s", transfer.Human(told[disk]), transfer.Human(n))
 			}
 			// As a power cut would leave it.
 			must(run("cp", img, dup))

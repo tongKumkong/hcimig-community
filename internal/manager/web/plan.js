@@ -90,7 +90,7 @@
       box.appendChild(el('p', { class: 'muted' }, t('pl.intro')));
       box.appendChild(el('div', { class: 'row' }, picker('plan-file', t('pl.up.pick'), '', 'primary'),
         x.up.busy ? el('span', { class: 'small muted', role: 'status' }, t('pl.up.reading', { name: x.up.name })) : null));
-      box.appendChild(el('p', { class: 'small muted' }, t('pl.up.kinds')));
+      box.appendChild(el('p', { class: 'small muted' }, U.tf('pl.up.kinds', { example: el('a', { href: '/ui/example-list.csv', download: 'example-list.csv', 'data-list-example': '' }, t('pl.up.example')) })));
       if (x.up.err) box.appendChild(el('p', { class: 'field-error server-text', role: 'alert', 'data-plan-refusal': '1' }, icon('alert'), x.up.err));
       if (x.err) box.appendChild(U.problem(t('pl.lists.err'), x.err.message, null, [button(t('act.retry'), { variant: 'secondary', size: 'sm', onClick: function () { return loadLists(true); } })]));
       else if (!x.lists) box.appendChild(U.skeleton(1, t('pl.lists.loading')));
@@ -130,7 +130,7 @@
         row(t('pl.f.disk'), disk.length ? disk.join(' · ') : t('pl.f.diskNone')),
         left.length ? row(t('pl.f.left'), left.join(' · ')) : null,
         row(t('pl.f.proof'), el('span', null, VERDICTS.map(function (v) { var n = (a.verdicts || {})[v[0]] || 0; return n ? el('span', { class: 'plan-count' }, U.badge(v[1], t('pl.v.' + v[0])), ' ' + n + ' ') : null; }))),
-        row(t('pl.f.route'), ROUTES.map(function (r) { var n = (a.routes || {})[r] || 0; return n ? t('pl.r.' + r, { n: n }) : ''; }).filter(Boolean).join(' · ') || '—')));
+        row(t('pl.f.route'), ROUTES.map(function (r) { var n = (a.routes || {})[r] || 0; return n ? tn('pl.r.' + r, n, { n: n }) : ''; }).filter(Boolean).join(' · ') || '—')));
       if ((a.systems || []).length) {
         box.appendChild(el('h3', { class: 'acct-k' }, t('pl.sys.title')));
         box.appendChild(el('div', { class: 'table-wrap' }, el('table', { class: 'table plan-table', 'data-plan-systems': String(a.systems.length) },
@@ -140,7 +140,7 @@
             return el('tr', null, el('td', { class: 'cell-name' }, s.system), el('td', null, U.badge(tone, tx('pl.v.', s.verdict))), el('td', null, String(s.machines)),
               el('td', { class: 'small' }, s.provisioned_mb ? mb(s.provisioned_mb) : '—'), el('td', { class: 'small muted server-text' }, s.note || ''));
           })))));
-        box.appendChild(el('p', { class: 'small muted' }, t('pl.sys.legend')));
+        box.appendChild(el('p', { class: 'small muted', 'data-plan-legend': '1' }, VERDICTS.filter(function (v) { return (a.verdicts || {})[v[0]] && HC.hasText('pl.v.' + v[0] + '.what'); }).map(function (v) { return t('pl.v.' + v[0] + '.what'); }).join(' ')));
       }
       if ((a.flags || []).length) {
         box.appendChild(el('h3', { class: 'acct-k' }, t('pl.flags.title')));
@@ -164,10 +164,15 @@
     function detail(it) {
       var parts = [];
       if (it.reason) parts.push(el('span', { class: 'server-text' }, it.reason));
+      if (it.off) parts.push(el('span', { 'data-plan-off': '1' }, t('setup.off')));
+      var gets = (it.addresses || []).filter(function (a) { return a.address; }).map(function (a) { return a.address; });
+      if (gets.length) parts.push(el('span', { 'data-plan-addr': gets.join(' ') }, t('addr.sum.set', { addrs: gets.join(', ') })));
       if ((it.changes || []).length) parts.push(el('span', { class: 'server-text' }, it.changes.join('; ')));
       (it.notes || []).forEach(function (n) { parts.push(el('span', { class: 'small muted server-text' }, n)); });
       return parts.length ? parts.map(function (p) { return el('div', null, p); }) : '';
     }
+    // would: what applying the list does, a sentence for what it adds and one for what it changes.
+    function would(cn) { return ['add', 'update'].filter(function (s) { return cn[s]; }).map(function (s) { return tn('pl.m.would.' + s, cn[s], { n: cn[s] }); }); }
     function previewBlock(p) {
       var x = X(), f = x.f, pre = x.pre, box = el('div', { class: 'plan-match', 'data-plan-match': f.conn || '' });
       var cs = conns();
@@ -183,14 +188,16 @@
       var cn = o.counts || {}, todo = (cn.add || 0) + (cn.update || 0);
       box.appendChild(el('p', { class: 'small muted', 'data-plan-listed': '1' }, t('pl.m.listed', { conn: o.connection, when: C.when(o.listed_at, Date.now()) }), ' ',
         button(t('pl.m.relist'), { variant: 'quiet', size: 'sm', icon: 'refresh', key: 'plan-relist', disabled: K.offline(), onClick: function () { return preview(true); } })));
-      // What an apply would do, in a sentence; then the states as filters.
-      box.appendChild(el('p', { 'data-plan-todo': String(todo) }, el('strong', null, todo ? t('pl.m.would', { add: cn.add || 0, update: cn.update || 0 }) : t('pl.m.nothing'))));
-      (o.waves || []).forEach(function (w) {
+      // What an apply would do, in a sentence; then the states as filters. One that was ordered says itself what it does,
+      // until the rows were matched again after it.
+      var ran = x.apply && x.apply.done && !x.apply.matched;
+      if (!ran) box.appendChild(el('p', { 'data-plan-todo': String(todo) }, el('strong', null, todo ? would(cn).join(' ') : t('pl.m.nothing'))));
+      (ran ? [] : o.waves || []).forEach(function (w) {
         box.appendChild(el('p', { class: 'small', 'data-plan-wave': w.name }, t(w.make ? 'pl.w.make' : w.exists ? 'pl.w.exists' : 'pl.w.missing', { wave: w.name, n: w.machines }),
           w.make && w.window_start ? ' ' + t('pl.w.window', { from: C.when(w.window_start, Date.now()), to: C.when(w.window_end, Date.now()) }) : '',
           w.note ? el('span', { class: 'muted server-text' }, ' ' + w.note) : null));
       });
-      (o.destinations || []).forEach(function (d) {
+      (ran ? [] : o.destinations || []).forEach(function (d) {
         box.appendChild(el('p', { class: 'small', 'data-plan-dest': d.destination }, t('pl.d.line', { dest: d.destination, n: d.machines, cpus: d.cpus, mem: mb(d.memory_mb), disk: mb(d.disk_mb) })));
       });
       var chip = function (s, n, label) {
@@ -223,8 +230,10 @@
       else if (K.can('jobs.create')) {
         if (ap && ap.err) box.appendChild(U.problem(t('pl.a.err'), ap.err, null, null));
         if (cn.add) box.appendChild(U.checkbox(f, 'start', t('pl.a.start'), t('pl.a.startHint'), { key: 'plan-start' }));
-        box.appendChild(el('div', { class: 'row' }, button(todo ? t('pl.a.do', { add: cn.add || 0, update: cn.update || 0 }) : t('pl.a.none'), { variant: 'primary', key: 'plan-apply', disabled: !todo || K.offline(), onClick: function () {
-          var lines = [t('pl.m.would', { add: cn.add || 0, update: cn.update || 0 })];
+        // Those that are switched off: their new VMs stay off too, unless this is ticked.
+        if (o.off) box.appendChild(el('div', { 'data-plan-off-n': String(o.off) }, U.checkbox(f, 'start_off', tn('inv.startOff', o.off, { n: o.off }), t('inv.startOffHint'), { key: 'plan-start-off' })));
+        box.appendChild(el('div', { class: 'row' }, button(todo ? t('pl.a.do', { what: ['add', 'update'].filter(function (s) { return cn[s]; }).map(function (s) { return t('pl.a.do.' + s, { n: cn[s] }); }).join(', ') }) : t('pl.a.none'), { variant: 'primary', key: 'plan-apply', disabled: !todo || K.offline(), onClick: function () {
+          var lines = would(cn);
           (o.waves || []).forEach(function (w) { if (w.make) lines.push(t('pl.w.make', { wave: w.name, n: w.machines })); });
           var skipped = (cn.refused || 0) + (cn.ambiguous || 0) + (cn.unmatched || 0);
           if (skipped) lines.push(tn('pl.a.skipped', skipped, { n: skipped }));
@@ -234,7 +243,9 @@
             var key = 'plan-' + p.id + '-' + p.version + '-' + Date.now().toString(36);
             var body = { connection: f.conn, key: key };
             // Ticked: the set-up of the Add page's batch, started at once.
-            if (f.start) body.setup = { interval_min: 60, auto_start: true, source_after: '', freeze: true, start_destination: true, path: 'auto' };
+            if (f.start) body.setup = { interval_min: 60, auto_start: true, source_after: '', freeze: true, start_destination: true, off_stays_off: true, path: 'auto' };
+            // Without a set-up of its own the manager's stands (plan.go, planSetup): this is that, with the new VMs of these started too.
+            if (o.off && f.start_off) { body.setup = body.setup || { freeze: true, start_destination: true, path: 'auto' }; delete body.setup.off_stays_off; }
             return K.api('/api/plans/' + enc(p.id) + '/apply', { method: 'POST', body: body }).then(function (r) {
               x.apply = { done: r, batch: null, conn: f.conn }; watch(x.apply); K.render();
             }, function (e) { x.apply = { err: e.message }; K.render(); });
@@ -246,14 +257,14 @@
     // watch: the batch that adds the machines, until it is over or the
     // person has left this page.
     function watch(ap) {
-      var id = ap.done && ap.done.batch;
-      if (!id) return;
+      var id = ap.done && ap.done.batch, match = function () { (preview() || Promise.resolve()).then(function () { ap.matched = true; K.requestRender(); }); };
+      if (!id) return match();
       var again = function () {
         if (X().apply !== ap || !/^#\/add\/list/.test(String(root.location.hash || ''))) return;
         K.api('/api/jobs/batch/' + enc(id)).then(function (b) {
           ap.batch = b; K.requestRender();
           if (b.state === 'running') root.setTimeout(again, 2000);
-          else preview();
+          else match();
         }, function () { root.setTimeout(again, 5000); });
       };
       again();
@@ -266,9 +277,8 @@
       if (b && b.refused) {
         var no = (b.items || []).filter(function (i) { return i.state === 'refused'; });
         lines.push(el('p', { class: 'small' }, tn('pl.done.refused', b.refused, { n: b.refused })),
-          el('ul', { class: 'dl-list small', 'data-plan-refused': String(no.length) }, no.slice(0, 20).map(function (i) { return el('li', { class: 'server-text' }, i.name + ': ' + C.managerText(i.reason)); }), no.length > 20 ? el('li', null, t('fl.more', { n: no.length - 20 })) : null));
+          U.refusals(no.map(function (i) { return { name: i.name, reason: i.reason }; }), { class: 'dl-list small', 'data-plan-refused': String(no.length) }));
       }
-      lines.push(el('p', { class: 'small muted' }, t('pl.done.next')));
       return U.callout(b && b.refused ? 'warn' : 'ok', t('pl.done.title'), lines, { role: 'status', actions: [U.linkButton(t('nav.machines'), K.hashWith('/machines', { view: 'table' }), { variant: 'secondary', size: 'sm', icon: 'lanes' })] });
     }
 

@@ -18,6 +18,7 @@ package manager
 // and says the same, so the machine cannot be cut over from it.
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -75,10 +76,7 @@ func (m *Manager) placesKept(n *Node, up time.Duration) {
 	if j == nil || j.DiskPlaces != nil || n.Machine == nil || j.State == "cutover" {
 		return
 	}
-	mc, all := jobMachine(j, n.Machine), n.Machine.Disks
-	if j.Plain && n.Machine.Plain != nil {
-		all = n.Machine.Plain.Disks
-	}
+	mc, all := jobMachine(j, n.Machine), everyDisk(n.Machine, j.Plain)
 	var ours []inventory.Disk
 	size := map[string]int64{}
 	for _, d := range mc.Disks {
@@ -124,7 +122,7 @@ func (m *Manager) placesKept(n *Node, up time.Duration) {
 // migration's and has one of these names now gets the one that this left free.
 // mc is not changed.
 func disksAsNamed(mc *inventory.Machine, places map[string]string) *inventory.Machine {
-	now := inventory.NamesNow(places, mc.Disks)
+	now := inventory.NamesNow(places, everyDisk(mc, false))
 	if now == nil {
 		return mc
 	}
@@ -151,7 +149,7 @@ func disksAsNamed(mc *inventory.Machine, places map[string]string) *inventory.Ma
 		return disks
 	}
 	c := *mc
-	c.Disks = named(mc.Disks)
+	c.Disks, c.USBDisks = named(mc.Disks), named(mc.USBDisks)
 	c.Sets = append([]inventory.DiskSet(nil), mc.Sets...)
 	for i, s := range c.Sets {
 		c.Sets[i].Disks = append([]string(nil), s.Disks...)
@@ -161,7 +159,7 @@ func disksAsNamed(mc *inventory.Machine, places map[string]string) *inventory.Ma
 	}
 	if mc.Plain != nil {
 		c.Plain = mc.Plain.Clone()
-		c.Plain.Disks = named(c.Plain.Disks)
+		c.Plain.Disks, c.Plain.USBDisks = named(c.Plain.Disks), named(c.Plain.USBDisks)
 		c.Plain.Dropped = append([]string(nil), mc.Plain.Dropped...)
 		for i, n := range c.Plain.Dropped {
 			c.Plain.Dropped[i] = name(n)
@@ -181,7 +179,7 @@ func (m *Manager) diskSetFitsAgain(j *Job, src *Node, mc *inventory.Machine) {
 	}
 	var now []inventory.Disk
 	for _, d := range mc.Disks {
-		if len(j.Disks) > 0 && !contains(j.Disks, d.Name) {
+		if !j.copied(d.Name) {
 			continue
 		}
 		now = append(now, d)
@@ -196,6 +194,43 @@ func (m *Manager) diskSetFitsAgain(j *Job, src *Node, mc *inventory.Machine) {
 	j.Detail = fits
 	j.logStep(trace.Info, "source.disk-set", trace.PhOK, "the source's disks are the ones the earlier copies read again: copy again (nothing was copied since the refusal)", nil)
 	m.save()
+}
+
+// disksMisfit: why the next copy of j would be refused for the disks that its
+// source has now, by the source's last description ("": it would not, or that
+// is not known): other disks than the copies read, or one that was made larger
+// than what the new VM has for it. A final copy would be refused when the
+// source is off already. m.mu held.
+func (m *Manager) disksMisfit(j *Job) string {
+	src, rcv := m.Nodes[j.SourceNode], m.Nodes[j.Receiver]
+	if src == nil || src.Machine == nil || len(src.Machine.Disks) == 0 || len(j.SrcDisks) == 0 {
+		return ""
+	}
+	disks := j.newVMDisks(src.Machine)
+	var copied []inventory.Disk
+	for _, d := range disks {
+		if j.copied(d.Name) {
+			copied = append(copied, d)
+		}
+	}
+	// Where only their number is held to, which disk is which is seen by the copy.
+	names := diskNamesHold(src) && transfer.DisksNamed(j.SrcDisks)
+	if what := transfer.DiskSetChange(j.SrcDisks, copied, names); what != "" && (names || len(copied) != len(j.SrcDisks)) {
+		return transfer.DiskSetChanged + " (" + what + "), so nothing is copied. Put the disks back as they were. If the change is meant, remove this machine and add it again, so that its new VM is made for the disks the source has now"
+	}
+	if rcv == nil || len(rcv.DiskMB) < len(disks) {
+		return ""
+	}
+	need := make([]int64, len(disks))
+	for i, d := range disks {
+		need[i] = d.Size >> 20 // as the new VM says it: whole MiB
+	}
+	_, _, none := transfer.PlaceDisks(need, rcv.DiskMB)
+	if none < 0 {
+		return ""
+	}
+	return fmt.Sprintf("disk %s of the source has grown to %s and fits on no disk of the new VM any more, so it is not copied. Shut the new VM down, make its disk for it at least %d GiB and start it again: it starts from the hcimig image, and the next copy compares everything",
+		disks[none].Name, transfer.Human(disks[none].Size), (disks[none].Size+1<<30-1)>>30)
 }
 
 // diskSetOf is the set a pass read: what the sender says it sent, or, from a

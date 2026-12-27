@@ -43,7 +43,9 @@ import (
 	"sync"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -65,6 +67,11 @@ type Client struct {
 	// wait: how long a question that HCI does not answer is asked again
 	// (lost.go); 0 for one a person waits for in the console.
 	wait time.Duration
+	// known: the settings of the VM that one run of orders works on (known.go).
+	known *known
+	// share: which of the lists that creations share serve this client (shared.go); nil: HCI
+	// is asked.
+	share askonce.Rule
 }
 
 // SetTrace sets the logger that receives one debug event per API call.
@@ -239,6 +246,9 @@ func (c *Client) callS(method, path string, form url.Values, out interface{}) (i
 	if method != "GET" {
 		return one()
 	}
+	if c.share != nil && shareable[path] {
+		return c.shareList(path, form, out, func(raw *json.RawMessage) error { out = raw; _, _, err := c.ask(one); return err })
+	}
 	return c.ask(one)
 }
 
@@ -267,7 +277,9 @@ func (c *Client) recorded(method, path string, do func() (int, string, error)) (
 		lvl, msg := trace.Debug, fmt.Sprintf("HCI %s %s -> %d (%dms)", method, path, status, time.Since(start).Milliseconds())
 		if err != nil {
 			lvl, msg = trace.Warn, msg+": "+err.Error()
-			f["error"] = err.Error()
+			if f["error"] = err.Error(); method == "GET" && VMGone(err) {
+				lvl = trace.Debug // whether the VM is there is what was asked
+			}
 		}
 		c.tr.Event(lvl, "api.hci", msg, f)
 	}
@@ -485,9 +497,8 @@ func (c *Client) task(upid string, timeout time.Duration) error {
 		}
 		f := trace.F{"upid": upid, "action": action, "state": state, "process": p, "hci_message": msg, "dur_ms": time.Since(start).Milliseconds()}
 		if err != nil {
-			if h := platformHint(err.Error()); h != "" {
+			if text, h := whatToDo(err.Error()); h != "" {
 				f["hint"] = h
-				text := fmt.Sprintf("%s. What to do: %s", strings.TrimRight(strings.TrimSpace(err.Error()), "."), h)
 				switch {
 				case refused(err):
 					err = &Refused{Msg: text}
@@ -502,11 +513,10 @@ func (c *Client) task(upid string, timeout time.Duration) error {
 		return err
 	}
 	for {
-		var raw struct {
-			Process looseInt `json:"process"`
-			Message string   `json:"message"`
-		}
-		if err := c.call("GET", "/vapi/json/log/process", url.Values{"upid": {upid}}, &raw); err != nil {
+		asked := time.Now()
+		at100, said, err := c.taskNow(upid)
+		pause := askonce.Pause(taskPoll, time.Since(asked))
+		if err != nil {
 			if errors.As(err, new(*SignInRefused)) {
 				return done("unknown", 0, "", err)
 			}
@@ -521,7 +531,7 @@ func (c *Client) task(upid string, timeout time.Duration) error {
 				c.tr.Event(trace.Info, "api.hci", fmt.Sprintf("HCI does not answer how its task stands (%v): asked again for up to %s", err, limit), nil)
 			}
 			if time.Since(mute) < limit {
-				time.Sleep(taskPoll)
+				time.Sleep(pause)
 				continue
 			}
 			return done("unknown", 0, "", &unanswered{err: fmt.Errorf("HCI does not say how its task stands: %w", err), sent: true})
@@ -533,11 +543,11 @@ func (c *Client) task(upid string, timeout time.Duration) error {
 		p := struct {
 			Process int
 			Message string
-		}{int(raw.Process), raw.Message}
+		}{at100, said}
 		switch {
 		case p.Process >= 100:
 			return done("finished", p.Process, p.Message, nil)
-		case p.Process == -1 || p.Process < -2:
+		case taskFailed(p.Process):
 			return done("failed", p.Process, p.Message, &Refused{Msg: strings.TrimSpace(p.Message)})
 		}
 		if p.Process != at {
@@ -557,8 +567,29 @@ func (c *Client) task(upid string, timeout time.Duration) error {
 			c.tr.Log(trace.Event{Level: trace.Debug, Step: "api.hci", Ph: trace.PhProgress, Msg: fmt.Sprintf("HCI task %s at %d%%", upid, p.Process),
 				F: trace.F{"upid": upid, "process": p.Process, "hci_message": p.Message}})
 		}
-		time.Sleep(taskPoll)
+		time.Sleep(pause)
 	}
+}
+
+// taskNow asks HCI once how far a task is: 100 when it has ended, less while it
+// runs (taskFailed: it has not done it), and what HCI says of it.
+func (c *Client) taskNow(upid string) (process int, said string, err error) {
+	var raw struct {
+		Process looseInt `json:"process"`
+		Message string   `json:"message"`
+	}
+	err = c.call("GET", "/vapi/json/log/process", url.Values{"upid": {upid}}, &raw)
+	return int(raw.Process), raw.Message, err
+}
+
+func taskFailed(process int) bool { return process == -1 || process < -2 }
+
+// whatToDo is what HCI said with what to do about it (h), where that is known.
+func whatToDo(said string) (text, h string) {
+	if h = platformHint(said); h == "" {
+		return said, ""
+	}
+	return fmt.Sprintf("%s. What to do: %s", strings.TrimRight(strings.TrimSpace(said), "."), h), h
 }
 
 // looseInt is a number HCI sends sometimes as a number and sometimes as
@@ -692,7 +723,7 @@ func (c *Client) oneNode(s *storage) string {
 
 func (c *Client) storages() ([]storage, error) {
 	var s []storage
-	err := c.call("GET", "/vapi/extjs/vtpstorage/storagetree", url.Values{"lt256g_not_display": {"1"}}, &s)
+	err := c.call("GET", pathStorages, url.Values{"lt256g_not_display": {"1"}}, &s)
 	return s, err
 }
 
@@ -731,7 +762,7 @@ type storagePolicy struct {
 
 // policies lists the storage policies of a datastore.
 func (c *Client) policies(storageID string) (ps []storagePolicy, err error) {
-	err = c.call("GET", "/vapi/json/vapimain/storage_policy/policy_list", url.Values{"storage_id": {storageID}}, &ps)
+	err = c.call("GET", pathPolicies, url.Values{"storage_id": {storageID}}, &ps)
 	return ps, err
 }
 
@@ -793,7 +824,7 @@ func (c *Client) switches() ([]netLink, error) {
 	var out struct {
 		Links []netLink `json:"vm_links"`
 	}
-	if err := c.call("GET", "/vapi/extjs/network/v1.0/assembly-line/vm-iface", url.Values{"node_id": {"cluster"}}, &out); err != nil {
+	if err := c.call("GET", pathSwitches, url.Values{"node_id": {"cluster"}}, &out); err != nil {
 		return nil, err
 	}
 	var sw []netLink
@@ -848,7 +879,7 @@ func (c *Client) pickNetwork(want string) (*network, error) {
 	var ev struct {
 		List []struct{ ID, Name string } `json:"evswitches"`
 	}
-	if err := c.call("GET", "/vapi/extjs/network/v1.0/evswitches", nil, &ev); err != nil {
+	if err := c.call("GET", pathEdges, nil, &ev); err != nil {
 		return nil, fmt.Errorf("listing virtual switches: %w", err)
 	}
 	var vg struct {
@@ -859,7 +890,7 @@ func (c *Client) pickNetwork(want string) (*network, error) {
 			Default looseInt `json:"default"`
 		} `json:"vlan_groups"`
 	}
-	if err := c.call("GET", "/vapi/extjs/network/v1.1/vlan-groups", nil, &vg); err != nil {
+	if err := c.call("GET", pathGroups, nil, &vg); err != nil {
 		return nil, fmt.Errorf("listing port groups: %w", err)
 	}
 	edge, group := want, ""
@@ -924,7 +955,7 @@ func (c *Client) findISO(storageID, name string, own bool, size int64) (string, 
 			Size json.RawMessage `json:"size"`
 		} `json:"isos"`
 	}
-	if err := c.call("GET", "/vapi/json/vtpstorage/isolist", url.Values{"vm_storeid": {storageID}}, &stores); err != nil {
+	if err := c.call("GET", pathImages, url.Values{"vm_storeid": {storageID}}, &stores); err != nil {
 		return "", fmt.Errorf("listing ISO images: %w", err)
 	}
 	elsewhere := ""
@@ -1150,7 +1181,7 @@ func (d *driver) siteImage() (img *dest.Image, auto bool, err error) {
 		if err != nil {
 			return nil, true, fmt.Errorf("the manager's boot image is not available: %v", err)
 		}
-		return img, true, nil
+		return img.For(d.p), true, nil
 	}
 	if name == "" {
 		name = "hcimig-site.iso"
@@ -1168,6 +1199,29 @@ func (d *driver) siteImage() (img *dest.Image, auto bool, err error) {
 // nobody has to copy an ISO anywhere. upload=false only looks.
 func (d *driver) isoRef(c *Client, st *storage, upload bool) (string, error) {
 	ref, _, err := d.ensureImage(c, st, upload, nil)
+	return ref, err
+}
+
+// newVMsISO is isoRef for a new VM, which says when it has to wait for an
+// upload (dest.VMSpec.ImageUp).
+func (d *driver) newVMsISO(c *Client, st *storage, upload bool, up func(percent int)) (string, error) {
+	if up == nil {
+		return d.isoRef(c, st, upload)
+	}
+	last := -1
+	ref, _, err := d.ensureImage(c, st, upload, func(sent, total int64) {
+		p := 0
+		if total > 0 {
+			p = int(sent * 100 / total)
+		}
+		if p != last {
+			last = p
+			up(p)
+		}
+	})
+	if last >= 0 {
+		up(-1)
+	}
 	return ref, err
 }
 
@@ -1209,6 +1263,9 @@ func (d *driver) ensureImage(c *Client, st *storage, upload bool, progress func(
 		res.State = "missing"
 		return byPath, res, nil // it is uploaded when the destination is checked or the first VM is created
 	}
+	if progress != nil {
+		progress(0, size) // also of another caller's upload, which is waited for
+	}
 	unlock := uploadLock(c.base, st.ID, name)
 	defer unlock()
 	if uploaded.has(c.base, st.ID, name) { // another caller uploaded it meanwhile
@@ -1237,6 +1294,7 @@ func (d *driver) PrepareImage(progress func(sent, total int64)) (*ImageResult, e
 	if err != nil {
 		return nil, err
 	}
+	c = c.sharing(askonce.Room) // the check has often just read the lists
 	st, err := c.pickStorage(d.p["storage"])
 	if err != nil {
 		return nil, err
@@ -1342,21 +1400,19 @@ func (cfg Config) UEFI() bool {
 	return s != ""
 }
 
-func (c *Client) config(vmid string) (Config, error) {
-	var cfg Config
-	err := c.call("GET", "/vapi/extjs/cluster/vm/"+vmid+"/config", nil, &cfg)
-	return cfg, err
-}
-
 // Status returns stopped, running, ...
 func (c *Client) Status(vmid string) (string, error) {
 	var s struct {
 		Status string `json:"status"`
 		Tmp    string `json:"tmp_status"`
+		Node   string `json:"running_node"`
 	}
 	err := c.call("GET", "/vapi/json/cluster/vm/"+vmid+"/vm_status", nil, &s)
 	if s.Tmp != "" {
 		return s.Status + "/" + s.Tmp, err
+	}
+	if err == nil {
+		c.sawPower(vmid, s.Status, s.Node)
 	}
 	return s.Status, err
 }
@@ -1380,9 +1436,9 @@ func (c *Client) waitStatus(vmid, want string, timeout time.Duration) error {
 			if err != nil {
 				return fmt.Errorf("HCI does not say whether the VM is %s: %w", want, err)
 			}
-			return fmt.Errorf("VM is %q after %s, expected %q", s, timeout, want)
+			return &notYet{s, want, timeout}
 		}
-		time.Sleep(statusPoll)
+		time.Sleep(askonce.Pause(statusPoll, time.Since(asked)))
 		if silent(err) && away < outageWait {
 			if away == 0 || back {
 				back = false
@@ -1468,21 +1524,30 @@ func scalar(v interface{}) (string, bool) {
 // settings it was made from, and HCI refuses one that is out of date).
 func (c *Client) edit(vmid string, changes map[string]string) error {
 	c = c.patiently()
+	before := c.recalls(vmid)
 	cfg, err := c.config(vmid)
 	if err != nil {
 		return err
 	}
 	wasUEFI := cfg.UEFI()
 	for try := 1; ; try++ {
+		c.learn(vmid, nil)
 		err := c.editOnce(vmid, cfg, wasUEFI, changes)
 		if err == nil {
 			break
+		}
+		if before && refused(err) {
+			before = false
+			if now, other := c.changedSince(vmid, cfg); other {
+				cfg, wasUEFI, try = now, now.UEFI(), 0
+				continue
+			}
 		}
 		if refused(err) && try == 1 || errors.As(err, new(*SignInRefused)) {
 			return err
 		}
 		look := func() (bool, error) {
-			now, e := c.config(vmid)
+			now, e := c.configNow(vmid)
 			if e != nil {
 				return false, e
 			}
@@ -1506,9 +1571,12 @@ func (c *Client) edit(vmid string, changes map[string]string) error {
 	if v, ok := changes["uefi_bios"]; ok {
 		want = v == "1"
 	}
-	after, err := c.config(vmid)
+	after, err := c.configNow(vmid)
 	if err != nil {
 		return fmt.Errorf("the change was made, but the VM's settings could not be read back to check its firmware: %w", err)
+	}
+	if yes, sure := shows(after, changes); sure && !yes {
+		c.learn(vmid, nil) // whoever looks for the change asks HCI again
 	}
 	if after.UEFI() != want {
 		name := func(u bool) string {
@@ -1530,7 +1598,7 @@ func (c *Client) editOnce(vmid string, cfg Config, wasUEFI bool, changes map[str
 	if len(more) == 0 || !refused(err) {
 		return err
 	}
-	now, e := c.config(vmid)
+	now, e := c.configNow(vmid)
 	if e != nil || fmt.Sprint(now["digest"]) != fmt.Sprint(cfg["digest"]) {
 		return err // somebody else changed the VM meanwhile, which HCI refuses too
 	}
@@ -1549,6 +1617,9 @@ func (c *Client) sendEdit(vmid string, cfg Config, wasUEFI bool, changes map[str
 		if s, ok := scalar(cfg[k]); ok {
 			f.Set(k, s)
 		}
+	}
+	if cfg.disksOn() == onVirtIO && f.Get("use_vblk") == "no" {
+		f.Set("use_vblk", "yes") // the "no" that HCI shows would move them to IDE
 	}
 	// A UEFI VM is reported without uefi_bios, and an edit without it turned
 	// the VM into a BIOS one: the first UEFI guest cut over on the lab came
@@ -1608,7 +1679,11 @@ func (c *Client) sendEdit(vmid string, cfg Config, wasUEFI bool, changes map[str
 		f.Set(k, v)
 	}
 	for k, v := range changes {
-		f.Set(k, v)
+		if f.Set(k, v); v == "" && isSlot(k, "net") { // the card goes: it is left out
+			f.Del(k)
+			f.Del("ip_" + k)
+			f.Del("ip6_" + k)
+		}
 	}
 	sort.Strings(more)
 	pf := describeParams(f)
@@ -1730,10 +1805,10 @@ func (d *driver) SetTrace(l *trace.Logger) {
 }
 
 // New builds the driver. Parameters: url, storage, storage_policy, network
-// ("Switch" or "Switch/port group"), iso (file name in the HCI image
-// library), thumbprint. The login comes from the manager connection
-// (_user/_pass, memory only) or from the environment variables named in
-// user_env / pass_env.
+// ("Switch" or "Switch/port group"), copy_network, copy_range, copy_gateway
+// (dest.CopyNet), iso (file name in the HCI image library), thumbprint. The
+// login comes from the manager connection (_user/_pass, memory only) or from
+// the environment variables named in user_env / pass_env.
 func New(p map[string]string) (dest.Driver, error) {
 	if p["url"] == "" {
 		return nil, errors.New("the HCI destination needs its address (url)")
@@ -1773,7 +1848,9 @@ type plan struct {
 	// cards: a network of its own per card (the "networks" parameter, one
 	// line per card; an empty line or a missing one: net).
 	cards []*network
-	iso   string
+	// copy: the network of one more card while the VM copies (copycard.go), or nil.
+	copy *network
+	iso  string
 }
 
 func (d *driver) plan(spec *dest.VMSpec, upload bool) (*Client, *plan, error) {
@@ -1781,33 +1858,49 @@ func (d *driver) plan(spec *dest.VMSpec, upload bool) (*Client, *plan, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	p := &plan{}
-	if p.st, err = c.pickStorage(d.p["storage"]); err != nil {
+	c, began := c.sharing(askonce.Lists), time.Now()
+	p, err := d.planOn(c, spec)
+	if err != nil && !silent(err) && c.oldLists("", began) {
+		p, err = d.planOn(c, spec) // what was missing may be there since
+	}
+	if err != nil {
 		return nil, nil, err
 	}
+	if p.iso, err = d.newVMsISO(c, p.st, upload, spec.ImageUp); err != nil {
+		c.oldLists(pathImages, time.Now())
+		return nil, nil, err
+	}
+	return c, p, nil
+}
+
+func (d *driver) planOn(c *Client, spec *dest.VMSpec) (p *plan, err error) {
+	p = &plan{}
+	if p.st, err = c.pickStorage(d.p["storage"]); err != nil {
+		return nil, err
+	}
 	if why := c.oneNode(p.st); why != "" {
-		return nil, nil, errors.New(why + ". Choose a datastore that every node uses, for this machine or in its destination")
+		return nil, errors.New(why + ". Choose a datastore that every node uses, for this machine or in its destination")
 	}
 	if spec.DiskBus == "ide" && len(spec.DiskMB) > ideDisks {
-		return nil, nil, fmt.Errorf("this machine has %d disks and its new VM is asked for with IDE disks (disk_bus=ide): on HCI a VM with IDE disks shows its system only %d of them (IDE has four places and the CD drive takes one). Leave disk_bus out: the disks are then VirtIO while they are copied", len(spec.DiskMB), ideDisks)
+		return nil, fmt.Errorf("this machine has %d disks and its new VM is asked for with IDE disks (disk_bus=ide): on HCI a VM with IDE disks shows its system only %d of them (IDE has four places and the CD drive takes one). Leave disk_bus out: the disks are then VirtIO while they are copied", len(spec.DiskMB), ideDisks)
 	}
 	need := int64(0)
 	for _, mb := range spec.DiskMB {
 		need += mb << 20
 	}
 	if p.st.Free > 0 && float64(need) > float64(p.st.Free) {
-		return nil, nil, fmt.Errorf("datastore %s has %.0f GB free but the disks need up to %d GB", p.st.Name, float64(p.st.Free)/(1<<30), need>>30)
+		return nil, fmt.Errorf("datastore %s has %.0f GB free but the disks need up to %d GB", p.st.Name, float64(p.st.Free)/(1<<30), need>>30)
 	}
 	ps, err := c.policies(p.st.ID)
 	if p.policy, err = p.st.policy(ps, err, d.p["storage_policy"]); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	// Before anything is made: a system whose programs do not run on any
 	// CPU model of this cluster would be copied for nothing. A model set in
 	// the destination is the operator's word: the VM is made, and it is said.
 	if cpu := c.cpuFor(d.p["cpu"], spec.CPULevel); cpu.From != "destination" && cpu.lacks(spec.CPULevel) {
 		has := dest.CPULevelText(spec.CPULevel)
-		return nil, nil, fmt.Errorf("this system does not start on this cluster: it needs a processor with %s, and no CPU model that has it runs on every node (new VMs get %s; every node runs: %s). Choose a destination whose nodes all run a newer model. To make the VM here all the same, name a CPU model in the destination's settings (parameter cpu)",
+		return nil, fmt.Errorf("this system does not start on this cluster: it needs a processor with %s, and no CPU model that has it runs on every node (new VMs get %s; every node runs: %s). Choose a destination whose nodes all run a newer model. To make the VM here all the same, name a CPU model in the destination's settings (parameter cpu)",
 			has, cpu.Model, strings.Join(cpu.Supported, ", "))
 	}
 	want := d.p["network"]
@@ -1837,25 +1930,25 @@ func (d *driver) plan(spec *dest.VMSpec, upload bool) (*Client, *plan, error) {
 		}
 		n, err := pick(name)
 		if err != nil {
-			return nil, nil, fmt.Errorf("card %d: %w", i+1, err)
+			return nil, fmt.Errorf("card %d: %w", i+1, err)
 		}
 		p.cards = append(p.cards, n)
 	}
 	if needDefault {
 		if want == "" {
-			return nil, nil, errors.New("choose the virtual switch the new VM connects to (network: \"Switch\" or \"Switch/port group\")")
+			return nil, errors.New("choose the virtual switch the new VM connects to (network: \"Switch\" or \"Switch/port group\")")
 		}
 		if p.net, err = pick(want); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	if p.iso, err = d.isoRef(c, p.st, upload); err != nil {
-		return nil, nil, err
+	if p.copy, err = d.copyNet(c); err != nil {
+		return nil, err
 	}
 	if len(spec.DiskMB) > 3 && spec.DiskBus == "ide" {
-		return nil, nil, fmt.Errorf("%d disks: more than 3 disks on the IDE bus has not been tested on HCI; migrate the boot disk first and add the others afterwards, or set disk_bus", len(spec.DiskMB))
+		return nil, fmt.Errorf("%d disks: more than 3 disks on the IDE bus has not been tested on HCI; migrate the boot disk first and add the others afterwards, or set disk_bus", len(spec.DiskMB))
 	}
-	return c, p, nil
+	return p, nil
 }
 
 // Check verifies everything Create needs, without creating anything.
@@ -1887,16 +1980,36 @@ func (d *driver) Create(spec *dest.VMSpec) (*dest.VM, error) {
 	if err != nil {
 		return nil, err
 	}
-	return d.createVM(c, p, spec)
+	vm, err := d.createVM(c, p, spec)
+	if err != nil {
+		c.oldLists("", time.Now())
+	} else {
+		c.sawPower(vm.ID, "stopped", "") // as HCI makes it
+	}
+	return vm, err
 }
 
 // createVM makes the VM of spec as planned (also the test VM of the deep
 // check, with p.iso an empty CD drive and p.net nil for no network card).
 func (d *driver) createVM(c *Client, p *plan, spec *dest.VMSpec) (*dest.VM, error) {
+	spec = dest.WithEvenCores(spec)
+	netOf := func(i int) *network {
+		if i < len(p.cards) && p.cards[i] != nil {
+			return p.cards[i]
+		}
+		return p.net
+	}
+	cards, own := len(spec.NICs), p.copy == nil
+	for i, n := range spec.NICs { // a card of its own on the network for the copies is enough
+		own = own || n.Connect && *netOf(i) == *p.copy
+	}
+	if !own {
+		cards++
+	}
 	var gen []string
-	if len(spec.NICs) > 0 {
+	if cards > 0 {
 		var err error
-		if gen, err = c.macs(len(spec.NICs)); err != nil {
+		if gen, err = c.macs(cards); err != nil {
 			return nil, fmt.Errorf("generating MAC addresses: %w", err)
 		}
 	}
@@ -2006,15 +2119,17 @@ func (d *driver) createVM(c *Client, p *plan, spec *dest.VMSpec) (*dest.VM, erro
 		if !n.Connect {
 			connect = "off"
 		}
-		k := fmt.Sprintf("net%d", i)
-		net := p.net
-		if i < len(p.cards) && p.cards[i] != nil {
-			net = p.cards[i]
+		for k, v := range newCard(fmt.Sprintf("net%d", i), netOf(i), model, mac, connect) {
+			f.Set(k, v)
 		}
-		f.Set(k, net.nicValue(model, mac, connect))
-		f.Set("ip_"+k, k+"="+mac+",ip=,mask=,gateway=,dns1=,dns2=")
-		f.Set("ip6_"+k, k+"="+mac+",ipv6=,prefixlen=,gateway=,dns1=,dns2=")
 		vm.MACs = append(vm.MACs, strings.ToLower(mac))
+	}
+	if !own {
+		mac := gen[cards-1]
+		for k, v := range newCard(fmt.Sprintf("net%d", cards-1), p.copy, dest.CopyNICModel, mac, "on") {
+			f.Set(k, v)
+		}
+		vm.CopyMAC = strings.ToLower(mac)
 	}
 	pf := describeParams(f)
 	pf["cpu_from"] = cpu.From // destination | cluster | nodes | fallback (vcpu.go)
@@ -2030,7 +2145,7 @@ func (d *driver) createVM(c *Client, p *plan, spec *dest.VMSpec) (*dest.VM, erro
 	// more, without what its no may be about.
 	again := func(why string) {
 		d.tl.Event(trace.Info, "provision.create", fmt.Sprintf("HCI did not take the new VM (%v): asked once more, %s", err, why), trace.F{"error": err.Error()})
-		vm.ID = ""
+		vm.ID, vm.Task = "", ""
 		asked()
 		upid, err = c.orderVM(vm, f, spec.DiskMB, asked)
 	}
@@ -2108,6 +2223,11 @@ var makeStill = 10 * time.Minute
 // error with vm.ID set: HCI may have kept a part of it, or is still at work on
 // it (dest.ErrStillMaking).
 func (c *Client) orderVM(vm *dest.VM, f url.Values, diskMB []int64, asked func()) (upid string, err error) {
+	defer func() {
+		if err == nil {
+			vm.Task = "" // it is made
+		}
+	}()
 	err = c.call("POST", "/vapi/extjs/cluster/qemu/create", f, &upid)
 	if refused(err) || errors.As(err, new(*SignInRefused)) {
 		return "", err
@@ -2122,6 +2242,7 @@ func (c *Client) orderVM(vm *dest.VM, f url.Values, diskMB []int64, asked func()
 	if vm.ID == "" {
 		return "", fmt.Errorf("HCI accepted the request but did not say which VM it created (%s)", upid)
 	}
+	vm.Task = upid
 	asked()
 	err = c.task(upid, makeStill+dest.DiskTime(diskMB))
 	if lost(err) {
@@ -2131,7 +2252,7 @@ func (c *Client) orderVM(vm *dest.VM, f url.Values, diskMB []int64, asked func()
 			c.foundDone(fmt.Sprintf("the creation of VM %q (%s)", vm.Name, vm.ID), err)
 			return upid, nil
 		}
-		err = &stillMaking{fmt.Errorf("HCI has not finished the new VM: %v: the VM that HCI has made by then is looked for first, and used when it is complete", err)}
+		err = &stillMaking{fmt.Errorf("HCI has not finished the new VM: %v. Look at that task in HCI, and create the VM again when it has ended: what HCI has made by then is used when it is complete", err)}
 	}
 	return upid, err
 }
@@ -2142,10 +2263,8 @@ func (d *driver) BootImage(vm *dest.VM, spec *dest.VMSpec) error {
 	if err != nil {
 		return err
 	}
-	if s, _ := c.Status(vm.ID); powerIs(s, "running") {
-		return nil // also while HCI is busy with it for a moment (LoadTools)
-	}
-	return c.powerTo(vm.ID, "start", "running", 3*time.Minute)
+	defer func() { c.oldLists(pathNodes, time.Now()) }() // it takes its share of a node
+	return c.PowerOn(vm.ID, 3*time.Minute)
 }
 
 // How long LoadTools waits for a running VM that HCI is busy with.
@@ -2212,16 +2331,19 @@ func (d *driver) ToolsRunning(vm *dest.VM) (bool, error) {
 // BootDisk powers the VM off, empties the CD drive, makes disk 1 the first
 // boot device and optionally starts it.
 func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
+	o.CPUs = dest.EvenCores(o.CPUs)
 	start := o.Start
 	c, err := d.patient()
 	if err != nil {
 		return err
 	}
-	if s, _ := c.Status(vm.ID); s != "stopped" {
-		if err := c.powerTo(vm.ID, "stop", "stopped", 3*time.Minute); err != nil {
-			return fmt.Errorf("powering off: %w", err)
-		}
+	if o.Runs {
+		c.sawPower(vm.ID, "running", "") // its boot image has just reported in
 	}
+	if err := c.PowerOff(vm.ID, 3*time.Minute); err != nil {
+		return fmt.Errorf("powering off: %w", err)
+	}
+	c = c.Remembering(vm.ID)
 	// The disk type of the migrated system is set here whatever it was
 	// during the copy. HCI keeps the disk's name (ide0) and presents it as
 	// VirtIO: the boot loader then reads it at full speed; on emulated IDE
@@ -2290,7 +2412,26 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 		}
 	}
 	vm.IDEKept, vm.DiskNote, vm.DiskHint, vm.NICModel, vm.NICNote = false, "", "", "", ""
-	err = c.edit(vm.ID, change)
+	var all map[string]string
+	var what []string
+	var was Config // the settings before all of it was done in one
+	if cfg, cerr := c.config(vm.ID); cerr == nil {
+		if all, what = atOnce(cfg, vm, o, change); all != nil {
+			was = cfg
+		}
+	}
+	if all != nil {
+		if err = c.edit(vm.ID, all); err != nil {
+			was = nil
+		}
+		if refused(err) && !aboutVirtio(err) {
+			d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("HCI did not take the switch of VM %s to its own disk in one with the rest (%s): %v. Each is ordered by itself", vm.ID, strings.Join(what, ", "), err), trace.F{"vmid": vm.ID, "error": err.Error()})
+			all = nil
+		}
+	}
+	if all == nil {
+		err = c.edit(vm.ID, change)
+	}
 	if refused(err) && !aboutVirtio(err) {
 		// Refused for something else, which may be of the moment (the VM is
 		// locked by another task): asked once more.
@@ -2352,12 +2493,12 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 			if got, ok := scalar(cfg["use_vblk"]); ok && got != "yes" {
 				gt, _ := scalar(cfg["ostype"])
 				tools, _ := scalar(cfg["vtool_installed"])
-				if strings.HasPrefix(gt, "w") && tools != "1" {
+				if strings.HasPrefix(gt, "w") && tools != "1" && cfg.disksOn() != onIDE {
 					vm.DiskHint = "the VM's disks are VirtIO. Until HCI's tools are installed in this Windows, HCI shows \"Support VirtIO\" as off for it all the same: do not save a change to this VM's settings on HCI before the tools are installed (the guest tools line of this machine says when), because HCI then moves its disks to IDE and takes VirtIO back only after the tools are in"
 					d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.DiskHint), trace.F{"vmid": vm.ID, "use_vblk_shown": got, "ostype": gt, "vtool_installed": tools, "os_installed_before": instWas})
 				} else {
 					vm.IDEKept = true
-					vm.DiskNote = "HCI kept the disk on emulated IDE although VirtIO was asked for and the system carries the VirtIO disk driver. It starts all the same, slowly. Power it off once and turn on \"Support VirtIO\" in the VM's advanced settings on HCI"
+					vm.DiskNote = "HCI kept the disk on emulated IDE although VirtIO was asked for and the system carries the VirtIO disk driver. It starts slowly there, or does not find its disk. Power it off once and turn on \"Support VirtIO\" in the VM's advanced settings on HCI"
 					d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s (\"Support VirtIO\" reads %q, guest type %s)", vm.ID, vm.DiskNote, got, gt),
 						trace.F{"vmid": vm.ID, "use_vblk": got, "ostype": gt, "vtool_installed": tools, "os_installed_before": instWas})
 					o.Virtio = false
@@ -2372,7 +2513,7 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 		keepBus = "yes"
 	}
 	if o.Virtio {
-		d.tl.Infof("disk of VM %s set to VirtIO (the guest carries the driver). If it ever fails to find its disk, turn off \"Support VirtIO\" in the VM's advanced settings on HCI.", vm.ID)
+		d.tl.Infof("disk of VM %s set to VirtIO (the guest carries the driver).", vm.ID)
 	} else if change["use_vblk"] == "yes" {
 		// said above
 	} else {
@@ -2389,8 +2530,11 @@ func (d *driver) BootDisk(vm *dest.VM, o dest.BootOptions) error {
 		d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("VM %s: display adapter set to Standard VGA (it was Cirrus). With Cirrus, HCI's UEFI firmware leaves a system no memory below 1 MB and some systems do not start", vm.ID),
 			trace.F{"vmid": vm.ID, "display": displayUEFI, "display_was": displayWas})
 	}
-	d.nicModels(c, vm, o.NICModel, keepBus)
-	d.sourceMACs(c, vm, o.MACs, keepBus)
+	d.copyCardOut(c, vm, keepBus, "boot.switch-to-disk")
+	d.nicModels(c, vm, o.NICModel, was, keepBus)
+	d.sourceMACs(c, vm, o.MACs, was, keepBus)
+	d.sourceUUID(c, vm, o.UUID, keepBus)
+	d.sourceSerials(c, vm, o.DiskSerials, keepBus)
 	// The boot image carries a credential (the new VMs' key): the migrated
 	// system must never see it. Confirmed out of every CD drive before the
 	// system first starts, emptied again if not; else nothing is started.
@@ -2458,14 +2602,13 @@ func netSlots(cfg Config) []string {
 }
 
 // nicModels gives the powered-off VM's network cards the model the
-// migrated system gets (BootOptions.NICModel), in an edit of its own after
-// the one that switched the VM to its disk, as the MAC addresses are
-// (sourceMACs): that edit stays what it always was. Each card keeps its
-// address, network and connect state. Read back. A refusal never stops
+// migrated system gets (BootOptions.NICModel), unless atOnce did (was: the
+// settings before that). Each card keeps its address, network and connect
+// state. Read back. A refusal never stops
 // the cutover: the system starts, and the record says what to set by hand
 // (a system without the VirtIO network driver has no network on a VirtIO
 // card).
-func (d *driver) nicModels(c *Client, vm *dest.VM, model, keepBus string) {
+func (d *driver) nicModels(c *Client, vm *dest.VM, model string, was Config, keepBus string) {
 	if model == "" {
 		return
 	}
@@ -2475,27 +2618,26 @@ func (d *driver) nicModels(c *Client, vm *dest.VM, model, keepBus string) {
 		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.NICNote), trace.F{"vmid": vm.ID, "nic_model": model, "error": err.Error()})
 		return
 	}
-	slots := netSlots(cfg)
-	ch := map[string]string{}
-	was := ""
-	for _, k := range slots {
-		cur := cfg[k].(string)
-		if m := cardModelOf(cur); m != "" && m != model {
-			ch[k], was = cardModel(cur, model), m
-		}
-	}
+	ch, had := cardModels(cfg, model)
 	vm.NICModel = model
+	set := func(cards int, had string) {
+		d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("network cards of VM %s set to %s (they were %s while the boot image copied)", vm.ID, model, had),
+			trace.F{"vmid": vm.ID, "nic_model": model, "nic_model_was": had, "cards": cards})
+	}
 	if len(ch) == 0 {
-		return // made with that model (the copy's VirtIO, for a system with the driver)
+		if done, had := cardModels(was, model); len(done) > 0 {
+			set(len(done), had)
+		} // else made with that model (the copy's VirtIO, for a system with the driver)
+		return
 	}
 	ch["use_vblk"] = keepBus // see BootDisk's read-back
 	if err := c.edit(vm.ID, ch); err != nil {
-		vm.NICModel = was
-		vm.NICNote = fmt.Sprintf("HCI did not change the network cards to %s (%v): they stay %s. Set the model of each card to %s on HCI (edit the VM, network card; keep its MAC address) before the system is used", model, err, was, model)
+		vm.NICModel = had
+		vm.NICNote = fmt.Sprintf("HCI did not change the network cards to %s (%v): they stay %s. Set the model of each card to %s on HCI (edit the VM, network card; keep its MAC address) before the system is used", model, err, had, model)
 		if !refused(err) {
-			vm.NICNote = fmt.Sprintf("whether HCI set the network cards to %s is not known (%v). Look at the model of each card on HCI (edit the VM, network card) before the system is used: it must be %s, not %s", model, err, model, was)
+			vm.NICNote = fmt.Sprintf("whether HCI set the network cards to %s is not known (%v). Look at the model of each card on HCI (edit the VM, network card) before the system is used: it must be %s, not %s", model, err, model, had)
 		}
-		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.NICNote), trace.F{"vmid": vm.ID, "nic_model": model, "nic_model_was": was, "error": err.Error()})
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.NICNote), trace.F{"vmid": vm.ID, "nic_model": model, "nic_model_was": had, "error": err.Error()})
 		return
 	}
 	if cfg2, err := c.config(vm.ID); err == nil {
@@ -2512,8 +2654,7 @@ func (d *driver) nicModels(c *Client, vm *dest.VM, model, keepBus string) {
 			return
 		}
 	}
-	d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("network cards of VM %s set to %s (they were %s while the boot image copied)", vm.ID, model, was),
-		trace.F{"vmid": vm.ID, "nic_model": model, "nic_model_was": was, "cards": len(ch) - 1})
+	set(len(ch)-1, had)
 }
 
 // cardConnect returns a network card's setting (model=MAC,key=value,...)
@@ -2561,8 +2702,9 @@ func (d *driver) SetCards(vm *dest.VM, on bool, only []string) ([]string, error)
 			return nil, nil, nil, err
 		}
 		ch, slots := map[string]string{}, []string(nil)
+		extra := copySlot(cfg, vm) // left in by HCI, and none of the system's
 		for _, k := range netSlots(cfg) {
-			if s := cfg[k].(string); (len(pick) == 0 || pick[k]) && strings.Contains(s, "connect=off") == on {
+			if s := cfg[k].(string); k != extra && (len(pick) == 0 || pick[k]) && strings.Contains(s, "connect=off") == on {
 				ch[k], slots = cardConnect(s, on), append(slots, k)
 			}
 		}
@@ -2638,12 +2780,12 @@ func (d *driver) imageOut(c *Client, vm *dest.VM, keepBus string) error {
 }
 
 // sourceMACs gives the powered-off VM's network cards the source's MAC
-// addresses (a job that keeps them), in an edit of its own after the one
-// that switched the VM to its disk, so that edit stays what it always was.
+// addresses (a job that keeps them), unless atOnce did: was are the settings
+// before that.
 // Should HCI refuse the addresses, the record says what to set by hand:
 // a VM that starts with other addresses can be corrected, a cutover that
 // stops at this point cannot go on.
-func (d *driver) sourceMACs(c *Client, vm *dest.VM, want []string, keepBus string) {
+func (d *driver) sourceMACs(c *Client, vm *dest.VM, want []string, was Config, keepBus string) {
 	if len(want) == 0 {
 		return
 	}
@@ -2651,12 +2793,13 @@ func (d *driver) sourceMACs(c *Client, vm *dest.VM, want []string, keepBus strin
 	var macs map[string]string
 	var said []string
 	if err == nil {
-		if macs, said = macChanges(cfg, want); len(macs) == 0 {
+		if macs, said = macChanges(cfg, want); len(macs) > 0 {
+			// With the disk type named: see BootDisk's read-back.
+			macs["use_vblk"] = keepBus
+			err = c.edit(vm.ID, macs)
+		} else if _, said = macChanges(was, want); len(said) == 0 {
 			return // the cards have them already (a VM created with them)
 		}
-		// With the disk type named: see BootDisk's read-back.
-		macs["use_vblk"] = keepBus
-		err = c.edit(vm.ID, macs)
 	}
 	if err != nil {
 		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("HCI did not accept the source's MAC addresses for the new VM (%v): the VM keeps the addresses HCI gave it. "+
@@ -2665,6 +2808,137 @@ func (d *driver) sourceMACs(c *Client, vm *dest.VM, want []string, keepBus strin
 		return
 	}
 	d.tl.Infof("network cards of VM %s given the source's MAC addresses (%s)", vm.ID, strings.Join(said, "; "))
+}
+
+// GivesHardwareID: HCI changes the id of a VM that is off (dest.HardwareIDGiver).
+func (d *driver) GivesHardwareID() bool { return true }
+
+// sourceUUID gives the powered-off VM the hardware id of its source, unless atOnce did. HCI
+// takes one for a stopped VM, and its system then shows it (the
+// lab, HCI 6.12, 2026-12-06). Read back: a program whose licence hangs on it must not be
+// told that it is there when it is not. A VM that an earlier switch gave it, and that is
+// not to have it any more (the source stays on now), gets its own back.
+func (d *driver) sourceUUID(c *Client, vm *dest.VM, want, keepBus string) {
+	given := vm.GivenUUID
+	want, back := uuidFor(vm, want)
+	vm.GivenUUID, vm.UUIDNote = "", ""
+	if want == "" {
+		return
+	}
+	read := func() (string, error) {
+		cfg, err := c.config(vm.ID)
+		id, _ := scalar(cfg["uuid"])
+		return id, err
+	}
+	was, err := read()
+	if err == nil && !strings.EqualFold(was, want) {
+		if vm.OwnUUID == "" {
+			vm.OwnUUID = was
+		}
+		if err = c.edit(vm.ID, map[string]string{"uuid": want, "use_uuid": "1", "use_vblk": keepBus}); err == nil {
+			var now string
+			if now, err = read(); err == nil && !strings.EqualFold(now, want) {
+				err = fmt.Errorf("it still shows %s", now)
+			}
+		}
+	}
+	if back {
+		if err != nil {
+			vm.GivenUUID = given
+			d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s still has the hardware id of its source: HCI did not give it its own back (%v)", vm.ID, err), trace.F{"vmid": vm.ID, "uuid": want, "error": err.Error()})
+			return
+		}
+		d.tl.Infof("VM %s has its own hardware id again (%s)", vm.ID, want)
+		return
+	}
+	if err != nil {
+		vm.UUIDNote = fmt.Sprintf("HCI did not give the new VM the hardware id of its source (%v): it has one of its own", err)
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: %s", vm.ID, vm.UUIDNote), trace.F{"vmid": vm.ID, "uuid": want, "error": err.Error()})
+		return
+	}
+	vm.GivenUUID = want
+	d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("VM %s has the hardware id of its source (%s)", vm.ID, want), trace.F{"vmid": vm.ID, "uuid": want, "uuid_was": vm.OwnUUID})
+}
+
+// sourceSerials gives the disks of the powered-off VM the serial numbers of the source's
+// disks, unless atOnce did. HCI takes "serial=" in a disk's line,
+// keeps it and starts the VM with it (the lab, HCI 6.12, 2026-12-26); without one it shows
+// the system "<VM id>-<number of the disk>". Read back. A disk that an earlier switch gave
+// one, and that is to have none any more, gets HCI's again.
+func (d *driver) sourceSerials(c *Client, vm *dest.VM, want []string, keepBus string) {
+	want = serialsFor(vm, want)
+	vm.DiskSerials = nil
+	if len(want) == 0 {
+		return
+	}
+	cfg, err := c.config(vm.ID)
+	if err == nil {
+		if change := serialLines(cfg, want); len(change) > 0 {
+			change["use_vblk"] = keepBus
+			if err = c.edit(vm.ID, change); err == nil {
+				cfg, err = c.config(vm.ID)
+			}
+		}
+	}
+	has, said, missing := make([]string, len(want)), []string(nil), []string(nil)
+	for i, slot := range diskSlots(len(want)) {
+		line, _ := cfg[slot].(string)
+		switch now := serialOf(line); {
+		case want[i] == "":
+		case err == nil && now == want[i]:
+			has[i] = now
+			said = append(said, fmt.Sprintf("disk %d: %s", i+1, now))
+		default:
+			missing = append(missing, fmt.Sprintf("disk %d: %s", i+1, want[i]))
+		}
+	}
+	if len(said) > 0 {
+		vm.DiskSerials = has
+		d.tl.Event(trace.Info, "boot.switch-to-disk", fmt.Sprintf("VM %s: its disks have the serial numbers of the source's disks (%s)", vm.ID, strings.Join(said, "; ")), trace.F{"vmid": vm.ID, "serials": has})
+	}
+	if len(missing) > 0 {
+		if err == nil {
+			err = errors.New("it does not show them")
+		}
+		d.tl.Event(trace.Warn, "boot.switch-to-disk", fmt.Sprintf("VM %s: HCI did not give its disks the serial numbers of the source's disks (%s): %v", vm.ID, strings.Join(missing, "; "), err), trace.F{"vmid": vm.ID, "missing": missing, "error": err.Error()})
+	}
+}
+
+// serialLines: the lines of the disks that get another serial number, want[i] for the i-th
+// disk ("" for HCI's own).
+func serialLines(cfg Config, want []string) map[string]string {
+	out := map[string]string{}
+	for i, slot := range diskSlots(len(want)) {
+		cur, _ := cfg[slot].(string)
+		if cur == "" || strings.Contains(cur, "media=cdrom") || serialOf(cur) == want[i] {
+			continue
+		}
+		line, _ := diskBack(cur, true)
+		keep := []string{}
+		for _, p := range strings.Split(line, ",") {
+			if !strings.HasPrefix(p, "serial=") {
+				keep = append(keep, p)
+			}
+		}
+		if want[i] != "" {
+			keep = append(keep, "serial="+want[i])
+		}
+		out[slot] = strings.Join(keep, ",")
+	}
+	return out
+}
+
+// serialOf: the serial number that a disk's line gives it; "" for HCI's own.
+func serialOf(line string) string {
+	for _, p := range strings.Split(line, ",") {
+		if p == "" || strings.HasPrefix(p, "id=") { // from here on HCI tells of the disk
+			break
+		}
+		if v := strings.TrimPrefix(p, "serial="); v != p {
+			return v
+		}
+	}
+	return ""
 }
 
 // wantedMACs is said when there is something, else the bare list.
@@ -2715,6 +2989,10 @@ func (d *driver) Reimage(vm *dest.VM) error {
 	if err != nil {
 		return err
 	}
+	copyNet, err := d.copyNet(c)
+	if err != nil {
+		return err
+	}
 	sp := d.tl.Step("provision.reimage", trace.F{"vmid": vm.ID, "iso": iso})
 	if err := c.PowerOff(vm.ID, 3*time.Minute); err != nil {
 		return sp.End(fmt.Errorf("powering off: %v", err))
@@ -2743,9 +3021,17 @@ func (d *driver) Reimage(vm *dest.VM) error {
 	for k, v := range own {
 		more[k] = v
 	}
-	on := 0
+	// So does its hardware id.
+	if id, _ := scalar(cfg["uuid"]); vm.OwnUUID != "" && !strings.EqualFold(id, vm.OwnUUID) {
+		more["uuid"], more["use_uuid"] = vm.OwnUUID, "1"
+	}
+	// And the serial numbers of its disks.
+	for k, v := range serialLines(cfg, make([]string, len(vm.DiskSerials))) {
+		more[k] = v
+	}
+	on, extra := 0, copySlot(cfg, vm)
 	for k, v := range cfg {
-		if s, ok := v.(string); !ok || !isSlot(k, "net") {
+		if s, ok := v.(string); !ok || !isSlot(k, "net") || k == extra {
 			continue
 		} else if strings.Contains(s, "connect=off") {
 			connected = append(connected, k)
@@ -2766,6 +3052,12 @@ func (d *driver) Reimage(vm *dest.VM) error {
 	sort.Strings(connected)
 	if err := c.setCDAndBoot(vm.ID, "ide2", iso, "dc", more); err != nil {
 		return sp.End(fmt.Errorf("putting the current boot image into the CD drive: %v (the VM is powered off: start it on HCI, or try again)", err))
+	}
+	vm.DiskSerials = nil
+	d.copyCardIn(c, vm, copyNet, "yes", "provision.reimage")
+	if vm.GivenUUID = ""; more["uuid"] != "" {
+		sp.Set("uuid", vm.OwnUUID)
+		d.tl.Infof("VM %s has its own hardware id again while it runs the boot image (%s)", vm.ID, vm.OwnUUID)
 	}
 	if len(macs) > 0 {
 		sp.Set("macs", macs)
@@ -2851,6 +3143,9 @@ func (d *driver) Remove(vm *dest.VM) error {
 		return err
 	}
 	sp := d.tl.Step("provision.remove", trace.F{"vmid": vm.ID})
+	if _, err := c.Status(vm.ID); VMGone(err) {
+		return sp.End(notHere(err)) // somebody deleted it on HCI
+	}
 	if err := c.PowerOff(vm.ID, 3*time.Minute); err != nil {
 		return sp.End(fmt.Errorf("powering off: %v", err))
 	}
@@ -2910,10 +3205,7 @@ func (d *driver) Start(vm *dest.VM) error {
 		return err
 	}
 	sp := d.tl.Step("power.dest-on", trace.F{"vmid": vm.ID})
-	if s, _ := c.Status(vm.ID); powerIs(s, "running") {
-		return sp.End(nil) // a second try after a start that did go through
-	}
-	return sp.End(c.powerTo(vm.ID, "start", "running", 3*time.Minute))
+	return sp.End(c.PowerOn(vm.ID, 3*time.Minute)) // nothing after a start that did go through
 }
 
 // ---------------------------------------------------------------------------
@@ -2925,7 +3217,45 @@ type Options struct {
 	Storages []Choice `json:"storages"`
 	Networks []string `json:"networks"` // edges ("Edge", "Edge/port group"), then virtual switches
 	Switches []string `json:"switches"` // the virtual switches among Networks, for grouping in a picker
-	ISOs     []string `json:"isos"`
+	// Carries: what a network of an edge hands to a card. HCI says nothing of a virtual switch.
+	Carries map[string]*inventory.Carries `json:"carries,omitempty"`
+	ISOs    []string                      `json:"isos"`
+}
+
+type edgeSwitch struct{ ID, Name string }
+
+// vlanGroup is a port group of an edge.
+type vlanGroup struct {
+	Name    string   `json:"name"`
+	EvsID   string   `json:"evs_id"`
+	Default looseInt `json:"default"`
+	Type    string   `json:"type"` // access | trunk
+	// VLANs: ["100"], or ["all"]; PVID: the VLAN of a trunk's frames without a number.
+	VLANs json.RawMessage `json:"vlan_range"`
+	PVID  looseInt        `json:"pvid"`
+}
+
+// edgeNets: the networks of the edges as they are chosen, "Edge" (its default port group) and
+// "Edge/port group", and what those hand to a card.
+func edgeNets(edges []edgeSwitch, groups []vlanGroup) (names []string, carries map[string]*inventory.Carries) {
+	carries = map[string]*inventory.Carries{}
+	for _, e := range edges {
+		for _, g := range groups {
+			if g.EvsID != e.ID {
+				continue
+			}
+			n := e.Name
+			if g.Default != 1 {
+				n += "/" + g.Name
+			}
+			names = append(names, n)
+			if k := inventory.PortGroupCarries(g.Name, g.Type, strings.Trim(strings.ReplaceAll(string(g.VLANs), `"`, ""), "[]"), int(g.PVID)); k != nil {
+				carries[n] = k
+			}
+		}
+	}
+	sort.Strings(names)
+	return names, carries
 }
 
 // Choice is a datastore.
@@ -2981,30 +3311,14 @@ func (c *Client) Options() (*Options, error) {
 		}
 	}
 	var ev struct {
-		List []struct{ ID, Name string } `json:"evswitches"`
+		List []edgeSwitch `json:"evswitches"`
 	}
 	var vg struct {
-		List []struct {
-			Name    string   `json:"name"`
-			EvsID   string   `json:"evs_id"`
-			Default looseInt `json:"default"`
-		} `json:"vlan_groups"`
+		List []vlanGroup `json:"vlan_groups"`
 	}
-	c.call("GET", "/vapi/extjs/network/v1.0/evswitches", nil, &ev)
-	c.call("GET", "/vapi/extjs/network/v1.1/vlan-groups", nil, &vg)
-	for _, e := range ev.List {
-		for _, g := range vg.List {
-			if g.EvsID != e.ID {
-				continue
-			}
-			if g.Default == 1 {
-				o.Networks = append(o.Networks, e.Name)
-			} else {
-				o.Networks = append(o.Networks, e.Name+"/"+g.Name)
-			}
-		}
-	}
-	sort.Strings(o.Networks)
+	c.call("GET", pathEdges, nil, &ev)
+	c.call("GET", pathGroups, nil, &vg)
+	o.Networks, o.Carries = edgeNets(ev.List, vg.List)
 	// Virtual switches after the edges, by the name people see. Two switches
 	// with the same visible name are listed by their full names.
 	if sw, err := c.switches(); err == nil {
@@ -3031,7 +3345,7 @@ func (c *Client) Options() (*Options, error) {
 				Name string `json:"name"`
 			} `json:"isos"`
 		}
-		c.call("GET", "/vapi/json/vtpstorage/isolist", url.Values{"vm_storeid": {shared}}, &stores)
+		c.call("GET", pathImages, url.Values{"vm_storeid": {shared}}, &stores)
 		for _, s := range stores {
 			if s.Access != 1 {
 				continue

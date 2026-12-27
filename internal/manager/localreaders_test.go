@@ -15,6 +15,7 @@ import (
 // TestMain: started by the manager as a reader (attachVM), this program
 // notes its start and ends as HCIMIG_TEST_READER says.
 func TestMain(mt *testing.M) {
+	platAsked = false // platanswer_test.go
 	if how := os.Getenv("HCIMIG_TEST_READER"); how != "" && os.Getenv(ReaderEnv) == "manager" {
 		if f, err := os.OpenFile(os.Getenv("HCIMIG_TEST_STARTS"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
 			fmt.Fprintln(f, time.Now().UnixMilli())
@@ -27,6 +28,9 @@ func TestMain(mt *testing.M) {
 		case "refused":
 			fmt.Fprintln(os.Stderr, collector.RefusedMark+": Cannot complete login due to an incorrect user name or password.")
 			os.Exit(1)
+		case "gone":
+			fmt.Fprintln(os.Stderr, collector.GoneMark+": it has no VM with the id vm-1")
+			os.Exit(1)
 		case "killed":
 			p, _ := os.FindProcess(os.Getpid())
 			p.Kill()
@@ -37,6 +41,7 @@ func TestMain(mt *testing.M) {
 	// ones that are about that wait set it themselves.
 	AgentWordWait = 2 * time.Second
 	startAgain = []time.Duration{time.Millisecond}
+	lookHolds = false
 	os.Exit(mt.Run())
 }
 
@@ -172,6 +177,36 @@ func TestTheManagersOwnReaderLeavesARefusedSignInAlone(t *testing.T) {
 	startsReach(t, starts, 3)
 }
 
+// The platform does not have the VM any more: its reader is started again less and
+// less often, up to once an hour. A copy that is to start does not wait for that.
+func TestTheReaderOfAVMThatIsGoneIsLeftAlone(t *testing.T) {
+	m, _ := testManager(t)
+	starts := localReaderRig(t, m, "gone")
+	m.ResumeLocal("")
+	at := startsReach(t, starts, 6)
+	if last := at[5] - at[4]; last < 800 {
+		t.Fatalf("the fifth pause is %d ms, want 800: more than any other reader waits", last)
+	}
+	time.Sleep(250 * time.Millisecond) // readerPauseMax has passed; it waits 1600 ms
+	src := &Node{ID: "n1", Kind: "agent", Name: "web01", Conn: "vc-lr", VMRef: "vm-1"}
+	m.mu.Lock()
+	started, off := m.readerBack(src)
+	m.readerBack(src) // once
+	said := m.ownReaderOff(src)
+	m.mu.Unlock()
+	if started+off != "" || !strings.Contains(said, "starts it again by itself") {
+		t.Errorf("%q %q %q", started, off, said)
+	}
+	at = startsReach(t, starts, 7)
+	if g := at[6] - at[5]; g > 1500 {
+		t.Errorf("a copy that was to start waited %d ms", g)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := len(starts()); n != 7 {
+		t.Errorf("%d starts, want 7", n)
+	}
+}
+
 // A reader that was killed says so, and so does the copy it ran, which said
 // only that the connection was lost.
 func TestAKilledReaderIsNamed(t *testing.T) {
@@ -185,7 +220,7 @@ func TestAKilledReaderIsNamed(t *testing.T) {
 	if err := m.startPass(j, false); err != nil {
 		t.Fatal(err)
 	}
-	m.readerEnrolled(src, "192.0.2.77")
+	m.readerEnrolled(src, "192.0.2.77", false)
 	if !strings.Contains(j.Detail, collector.KilledWords) || j.RetryAt == nil {
 		t.Fatalf("retry at %v: %s", j.RetryAt, j.Detail)
 	}

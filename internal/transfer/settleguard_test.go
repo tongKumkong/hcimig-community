@@ -105,7 +105,7 @@ func TestPlaceUnreadableInTheRounds(t *testing.T) {
 		if IsUnreadable(err) == accept || accept && err != nil {
 			t.Fatalf("accepted %v: %v", accept, err)
 		}
-		if res.Disks[0].ReadErrors != 1 || !accept && !strings.Contains(err.Error(), "disk 0 at 40960") {
+		if res.Disks[0].ReadErrors != 1 || !accept && !strings.Contains(err.Error(), "sda at 40960") {
 			t.Fatalf("accepted %v: %d place(s) counted, %v", accept, res.Disks[0].ReadErrors, err)
 		}
 	}

@@ -1,7 +1,6 @@
 package manager
 
 import (
-	"encoding/json"
 	"net"
 	"strings"
 
@@ -121,27 +120,20 @@ type cardAddr struct {
 	CIDR string `json:"cidr,omitempty"`
 	GW   string `json:"gw,omitempty"`
 	DHCP bool   `json:"dhcp,omitempty"`
-}
-
-// cardAddrs: the cards of a job that goes to an SCP tenant, in order, as
-// JSON; "" when no card is on a VPC subnet. Without it a Windows got the
-// source's fixed address back on a subnet that had given its card another
-// one, and nothing reached it until the platform's tools were installed
-// (the lab, 2026-12-14). m.mu held.
-func (m *Manager) cardAddrs(j *Job) string {
-	out, known := m.cardAddrList(j)
-	if !known {
-		return ""
-	}
-	b, err := json.Marshal(out)
-	if err != nil {
-		return ""
-	}
-	return string(b)
+	// Set: a person chose IP: it is written into the copied system, with DNS where
+	// some were given. Was: the addresses the source's card has. Tenant: the
+	// platform's tools set the address of the card's subnet as well (newaddr.go).
+	Set    bool   `json:"set,omitempty"`
+	DNS    string `json:"dns,omitempty"`
+	Was    string `json:"was,omitempty"`
+	Tenant bool   `json:"tenant,omitempty"`
 }
 
 // cardAddrList: one entry per card of a job that goes to an SCP tenant;
-// known is false when nothing is known of any of them. m.mu held.
+// known is false when nothing is known of any of them. Without it a Windows got
+// the source's fixed address back on a subnet that had given its card another
+// one, and nothing reached it until the platform's tools were installed (the
+// lab, 2026-12-14). m.mu held.
 func (m *Manager) cardAddrList(j *Job) ([]cardAddr, bool) {
 	t := j.Target
 	if t == nil || t.SCP == "" {
@@ -171,6 +163,16 @@ func (m *Manager) onlyTenant(j *Job) bool {
 		}
 	}
 	return len(cards) > 0
+}
+
+// tenantGives: addr was chosen for a card that goes to a subnet of an SCP tenant.
+func tenantGives(j *Job, addr string) bool {
+	for i := 0; j.Target != nil && i < len(j.Target.Cards); i++ {
+		if j.inTenant(i) && j.Target.Cards[i].IP == addr {
+			return true
+		}
+	}
+	return false
 }
 
 // tenantAway: every card of the new VM goes to a subnet of an SCP tenant

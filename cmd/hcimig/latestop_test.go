@@ -268,7 +268,7 @@ func TestServicesRunUntilLittleIsLeft(t *testing.T) {
 	var err error
 	done := make(chan struct{})
 	go func() { defer close(done); res, err = r.final(ctl, manager.Command{MomentWait: true}) }()
-	r.waitSaid("waits with its own")
+	r.waitSaid("waits for its turn")
 	time.Sleep(20 * time.Millisecond)
 	if got := r.calls(); got != "" || !r.runs() {
 		t.Fatalf("before its turn: %s", got)
@@ -428,7 +428,7 @@ func TestStopOfACopyThatStopsServices(t *testing.T) {
 	done := make(chan error, 1)
 	run := func() { _, err := r.final(ctl, manager.Command{MomentWait: true}); done <- err }
 	go run()
-	r.waitSaid("waits with its own")
+	r.waitSaid("waits for its turn")
 	ctl.abort()
 	if err := <-done; err == nil || err.Error() != errStopped.Error() || r.calls() != "" {
 		t.Fatalf("stopped while it waits: %v, services: %s", err, r.calls())
@@ -549,7 +549,7 @@ func TestServicesThatAreStoppedFirstWaitForTheTurn(t *testing.T) {
 	ctl, done := newPassCtl("job1", 3), make(chan error, 1)
 	ctl.turn = make(chan struct{})
 	go func() { _, err := r.final(ctl, manager.Command{FinalID: "f1"}); done <- err }()
-	r.waitSaid("waits with its own")
+	r.waitSaid("waits for its turn")
 	if got := r.calls(); got != "" {
 		t.Errorf("before the turn: %s", got)
 	}

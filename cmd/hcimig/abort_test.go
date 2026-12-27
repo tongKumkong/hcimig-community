@@ -170,6 +170,26 @@ func randImage(t *testing.T, dir string, size int) string {
 	return p
 }
 
+// A copy without a manager (agent --target, and "Send this machine's disks" of the
+// boot image) has nobody who could stop it, so no passCtl. One that fails says why,
+// and lets go of its source, as with a manager.
+func TestACopyWithoutAManagerSaysWhyItFailed(t *testing.T) {
+	tl := trace.New(trace.Options{Node: "t", Role: "source", Stderr: io.Discard})
+	trace.SetDefault(tl)
+	dir := t.TempDir()
+	f := &fakeSource{img: randImage(t, dir, 2<<20)}
+	small := e2eReceiver(t, filepath.Join(dir, "out.img"), 1<<20, "job1", "tok-direct-0123456789")
+	for n, c := range []struct{ to, why string }{{closedPort(t), "giving up after 1 attempts"}, {small, "no destination disk is large enough"}} {
+		_, err := runPass(tl.With("job1", 0), f.pass(), c.to, "job1", "tok-direct-0123456789", false, nil, (&agentFlags{blockKB: 256, workers: 2}).sendOptions(nil), 0, nil)
+		if err == nil || !strings.Contains(err.Error(), c.why) || strings.Contains(err.Error(), "in the console") {
+			t.Errorf("not %q, or it speaks of a console that is not there: %v", c.why, err)
+		}
+		if held, done := atomic.LoadInt32(&f.held), atomic.LoadInt32(&f.cleanups); held != 0 || int(done) != n+1 {
+			t.Errorf("the source is held: %d, was let go of %d times", held, done)
+		}
+	}
+}
+
 // TestAbortReleasesTheSource: stopped while the snapshot is being made,
 // stopped during the transfer, and a read that hangs: each time the source
 // is released exactly once and the pass ends as stopped.
@@ -221,6 +241,7 @@ func TestAbortReleasesTheSource(t *testing.T) {
 type fakeMgr struct {
 	mu      sync.Mutex
 	reports []manager.Report
+	answer  string // to each of them, set before the first; "": it is taken, and nothing else
 }
 
 func newFakeMgr(t *testing.T) (*fakeMgr, *mgrClient) {
@@ -235,7 +256,7 @@ func newFakeMgr(t *testing.T) (*fakeMgr, *mgrClient) {
 		fm.mu.Lock()
 		fm.reports = append(fm.reports, rep)
 		fm.mu.Unlock()
-		io.WriteString(w, `{"ok":true}`)
+		io.WriteString(w, firstNonEmpty(fm.answer, `{"ok":true}`))
 	})
 	srv := &http.Server{Handler: mux, TLSConfig: proto.ServerTLS(cert)}
 	go srv.Serve(tls.NewListener(ln, srv.TLSConfig))

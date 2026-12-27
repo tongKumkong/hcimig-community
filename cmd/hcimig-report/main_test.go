@@ -17,8 +17,8 @@ import (
 )
 
 type got struct {
-	n          int
-	auth, body string
+	n                int
+	auth, body, time string
 }
 
 func manager(t *testing.T, code int, g *got, maxTLS uint16) (*httptest.Server, string) {
@@ -27,6 +27,7 @@ func manager(t *testing.T, code int, g *got, maxTLS uint16) (*httptest.Server, s
 		b, _ := io.ReadAll(r.Body)
 		g.n++
 		g.auth, g.body = r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"), string(b)
+		g.time = r.Header.Get("X-Hcimig-Time")
 		w.WriteHeader(code)
 	}))
 	s.TLS = &tls.Config{MinVersion: tls.VersionTLS10, MaxVersion: maxTLS}
@@ -60,6 +61,9 @@ func TestSent(t *testing.T) {
 	rc, out := send(t, "job=j1\r\ntoken=c0de\r\nurl="+s.URL+"\r\nfp=00 "+fp+"\r\nlimit=5\r\n")
 	if rc != sent || g.auth != "POST /api/tools-report HcimigTools c0de" || g.body != `{"event":"ok"}` {
 		t.Fatalf("rc %d, got %+v, output %q", rc, g, out)
+	}
+	if at, err := time.Parse(time.RFC3339Nano, g.time); err != nil || time.Since(at) > time.Minute || time.Since(at) < 0 || !strings.HasSuffix(g.time, "Z") {
+		t.Fatalf("what the clock of this system shows: %q", g.time)
 	}
 }
 

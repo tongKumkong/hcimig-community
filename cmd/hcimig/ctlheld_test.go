@@ -31,6 +31,10 @@ func TestCtlStartHeldMakesTheCallsOfThePage(t *testing.T) {
 			w.Write([]byte(`{"id":"refused","name":"db01","state":"failed","start_refused":"no memory left on the host"}`))
 		case "/api/jobs/moved":
 			w.Write([]byte(`{"id":"moved","name":"db02","state":"synced","claimed":{"from":"192.0.2.77"}}`))
+		case "/api/jobs/site":
+			w.Write([]byte(`{"id":"site","name":"pos01","state":"failed","source_elsewhere":{"from":"198.51.100.7","was":"203.0.113.9","ips":["192.168.1.20"]}}`))
+		case "/api/jobs/slow":
+			w.Write([]byte(`{"id":"slow","name":"fs01","state":"cutover","source_shutting":{"since":"2026-01-02T03:04:05Z","works":true,"then":"final-copy"}}`))
 		case "/api/jobs/done":
 			w.Write([]byte(`{"id":"done","name":"web02","state":"done","vm_cards_off":{"at":"2026-01-02T03:04:05Z","runs":true}}`))
 		default:
@@ -61,8 +65,10 @@ func TestCtlStartHeldMakesTheCallsOfThePage(t *testing.T) {
 	ctl("claimed", "moved", "take", "--yes")
 	ctl("claimed", "moved", "keep")
 	ctl("claimed", "moved", "recreate", "--yes")
+	ctl("cut-power", "slow", "--yes")
+	ctl("source-take", "site", "--yes")
 	want := []string{"held/boot?arg=look", "held/boot", "held/boot?arg=cards-off", "held/connect-cards", "held/source-off", "done/connect-cards", "refused/boot",
-		"moved/claim-take", "moved/claim-keep", "moved/claim-recreate"}
+		"moved/claim-take", "moved/claim-keep", "moved/claim-recreate", "slow/cut-power", "site/source-take"}
 	mu.Lock()
 	defer mu.Unlock()
 	if !reflect.DeepEqual(calls, want) {

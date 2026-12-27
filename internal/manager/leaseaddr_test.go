@@ -94,6 +94,50 @@ func TestALinuxLeaseDoesNotHoldTheCutover(t *testing.T) {
 	}
 }
 
+// A Windows with a fixed address on one card and DHCP on the other waits for the fixed one
+// only. Until 2026-12-27 it waited for both: the adaptation names the fixed addresses, and
+// everything else counted as one that the new VM would have too.
+func TestAWindowsLeaseBesideAFixedAddress(t *testing.T) {
+	c := newAddrCase(t)
+	fixed, leased := "192.0.2.10#0="+srcMAC+"@eth0", "198.51.100.7#1="+mac2+"@eth1"
+	for _, x := range []struct {
+		name, given, probe, dhcp string
+		set                      func(*Job)
+		held                     string // the addresses the cutover waits for
+	}{
+		{"both", "192.0.2.10/24 gw 192.0.2.1", fixed + " " + leased, "198.51.100.7", nil, "192.0.2.10"},
+		// The fixed one was changed for the new VM: nothing is left to wait for.
+		{"newaddr", "192.0.2.77/24 gw 192.0.2.1", leased, "198.51.100.7", nil, ""},
+		// Nobody said where that address came from.
+		{"notsaid", "192.0.2.77/24 gw 192.0.2.1", leased, "", nil, "198.51.100.7"},
+		{"mackept", "192.0.2.77/24 gw 192.0.2.1", leased, "198.51.100.7", func(j *Job) { j.KeepMAC = true }, "198.51.100.7"},
+		// It is a fixed one of the new VM's now.
+		{"chosen", "198.51.100.7/24 gw 198.51.100.1", leased, "198.51.100.7", nil, "198.51.100.7"},
+	} {
+		log := "[finalize] RESULT network=scheduled (Ethernet 1: " + x.given + ")\n[finalize] RESULT addr-probe=answered " + x.probe + "\n"
+		j, _, _ := c.jobLog(x.name, "windows", log, func(j *Job, src *Node) {
+			src.Machine.NICs = append(src.Machine.NICs, inventory.NIC{Name: "Ethernet 2", MAC: mac2, Addrs: []string{"198.51.100.7/24"}, DHCP: x.dhcp})
+			if x.set != nil {
+				x.set(j)
+			}
+		})
+		held := ""
+		if j.SourceHold != nil {
+			var ips []string
+			for _, a := range j.SourceHold.Addrs {
+				ips = append(ips, a.IP)
+			}
+			held = strings.Join(ips, " ")
+		}
+		if held != x.held || (held == "") != (j.State == "done") {
+			t.Errorf("%s: waits for %q, want %q (state %s)", x.name, held, x.held, j.State)
+		}
+		if l := c.log(j); (x.name == "both" || x.name == "newaddr") != strings.Contains(l, "198.51.100.7 answers from "+mac2+" (the source itself). That is no conflict") {
+			t.Errorf("%s: what the record says of the address from DHCP:\n%s", x.name, l)
+		}
+	}
+}
+
 // The source is to be shut down, and its card answers with an address from DHCP:
 // no conflict, but the look has seen it on the new VM's network. When its word
 // that it goes off does not come, the new VM waits for it, as for any other.

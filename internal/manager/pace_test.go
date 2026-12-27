@@ -28,10 +28,11 @@ func newPaceWorld(t *testing.T) *paceWorld {
 }
 
 func (w *paceWorld) job(id, host string) *Job {
+	online := time.Now().Add(time.Hour) // days are played here: on a slow machine that takes longer than a silent source counts as online
 	m := w.m
-	m.Nodes["s-"+id] = &Node{ID: "s-" + id, Kind: "agent", Name: id, LastSeen: time.Now(), wake: make(chan struct{}, 1),
+	m.Nodes["s-"+id] = &Node{ID: "s-" + id, Kind: "agent", Name: id, LastSeen: online, wake: make(chan struct{}, 1),
 		Machine: &inventory.Machine{Platform: "vmware", Host: host, Hostname: id}}
-	m.Nodes["r-"+id] = &Node{ID: "r-" + id, Kind: "receiver", Name: "vm-" + id, LastSeen: time.Now(), IPs: []string{"192.0.2.9"}, wake: make(chan struct{}, 1)}
+	m.Nodes["r-"+id] = &Node{ID: "r-" + id, Kind: "receiver", Name: "vm-" + id, LastSeen: online, IPs: []string{"192.0.2.9"}, wake: make(chan struct{}, 1)}
 	j := &Job{ID: id, Name: id, SourceNode: "s-" + id, Receiver: "r-" + id, State: "ready", Destination: "manual", Path: "auto", Token: "t",
 		VM: &dest.VM{Name: id}, Spec: &dest.VMSpec{Name: id}}
 	m.Jobs[id] = j

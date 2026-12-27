@@ -123,7 +123,7 @@ func TestHeldPlanFromBeforeTheStartStillTellsThatItWasMissed(t *testing.T) {
 	if msgs := look(time.Now().Add(time.Hour)); len(msgs) != 0 || rowOf(t, m, m.Jobs["a"]).Cause != causePlanHeld {
 		t.Fatalf("at the first look: %+v", msgs)
 	}
-	if msgs := look(time.Now().Add(-cutoverPlanGrace - time.Minute)); len(msgs) != 1 || msgs[0].Kind != "cutover.missed" || !strings.HasPrefix(msgs[0].Text, "a: its planned cutover did not start: ") {
+	if msgs := look(time.Now().Add(-cutoverPlanGrace - time.Minute)); len(msgs) != 1 || msgs[0].Kind != "cutover.missed" || !strings.HasPrefix(msgs[0].Text, "a: its cutover did not start: ") {
 		t.Fatalf("not started: %+v", msgs)
 	}
 }
@@ -217,5 +217,45 @@ func TestWhatWasNotReadIsTriedOnceMoreAtThePlannedTime(t *testing.T) {
 			t.Errorf("%s: %d copies, %d final ones, %s, waits: %q", c.name, n, f, j.State, waits())
 		}
 		m.mu.Unlock()
+	}
+}
+
+// A machine that is copied is called ready. Where a cutover of it would be refused
+// until a person has decided something, the list says that beside it before anybody
+// orders one: on the row, as a filter, and as a count in its wave. Not when a planned
+// cutover says it already, not after the word, and not for a machine that nothing
+// holds.
+func TestTheListSaysWhichReadyMachinesWaitForADecision(t *testing.T) {
+	m, j, src := winRig(t)
+	at := time.Now().Add(8 * time.Hour)
+	for _, x := range []struct {
+		what  string
+		do    func()
+		held  bool
+		cause string
+	}{
+		{"nothing in the way", func() { j.State = "synced" }, false, ""},
+		{"parts not read", func() { j.Unreadable = &UnreadableNote{Bytes: 4096} }, true, ""},
+		{"a cutover is planned: that says it", func() { j.CutoverPlan = &at }, false, "plan-held"},
+		{"not planned any more", func() { j.CutoverPlan = nil }, true, ""},
+		{"copying: known again when it has ended", func() { j.State = "syncing" }, false, ""},
+		{"copied, and the word is given", func() { j.State, j.Unreadable.Accepted = "synced", true }, false, ""},
+		{"a volume read while it was in use", func() { j.ShadowLive = &ShadowLive{Volumes: []string{"D:"}} }, true, ""},
+	} {
+		m.mu.Lock()
+		src.LastSeen, j.Wave = time.Now(), "w1"
+		x.do()
+		m.planHeldLook(j)
+		r := m.jobRow(j, m.rowContext())
+		_, one := m.waveState("w1")
+		all := m.waveCountsAll()["w1"]
+		m.mu.Unlock()
+		n, says := 0, "no"
+		if x.held {
+			n, says = 1, "yes"
+		}
+		if r.ToDecide != x.held || r.dim("to_decide") != says || r.Cause != x.cause || one.ToDecide != n || all.ToDecide != n {
+			t.Errorf("%s: %v (%s), cause %q, in the wave %d and %d", x.what, r.ToDecide, r.Group, r.Cause, one.ToDecide, all.ToDecide)
+		}
 	}
 }

@@ -60,6 +60,57 @@ func TestJobHoldsItsCopiesToTheFirstCopysDisks(t *testing.T) {
 	}
 }
 
+// A disk of the source is made larger than the new VM's, or a disk is added: the next copy
+// is refused for it, and a final copy would be with the source off. The check before a
+// cutover says so, no cutover is started, and one that is planned is said to be held.
+func TestDisksThatNoLongerFitHoldTheCutover(t *testing.T) {
+	m, _ := collectorManager(t, t.TempDir())
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	gib := func(names string, sizes ...int64) (l []inventory.Disk) {
+		for i, n := range strings.Fields(names) {
+			l = append(l, inventory.Disk{Name: n, Index: i, Size: sizes[i] << 30})
+		}
+		return l
+	}
+	now := time.Now()
+	src := &Node{ID: "src", Name: "db", Kind: "agent", LastSeen: now, Machine: &inventory.Machine{Hostname: "db", Platform: "linux", Disks: gib("sda sdb", 40, 100)}, wake: make(chan struct{}, 1)}
+	rcv := &Node{ID: "rcv", Name: "new", Kind: "receiver", LastSeen: now, JobID: "j", DiskMB: []int64{40 << 10, 100 << 10}, wake: make(chan struct{}, 1)}
+	m.Nodes[src.ID], m.Nodes[rcv.ID] = src, rcv
+	j := &Job{ID: "j", Name: "db", State: "synced", SourceNode: src.ID, Receiver: rcv.ID, VM: &dest.VM{ID: "1"}, Spec: &dest.VMSpec{Name: "db", DiskMB: rcv.DiskMB},
+		Passes: []Pass{{Start: now, OK: true}}, SrcDisks: transfer.DiskRefs(src.Machine.Disks)}
+	m.Jobs[j.ID] = j
+	plan := now.Add(time.Hour)
+	j.CutoverPlan = &plan
+	for _, c := range []struct {
+		name  string
+		disks []inventory.Disk
+		have  []int64
+		says  string // "": it fits
+	}{
+		{"as it was", gib("sda sdb", 40, 100), nil, ""},
+		{"larger, but not than the new VM's", gib("sda sdb", 40, 120), []int64{40 << 10, 120 << 10}, ""},
+		{"larger than the new VM's", gib("sda sdb", 40, 120), nil, "disk sdb of the source has grown to 120.0 GiB and fits on no disk of the new VM any more, so it is not copied. Shut the new VM down, make its disk for it at least 120 GiB and start it again"},
+		{"by less than a GiB", []inventory.Disk{{Name: "sda", Size: 40<<30 + 5<<20}, {Name: "sdb", Index: 1, Size: 100 << 30}}, nil, "make its disk for it at least 41 GiB"},
+		{"and the new VM's was made larger", gib("sda sdb", 40, 120), []int64{40 << 10, 121 << 10}, ""},
+		{"one more", gib("sda sdb sdc", 40, 100, 5), nil, transfer.DiskSetChanged + " (there were 2, there are 3 now)"},
+	} {
+		src.Machine.Disks, rcv.DiskMB = c.disks, []int64{40 << 10, 100 << 10}
+		if c.have != nil {
+			rcv.DiskMB = c.have
+		}
+		check, held, err := m.cutoverCheckOf(j), m.planHold(j), m.startCutover(j)
+		if c.says == "" {
+			if strings.Contains(check.NotNow, "disk") || held != "" || err != nil && strings.Contains(err.Error(), "disk") {
+				t.Errorf("%s: %q, %q, %v", c.name, check.NotNow, held, err)
+			}
+		} else if check.Can || !strings.Contains(check.NotNow, c.says) || !strings.Contains(held, c.says) || err == nil || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: can %v, %q, %q, %v", c.name, check.Can, check.NotNow, held, err)
+		}
+		j.State, j.ThenCutover, j.CutoverPlan = "synced", false, &plan
+	}
+}
+
 // A set kept from an older reader has no names. When that reader is updated
 // the machine is not refused for it: held to the number until a good copy
 // of the same disks gives the names, and to those from then on.

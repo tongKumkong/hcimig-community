@@ -36,15 +36,17 @@ func (n NodeCPU) Least(o NodeCPU) NodeCPU {
 // SocketsFor is the number of processors for a VM with this many cores: the
 // smallest with which the cores of each fit into one of the node's, and the
 // largest for a VM that is larger than the node. Never more than the node has or
-// than the system can use, and only one that divides the cores evenly. 1 when
-// there is none, or when the node is not known.
+// than the system can use, and only one that leaves each 1 core or an even number:
+// HCI and SCP take no other (EvenCores says it of the whole VM; SCP refused two
+// processors with 3 cores each, the lab, 2026-12-27). 1 when there is none, or when
+// the node is not known.
 func (n NodeCPU) SocketsFor(cores int, os string) int {
 	most := 1
 	if n.Cores < 1 || cores <= n.Cores {
 		return most
 	}
 	for s := 2; s <= n.Sockets && s <= systemSockets(os); s++ {
-		if cores%s != 0 {
+		if each := cores / s; cores%s != 0 || EvenCores(each) != each {
 			continue
 		}
 		if most = s; cores/s <= n.Cores {
@@ -85,6 +87,29 @@ func CoresText(cores, sockets int) string {
 	return fmt.Sprintf("%d cores, as %d processors with %d each", cores, sockets, cores/sockets)
 }
 
+// EvenCores is the number of cores Sangfor HCI and SCP take for a system that has
+// n: 1 or an even number, so an odd one gets one more. They refuse the others, a
+// VM to be made as well as one that is switched off ("The number of CPU cores can
+// be set only to 1 or an even number"), and each such order runs for 42 s before it
+// says so (the lab, HCI 6.12 and its SCP, 2026-12-27).
+func EvenCores(n int) int {
+	if n > 1 && n%2 != 0 {
+		return n + 1
+	}
+	return n
+}
+
+// WithEvenCores is s with a number of cores that HCI and SCP take; s itself when it
+// has one.
+func WithEvenCores(s *VMSpec) *VMSpec {
+	if s == nil || EvenCores(s.CPUs) == s.CPUs {
+		return s
+	}
+	c := *s
+	c.CPUs = EvenCores(s.CPUs)
+	return &c
+}
+
 // copyWith: the cores a new VM copies with, when there is room for them.
 // Unpacking, hashing and writing a disk keep more than one core busy: with
 // one the copy ends below the speed of a 1 Gbit link.
@@ -93,7 +118,7 @@ const copyWith = 4
 // MoreCopyCores is the number of cores for the time of the copy on a platform
 // that has them to spare and takes them back in the edit of the switch: up to
 // four, but never more cards times cores than gigabytes of memory, a size the
-// vendor warns of. Never less than CopyCores.
+// vendor warns of, and never an odd number (EvenCores). Never less than CopyCores.
 func MoreCopyCores(s *VMSpec) int {
 	n, want, cards := CopyCores(s), copyWith, len(s.NICs)
 	if cards == 0 {
@@ -101,6 +126,9 @@ func MoreCopyCores(s *VMSpec) int {
 	}
 	if gb := int(s.MemoryMB >> 10); gb/cards < want {
 		want = gb / cards
+	}
+	if want > 1 {
+		want -= want % 2
 	}
 	if want > n {
 		return want

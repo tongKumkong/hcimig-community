@@ -104,10 +104,12 @@ func (c *Client) checkSpace(ctx context.Context, v *vmInfo, cfg spaceguard.Confi
 // CheckSpace is that look alone, for a final copy that changes something on
 // the source first: a *spaceguard.LowError, or nil.
 func (c *Client) CheckSpace(ctx context.Context, vm string, cfg spaceguard.Config, final bool) error {
-	v, err := c.vmInfo(ctx, vm)
+	vc, err := c.vmConfig(ctx, vm)
 	if err != nil {
 		return nil
 	}
+	v := &vmInfo{cfg: *vc}
+	v.disks, _, _ = sortedDisks(vc)
 	if _, low := c.checkSpace(ctx, v, cfg, final); low != nil {
 		return low
 	}

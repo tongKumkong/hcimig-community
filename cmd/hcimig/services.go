@@ -18,6 +18,7 @@ import (
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
 	"hcimig/internal/proto"
+	"hcimig/internal/source"
 	"hcimig/internal/statedir"
 	"hcimig/internal/trace"
 )
@@ -126,7 +127,7 @@ type svcStore interface {
 // Windows, a unit's or an init script's on Linux, and nothing that could be
 // anything else in a command.
 var (
-	winNameOK  = regexp.MustCompile(`^[A-Za-z0-9_.$-]{1,80}$`)
+	winNameOK  = regexp.MustCompile(`^[A-Za-z0-9_.$#-]([A-Za-z0-9_.$#()+@ -]{0,198}[A-Za-z0-9_.$#()+@-])?$`)
 	unitNameOK = regexp.MustCompile(`^[A-Za-z0-9_.:@\\][A-Za-z0-9_.:@\\-]{0,199}$`)
 )
 
@@ -168,16 +169,19 @@ func directoryLast(names []string) []string {
 	return append(out, dir...)
 }
 
-// stopServicesFor stops the named services for the final copy of job and
+// stopServices stops the named services for the final copy of job and
 // returns every service that is stopped for it now (dependents included,
-// those of an earlier try of the same cutover too). An error: the final
-// copy must not be made; what this program had stopped is started again.
+// those of an earlier try of the same cutover too). An error: nothing may be
+// cut over from that copy. What this program had stopped is started again
+// with back; without it that waits until the copy has failed for it
+// (servicesAfterFinal), when this machine's network is open again, and the
+// manager, which knows of some that they are stopped, is told.
 // halt (nil: never) is asked before each service: a person stopped the
 // copy, so no further service is stopped and what was stopped is started
 // again (the lab, 2026-12-11: services went on being stopped for 4 s after
 // the stop).
-func stopServicesFor(lt *trace.Logger, ctl svcControl, st svcStore, job string, names []string, budget time.Duration, halt func() bool) ([]string, error) {
-	names = directoryLast(names)
+func stopServices(lt *trace.Logger, ctl svcControl, st svcStore, job string, names []string, budget time.Duration, halt func() bool, back bool) ([]string, error) {
+	names = directoryLast(servicesNamed(ctl, names))
 	rec, err := st.load()
 	f := trace.F{"stop": names, "os": runtime.GOOS}
 	if rec != nil && rec.Job == job && len(rec.Stopped) > 0 {
@@ -208,17 +212,25 @@ func stopServicesFor(lt *trace.Logger, ctl svcControl, st svcStore, job string, 
 	rec.Job, rec.Asked, rec.Stage, rec.Copied, rec.AloneS, rec.UpS, rec.Again = job, names, svcInFinal, nil, 0, 0, ""
 	deadline := time.Now().Add(budget)
 	fail := func(err error) ([]string, error) {
-		back := ""
-		if len(rec.Stopped) == 0 {
+		again := ""
+		switch {
+		case len(rec.Stopped) == 0:
 			st.clear() // the one that could not be stopped was on it
-		} else {
+		case !back:
+			if serr := st.save(rec); serr != nil {
+				sp.Warnf("this machine's record of stopped services could not be written: %v", serr)
+			}
+		default:
 			started, failed := startRecorded(sp, ctl, st, rec)
-			back = ". Started again: " + orNone(started)
+			again = ". Started again: " + orNone(started)
 			if len(failed) > 0 {
-				back += ". Not started again, start them yourself: " + strings.Join(failed, "; ")
+				again += ". Not started again, start them yourself: " + strings.Join(failed, "; ")
 			}
 		}
-		return nil, sp.End(fmt.Errorf("%v. The final copy is not made, and nothing was switched%s", err, back))
+		if !back {
+			return nil, sp.End(fmt.Errorf("%v. There is no cutover from this copy, and nothing was switched", err))
+		}
+		return nil, sp.End(fmt.Errorf("%v. The final copy is not made, and nothing was switched%s", err, again))
 	}
 	stop1 := func(n, why string) error {
 		if halt != nil && halt() {
@@ -296,6 +308,28 @@ func stopServicesFor(lt *trace.Logger, ctl svcControl, st svcStore, job string, 
 	return append([]string(nil), rec.Stopped...), nil
 }
 
+// servicesNamed: what a person wrote, as the names of this machine's services. A
+// blank can be a part of a name (also of the one that the Services window displays),
+// and can stand between two names.
+func servicesNamed(ctl svcControl, names []string) (out []string) {
+	for _, n := range names {
+		words := strings.Fields(n)
+		if len(words) > 1 && svcNameOK(n) {
+			if s, err := ctl.Look(n); err != nil {
+				words = []string{n}
+			} else if s.Found {
+				words = []string{s.Name}
+			}
+		}
+		for _, w := range words {
+			if !hasName(out, w) {
+				out = append(out, w)
+			}
+		}
+	}
+	return out
+}
+
 // lookService: the service of that name as it is now, or why it is not stopped
 // for a copy.
 func lookService(ctl svcControl, n string) (svcState, error) {
@@ -324,7 +358,7 @@ func orNone(l []string) string {
 // svcNameHint says which name is meant.
 func svcNameHint(goos string) string {
 	if goos == "windows" {
-		return "the name \"sc query\" shows after SERVICE_NAME is meant, not the displayed one"
+		return "the name \"sc query\" shows after SERVICE_NAME is meant"
 	}
 	return "the name \"systemctl list-units --type=service\" shows is meant, or without systemd the name of its script in /etc/init.d"
 }
@@ -450,7 +484,7 @@ func (r *svcRecord) copyOver(now time.Time) {
 }
 
 // svcUp is for how long this machine has been running (replaced in tests).
-var svcUp = upFor
+var svcUp = source.UpFor
 
 // restarted: this machine was started again after the final copy of r. By its
 // clock, or by the time it has been running: a clock can be wrong after a start.
@@ -521,7 +555,7 @@ func (r *svcRecord) overdue(now, contact time.Time) string {
 // this machine, and what would be stopped with them. Nothing is changed.
 func checkServices(lt *trace.Logger, ctl svcControl, names []string) {
 	var ok, bad []string
-	for _, n := range names {
+	for _, n := range servicesNamed(ctl, names) {
 		if !svcNameOK(n) {
 			bad = append(bad, n+" (not a service's name)")
 			continue
@@ -675,7 +709,7 @@ func psRun(script string, limit time.Duration) (string, error) {
 
 // One short field per line (proto.PSSay).
 const svcLookScript = proto.PSSay + `$ErrorActionPreference='Stop'
-try { $s = @(Get-Service -Name '%s')[0] } catch { Say 'NONE|'; exit 0 }
+try { $s = @(Get-Service -Name '%[1]s')[0] } catch { try { $s = @(Get-Service -DisplayName '%[1]s')[0] } catch { Say 'NONE|'; exit 0 } }
 if($s -eq $null){ Say 'NONE|'; exit 0 }
 Say ('NAME|' + $s.Name)
 Say ('STATE|' + $s.Status)

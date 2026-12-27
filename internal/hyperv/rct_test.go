@@ -35,6 +35,7 @@ type rctFake struct {
 	fail        map[string]error
 	badIDs      bool   // conversion gives ids no file accepts
 	refused     string // != "": the checkpoint is taken without the guest's help, this is Hyper-V's reason
+	asked       bool   // the last checkpoint was asked for with the guest's help first
 	unsure      []string
 	mergeFailed string // != "": Hyper-V's log says the background merge failed, in these words
 	mergeScript string // the last question about a failed merge
@@ -43,13 +44,11 @@ type rctFake struct {
 	n           int
 	destroys    []string
 	// names: the name each reference point carries (the checkpoint's);
-	// vms: the VM of a reference point when not vmID; byHand: points a
-	// person destroyed outside hcimig whose change tracking ids Hyper-V
-	// still answers for (seen on the lab).
-	names  map[string]string
-	vms    map[string]string
-	byHand map[string]int
-	lists  int
+	// vms: the VM of a reference point when not vmID.
+	names map[string]string
+	vms   map[string]string
+	// questions: how often it was asked what was written.
+	questions int
 	// matches: how often it was asked which id belongs to which disk.
 	matches int
 	// undone: reference points of a branch the VM was set back from: the
@@ -119,7 +118,7 @@ type rctWrite struct {
 func newRCTFake(t *testing.T, state string) *rctFake {
 	f := newFake(t, 2, state)
 	f.vm["version"] = "9.0"
-	return &rctFake{fakeHV: f, rps: map[string]int{}, fail: map[string]error{}, names: map[string]string{}, vms: map[string]string{}, byHand: map[string]int{}}
+	return &rctFake{fakeHV: f, rps: map[string]int{}, fail: map[string]error{}, names: map[string]string{}, vms: map[string]string{}}
 }
 
 // foreign puts a reference point of another product (or of a person) on
@@ -130,12 +129,10 @@ func (r *rctFake) foreign(id, name string) {
 	r.rps[id], r.names[id] = r.seq, name
 }
 
-// removeByHand destroys a reference point outside hcimig; Hyper-V still
-// answers for its change tracking ids.
+// removeByHand destroys a reference point outside hcimig.
 func (r *rctFake) removeByHand(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.byHand[id] = r.rps[id]
 	delete(r.rps, id)
 }
 
@@ -152,9 +149,7 @@ var (
 	reMSID    = regexp.MustCompile(`'Microsoft:([0-9a-fA-F-]+)'`)
 	reIDs     = regexp.MustCompile(`\$ids = @\(([^)]*)\)`)
 	rePaths   = regexp.MustCompile(`foreach\(\$p in @\(([^)]*)\)\)`)
-	reInPath  = regexp.MustCompile(`\$in\.Path = '([^']*)'`)
-	reInLimit = regexp.MustCompile(`\$in\.LimitId = '([^']*)'`)
-	reSize    = regexp.MustCompile(`\$size = \[uint64\](\d+)`)
+	reWritten = regexp.MustCompile(`(?m)^\$disks \+= Get-Written '([^']*)' '([^']*)' '([^']*)' (\d+)$`)
 	reRPID    = regexp.MustCompile(`InstanceID -eq '([^']*)'`)
 	reAt      = regexp.MustCompile(`\$at\['([^']*)'\] = '([^']*)'`)
 )
@@ -187,7 +182,9 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 		if strings.Contains(script, "$sd.GuestBackupType = 2") {
 			m["guest_backup"] = "copy"
 		}
-		if r.refused != "" {
+		if r.asked = strings.Contains(script, "$sd.ConsistencyLevel = 1"); !r.asked {
+			m["consistency"] = "crash"
+		} else if r.refused != "" {
 			m["consistency"], m["refused"] = "crash", r.refused
 		}
 		return json.Marshal(m)
@@ -259,7 +256,7 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 			p := strings.Trim(q, "'")
 			rct := ""
 			for _, x := range idList {
-				if x = strings.Trim(x, "'"); r.knows(x, r.bottom(p)) && !r.badIDs {
+				if x = strings.Trim(x, "'"); r.knows(x, r.bottom(p)) && !r.badIDs && !r.fakeHV.merged[p] {
 					rct = x
 				}
 			}
@@ -278,39 +275,10 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 		}
 		return []byte(`{"failed":false,"text":""}`), nil
 	case "rct-changes":
-		path := reInPath.FindStringSubmatch(script)[1]
-		limit := reInLimit.FindStringSubmatch(script)[1]
-		var size int64
-		fmt.Sscan(reSize.FindStringSubmatch(script)[1], &size)
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		p := strings.SplitN(limit, ":", 3)
-		since, ok := r.rps[p[1]+":"+strings.SplitN(p[2], ":", 2)[0]]
-		if !ok && len(p) == 3 {
-			since, ok = r.byHand[p[1]+":"+strings.SplitN(p[2], ":", 2)[0]]
-		}
-		if len(p) != 3 || !ok || !r.knows(limit, r.bottom(path)) {
-			return nil, errors.New("GetVirtualDiskChanges failed with code 32768")
-		}
-		if r.failPath != "" && path == r.failPath {
-			return nil, errors.New("GetVirtualDiskChanges failed with code 32775")
-		}
-		var offs, lens []string
-		calls := 1
-		if r.page > 0 {
-			calls = int((size + r.page - 1) / r.page)
-		}
-		for _, w := range r.writes {
-			if w.path == r.bottom(path) && w.seq > since {
-				offs = append(offs, fmt.Sprint(w.off))
-				lens = append(lens, fmt.Sprint(w.len))
-			}
-		}
-		m := map[string]interface{}{"offsets": offs, "lengths": lens, "processed": fmt.Sprint(size), "calls": calls}
-		if r.changes != nil {
-			r.changes(m)
-		}
-		return json.Marshal(m)
+		r.questions++
+		return answerWritten(script, r.written)
 	case "selfcheck":
 		// The host check lists Hyper-V's reference points named hcimig-*.
 		r.mu.Lock()
@@ -329,7 +297,6 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 	case "rct-list":
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		r.lists++
 		want := ""
 		if m := regexp.MustCompile(`VirtualSystemIdentifier='([^']+)'`).FindStringSubmatch(script); m != nil {
 			want = m[1]
@@ -358,6 +325,51 @@ func (r *rctFake) Run(ctx context.Context, op, script string) ([]byte, error) {
 		return []byte(`{"destroyed":true,"missing":false}`), nil
 	}
 	return r.fakeHV.Run(ctx, op, script)
+}
+
+// answerWritten answers the script that asks what was written: of gives the answer
+// for one disk.
+func answerWritten(script string, of func(point, path, limit string, size int64) (map[string]interface{}, error)) ([]byte, error) {
+	var disks []interface{}
+	for _, m := range reWritten.FindAllStringSubmatch(script, -1) {
+		size, _ := strconv.ParseInt(m[4], 10, 64)
+		a, err := of(m[1], m[2], m[3], size)
+		if err != nil {
+			a = map[string]interface{}{"error": err.Error()}
+		}
+		disks = append(disks, a)
+	}
+	return json.Marshal(map[string]interface{}{"disks": disks})
+}
+
+// written: r.mu held.
+func (r *rctFake) written(point, path, limit string, size int64) (map[string]interface{}, error) {
+	since, ok := r.rps[point]
+	if !ok {
+		return map[string]interface{}{"gone": true}, nil
+	}
+	if !strings.Contains(limit, ":"+point+":") || !r.knows(limit, r.bottom(path)) || r.fakeHV.merged[path] {
+		return nil, errors.New("GetVirtualDiskChanges failed with code 32768")
+	}
+	if r.failPath != "" && path == r.failPath {
+		return nil, errors.New("GetVirtualDiskChanges failed with code 32775")
+	}
+	var offs, lens []string
+	calls := 1
+	if r.page > 0 {
+		calls = int((size + r.page - 1) / r.page)
+	}
+	for _, w := range r.writes {
+		if w.path == r.bottom(path) && w.seq > since {
+			offs = append(offs, fmt.Sprint(w.off))
+			lens = append(lens, fmt.Sprint(w.len))
+		}
+	}
+	m := map[string]interface{}{"offsets": offs, "lengths": lens, "processed": fmt.Sprint(size), "calls": calls}
+	if r.changes != nil {
+		r.changes(m)
+	}
+	return m, nil
 }
 
 func rctClient(r *rctFake, dir string) *Client {
@@ -660,12 +672,74 @@ func TestRCTCheckpointWithoutTheGuestsHelp(t *testing.T) {
 	s2.Close()
 }
 
+// A Linux without Hyper-V's daemons cannot help with a checkpoint. It was asked all the
+// same, and each time Hyper-V wrote two errors into its own log (18016 and 18012): four at
+// every copy (the lab, Windows Server 2022, 2026-12-26). One that could not help is not
+// asked again while its daemons do not run; for a final copy it always is.
+func TestALinuxThatCannotHelpIsAskedOnce(t *testing.T) {
+	const no = "CreateSnapshot failed: Production checkpoints cannot be created for 'hv-deb-g1'. (32770)"
+	silent := []string{"OSPlatformId=129", "OSKernelVersion=331264"} // Hyper-V knows that without the guest
+	daemons := append([]string{"OSName=AlmaLinux", "OSMajorVersion=9.4"}, silent...)
+	r := newRCTFake(t, "Running")
+	c := rctClient(r, t.TempDir())
+	for i, st := range []struct {
+		what    string
+		final   bool
+		refused string
+		says    []string
+		asked   bool
+	}{
+		{"the first copy", false, no, silent, true},
+		{"the next copy", false, no, silent, false},
+		{"one more", false, no, silent, false},
+		{"a final copy", true, no, silent, true},
+		{"the copy after a cutover that was given up", false, no, silent, false},
+		{"its daemons run now", false, "", daemons, true},
+		{"they do not run any more, and it had helped last", false, no, silent, true},
+		{"and could not then", false, no, silent, false},
+		{"the daemons run and it refuses", false, no, daemons, true},
+		{"the same again", false, no, daemons, true},
+		{"nothing is known of the guest", false, no, nil, true},
+		{"the same again", false, no, nil, true},
+		{"a Windows guest", false, no, append([]string{"OSPlatformId=2"}, server2022...), true},
+		{"the same again", false, no, append([]string{"OSPlatformId=2"}, server2022...), true},
+		{"a Windows guest whose services do not answer yet", false, no, []string{"OSPlatformId=2"}, true},
+	} {
+		r.refused, r.asked, r.fakeHV.guests = st.refused, false, nil
+		if st.says != nil {
+			r.fakeHV.guests = []interface{}{says(strings.ToUpper(vmID), st.says...)}
+		}
+		s, err := c.Open(context.Background(), vmID, Options{Job: "job-a", Final: st.final})
+		if err != nil {
+			t.Fatal(err)
+		}
+		notes := strings.Join(s.Notes, "\n")
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if r.asked != st.asked {
+			t.Errorf("%d, %s: asked %v", i, st.what, r.asked)
+			continue
+		}
+		if s.CrashConsistent != (st.refused != "") || s.CrashConsistent != strings.Contains(notes, "crash-consistent") {
+			t.Errorf("%d, %s: crash-consistent %v:\n%s", i, st.what, s.CrashConsistent, notes)
+		}
+		// The record says Hyper-V's reason where it was asked, and why it was not where not.
+		if strings.Contains(notes, "32770") != (st.asked && st.refused != "") || strings.Contains(notes, "was not asked again") == st.asked || strings.Contains(notes, "()") {
+			t.Errorf("%d, %s: the record says\n%s", i, st.what, notes)
+		}
+		if s.CrashConsistent && !strings.Contains(notes, "hyperv-daemons") {
+			t.Errorf("%d, %s: no word on what the guest needs:\n%s", i, st.what, notes)
+		}
+	}
+}
+
 // The scripts as a real host needs them (Windows Server 2022, 2026-12-06):
 // the checkpoint is asked for a second time without the guest; the one-byte
 // question that matches ids to files is asked by name and only 0 is a fit;
 // the reference point is never chosen by its creation time.
 func TestRCTScriptsAsTheHostNeedsThem(t *testing.T) {
-	cp := scriptRCTCheckpoint(vmID, "hcimig-x")
+	cp := scriptRCTCheckpoint(vmID, "hcimig-x", true)
 	if strings.Count(cp, "$svc.CreateSnapshot(") != 3 || !strings.Contains(cp, "$sd.ConsistencyLevel = 2") || !strings.Contains(cp, "consistency=$consistency") {
 		t.Fatalf("no second try without the guest:\n%s", cp)
 	}
@@ -741,7 +815,7 @@ func TestRCTUnsureReferencePointIsNotRecorded(t *testing.T) {
 // ids stay on record, and the next copy asks which disk each belongs to.
 func TestRCTFailedMergeIsNotWaitedFor(t *testing.T) {
 	r := newRCTFake(t, "Running")
-	r.fakeHV.mergePolls = 1 << 30 // never merged
+	r.fakeHV.mergePolls, r.fakeHV.atRest = 1<<30, true // never merged
 	r.mergeFailed = "'erp-hv' background disk merge failed to complete: The process cannot access the file because it is being used by another process. (0x80070020). (Virtual machine ID " + vmID + ")"
 	oa, oe := mergeAskAfter, mergeAskEvery
 	mergeAskAfter, mergeAskEvery = 20*time.Millisecond, 20*time.Millisecond
@@ -875,6 +949,43 @@ func TestGuestBackupNoteFollowsTheGuestSystem(t *testing.T) {
 	}
 	if w := notes("windows"); !strings.Contains(w, "keep your own backups of a domain controller going") {
 		t.Fatalf("Windows guest: %s", w)
+	}
+}
+
+// The lab, 2026-12-26: the source was shut down for its final copy, and the
+// record of that copy said that the guest's backup daemon had frozen its file
+// systems, on a guest that has no such daemon. Of a VM that does not run,
+// nothing is said of a guest that helped, refused or recorded a backup, and
+// only a saved one is like a machine that lost power.
+func TestNoGuestIsNamedForTheCheckpointOfAVMThatDoesNotRun(t *testing.T) {
+	for _, state := range []string{"Off", "Saved"} {
+		for _, system := range []string{"linux", "windows", ""} {
+			for _, refused := range []string{"", "Production checkpoints cannot be created (32770)"} {
+				r := newRCTFake(t, state)
+				r.refused = refused
+				c := rctClient(r, "")
+				c.cfg.OpenDisk = (&opener{system: system}).open
+				s, err := c.Open(context.Background(), vmID, Options{Job: "job-a"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				notes := strings.Join(s.Notes, "\n")
+				for _, no := range []string{"guest is asked", "guest's help", "froze", "backup service", "backup daemon", "Active Directory", "SQL Server", "crash-consistent"} {
+					if strings.Contains(notes, no) {
+						t.Errorf("%s, system %q, refused %q: the notes say %q:\n%s", state, system, refused, no, notes)
+					}
+				}
+				if !strings.Contains(notes, "VM is "+strings.ToLower(state)) || !strings.Contains(notes, `recovery checkpoint "hcimig-job-a-`) || !strings.Contains(notes, "the next copy reads only what was written") {
+					t.Errorf("%s: what was done is missing:\n%s", state, notes)
+				}
+				if strings.Contains(notes, "lost power") != (state == "Saved") || s.CrashConsistent || s.Consistency != "" {
+					t.Errorf("%s: crash %v, consistency %q:\n%s", state, s.CrashConsistent, s.Consistency, notes)
+				}
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
 	}
 }
 

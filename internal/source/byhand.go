@@ -6,9 +6,9 @@ package source
 // hand. A migration is a restart: they are gone, and the migration is blamed.
 // So the agent looks for them while the source runs. It only reads: systemd is
 // asked what it would start, Docker's own files say what it starts again, on
-// Windows the registry. Named is only what serves a port, a container, or a
-// file system: a list of every small service that is not enabled would help
-// nobody.
+// Windows the registry. Named is what serves a port, a container, a file
+// system, and a service of the machine's own programs that has run for an
+// hour (ran.go): not every small part of the system that is not enabled.
 
 import (
 	"encoding/json"
@@ -34,17 +34,40 @@ const (
 // ports it serves; show asks systemd ("systemctl show" with these words), nil
 // where there is none. On a node of a cluster nothing is said: there the
 // cluster starts and mounts, and the units are left disabled on purpose.
-func runsByHand(root string, listens []inventory.Listen, show func(args ...string) string, now time.Time) []inventory.ByHand {
-	for _, p := range []string{"etc/corosync/corosync.conf", "etc/cluster/cluster.conf"} {
-		if _, err := os.Stat(filepath.Join(root, p)); err == nil {
-			return nil
-		}
+func runsByHand(root string, listens []inventory.Listen, show func(args ...string) string, now time.Time, up time.Duration) []inventory.ByHand {
+	if ofCluster(root) {
+		return nil
 	}
 	out := unitsByHand(listens, show)
+	if show != nil {
+		out = moreByHand(out, unitsRun(root, show, up, nil), func(n string) (string, string) { return n, "systemctl enable " + n })
+	}
 	out = append(out, containersByHand(root, now)...)
 	out = append(out, mountsByHand(root)...)
 	if len(out) > byHandMost {
 		out = out[:byHandMost]
+	}
+	return out
+}
+
+// moreByHand adds to out the services of l that are set to start by hand and are
+// not in it: they serve no port. Those of l keep their name as a service: the new VM
+// can start them.
+func moreByHand(out []inventory.ByHand, l []ran, say func(name string) (what, fix string)) []inventory.ByHand {
+	runs, said := map[string]bool{}, map[string]bool{}
+	for _, r := range l {
+		runs[r.name] = r.hand
+	}
+	for i, h := range out {
+		if said[h.Service] = true; !runs[h.Service] {
+			out[i].Service = ""
+		}
+	}
+	for _, r := range l {
+		if r.hand && !said[r.name] {
+			what, fix := say(r.name)
+			out = append(out, inventory.ByHand{What: what, Fix: fix, Service: r.name})
+		}
 	}
 	return out
 }
@@ -71,21 +94,11 @@ func unitsByHand(listens []inventory.Listen, show func(args ...string) string) (
 	if len(ask) == 0 {
 		return out
 	}
-	args := []string{"show", "-p", "Id", "-p", "UnitFileState", "-p", "SourcePath"}
-	for _, by := range broughtBy {
-		args = append(args, "-p", by)
-	}
-	for _, b := range strings.Split(show(append(args, ask...)...), "\n\n") {
-		p := map[string]string{}
-		for _, l := range strings.Split(b, "\n") {
-			if k, v, ok := strings.Cut(l, "="); ok {
-				p[k] = strings.TrimSpace(v)
-			}
-		}
+	for _, p := range unitsShown(show, nil, ask) {
 		if n := p["Id"]; ports[n] != "" && !startsWithSystem(p) {
-			h := inventory.ByHand{What: n + " (" + ports[n] + ")", Fix: "systemctl enable " + n}
-			if s := p["UnitFileState"]; s == "transient" || s == "" && p["SourcePath"] == "" {
-				h.Fix = "give it a service of its own" // systemd-run, or its file is gone: there is nothing to enable
+			h := inventory.ByHand{What: n + " (" + ports[n] + ")", Fix: "systemctl enable " + n, Service: n}
+			if !startable(p) {
+				h.Fix, h.Service = "give it a service of its own", "" // there is nothing to enable
 			}
 			out = append(out, h)
 		}
@@ -93,15 +106,58 @@ func unitsByHand(listens []inventory.Listen, show func(args ...string) string) (
 	return out
 }
 
+// unitsShown asks systemd how these units are started, and more of what it knows.
+func unitsShown(show func(args ...string) string, more, units []string) []map[string]string {
+	ask := func(units []string, what ...string) (out []map[string]string) {
+		args := []string{"show", "-p", "Id"}
+		for _, w := range what {
+			args = append(args, "-p", w)
+		}
+		for _, b := range strings.Split(show(append(args, units...)...), "\n\n") {
+			p := map[string]string{}
+			for _, l := range strings.Split(b, "\n") {
+				if k, v, ok := strings.Cut(l, "="); ok {
+					p[k] = strings.TrimSpace(v)
+				}
+			}
+			out = append(out, p)
+		}
+		return out
+	}
+	out := ask(units, append(append([]string{"UnitFileState", "SourcePath"}, broughtBy...), more...)...)
+	// The systemctl of RHEL 7 ends at the first of many units when it does not know
+	// what it is asked for. So what came later (249) is asked for by itself, and only
+	// where it still matters.
+	var rest []string
+	for _, p := range out {
+		if n := p["Id"]; n != "" && !startsWithSystem(p) {
+			rest = append(rest, n)
+		}
+	}
+	if len(rest) > 0 {
+		by := map[string]string{}
+		for _, p := range ask(rest, upheldBy) {
+			by[p["Id"]] = p[upheldBy]
+		}
+		for _, p := range out {
+			p[upheldBy] = by[p["Id"]]
+		}
+	}
+	return out
+}
+
 // broughtBy: a unit that is not enabled is started all the same by another
-// one that stands in one of these.
-var broughtBy = []string{"WantedBy", "RequiredBy", "BoundBy", "UpheldBy", "TriggeredBy"}
+// one that stands in one of these, or in upheldBy.
+var broughtBy = []string{"WantedBy", "RequiredBy", "BoundBy", "TriggeredBy"}
+
+const upheldBy = "UpheldBy"
 
 // servicesByHand: on Windows, the programs behind these ports that it would
 // not start. look: a service's start type, and whether an event starts it;
-// needed: does a service that starts with Windows depend on it? server: on a
-// client, people start many programs of their own.
-func servicesByHand(listens []inventory.Listen, look func(name string) (start uint32, event bool), needed func(name string) bool, server bool) (out []inventory.ByHand) {
+// needed: does a service that starts with Windows depend on it? desk: is a program
+// in somebody's session to be named? (deskwork.go) others: the services that run
+// (ran.go).
+func servicesByHand(listens []inventory.Listen, look func(name string) (start uint32, event bool), needed func(name string) bool, desk func(program string) bool, others []ran) (out []inventory.ByHand) {
 	const manual = 3
 	said := map[string]bool{} // one program in the sessions of many people
 	line := map[string]int{}  // a service's place in out: more than one program can serve ports for it
@@ -110,9 +166,9 @@ func servicesByHand(listens []inventory.Listen, look func(name string) (start ui
 			continue
 		}
 		if strings.HasPrefix(p.Unit, "session-") {
-			if server && !said[p.By] {
+			if !said[p.By] && desk(p.By) {
 				said[p.By] = true
-				out = append(out, inventory.ByHand{What: "a program in somebody's session (" + p.Named() + ")", Fix: "give it a service of its own, or it starts again only when that person signs in"})
+				out = append(out, inventory.ByHand{What: "a program in somebody's session (" + p.Named() + ")", Fix: ownService, Desk: p.By})
 			}
 			continue
 		}
@@ -120,11 +176,17 @@ func servicesByHand(listens []inventory.Listen, look func(name string) (start ui
 			out[i].What = strings.TrimSuffix(out[i].What, ")") + "; " + p.Named() + ")"
 		} else if start, event := look(p.Unit); start == manual && !event && !needed(p.Unit) {
 			line[p.Unit] = len(out)
-			out = append(out, inventory.ByHand{What: "service " + p.Unit + " (" + p.Named() + ")", Fix: "set its start type to automatic"})
+			out = append(out, inventory.ByHand{What: "service " + p.Unit + " (" + p.Named() + ")", Fix: autoFix, Service: p.Unit})
 		}
+	}
+	out = moreByHand(out, others, func(n string) (string, string) { return "service " + n, autoFix })
+	if len(out) > byHandMost {
+		out = out[:byHandMost]
 	}
 	return out
 }
+
+const autoFix = "set its start type to automatic"
 
 // startsWithSystem: does systemd start this unit by itself? Only a plain
 // "no" counts as one: "static" and "indirect" units are started by ways that
@@ -141,7 +203,7 @@ func startsWithSystem(p map[string]string) bool {
 			return true
 		}
 	}
-	return false
+	return p[upheldBy] != ""
 }
 
 // dockerWords: the words of the units and scripts of this system that have to
@@ -244,9 +306,6 @@ next:
 var diskOrShare = map[string]bool{"ext2": true, "ext3": true, "ext4": true, "xfs": true, "btrfs": true, "jfs": true, "reiserfs": true,
 	"nfs": true, "nfs4": true, "cifs": true, "smb3": true, "ceph": true, "fuse.glusterfs": true, "fuse.sshfs": true}
 
-// notByHand: below these the system or a program mounts for itself.
-var notByHand = []string{"/run/", "/media/", "/tmp/", "/snap/", "/var/snap/", "/dev/", "/var/lib/docker/", "/var/lib/containers/", "/var/lib/containerd/", "/var/lib/kubelet/", "/var/lib/machines/", "/var/lib/lxd/", "/var/lib/incus/", "/var/lib/hcimig/"}
-
 // mountsByHand: the mounted file systems that no line of /etc/fstab and no
 // unit names.
 func mountsByHand(root string) (out []inventory.ByHand) {
@@ -289,13 +348,8 @@ func mountsByHand(root string) (out []inventory.ByHand) {
 	}
 next:
 	for _, m := range found {
-		if known[m.at] || m.id == rootID || unitFileOf(root, m.at) {
+		if known[m.at] || m.id == rootID || inventory.MountsItself(m.at+"/") || unitFileOf(root, m.at) {
 			continue
-		}
-		for _, p := range notByHand {
-			if strings.HasPrefix(m.at+"/", p) {
-				continue next
-			}
 		}
 		for _, a := range auto {
 			if m.at == a || strings.HasPrefix(m.at, a+"/") {
@@ -338,4 +392,63 @@ func unitFileOf(root, at string) bool {
 		}
 	}
 	return false
+}
+
+// notMounted: where a line of /etc/fstab mounts something at every start, and nothing is
+// mounted now, as that file writes it: a line written since the last start, a mistake in
+// it, a disk that was taken away. The machine works without it. Its next start tries the
+// line again, and one that fails stops a Linux in its repair shell: the new VM is to
+// start as this machine works now (finalize.sh, fix_absent). A share of another machine
+// stops no start, and on a node of a cluster the cluster mounts.
+func notMounted(root string) (out []string) {
+	if ofCluster(root) {
+		return nil
+	}
+	now := map[string]bool{}
+	for _, l := range strings.Split(readSmall(filepath.Join(root, "proc/self/mountinfo")), "\n") {
+		if f := strings.Fields(l); len(f) > 4 {
+			now[mountName(f[4])] = true
+		}
+	}
+	if len(now) == 0 {
+		return nil // the kernel did not say it
+	}
+next:
+	for _, l := range strings.Split(readSmall(filepath.Join(root, "etc/fstab")), "\n") {
+		f := strings.Fields(l)
+		if len(f) < 3 || strings.HasPrefix(f[0], "#") || !strings.HasPrefix(f[1], "/") || f[2] == "swap" || shareTypes[f[2]] {
+			continue
+		}
+		if len(f) > 3 {
+			for _, o := range strings.Split(f[3], ",") {
+				if o == "noauto" || o == "nofail" || o == "nobootwait" || o == "_netdev" || strings.HasSuffix(o, "systemd.automount") {
+					continue next
+				}
+			}
+		}
+		at := mountName(f[1])
+		switch real := strings.TrimPrefix(InRoot(root, at, false), strings.TrimSuffix(root, "/")); {
+		case now[at] || now[real]:
+		case at == "/" || at == "/boot" || at == "/boot/efi" || at == "/efi" || at == "/usr" || at == "/var": // the adaptation looks after these itself
+		default:
+			out = append(out, f[1])
+		}
+	}
+	return out
+}
+
+// shareTypes: what another machine serves.
+var shareTypes = map[string]bool{"nfs": true, "nfs4": true, "cifs": true, "smb3": true, "smbfs": true, "ceph": true, "glusterfs": true, "lustre": true,
+	"fuse.glusterfs": true, "fuse.sshfs": true, "sshfs": true, "davfs": true, "9p": true, "beegfs": true, "ncpfs": true}
+
+// ofCluster: a cluster starts and mounts here, and moves addresses between its nodes.
+func ofCluster(root string) bool {
+	for _, p := range []string{"etc/corosync/corosync.conf", "etc/cluster/cluster.conf", "etc/VRTSvcs/conf/config/main.cf", "opt/nec/clusterpro/etc/clp.conf", "opt/LifeKeeper/config"} {
+		if _, err := os.Stat(filepath.Join(root, p)); err == nil {
+			return true
+		}
+	}
+	// Oracle's own is on a single server with ASM too, and says there that it is alone.
+	b, _ := os.ReadFile(filepath.Join(root, "etc/oracle/ocr.loc"))
+	return strings.Contains(strings.ToLower(string(b)), "local_only=false")
 }

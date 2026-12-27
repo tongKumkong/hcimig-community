@@ -70,18 +70,19 @@ type rawNTFS struct {
 	bits         []lcnRun // where the map lies
 }
 
-// openNTFS reads the start of the volume at base.
-func openNTFS(r io.ReaderAt, base, limit int64) (*rawNTFS, error) {
+// readNTFSBoot reads the boot sector of the volume at base: enough for its first file
+// records. mirror: where their second copy begins.
+func readNTFSBoot(r io.ReaderAt, base, limit int64) (v *rawNTFS, mirror int64, err error) {
 	boot := make([]byte, 512)
 	if _, err := r.ReadAt(boot, base); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	sector, per := int64(le16(boot[11:])), int64(boot[13])
 	if per > 128 {
 		per = 1 << uint(256-per)
 	}
 	sectors, at, mirror, rec := leInt64(boot[40:]), leInt64(boot[48:]), leInt64(boot[56:]), int64(int8(boot[64]))
-	v := &rawNTFS{r: r, base: base, limit: limit, cs: sector * per}
+	v = &rawNTFS{r: r, base: base, limit: limit, cs: sector * per}
 	if rec < 0 && rec > -20 {
 		v.rec = 1 << uint(-rec)
 	} else {
@@ -89,13 +90,22 @@ func openNTFS(r io.ReaderAt, base, limit int64) (*rawNTFS, error) {
 	}
 	power := func(n, least, most int64) bool { return n >= least && n <= most && n&(n-1) == 0 }
 	if !power(sector, 512, 4096) || !power(v.cs, 512, 2<<20) || !power(v.rec, 1024, 64<<10) || sectors <= 0 || sectors > limit/sector {
-		return nil, errors.New("its boot sector makes no sense")
+		return nil, 0, errors.New("its boot sector makes no sense")
 	}
 	v.clusters = sectors / per
 
-	// The first records of the file table lie in one piece. The first of all says
-	// where the rest is.
+	// The first records of the file table lie in one piece.
 	v.mft = []lcnRun{{0, at, (16*v.rec + v.cs - 1) / v.cs}}
+	return v, mirror, nil
+}
+
+// openNTFS reads the start of the volume at base.
+func openNTFS(r io.ReaderAt, base, limit int64) (*rawNTFS, error) {
+	v, mirror, err := readNTFSBoot(r, base, limit)
+	if err != nil {
+		return nil, err
+	}
+	// The first record of all says where the rest of the file table is.
 	second := *v
 	second.mft = []lcnRun{{0, mirror, (4*v.rec + v.cs - 1) / v.cs}}
 	for i := int64(0); i < 4; i++ {
@@ -108,15 +118,22 @@ func openNTFS(r io.ReaderAt, base, limit int64) (*rawNTFS, error) {
 			return nil, errors.New("the start of its file table is not the same as in the second copy")
 		}
 	}
-	// The first record holds where the table lies, or the beginning of that and
-	// where the rest is said.
+	if err := v.table(); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// table finds the whole file table: its first record holds where it lies, or the
+// beginning of that and where the rest is said.
+func (v *rawNTFS) table() error {
 	b, err := v.Record(recMFT)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	attrs, err := parseRecord(b)
 	if err != nil {
-		return nil, fmt.Errorf("its file table: %v", err)
+		return fmt.Errorf("its file table: %v", err)
 	}
 	for _, a := range attrs {
 		if a.Type == attrData && a.Name == "" && a.NonResident && a.StartVCN == 0 {
@@ -124,9 +141,9 @@ func openNTFS(r io.ReaderAt, base, limit int64) (*rawNTFS, error) {
 		}
 	}
 	if v.mft, _, _, err = v.data(recMFT, "", false); err != nil {
-		return nil, fmt.Errorf("its file table: %v", err)
+		return fmt.Errorf("its file table: %v", err)
 	}
-	return v, nil
+	return nil
 }
 
 // read reads what a file (its runs, in order) holds from off on.
@@ -204,7 +221,12 @@ var errNoContent = errors.New("it has no such content")
 // and without gaps, how long it is, and how much of it was ever written. holes: parts
 // of it may lie nowhere (LCN -1). They were never written and read as zeros.
 func (v *rawNTFS) data(num int64, stream string, holes bool) (runs []lcnRun, size, valid int64, err error) {
-	parts, err := recordParts(v, num, func(typ uint32, name string) bool { return typ == attrData && name == stream })
+	return v.stream(num, attrData, stream, holes)
+}
+
+// stream: the same of an attribute of any kind.
+func (v *rawNTFS) stream(num int64, kind uint32, called string, holes bool) (runs []lcnRun, size, valid int64, err error) {
+	parts, err := recordParts(v, num, func(typ uint32, name string) bool { return typ == kind && name == called })
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -547,7 +569,7 @@ func partHolds(s partSlot, first []byte) int {
 }
 
 // ClosedFree is what is free on each disk of a machine that is off
-// (transfer.SendOptions.Free), in whole blocks of a copy. It looks at every disk
+// (transfer.FreeLook), in whole blocks of a copy. It looks at every disk
 // before it answers. Where opening one takes long and the platform serves only a few
 // at once (SCP), a machine with several is read whole: a look would hold all of
 // them, or open each of them twice. So is one with a disk that can only be read in

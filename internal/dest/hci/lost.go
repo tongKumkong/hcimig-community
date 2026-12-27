@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/dest"
 	"hcimig/internal/trace"
 )
@@ -85,6 +86,12 @@ type overdue struct{ error }
 type stillMaking struct{ error }
 
 func (e *stillMaking) Is(target error) bool { return target == dest.ErrStillMaking }
+
+// notMade is HCI's word that a creation, asked about later, has failed.
+type notMade struct{ error }
+
+func (e *notMade) Is(target error) bool { return target == dest.ErrNotMade }
+func (e *notMade) Unwrap() error        { return e.error }
 
 // silent: err says that HCI is not answering now (worth asking again).
 func silent(err error) bool {
@@ -173,7 +180,9 @@ func (c *Client) ask(once func() (int, string, error)) (int, string, error) {
 func settles(there func() (bool, error)) (bool, error) {
 	var end time.Time
 	for {
+		asked := time.Now()
 		yes, err := there()
+		took := time.Since(asked)
 		if yes || err != nil {
 			return yes, err
 		}
@@ -182,7 +191,7 @@ func settles(there func() (bool, error)) (bool, error) {
 		} else if time.Now().After(end) {
 			return false, nil
 		}
-		time.Sleep(statusPoll)
+		time.Sleep(askonce.Pause(statusPoll, took))
 	}
 }
 
@@ -224,6 +233,7 @@ func (c *Client) foundDone(what string, err error) {
 // order without an answer is given again only while the VM is as it was.
 func (c *Client) powerTo(vmid, action, want string, timeout time.Duration) error {
 	c = c.patiently()
+	c.sawPower(vmid, "", "")
 	order := func() error {
 		return c.call("POST", "/vapi/extjs/cluster/vm/"+vmid+"/status/"+action, map[string][]string{"vmid": {vmid}}, nil)
 	}
@@ -245,6 +255,87 @@ func (c *Client) powerTo(vmid, action, want string, timeout time.Duration) error
 	return c.waitStatus(vmid, want, timeout)
 }
 
+// turn has the VM started or stopped, unless it is as wanted already. HCI is not asked first
+// when it has just said that it is not (power); its refusal is then followed by the look.
+func (c *Client) turn(vmid, action, want, not string, timeout time.Duration) error {
+	c = c.patiently()
+	if now, _ := c.power(vmid); now != not && c.isNow(vmid, want) {
+		return nil
+	}
+	// HCI moves a VM that works to another node by itself (its status is "running/migrate"
+	// then), and an order to power it off at that moment comes to nothing: SCP said of a VM
+	// that was just arriving "is not running" (the lab, 2026-12-27, with the source off). So
+	// the order is given again as soon as HCI is through with the VM. One to start is given
+	// again only when HCI was busy with it: a refusal has a reason there.
+	stop, began := action == "stop", time.Now()
+	for refusals := 0; ; {
+		left := timeout - time.Since(began)
+		wait := left
+		if stop && wait > stopAgain {
+			wait = stopAgain
+		}
+		err := c.powerTo(vmid, action, want, wait)
+		late := errors.As(err, new(*notYet))
+		if !refused(err) && !(stop && late) {
+			return err
+		}
+		s, busy := c.through(vmid, began.Add(timeout))
+		if powerIs(s, want) {
+			return nil // somebody else was quicker
+		}
+		if refused(err) {
+			refusals++
+		}
+		switch {
+		case time.Since(began) >= timeout:
+			if late {
+				return &notYet{s, want, timeout}
+			}
+			return err
+		case refusals == orderTries || !stop && !busy:
+			return err
+		}
+		c.tr.Event(trace.Info, "api.hci", fmt.Sprintf("the order to %s VM %s came to nothing (%v): it is given again", action, vmid, err), nil)
+		if !busy && !late {
+			time.Sleep(time.Duration(refusals) * statusPoll)
+		}
+	}
+}
+
+// stopAgain: an order to power off that HCI took and that the VM does not follow is given again
+// after so long.
+var stopAgain = 30 * time.Second
+
+// notYet: the VM is not as an order wants it, in the time given.
+type notYet struct {
+	is, want string
+	after    time.Duration
+}
+
+func (e *notYet) Error() string {
+	return fmt.Sprintf("VM is %q after %s, expected %q", e.is, e.after, e.want)
+}
+
+// through waits until HCI is through with what it does to the VM by itself ("running/migrate"),
+// until end at most. busy: it was at it.
+func (c *Client) through(vmid string, end time.Time) (status string, busy bool) {
+	for {
+		asked := time.Now()
+		s, err := c.Status(vmid)
+		if err != nil || !strings.Contains(s, "/") || asked.After(end) {
+			return s, busy
+		}
+		busy = true
+		time.Sleep(askonce.Pause(statusPoll, time.Since(asked)))
+	}
+}
+
+// isNow asks HCI whether the VM is as want says.
+func (c *Client) isNow(vmid, want string) bool {
+	s, err := c.Status(vmid)
+	return err == nil && powerIs(s, want)
+}
+
 // powerIs: the status HCI shows is want, or on its way there ("running/..."
 // while HCI is busy with a VM that runs).
 func powerIs(shown, want string) bool { return shown == want || strings.HasPrefix(shown, want+"/") }
@@ -259,6 +350,8 @@ func shows(cfg Config, changes map[string]string) (yes, sure bool) {
 		switch {
 		case strings.HasPrefix(k, "ip_") || strings.HasPrefix(k, "ip6_"):
 			continue // goes with the card, and is not shown
+		case k == "use_uuid" && cfg[k] == nil:
+			continue // goes with "uuid"
 		case k == "use_vblk" && strings.HasPrefix(gt, "w") && tools != "1":
 			continue
 		case k == "uefi_bios":
@@ -267,6 +360,9 @@ func shows(cfg Config, changes map[string]string) (yes, sure bool) {
 			}
 		case isSlot(k, "net") || isSlot(k, "ide") || isSlot(k, "scsi") || isSlot(k, "virtio") || isSlot(k, "sata"):
 			got, _ := cfg[k].(string)
+			if want == "" && got != "" { // it was to be taken out
+				return false, true
+			}
 			has := map[string]bool{}
 			for _, p := range strings.Split(got, ",") {
 				has[strings.ToLower(p)] = true
@@ -293,14 +389,14 @@ func shows(cfg Config, changes map[string]string) (yes, sure bool) {
 func (c *Client) vmMade(asked *dest.VM, disks int) (vm *dest.VM, whole bool, err error) {
 	ids := []string{asked.ID}
 	if asked.ID == "" {
-		list, err := c.ListVMs()
+		list, err := c.vmsNow()
 		if err != nil {
 			return nil, false, err
 		}
 		ids = nil
 		for _, b := range list {
 			if b.Name == asked.Name {
-				if len(asked.MACs) == 0 {
+				if len(asked.AllMACs()) == 0 {
 					return nil, false, fmt.Errorf("HCI has a VM called %q (id %s), and one asked for without a network card cannot be told from another: if it is the new VM, delete it, else give one of the two another name", b.Name, b.ID)
 				}
 				ids = append(ids, b.ID)
@@ -317,10 +413,10 @@ func (c *Client) vmMade(asked *dest.VM, disks int) (vm *dest.VM, whole bool, err
 			}
 			return nil, false, err
 		}
-		if asked.ID == "" && !sameMACs(cardMACs(cfg), asked.MACs) {
+		if asked.ID == "" && !sameMACs(cardMACs(cfg), asked.AllMACs()) {
 			continue
 		}
-		vm := &dest.VM{ID: id, Name: asked.Name, MACs: asked.MACs, Cores: asked.Cores, Sockets: asked.Sockets}
+		vm := &dest.VM{ID: id, Name: asked.Name, MACs: asked.MACs, CopyMAC: asked.CopyMAC, Cores: asked.Cores, Sockets: asked.Sockets}
 		st, err := c.Status(id)
 		if err != nil {
 			return vm, false, err
@@ -340,7 +436,9 @@ func (c *Client) lostCreation(asked *dest.VM, diskMB []int64, noted func(), err 
 	c = c.patiently()
 	var since time.Time
 	for {
+		looked := time.Now()
 		vm, whole, e := c.vmMade(asked, len(diskMB))
+		took := time.Since(looked)
 		if e != nil {
 			// Also when HCI refuses to say (a password changed meanwhile):
 			// the VM may be there.
@@ -370,7 +468,7 @@ func (c *Client) lostCreation(asked *dest.VM, diskMB []int64, noted func(), err 
 			}
 			return fmt.Errorf("HCI did not answer the order to create the VM, and does not show it: %w", err)
 		}
-		time.Sleep(statusPoll)
+		time.Sleep(askonce.Pause(statusPoll, took))
 	}
 }
 
@@ -433,10 +531,36 @@ func sameMACs(a, b []string) bool {
 
 // FindAsked looks for a new VM whose creation was asked for and whose
 // answer never came, or whose manager ended meanwhile (dest.AskedFinder).
+// Where HCI's task is known, it says whether HCI is still at it, or why not.
 func (d *driver) FindAsked(asked *dest.VM, disks int) (*dest.VM, bool, error) {
 	c, err := d.client()
 	if err != nil {
 		return nil, false, err
 	}
-	return c.vmMade(asked, disks)
+	vm, whole, err := c.vmMade(asked, disks)
+	if err != nil || asked.Task == "" {
+		return vm, whole, err
+	}
+	at, said, err := c.taskNow(asked.Task)
+	failed := err == nil && taskFailed(at)
+	switch {
+	case silent(err):
+		return vm, false, err
+	case err == nil && at < 100 && !failed:
+		return vm, whole, &stillMaking{fmt.Errorf("its task is at %d %%", at)}
+	}
+	// HCI does not know the task any more, or it has ended: perhaps after that look.
+	if !whole {
+		if vm, whole, err = c.vmMade(asked, disks); err != nil {
+			return vm, false, err
+		}
+	}
+	if failed {
+		text, _ := whatToDo(strings.TrimSpace(said))
+		if text == "" {
+			text = "HCI's task failed, and HCI does not say why"
+		}
+		return vm, false, &notMade{&Refused{Msg: text}}
+	}
+	return vm, whole, nil
 }

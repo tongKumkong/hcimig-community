@@ -95,9 +95,18 @@ func (d *driver) CloneForTest(vm *dest.VM, name string) (*dest.VM, error) {
 			return nil, sp.End(fmt.Errorf("the clone did not get the new VM's firmware: %v (the clone was moved to HCI's Recycle Bin)", err))
 		}
 	}
-	// The addresses HCI really gave: the manager knows the clone by them.
+	// The addresses HCI really gave: the manager knows the clone by them. The card for the
+	// copy is where the new VM has its own.
+	extra := copySlot(cfg, vm)
 	if got := cardMACs(after); len(got) > 0 {
-		out.MACs = got
+		out.MACs = nil
+		for _, k := range netSlots(after) {
+			if mac := cardMAC(after[k].(string)); k == extra {
+				out.CopyMAC = mac
+			} else {
+				out.MACs = append(out.MACs, mac)
+			}
+		}
 	}
 	sp.EndMsg(nil, fmt.Sprintf("VM %s cloned as %q (VM %s) for a test start; the original is unchanged", vm.ID, name, newID))
 	return out, nil

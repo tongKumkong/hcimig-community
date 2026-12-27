@@ -54,6 +54,7 @@ func leftCheck(c *Client) (ck compat.Check) {
 func TestLeftCheckpointsListedAndRemoved(t *testing.T) {
 	r := newRCTFake(t, "Running")
 	c := rctClient(r, t.TempDir())
+	t.Cleanup(func() { c.endLater(vmID) }) // the merges it asked for: a later test sets their times
 	if ck := leftCheck(c); ck.ID != "" {
 		t.Fatalf("a line although nothing is left: %+v", ck)
 	}

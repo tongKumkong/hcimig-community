@@ -36,6 +36,8 @@ func (p procTree) proc(pid int, name, cgroup string, start int, wrote int64) {
 	p.file(d+"cmdline", "/opt/"+name)
 }
 
+func (p procTree) wrote() []wrote { return procWrites(p.root) }
+
 // Every product is offered by what it writes, not by its name: here a
 // database hcimig has never heard of.
 func TestWritersByWhatTheyWrite(t *testing.T) {
@@ -61,7 +63,7 @@ func TestWritersByWhatTheyWrite(t *testing.T) {
 
 	var w writersLook
 	t0 := time.Now()
-	got := w.take(p.root, t0)
+	got := w.take(t0, p.wrote)
 	want := []inventory.Writer{
 		{Program: "dm.ctl (main)", Service: "DmServiceDMSERVER.service", PerSec: 1 << 20},
 		{Program: "java", Service: "erp@1.service", PerSec: 100 << 10},
@@ -84,13 +86,13 @@ func TestWritersByWhatTheyWrite(t *testing.T) {
 	p.proc(14, "node", v2("/system.slice/docker-0a1b.scope"), 0, 41*mb)
 	p.proc(15, "etcd", v2("/kubepods.slice/kubepods-pod1.slice/cri-1.scope"), 0, 91*mb)
 	for _, d := range []time.Duration{time.Second, 5 * time.Minute} {
-		if again := w.take(p.root, t0.Add(d)); !reflect.DeepEqual(again, want) {
+		if again := w.take(t0.Add(d), p.wrote); !reflect.DeepEqual(again, want) {
 			t.Fatalf("after %s: %+v", d, again)
 		}
 	}
 	// Now the other one writes much more.
 	p.proc(12, "java", v1("/system.slice/system-erp.slice/erp@1.service/worker"), 500000, 90000*mb)
-	if again := w.take(p.root, t0.Add(10*time.Minute)); again[0].Service != "erp@1.service" || again[0].PerSec != 100<<20 {
+	if again := w.take(t0.Add(10*time.Minute), p.wrote); again[0].Service != "erp@1.service" || again[0].PerSec != 100<<20 {
 		t.Fatalf("after a burst: %+v", again)
 	}
 }
@@ -107,7 +109,7 @@ func TestWritersWithoutSystemd(t *testing.T) {
 	}
 	var w writersLook
 	got := map[string]string{}
-	for _, x := range w.take(p.root, time.Now()) {
+	for _, x := range w.take(time.Now(), p.wrote) {
 		got[x.Program] = x.Service
 	}
 	if want := map[string]string{"postgres": "postgresql-9.4", "mysqld": "mysqld", "mongod": "mongo", "java": ""}; !reflect.DeepEqual(got, want) {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"math/rand"
 	"sync"
 	"time"
 
@@ -24,7 +25,9 @@ import (
 //
 // How often: every invEvery, and never more than one part in twenty of the
 // time spent looking, so a machine on which the look is slow (many disks,
-// a busy system) is asked less often.
+// a busy system) is asked less often. The readers of one connection share a
+// pace, which the manager says with its polls (its restpace.go): a thousand of
+// them that each look every five minutes are three looks a second.
 //
 // The look runs beside the polls, which wait only a moment for it: an order
 // may be waiting. On the lab (2026-12-25) a Windows whose disk was busy took
@@ -39,8 +42,19 @@ type invWatch struct {
 
 	mu   sync.Mutex
 	run  *invRun // the look under way, or seen and not yet handed over
-	next time.Time
-	sent []byte // the inventory the manager has, as JSON
+	sent []byte  // the inventory the manager has, as JSON
+	// A look that nobody asked for comes at next, and not before gap has passed
+	// since the last one, or the registration (seen; zero: it is due).
+	next, seen time.Time
+	gap        time.Duration
+	// every: the pace of a platform's readers (0: this machine has none, or the
+	// manager is older). They start together, with their manager or collector,
+	// and are asked together for a wave of new migrations. After such a moment
+	// each waits for a part of that time that is its own, beside invEvery, so
+	// that they do not look together for ever after. 0: the last look was one
+	// that nobody asked for, and the next one comes after the whole of it.
+	every time.Duration
+	part  float64
 	// asked: the manager asked for a look now (it makes a job for this
 	// machine): the next poll carries the inventory, changed or not.
 	asked bool
@@ -112,7 +126,7 @@ func (w *invWatch) settle() {
 	}
 	w.mu.Lock()
 	if w.run == run {
-		w.run, w.next, w.asked = nil, time.Time{}, w.asked || run.asked
+		w.run, w.next, w.seen, w.asked = nil, time.Time{}, time.Time{}, w.asked || run.asked
 	}
 	w.mu.Unlock()
 }
@@ -155,7 +169,7 @@ func (w *invWatch) signInSaid() {
 // the next copy starts (copyStarts).
 func (w *invWatch) diskSetRefused() {
 	w.mu.Lock()
-	w.asked, w.refused, w.next = true, true, time.Time{}
+	w.asked, w.refused = true, true
 	w.mu.Unlock()
 }
 
@@ -169,17 +183,48 @@ func (w *invWatch) copyStarts() {
 // now: the manager asked for a look at once.
 func (w *invWatch) now() {
 	w.mu.Lock()
-	w.asked, w.next = true, time.Time{}
+	w.asked = true
 	w.mu.Unlock()
 }
 
 var invEvery = 5 * time.Minute
 
+// pace: what the manager says of the looks at this reader's platform.
+func (w *invWatch) pace(every time.Duration) {
+	w.mu.Lock()
+	w.every = every
+	w.mu.Unlock()
+}
+
+// saw: the machine was looked at just now. w.mu held.
+func (w *invWatch) saw(now time.Time, gap time.Duration, asked bool) {
+	if w.seen, w.gap, w.part = now, gap, 0; asked {
+		w.part = 1 - rand.Float64()
+	}
+}
+
+// waits: no look that nobody asked for yet. While the last copy stands refused for
+// the disks a person is at them, and waits for the word that they fit. w.mu held.
+func (w *invWatch) waits(now time.Time) bool {
+	gap := w.gap
+	if w.every > 0 && !w.refused {
+		d := w.every
+		if w.part > 0 {
+			d = invEvery + time.Duration(w.part*float64(w.every))
+		}
+		if d > gap {
+			gap = d
+		}
+	}
+	return now.Before(w.next) || now.Before(w.seen.Add(gap))
+}
+
 // registered: m was sent with the registration just now.
 func (w *invWatch) registered(m *inventory.Machine, now time.Time) {
 	b, _ := json.Marshal(m)
 	w.mu.Lock()
-	w.sent, w.next = b, now.Add(invEvery)
+	w.sent = b
+	w.saw(now, invEvery, true)
 	w.mu.Unlock()
 }
 
@@ -189,7 +234,7 @@ func (w *invWatch) registered(m *inventory.Machine, now time.Time) {
 func (w *invWatch) due(now time.Time) (*inventory.Machine, []byte) {
 	w.mu.Lock()
 	run := w.run
-	wait := w.quiet || w.sent == nil || run == nil && now.Before(w.next) && !w.asked
+	wait := w.quiet || w.sent == nil || run == nil && !w.asked && w.waits(now)
 	w.mu.Unlock()
 	if wait || (w.idle != nil && !w.idle()) {
 		return nil, nil
@@ -217,8 +262,9 @@ func (w *invWatch) due(now time.Time) (*inventory.Machine, []byte) {
 	if w.run != run {
 		return nil, nil // a copy began
 	}
-	w.run, w.next = nil, now.Add(pause)
 	asked := run.asked || w.refused
+	w.run = nil
+	w.saw(now, pause, run.asked)
 	if refusedMark(err) != "" {
 		w.quiet, w.signIn = true, trace.Redact(err.Error())
 		return nil, nil

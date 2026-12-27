@@ -245,7 +245,8 @@ func TestSwitchedIn(t *testing.T) {
 		want string
 	}{
 		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc","use_vblk":1},"disks":[{"id":"ide0","use_virtio":"1"}]}`, true, "no CD drive holds an image"},
-		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc","use_vblk":0},"disks":[{"id":"ide0","use_virtio":1}]}`, false, "the disks still on their old bus"},
+		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc","use_vblk":0},"disks":[{"id":"ide0","use_virtio":1}]}`, true, "no CD drive holds an image"}, // a Windows
+		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc","use_vblk":1},"disks":[{"id":"ide0","use_virtio":0}]}`, false, "the disks still on their old bus"},
 		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc"},"disks":[{"id":"ide0","use_virtio":1},{"id":"ide1","use_virtio":0}]}`, false, "the disks still on their old bus"},
 		{`{"cdroms":[{"id":"ide2"}],"advance_param":{"boot_order":"dc"}}`, true, `boot order "dc", no CD drive holds an image`},
 		{`{"cdroms":[{"id":"ide2","image_id":"","location":""}]}`, true, "no CD drive holds an image"},

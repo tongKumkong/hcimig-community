@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -19,6 +20,24 @@ func TestACopyIsEasedOnlyWhenThatHelps(t *testing.T) {
 		eased func(looks int, end int) bool // at less than full speed; the last step
 		said  string
 	}{
+		{"a few ms", func(_, step int) float64 { return 2 + 5*shares[step] },
+			func(n, _ int) bool { return n == 0 }, ""},
+		{"half as much will do", func(_, step int) float64 { return 2 + 9*shares[step] },
+			func(n, end int) bool { return n > 500 && end == 1 }, "less helped"},
+		{"it will not", func(_, step int) float64 { return 2 + 60*shares[step] },
+			func(n, end int) bool { return n > 500 && end == 2 }, "less helped"},
+		{"it will not any more", func(look, step int) float64 {
+			if look < 100 {
+				return 2 + 9*shares[step]
+			}
+			return 2 + 60*shares[step]
+		}, func(n, end int) bool { return n > 500 && end == 2 }, "less helped"},
+		{"and then the VM's own work is the reason", func(look, step int) float64 {
+			if look < 100 {
+				return 2 + 9*shares[step]
+			}
+			return 40 + 9*shares[step]
+		}, func(n, end int) bool { return n < 300 && end == 0 }, "less helped full vain"},
 		{"it does not wait longer", func(int, int) float64 { return 3 },
 			func(n, _ int) bool { return n == 0 }, ""},
 		{"once, by chance", func(look, _ int) float64 {
@@ -95,7 +114,7 @@ func TestAWaitThatGoesUpAndDownByItself(t *testing.T) {
 			e.look(vmWait{8 * math.Exp(0.6*r.NormFloat64()), -1})
 		}
 	}
-	if speed < 0.75 {
+	if speed < 0.85 {
 		t.Fatalf("the copy goes at %.0f%% of its speed", 100*speed)
 	}
 }
@@ -107,7 +126,7 @@ func waitingVM(t *testing.T, ms func(samples int) (write, read int)) *fakeVC {
 	f.webVM("vm-1", "poweredOn")
 	f.perf = ms
 	var b strings.Builder
-	for i, n := range []string{"cpu usage", "virtualDisk totalReadLatency", "virtualDisk totalWriteLatency", "virtualDisk numberReadAveraged", "virtualDisk numberWriteAveraged", "datastore totalWriteLatency"} {
+	for i, n := range []string{"cpu usage", "virtualDisk totalReadLatency", "virtualDisk totalWriteLatency", "virtualDisk numberReadAveraged", "virtualDisk numberWriteAveraged", "datastore totalWriteLatency", "disk usage"} {
 		p := strings.Fields(n)
 		fmt.Fprintf(&b, "<PerfCounterInfo><key>%d</key><nameInfo><key>%s</key></nameInfo><groupInfo><key>%s</key></groupInfo><rollupType>average</rollupType></PerfCounterInfo>", 170+i, p[1], p[0])
 	}
@@ -167,6 +186,53 @@ func TestTheVMsOwnWaitIsMeasured(t *testing.T) {
 	time.Sleep(5 * time.Millisecond)
 	if err := s.Close(); err != nil || f.count("QueryPerf") != asked || s.Waited() != "" {
 		t.Fatalf("%v, asked %d times, %q", err, f.count("QueryPerf")-asked, s.Waited())
+	}
+}
+
+// A copy that is to give way to nobody does not give way to the VM either, from
+// one moment to the next. What the VM feels goes into the record all the same.
+func TestACopyThatGivesWayToNobody(t *testing.T) {
+	was := waitEvery
+	waitEvery = time.Millisecond
+	defer func() { waitEvery = was }()
+	f := waitingVM(t, func(samples int) (int, int) {
+		if samples == waitBefore {
+			return 2, 2
+		}
+		return 60, 2
+	})
+	c := connect(t, f)
+	var full atomic.Bool
+	full.Store(true)
+	told := make(chan string, 100)
+	s, err := c.Open("vm-1", Options{Full: full.Load, Felt: func(_ bool, msg string, _ map[string]interface{}) { told <- msg }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for asked, till := f.count("QueryPerf"), time.Now().Add(20*time.Second); f.count("QueryPerf") < asked+20 && time.Now().Before(till); {
+		time.Sleep(time.Millisecond)
+	}
+	if n := s.easesBy(); n != 0 || len(told) != 0 {
+		t.Errorf("at full speed: step %d, %d told", n, len(told))
+	}
+	full.Store(false)
+	select {
+	case msg := <-told:
+		if !strings.Contains(msg, "the copy reads a quarter as much for some minutes") {
+			t.Error(msg)
+		}
+	case <-time.After(20 * time.Second):
+		t.Error("it does not give way again")
+	}
+	s.eased.Store(2)
+	if full.Store(true); s.easesBy() != 0 {
+		t.Error("it still gives way")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if w := s.Waited(); !strings.Contains(w, "a write took 60 ms (2 ms before the copy)") {
+		t.Errorf("%q", w)
 	}
 }
 

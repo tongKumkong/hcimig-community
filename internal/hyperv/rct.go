@@ -130,7 +130,7 @@ func rctTracking(v *psVMInfo) *inventory.Tracking {
 	case ver < rctMinVersion:
 		t.Why = fmt.Sprintf("this VM's configuration version is %s: every copy compares the whole disk; upgrade the configuration version (8.0 or later, Windows Server 2016 or later) to get short cutovers", v.Version)
 	case strings.EqualFold(v.CheckpointType, "Disabled"):
-		t.Why = "checkpoints are turned off for this VM: every copy compares the whole disk; turn checkpoints on to get short cutovers"
+		t.Why = "checkpoints are turned off for this VM, perhaps on purpose: it is copied only while it is shut down, and every copy compares the whole disk. With checkpoints on it is copied while it runs, and its cutover is short"
 	default:
 		t.Short = true
 		t.Why = fmt.Sprintf("configuration version %s: Hyper-V records what is written between copies, the final copy reads only that", v.Version)
@@ -183,7 +183,7 @@ type rctEntry struct {
 	Others     []string         `json:"others"`
 	Unfinished bool             `json:"unfinished,omitempty"`
 	How        string           `json:"how,omitempty"`   // unfinished: "paused", "stopped" or "broken off"
-	Reach      map[string]int64 `json:"reach,omitempty"` // unfinished: per slot, compared up to this byte
+	Reach      map[string]int64 `json:"reach,omitempty"` // unfinished: per slot, the end of the last block it compared
 }
 
 // complete: the point has a change tracking id for each of its disks.
@@ -477,26 +477,21 @@ function Get-Made($j){
 // has no such setting; there it is not asked and the answer says so
 // (guest_backup empty). A host that refuses the checkpoint with the
 // setting is asked once more without it (copy_refused keeps its reason),
-// before the try without the guest. Not yet run on a real host.
+// before the try without the guest. Seen on a real host only where the guest
+// cannot help at all: both are refused then, with the same reason.
+//
+// ask false: the guest is known not to be able to help (askGuest), and the
+// checkpoint is taken without it at once, as after two refusals. Each refusal
+// leaves two Error events in Hyper-V's own log (18016 and 18012 in its VMMS Admin
+// log; the lab, 2026-12-26).
 //
 // Which checkpoint the call made: the one its answer names; else the new one
 // that Hyper-V's job names as made; else the only new one. Never the newest by
 // time: a backup product may have made that one. When it cannot be told, no
 // checkpoint is touched and the answer says which are new (unsure).
-func scriptRCTCheckpoint(id, name string) string {
-	return prelude + drivesPS + wmiPrelude + psVM(id) + `$w = @()
-$svc = Get-WmiObject -Namespace $ns -Class Msvm_VirtualSystemSnapshotService
-$vsms = Get-WmiObject -Namespace $ns -Class Msvm_VirtualSystemManagementService
-$cs = Get-WmiObject -Namespace $ns -Class Msvm_ComputerSystem -Filter "Name='` + id + `'"
-$sd = ([wmiclass]('\\.\' + $ns + ':Msvm_VirtualSystemSnapshotSettingData')).CreateInstance()
-$sd.ConsistencyLevel = 1
-$sd.IgnoreNonSnapshottableDisks = $true
-$backup = ''; $copyRefused = ''
-if($sd.PSObject.Properties['GuestBackupType']){ $sd.GuestBackupType = 2; $backup = 'copy' }
-$consistency = 'application'; $refused = ''
-function Get-Snaps(){ $cs.GetRelated('Msvm_VirtualSystemSettingData','Msvm_SnapshotOfVirtualSystem',$null,$null,$null,$null,$false,$null) }
-$had = @(Get-Snaps | ForEach-Object { [string]$_.InstanceID })
-$ok = $true
+func scriptRCTCheckpoint(id, name string, ask bool) string {
+	level, backup, again := "$sd.ConsistencyLevel = 1\n", "$sd.GuestBackupType = 2; $backup = 'copy'", "$refused + '; asked again without the guest''s help: ' + "
+	asks := `$ok = $true
 $r = $svc.CreateSnapshot($cs, $sd.GetText(1), 32768)
 Say-Job $r
 try { Wait-HvJob $r 'CreateSnapshot' } catch { $ok = $false; $refused = [string]$_.Exception.Message }
@@ -508,12 +503,27 @@ if(-not $ok -and $backup -eq 'copy'){
   Say-Job $r
   try { Wait-HvJob $r 'CreateSnapshot' } catch { $ok = $false; $refused = [string]$_.Exception.Message }
 }
-if(-not $ok){
+`
+	if !ask {
+		level, backup, again, asks = "", "$sd.GuestBackupType = 0", "", "$ok = $false\n"
+	}
+	return prelude + drivesPS + wmiPrelude + psVM(id) + `$w = @()
+$svc = Get-WmiObject -Namespace $ns -Class Msvm_VirtualSystemSnapshotService
+$vsms = Get-WmiObject -Namespace $ns -Class Msvm_VirtualSystemManagementService
+$cs = Get-WmiObject -Namespace $ns -Class Msvm_ComputerSystem -Filter "Name='` + id + `'"
+$sd = ([wmiclass]('\\.\' + $ns + ':Msvm_VirtualSystemSnapshotSettingData')).CreateInstance()
+` + level + `$sd.IgnoreNonSnapshottableDisks = $true
+$backup = ''; $copyRefused = ''
+if($sd.PSObject.Properties['GuestBackupType']){ ` + backup + ` }
+$consistency = 'application'; $refused = ''
+function Get-Snaps(){ $cs.GetRelated('Msvm_VirtualSystemSettingData','Msvm_SnapshotOfVirtualSystem',$null,$null,$null,$null,$false,$null) }
+$had = @(Get-Snaps | ForEach-Object { [string]$_.InstanceID })
+` + asks + `if(-not $ok){
   $sd.ConsistencyLevel = 2
   $consistency = 'crash'; $backup = ''
   $r = $svc.CreateSnapshot($cs, $sd.GetText(1), 32768)
   Say-Job $r
-  try { Wait-HvJob $r 'CreateSnapshot' } catch { throw ($refused + '; asked again without the guest''s help: ' + [string]$_.Exception.Message) }
+  try { Wait-HvJob $r 'CreateSnapshot' } catch { throw (` + again + `[string]$_.Exception.Message) }
 }
 $snap = $null
 if($r.ResultingSnapshot){ $snap = [wmi]$r.ResultingSnapshot }
@@ -634,31 +644,54 @@ Out-Json @{ disks=$disks }
 `
 }
 
-// scriptRCTChanges asks what was written to the file path since the RCT id
-// limit, over the whole size, in as many calls as Hyper-V needs
-// (ProcessedByteLength says how far each got). The argument list is filled
-// by name, so that both documented forms of the method (with and without
-// TargetSnapshotId) are called correctly.
-func scriptRCTChanges(path, limit string, size int64) string {
-	return prelude + wmiPrelude + `$ims = Get-WmiObject -Namespace $ns -Class Msvm_ImageManagementService
-$size = [uint64]` + strconv.FormatInt(size, 10) + `
-$off = [uint64]0; $offs = @(); $lens = @(); $calls = 0
-while($off -lt $size){
-  $in = $ims.GetMethodParameters('GetVirtualDiskChanges')
-  $in.Path = ` + psQuote(path) + `
-  $in.LimitId = ` + psQuote(limit) + `
-  $in.ByteOffset = $off
-  $in.ByteLength = $size - $off
-  $r = $ims.InvokeMethod('GetVirtualDiskChanges', $in, $null)
-  if($r.ReturnValue -ne 0){ throw ('GetVirtualDiskChanges failed with code ' + [string]$r.ReturnValue) }
-  $calls++
-  $offs += @($r.ChangedByteOffsets | ForEach-Object { [string]$_ })
-  $lens += @($r.ChangedByteLengths | ForEach-Object { [string]$_ })
-  $done = [uint64]$r.ProcessedByteLength
-  if($done -eq 0){ break }
-  $off += $done
+// rctAsk is the question about one disk: what was written to the file path since
+// the change tracking id limit, which came with the reference point point.
+type rctAsk struct {
+	point, path, limit string
+	size               int64
 }
-Out-Json @{ offsets=$offs; lengths=$lens; processed=[string]$off; calls=$calls }
+
+// rctAtOnce: how many disks one script asks about. PowerShell gets a script in its
+// command line, and that has 32,767 characters in Windows.
+const rctAtOnce = 8
+
+// scriptRCTChanges asks what was written to each of these files of a VM, over its
+// whole size, in as many calls as Hyper-V needs (ProcessedByteLength says how far
+// each got). A file whose reference point Hyper-V no longer has is not asked about,
+// and one that cannot be answered for does not cost the others their answer. The
+// argument list is filled by name, so that both documented forms of the method
+// (with and without TargetSnapshotId) are called correctly.
+func scriptRCTChanges(vm string, asks []rctAsk) string {
+	each := ""
+	for _, a := range asks {
+		each += "$disks += Get-Written " + psQuote(a.point) + " " + psQuote(a.path) + " " + psQuote(a.limit) + " " + strconv.FormatInt(a.size, 10) + "\n"
+	}
+	return prelude + wmiPrelude + `$have = @(Get-WmiObject -Namespace $ns -Class Msvm_VirtualSystemReferencePoint -Filter "VirtualSystemIdentifier='` + vm + `'" | ForEach-Object { [string]$_.InstanceID })
+$ims = Get-WmiObject -Namespace $ns -Class Msvm_ImageManagementService
+function Get-Written($point, $path, $limit, [uint64]$size){
+  if($have -notcontains $point){ return @{ gone=$true } }
+  try {
+    $off = [uint64]0; $offs = @(); $lens = @(); $calls = 0
+    while($off -lt $size){
+      $in = $ims.GetMethodParameters('GetVirtualDiskChanges')
+      $in.Path = $path
+      $in.LimitId = $limit
+      $in.ByteOffset = $off
+      $in.ByteLength = $size - $off
+      $r = $ims.InvokeMethod('GetVirtualDiskChanges', $in, $null)
+      if($r.ReturnValue -ne 0){ throw ('GetVirtualDiskChanges failed with code ' + [string]$r.ReturnValue) }
+      $calls++
+      $offs += @(foreach($x in $r.ChangedByteOffsets){ [string]$x })
+      $lens += @(foreach($x in $r.ChangedByteLengths){ [string]$x })
+      $done = [uint64]$r.ProcessedByteLength
+      if($done -eq 0){ break }
+      $off += $done
+    }
+    return @{ offsets=$offs; lengths=$lens; processed=[string]$off; calls=$calls }
+  } catch { return @{ error=[string]$_.Exception.Message } }
+}
+$disks = @()
+` + each + `Out-Json @{ disks=$disks }
 `
 }
 
@@ -747,25 +780,78 @@ func markOf(job string) string {
 	return strings.TrimSuffix(strings.TrimPrefix(jobPrefix(job), CheckpointPrefix), "-")
 }
 
-// refPointsHere: the reference points Hyper-V has for this VM, by
-// InstanceID (lower case); asked once per pass, for every disk and for both
-// questions (a written-only copy's base, a go-on's unfinished point).
-// s.rpMu held.
-func (s *Session) refPointsHereLocked() (map[string]bool, error) {
-	if s.rpAsked {
-		return s.rpHave, s.rpErr
+// written asks Hyper-V what was written to these disks (by slot) since the
+// reference point of each. One question for all: every PowerShell takes its time to
+// start, and a final copy asks with its source off.
+func (s *Session) written(since map[string]rctEntry) (map[string]psRCTWritten, error) {
+	var asks []rctAsk
+	var slots []string
+	for _, d := range s.disks {
+		if e, ok := since[d.slot]; ok {
+			asks = append(asks, rctAsk{e.RefPoint, d.File(), e.Disks[d.slot].RCT, d.info.Size})
+			slots = append(slots, d.slot)
+		}
 	}
-	s.rpAsked = true
-	rps, err := s.c.listRefPoints(context.Background(), s.tl, s.vm)
-	if err != nil {
-		s.rpErr = err
-		return nil, err
+	out := map[string]psRCTWritten{}
+	for len(asks) > 0 {
+		n := len(asks)
+		if n > rctAtOnce {
+			n = rctAtOnce
+		}
+		var r psRCTChanges
+		if err := s.c.run(context.Background(), s.tl, "rct-changes", scriptRCTChanges(s.vm, asks[:n]), &r); err != nil {
+			return nil, err
+		}
+		if len(r.Disks) != n {
+			return nil, fmt.Errorf("Hyper-V was asked about %d disk(s) and answered for %d", n, len(r.Disks))
+		}
+		for i, w := range r.Disks {
+			w.from = asks[i].point
+			out[slots[i]] = w
+		}
+		asks, slots = asks[n:], slots[n:]
 	}
-	s.rpHave = map[string]bool{}
-	for _, p := range rps {
-		s.rpHave[strings.ToLower(p.ID)] = true
+	return out, nil
+}
+
+// writtenSince is what Hyper-V says of disk d, whose base for the good copy of
+// checkpoint cp is e. The first disk has the others asked about with it, as the
+// copy wants to know it of each. Where that question failed, each is asked about
+// alone, so that one of them does not have the others compared whole; not where
+// it had no answer in its time.
+func (s *Session) writtenSince(cp string, d *Disk, e rctEntry) (psRCTWritten, error) {
+	s.wroteMu.Lock()
+	defer s.wroteMu.Unlock()
+	if s.wroteCP != cp {
+		since := map[string]rctEntry{d.slot: e}
+		s.baseMu.Lock() // ids of an older point may be matched here: a disk in ChangedSince waits for it
+		for _, o := range s.disks {
+			// One that cannot be asked about says why when its turn comes.
+			if b, _, err := s.baseOf(cp, o.slot); err == nil && o.fits(b) == nil {
+				since[o.slot] = b
+			}
+		}
+		s.baseMu.Unlock()
+		s.wroteCP = cp
+		s.wrote, s.wroteErr = s.written(since)
 	}
-	return s.rpHave, nil
+	if w := s.wrote[d.slot]; w.from == e.RefPoint || errors.Is(s.wroteErr, errNoAnswer) {
+		return w, s.wroteErr
+	}
+	one, err := s.written(map[string]rctEntry{d.slot: e})
+	return one[d.slot], err
+}
+
+// fits: nil when the disk is the one that the copy of entry e read.
+func (d *Disk) fits(e rctEntry) error {
+	rd := e.Disks[d.slot]
+	if rd.Size != d.info.Size {
+		return fmt.Errorf("disk %s was %d bytes at the last pass and is %d bytes now", d.slot, rd.Size, d.info.Size)
+	}
+	if err := d.sameFile(rd); err != nil {
+		return fmt.Errorf("%v at the last pass", err)
+	}
+	return nil
 }
 
 // refPointGone: the reason already found in this pass why the reference
@@ -776,42 +862,31 @@ func (s *Session) refPointGone(cp string) error {
 	return s.rpGone[strings.ToLower(cp)]
 }
 
-// refPointUsable: nil when Hyper-V still has the reference point of entry e
-// for this VM. Otherwise the reason, said once in the record of the pass: a
-// point Hyper-V no longer has, or a question about it that failed, is a
-// doubt, and the copy compares the disks whole. A point that is gone is
-// taken off this host's record, so that the host check does not go on
-// listing it. kind: "of the last good copy" or "of the copy that stopped".
-func (s *Session) refPointUsable(e rctEntry, kind string) error {
+// refPointLost: Hyper-V no longer has the reference point of entry e, which is a
+// doubt: the copy compares the disks whole. Hyper-V was seen answering for a change
+// tracking id whose point had been destroyed by hand, so it is not asked then. Said
+// once in the record of the pass, and the point is taken off this host's record, so
+// that the host check does not go on listing it. kind: "of the last good copy" or
+// "of the copy that stopped".
+func (s *Session) refPointLost(e rctEntry, kind string) error {
 	s.rpMu.Lock()
 	defer s.rpMu.Unlock()
 	key := strings.ToLower(e.Checkpoint)
 	if why := s.rpGone[key]; why != nil {
 		return why
 	}
-	have, err := s.refPointsHereLocked()
-	var why error
-	switch {
-	case err != nil:
-		why = fmt.Errorf("whether reference point %s %s is still on this host could not be asked (%v): this copy compares the disks whole", e.RefPoint, kind, err)
-	case !have[strings.ToLower(e.RefPoint)]:
-		why = fmt.Errorf("reference point %s %s is no longer on this host (removed outside hcimig?): this copy compares the disks whole", e.RefPoint, kind)
-	default:
-		return nil
-	}
+	why := fmt.Errorf("reference point %s %s is no longer on this host (removed outside hcimig?): this copy compares the disks whole", e.RefPoint, kind)
 	if s.rpGone == nil {
 		s.rpGone = map[string]error{}
 	}
 	s.rpGone[key] = why
 	line := why.Error()
-	if err == nil {
-		if ferr := s.c.forgetRefPoint(s.vm, s.job, e.RefPoint); ferr != nil {
-			line += "; it could not be taken off this host's record of reference points (" + ferr.Error() + ")"
-		} else {
-			line += "; it is taken off this host's record of reference points"
-		}
+	if err := s.c.forgetRefPoint(s.vm, s.job, e.RefPoint); err != nil {
+		line += "; it could not be taken off this host's record of reference points (" + err.Error() + ")"
+	} else {
+		line += "; it is taken off this host's record of reference points"
 	}
-	s.tl.Event(trace.Warn, "source.refpoint", line, trace.F{"ref_point": e.RefPoint, "gone": err == nil})
+	s.tl.Event(trace.Warn, "source.refpoint", line, trace.F{"ref_point": e.RefPoint, "gone": true})
 	return why
 }
 
@@ -862,6 +937,15 @@ type psRCTConvert struct {
 }
 
 type psRCTChanges struct {
+	Disks list[psRCTWritten] `json:"disks"`
+}
+
+// psRCTWritten is the answer for one disk, asked from the reference point from.
+// Gone: Hyper-V no longer has that point.
+type psRCTWritten struct {
+	from      string
+	Gone      flag         `json:"gone"`
+	Error     string       `json:"error"`
 	Offsets   list[string] `json:"offsets"`
 	Lengths   list[string] `json:"lengths"`
 	Processed string       `json:"processed"`
@@ -913,33 +997,28 @@ func (d *Disk) ChangedSince(token string) ([]transfer.Extent, error) {
 	if why := d.s.refPointGone(cp); why != nil {
 		return nil, why // found for another disk of this pass
 	}
-	size := d.info.Size
+	// The disks are asked about at the same time. The first of them has the ids matched for
+	// all, and the others go by what is on record then.
+	d.s.baseMu.Lock()
 	e, own, err := d.s.baseOf(cp, slot)
+	d.s.baseMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	rd := e.Disks[slot]
-	if rd.Size != size {
-		return nil, fmt.Errorf("disk %s was %d bytes at the last pass and is %d bytes now", slot, rd.Size, size)
-	}
-	if err := d.sameFile(rd); err != nil {
-		return nil, fmt.Errorf("%v at the last pass", err)
-	}
-	// Hyper-V was seen answering for a change tracking id whose reference
-	// point had been destroyed by hand: the answer alone is not trusted.
-	if err := d.s.refPointUsable(e, "of the last good copy"); err != nil {
+	if err := d.fits(e); err != nil {
 		return nil, err
+	}
+	r, err := d.s.writtenSince(cp, d, e)
+	switch {
+	case err != nil:
+		return nil, err
+	case bool(r.Gone):
+		return nil, d.s.refPointLost(e, "of the last good copy")
 	}
 	if !own {
 		d.s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("disk %s: the last copy's reference point has no change tracking id for it; Hyper-V is asked from the older reference point %s (%s) instead: its answer holds everything written since then, so a part of what the last copy read is read again", slot, e.RefPoint, e.Made.UTC().Format("2006-01-02 15:04 UTC")), trace.F{"slot": slot, "ref_point": e.RefPoint})
 	}
-	var r psRCTChanges
-	ctx, cancel := context.WithTimeout(context.Background(), d.s.c.cfg.CallTimeout)
-	defer cancel()
-	if err := d.s.c.run(ctx, d.s.tl, "rct-changes", scriptRCTChanges(d.file, rd.RCT, size), &r); err != nil {
-		return nil, err
-	}
-	return rctExtents(r, size)
+	return rctExtents(r, d.info.Size)
 }
 
 // baseOf finds the reference point from which Hyper-V can say what was
@@ -1018,9 +1097,10 @@ func (s *Session) matchIDs(e rctEntry) {
 	now, slotOf := map[string]string{}, map[string]string{}
 	for _, d := range s.disks {
 		if rd, ok := e.Disks[d.slot]; ok && rd.RCT == "" && d.sameFile(rd) == nil {
-			paths = append(paths, d.file)
-			now[d.file] = s.diffs[d.slot]
-			slotOf[strings.ToLower(d.file)] = d.slot
+			file := d.File()
+			paths = append(paths, file)
+			now[file] = s.diffs[d.slot]
+			slotOf[strings.ToLower(file)] = d.slot
 		}
 	}
 	if len(paths) == 0 {
@@ -1106,18 +1186,24 @@ func (d *Disk) sameFile(rd rctDisk) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("disk %s is read from %s now and was read from %s", d.slot, d.file, rd.Path)
+	return fmt.Errorf("disk %s is read from %s now and was read from %s", d.slot, chain[0], rd.Path)
 }
 
 // chain: the files this disk is read from, the one opened first, the one at
 // the bottom last.
 func (d *Disk) chain() []string {
-	if h, ok := d.vd.(interface{ Chain() []string }); ok {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return chainOf(d.vd, d.file)
+}
+
+func chainOf(vd VirtualDisk, file string) []string {
+	if h, ok := vd.(interface{ Chain() []string }); ok {
 		if l := h.Chain(); len(l) > 0 {
 			return l
 		}
 	}
-	return []string{d.file}
+	return []string{file}
 }
 
 func (d *Disk) base() string { l := d.chain(); return l[len(l)-1] }
@@ -1143,7 +1229,10 @@ func (c *Client) RecordKept(job, token string) bool {
 // rctExtents checks Hyper-V's answer and turns it into extents: the lists
 // pair up, every area lies inside the disk, and the answer covers the
 // whole disk.
-func rctExtents(r psRCTChanges, size int64) ([]transfer.Extent, error) {
+func rctExtents(r psRCTWritten, size int64) ([]transfer.Extent, error) {
+	if r.Error != "" {
+		return nil, fmt.Errorf("hyperv: rct-changes: %s", r.Error)
+	}
 	if len(r.Offsets) != len(r.Lengths) {
 		return nil, fmt.Errorf("Hyper-V gave %d offsets and %d lengths", len(r.Offsets), len(r.Lengths))
 	}
@@ -1263,7 +1352,7 @@ func (s *Session) askSince(cp string) (map[string][]transfer.Extent, error) {
 	if e == nil {
 		return nil, fmt.Errorf("no reference point is on record for the copy that stopped (checkpoint %s): a copy that was refused, whose VM could not be read, or that ended before it had compared a whole block, keeps none, and a later copy, a detach of the reader or the removal of hcimig from the host removes it", cp)
 	}
-	out := map[string][]transfer.Extent{}
+	since := map[string]rctEntry{}
 	for _, d := range s.disks {
 		rd, ok := e.Disks[d.slot]
 		switch {
@@ -1275,20 +1364,18 @@ func (s *Session) askSince(cp string) (map[string][]transfer.Extent, error) {
 		if err := d.sameFile(rd); err != nil {
 			return nil, fmt.Errorf("%v when the copy stopped", err)
 		}
+		since[d.slot] = *e
 	}
-	if err := s.refPointUsable(*e, "of the copy that stopped"); err != nil {
+	r, err := s.written(since)
+	if err != nil {
 		return nil, err
 	}
+	out := map[string][]transfer.Extent{}
 	for _, d := range s.disks {
-		rd := e.Disks[d.slot]
-		var r psRCTChanges
-		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.CallTimeout)
-		err := c.run(ctx, s.tl, "rct-changes", scriptRCTChanges(d.file, rd.RCT, d.info.Size), &r)
-		cancel()
-		if err != nil {
-			return nil, fmt.Errorf("disk %s: %v", d.slot, err)
+		if r[d.slot].Gone {
+			return nil, s.refPointLost(*e, "of the copy that stopped")
 		}
-		ext, err := rctExtents(r, d.info.Size)
+		ext, err := rctExtents(r[d.slot], d.info.Size)
 		if err != nil {
 			return nil, fmt.Errorf("disk %s: %v", d.slot, err)
 		}
@@ -1322,7 +1409,7 @@ func (s *Session) convertOwn(ctx context.Context) error {
 	}
 	var paths []string
 	for _, d := range s.disks {
-		paths = append(paths, d.file)
+		paths = append(paths, d.File())
 	}
 	// Until it is on record, the point being made is not taken for one
 	// left over from an earlier copy.
@@ -1382,7 +1469,7 @@ func (s *Session) convertOwn(ctx context.Context) error {
 func (s *Session) onRecord() map[string]rctDisk {
 	out := map[string]rctDisk{}
 	for _, d := range s.disks {
-		out[d.slot] = rctDisk{Size: d.info.Size, Path: d.file, Base: d.base()}
+		out[d.slot] = rctDisk{Size: d.info.Size, Path: d.File(), Base: d.base()}
 	}
 	return out
 }
@@ -1461,10 +1548,12 @@ func (s *Session) settle(ctx context.Context, e rctEntry, sent time.Time) {
 		var paths []string
 		slotOf, now := map[string]string{}, map[string]string{}
 		for _, d := range s.disks {
-			paths = append(paths, d.file)
-			slotOf[strings.ToLower(d.file)] = d.slot
-			if at := drive[d.slot]; at != "" && !strings.EqualFold(at, d.file) {
-				now[d.file] = at // another checkpoint lies on top
+			at := drive[d.slot]
+			file := d.fileAfter(ctx, at)
+			paths = append(paths, file)
+			slotOf[strings.ToLower(file)] = d.slot
+			if at != "" && !strings.EqualFold(at, file) {
+				now[file] = at // another checkpoint lies on top
 			}
 		}
 		var mr psRCTConvert
@@ -1504,7 +1593,7 @@ func (s *Session) settle(ctx context.Context, e rctEntry, sent time.Time) {
 			}
 			return
 		}
-		s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("this copy was %s part way: its checkpoint is kept as reference point %s for the next copy to go on from (compared up to %s). It is not a good copy: no copy that reads only what was written goes by it, the reference points of the last good copies stay as they were, and the next good copy removes this one", e.How, e.RefPoint, reachWords(s.disks, e.Reach)),
+		s.tl.Event(trace.Info, "source.refpoint", fmt.Sprintf("this copy was %s part way: its checkpoint is kept as reference point %s for the next copy to go on from (last block compared: %s). It is not a good copy: no copy that reads only what was written goes by it, the reference points of the last good copies stay as they were, and the next good copy removes this one", e.How, e.RefPoint, reachWords(s.disks, e.Reach)),
 			trace.F{"ref_point": e.RefPoint, "unfinished": e.How, "reach": e.Reach})
 	} else {
 		// A disk without an id is not lost while an older point has one.
@@ -1602,16 +1691,18 @@ func (c *Client) endLater(vm string) {
 	}
 }
 
-// reachWords: "SCSI 0:0 up to 12 GiB of 40 GiB, SCSI 0:1 not begun".
+// reachWords: "disk SCSI 0:0 at 12 GiB of 40 GiB, disk SCSI 0:1 none". Not "up
+// to": a copy that reads only what was written compares its check blocks, all over
+// the disk, before the rest.
 func reachWords(disks []*Disk, reach map[string]int64) string {
 	var parts []string
 	ds := append([]*Disk(nil), disks...)
 	sort.Slice(ds, func(i, j int) bool { return ds[i].slot < ds[j].slot })
 	for _, d := range ds {
 		if n, ok := reach[d.slot]; ok {
-			parts = append(parts, fmt.Sprintf("disk %s up to %s of %s", d.slot, transfer.Human(n), transfer.Human(d.info.Size)))
+			parts = append(parts, fmt.Sprintf("disk %s at %s of %s", d.slot, transfer.Human(n), transfer.Human(d.info.Size)))
 		} else {
-			parts = append(parts, fmt.Sprintf("disk %s not begun", d.slot))
+			parts = append(parts, fmt.Sprintf("disk %s none", d.slot))
 		}
 	}
 	return strings.Join(parts, ", ")
@@ -1800,7 +1891,7 @@ type RefPoint struct {
 	Made                time.Time
 	// Unfinished: "paused" or "stopped" for the point of a copy that did
 	// not finish, kept for the next copy to go on from (not a good copy's);
-	// "" for a good copy's. Reach: per slot, how far that copy compared.
+	// "" for a good copy's. Reach: per slot, the end of the last block compared.
 	Unfinished string
 	Reach      map[string]int64
 }

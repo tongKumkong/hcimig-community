@@ -55,6 +55,18 @@ lacks '00:50:56' "$R/etc/netplan/50-cloud-init.yaml" "the old address is gone fr
 [ ! -s "$R/etc/udev/rules.d/70-persistent-net.rules" ] && ok "old persistent-net rules cleared" || fail "old persistent-net rules still there"
 [ "$WARNINGS" = 0 ] && ok "no warning" || fail "unexpected warning"
 
+# 1b. The new VM has one card more for the time of the copy (option copy_mac), which its
+#     system never sees: it is nobody's counterpart, wherever it sits among the cards.
+n=0; for macs in "fe:fc:fe:11:22:33 fe:fc:fe:11:22:99" "fe:fc:fe:11:22:99 fe:fc:fe:11:22:33"; do
+  n=$((n+1)); guest a$n; echo '{"machine":{"nics":[{"name":"ens160","mac":"00:50:56:aa:bb:01"}]},"options":{}}' > "$JOB"
+  OPT=([copy_mac]="FE:FC:FE:11:22:99"); HCIMIG_LOCAL_MACS=$macs fix_nics > "$OUT" 2>&1
+  has 'ATTR{address}=="fe:fc:fe:11:22:33"' "$R/etc/udev/rules.d/70-hcimig-net.rules" "a card for the copy ($n): the system's own card is pinned"
+  has 'fe:fc:fe:11:22:33' "$R/etc/netplan/50-cloud-init.yaml" "a card for the copy ($n): netplan matches the system's own card"
+  lacks '11:22:99' "$OUT" "a card for the copy ($n): it is not spoken of"
+  ! grep -rq '11:22:99' "$R/etc" && ok "a card for the copy ($n): it is in no file" || fail "a card for the copy ($n): $(grep -r '11:22:99' "$R/etc")"
+done
+OPT=()
+
 # 2. VM read through its platform: the label is not an interface name.
 guest b; echo '{"machine":{"nics":[{"name":"Network adapter 1","mac":"00:50:56:AA:BB:01"}]},"options":{}}' > "$JOB"
 OPT=(); HCIMIG_LOCAL_MACS="fe:fc:fe:11:22:44" fix_nics > "$OUT" 2>&1
@@ -566,6 +578,70 @@ names2() { # NAMES WHAT
 rhtwo prof2; rhfile ens192-1 'TYPE=Ethernet\nNAME=ens192-1\nDEVICE=ens192\nONBOOT=no\n'; names2 ens192/ens224 "a second profile for the first card"
 rhtwo both; for i in ens192 ens224; do printf '[connection]\nid=%s\ntype=ethernet\ninterface-name=%s\n' $i $i > "$R/etc/NetworkManager/system-connections/$i.nmconnection"; done; names2 ens192/ens224 "the same cards in ifcfg files and in NetworkManager's own"
 npguest upgraded "$VMW2" $'network:\n  version: 2\n  ethernets:\n    ens160:\n      addresses: [192.0.2.10/24]\n    ens192:\n      dhcp4: true'; mkdir -p "$R/etc/network"; printf 'auto ens160\niface ens160 inet static\n  address 192.0.2.10/24\n' > "$R/etc/network/interfaces"; names2 ens160/ens192 "netplan, and the file of the release before the upgrade"
+# More names than cards: what a template or an earlier card left behind. The card
+# takes one the system brings up by itself, and of those the one that
+# NetworkManager had up last, where it knows them all.
+NM=etc/NetworkManager/system-connections
+left() { # NAME: Red Hat's kind of settings, one card
+  npguest "$1" "$VMW" ''; rm -rf "$R/etc/netplan"; mkdir -p "$R/etc/sysconfig/network-scripts" "$R/$NM" "$R/var/lib/NetworkManager" "$R/etc/systemd/system/multi-user.target.wants"
+}
+nm_up() { ln -s /usr/lib/systemd/system/NetworkManager.service "$R/etc/systemd/system/multi-user.target.wants/NetworkManager.service"; { echo '[timestamps]'; printf '%s\n' "$@"; } > "$R/var/lib/NetworkManager/timestamps"; }
+name1() { # NAME WHAT
+  HCIMIG_LOCAL_MACS="$NEW1" fix_nics > "$OUT" 2>&1
+  [ "$(pinned $NEW1)" = "$1" ] && [ "$WARNINGS" = 0 ] && ok "$2: $1" || fail "$2: \"$(pinned $NEW1)\", not $1; $WARNINGS warning(s)"
+}
+left hand; rhfile ens33 'DEVICE=ens33\nONBOOT=no\n'; rhfile ens192 'DEVICE=ens192\nONBOOT=yes\nIPADDR=192.0.2.10\n'; name1 ens192 "a card of long ago that is not brought up"
+has 'settings for more cards than this machine has' "$OUT" "and the record says that there are others"; has 'ens33' "$OUT" "with their names"
+left keyfile; for i in ens33 ens192; do printf '[connection]\nid=%s\ntype=ethernet\ninterface-name=%s\n' $i $i > "$R/$NM/$i.nmconnection"; done; echo 'autoconnect=false' >> "$R/$NM/ens33.nmconnection"; name1 ens192 "the same in NetworkManager's own files"
+left suse; mkdir -p "$R/etc/sysconfig/network"; printf "BOOTPROTO='dhcp'\nSTARTMODE='off'\n" > "$R/etc/sysconfig/network/ifcfg-eth0"; printf "BOOTPROTO='dhcp'\nSTARTMODE='auto'\n" > "$R/etc/sysconfig/network/ifcfg-eth1"; name1 eth1 "the same in SUSE's"
+left debian; mkdir -p "$R/etc/network/interfaces.d"; printf 'auto lo\niface lo inet loopback\nallow-hotplug ens192\niface ens33 inet dhcp\n' > "$R/etc/network/interfaces"; printf 'iface ens192 inet dhcp\n' > "$R/etc/network/interfaces.d/lan"; name1 ens192 "the same in Debian's, with the line in another file"
+left pattern; mkdir -p "$R/etc/network"; printf 'auto /ens*\niface ens33 inet dhcp\niface ens192 inet dhcp\n' > "$R/etc/network/interfaces"; name1 ens33 "a pattern after auto: none of them counts as left behind"
+left proxmox; mkdir -p "$R/etc/network"; printf 'iface ens18 inet manual\niface ens19 inet manual\nauto vmbr0\niface vmbr0 inet static\n  address 192.0.2.10/24\n  bridge-ports ens19\n' > "$R/etc/network/interfaces"; name1 ens19 "Proxmox: the card its bridge takes"
+left susebond; mkdir -p "$R/etc/sysconfig/network"; for i in 0 1; do printf "BOOTPROTO='none'\nSTARTMODE='off'\n" > "$R/etc/sysconfig/network/ifcfg-eth$i"; done; printf "BONDING_MASTER='yes'\nTYPE='Bond'\nBONDING_SLAVE_0='eth1'\n" > "$R/etc/sysconfig/network/ifcfg-uplink"; name1 eth1 "SUSE: the card its bond takes"
+left rhbond; rhfile ens33 'DEVICE=ens33\nONBOOT=no\n'; rhfile ens192 'DEVICE=ens192\nONBOOT=no\nMASTER=bond0\nSLAVE=yes\n'; name1 ens192 "Red Hat: a member of a bond"
+left only; rhfile ens192 'DEVICE=ens192\nONBOOT=no\n'; name1 ens192 "the only one there is, brought up by hand"
+left used; for i in ens33:11111111-2222-3333-4444-555555555501 ens192:11111111-2222-3333-4444-555555555502; do rhfile ${i%%:*} "DEVICE=${i%%:*}\nONBOOT=yes\nUUID=${i#*:}\n"; done
+nm_up 11111111-2222-3333-4444-555555555501=1700000000 11111111-2222-3333-4444-555555555502=1766000000; name1 ens192 "two that are brought up: the one that was up last"
+left byhand; rhfile ens33 'DEVICE=ens33\nONBOOT=yes\nUUID=11111111-2222-3333-4444-555555555501\n'; rhfile ens192 'DEVICE=ens192\nONBOOT=yes\n'
+nm_up 11111111-2222-3333-4444-555555555501=1700000000 "$(printf /etc/sysconfig/network-scripts/ifcfg-ens192 | md5sum | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12}).*/\1-\2-\3-\4-\5/')=1766000000"; name1 ens192 "the same where a file has no UUID: NetworkManager makes one of its name"
+left blind; rhfile ens160 'DEVICE=ens160\nONBOOT=yes\nNM_CONTROLLED=no\n'; rhfile ens192 'DEVICE=ens192\nONBOOT=yes\nUUID=11111111-2222-3333-4444-555555555502\n'
+nm_up 11111111-2222-3333-4444-555555555502=1700000000; name1 ens160 "one that NetworkManager does not look after: its times say nothing"
+left unused; rhfile ens192 'DEVICE=ens192\nONBOOT=yes\nUUID=11111111-2222-3333-4444-555555555501\n'; rhfile ens224 'DEVICE=ens224\nONBOOT=yes\nUUID=11111111-2222-3333-4444-555555555502\n'
+printf '[timestamps]\n11111111-2222-3333-4444-555555555502=1766000000\n' > "$R/var/lib/NetworkManager/timestamps"; name1 ens192 "NetworkManager is not started in this system: its times are old"
+[ "$(R=$R; rhfile c 'DEVICE="ens224" # the second card\nHWADDR=00:50:56:AA:BB:09 # old\n'; ifcfg_rules | grep 'ifcfg-c|')" = "/etc/sysconfig/network-scripts/ifcfg-c|ens224|00:50:56:aa:bb:09|||" ] && ok "a comment behind a value is none of it" || fail "a comment behind a value: $(ifcfg_rules | grep 'ifcfg-c|')"
+# As many names as cards: each keeps its place, whatever is brought up.
+rhtwo order; rhfile ens192 'DEVICE=ens192\nONBOOT=no\n'; names2 ens192/ens224 "two cards, the first brought up by hand"
+# VMware says in which slot a card sits, and Linux names it by that: with more
+# than four cards their order is not that of the names.
+SLOTS='{"platform":"vmware","nics":[{"name":"Network adapter 1","mac":"00:50:56:aa:bb:01","slot":"ens192"},{"name":"Network adapter 2","mac":"00:50:56:aa:bb:02","slot":"ens161"}]}'
+VMW2=$SLOTS rhtwo slots; rhfile ens224 'DEVICE=ens161\n'; names2 ens192/ens161 "by the slots, not in the order of the names"
+VMW2=$SLOTS rhtwo slotpat; rm -f "$R"/etc/sysconfig/network-scripts/*; for i in 1 2; do printf '[connection]\nid=p%s\ntype=ethernet\n[match]\ninterface-name=ens*;\n' $i > "$R/$NM/p$i.nmconnection"; done; names2 ens192/ens161 "a pattern: the names they had"
+VMW2=$SLOTS rhtwo slotold; rhfile ens192 'DEVICE=eth0\n'; rhfile ens224 'DEVICE=eth1\n'; names2 eth0/eth1 "a system that does not name them by the slot"
+# A card of the source that the new VM has none for: the others keep their names.
+stay() { # NAME "THOSE THAT STAY" "THOSE LEFT OUT" NAME...: the cards by their places on a source read from outside, and the names there are settings for
+  local p in="" out=""
+  for p in $2; do in="$in${in:+,}{\"name\":\"Network Adapter\",\"mac\":\"00:50:56:aa:bb:0$p\",\"place\":$p}"; done
+  for p in $3; do out="$out${out:+,}\"00:50:56:aa:bb:0$p Network Adapter\""; done
+  VMW2="{\"platform\":\"hyperv\",\"nics\":[$in]}" rhtwo "$1"; rm -f "$R"/etc/sysconfig/network-scripts/*; OPT=([cards_left]="[$out]")
+  shift 3; for p in "$@"; do rhfile "$p" "DEVICE=$p\n"; done
+}
+stay kept "2 3" 1 ens192 ens224 ens256; names2 ens224/ens256 "the first card was left out"
+stay gap "1 3" 2 ens192 ens224 ens256; rhfile ens33 'DEVICE=ens33\nONBOOT=no\n'; names2 ens192/ens256 "the second was, and there is a file of long ago"
+stay gapold "1 3" "" ens192 ens224 ens256; names2 ens192/ens256 "the same from a manager that does not say which"
+stay last "1 2" 3 ens192 ens224 ens256; rhfile ens224 'DEVICE=ens224\nONBOOT=no\n'; names2 ens192/ens224 "the last was, and the second is brought up by hand"
+# Some of the files name the address of their card, others do not.
+stay tied "1 3" 2 ens192 ens224 ens256; rhfile ens192 'DEVICE=ens192\nHWADDR=00:50:56:aa:bb:01\n'; names2 ens192/ens256 "the second was, and the file of the first names its address"
+stay tiedout "2 3" 1 ens192 ens224 ens256; rhfile ens192 'DEVICE=ens192\nHWADDR=00:50:56:aa:bb:01\n'; names2 ens224/ens256 "the first was, and its file names its address"
+stay tiedold "2 3" 1 ens160 ens192 ens224 ens256; rhfile ens160 'DEVICE=ens160\nHWADDR=00:50:56:99:99:99\n'; rhfile ens192 'DEVICE=ens192\nHWADDR=00:50:56:AA:BB:01\n'; names2 ens224/ens256 "the same, and a file for a card that this machine never had"
+stay turned "1 3" 2 eth0 eth1 eth2; rhfile eth2 'DEVICE=eth2\nHWADDR=00:50:56:aa:bb:01\n'; names2 eth2/eth1 "the second was, and the first has the last name"
+stay onlyout "2 3" 1 ens192 ens224; rhfile ens192 'DEVICE=ens192\nHWADDR=00:50:56:aa:bb:01\n'; HCIMIG_LOCAL_MACS="$NEW1 $NEW2" fix_nics > "$OUT" 2>&1
+[ "$(pinned $NEW1)/$(pinned $NEW2)" = ens224/ ] && ok "the settings of a card that was left out go to no other" || fail "the settings of a card that was left out: $(pinned $NEW1)/$(pinned $NEW2), not ens224/"
+# A card that nobody set up is the likeliest to be left out: no settings speak of it.
+stay bare "2 3" 1 ens224 ens256; names2 ens224/ens256 "the first was, and has no settings"
+stay bare2 "3 4" "1 2" ens160 ens224 ens256; names2 ens224/ens256 "the first two were, and one of them has no settings"; has 'taken to be card(s) 2 of the source' "$OUT" "and the record says which"
+stay bare3 "1 4" "2 3" ens160 ens256; names2 ens160/ens256 "the two in the middle were, without settings"; has 'card(s) 2 3 of the source' "$OUT" "and the record names both"
+stay nothing "1 2" 3; HCIMIG_LOCAL_MACS="$NEW1 $NEW2" fix_nics > "$OUT" 2>&1; [ "$(pinned $NEW1)$(pinned $NEW2)$WARNINGS" = 0 ] && ok "no settings for any card: none gets a name" || fail "no settings for any card: $(pinned $NEW1)/$(pinned $NEW2), $WARNINGS warning(s)"
+OPT=()
 # The cards of a team are cards, though their files say TeamPort; more
 # addresses of a card in a file of their own are none.
 rhtwo team; rm -f "$R"/etc/sysconfig/network-scripts/*; rhfile team0 'DEVICE=team0\nDEVICETYPE=Team\n'
@@ -604,7 +680,7 @@ echo '{"machine":{"platform":"vmware","nics":[{"name":"Network adapter 1","mac":
 OPT=(); WARNINGS=0; HCIMIG_LOCAL_MACS="fe:fc:fe:11:22:27" fix_nics > "$OUT" 2>&1
 grep -qs 192.0.2.20 "$N/ifcfg-eth-id-fe:fc:fe:11:22:27" && [ -s "$N/ifroute-eth-id-fe:fc:fe:11:22:27" ] && [ -d "$N/ifservices-eth-id-fe:fc:fe:11:22:27" ] && ! ls "$N" | grep -qi 'aa:bb:01' && ok "SUSE 10: the files named after the old address have the new one in their names" || fail "SUSE 10: $(ls "$N" | tr '\n' ' ')"
 [ -e "$N/ifcfg-eth-id-00:50:56:aa:bb:09" ] && ok "a file of another card keeps its name" || fail "a file of another card was renamed"
-has "settings files updated to the new address: 3" "$OUT" "and the record counts them"
+has "settings files updated to the new MAC address: 3" "$OUT" "and the record counts them"
 has "ifcfg-eth-id-00:50:56:AA:BB:01: renamed to ifcfg-eth-id-fe:fc:fe:11:22:27" "$OUT" "with both names"
 [ "$WARNINGS" = 0 ] && ok "no warning" || fail "unexpected warning: $(grep WARN "$OUT")"
 

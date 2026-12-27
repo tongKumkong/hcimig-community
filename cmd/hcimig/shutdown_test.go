@@ -22,7 +22,7 @@ func TestShutdownNeverHitsTheReadersOwnComputer(t *testing.T) {
 		t.Fatal("an agent on the machine itself shuts that machine down")
 	}
 	called := false
-	withCall := &passSource{name: "vm", platform: "hyperv", shutdown: func() error { called = true; return nil }}
+	withCall := &passSource{name: "vm", platform: "hyperv", shutdown: justShut(func() error { called = true; return nil })}
 	if shutsDownThisMachine(withCall) {
 		t.Fatal("a source with its platform's power-off call must use that call")
 	}
@@ -168,6 +168,8 @@ func TestAgentDisablesItsOwnNetworkCards(t *testing.T) {
 		t.Fatalf("no answer: %v", err)
 	}
 	det = nil
+	defer func(f func() (string, string)) { hangUpLines = f }(hangUpLines)
+	hangUpLines = func() (string, string) { return "", "" } // a system that cannot
 	d, back, stays, err = disconnectThisComputer("linux", true, true, run, detached)
 	if err != nil || d != 10*time.Second || !stays || back != "nmcli networking on" || len(det) != 0 || len(ran) != 1 || ran[0][0] != "systemd-run" || ran[0][1] != "--on-active=10" ||
 		strings.Join(ran[0][len(ran[0])-3:len(ran[0])-1], " ") != "/bin/sh -c" || ran[0][len(ran[0])-1] != linuxCardsOff {
@@ -183,6 +185,17 @@ func TestAgentDisablesItsOwnNetworkCards(t *testing.T) {
 	d, _, _, err = disconnectThisComputer("linux", true, false, run, detached)
 	if err != nil || d != 10*time.Second || len(det) != 1 || det[0][0] != "/bin/sh" || !strings.HasPrefix(det[0][2], "sleep 10; ") {
 		t.Fatalf("linux, fallback: %v %v %v", d, err, det)
+	}
+	// Its programs' connections to others are closed right before the cards go down, by
+	// either way.
+	hangUpLines = func() (string, string) { return "close; ", "; again" }
+	want := "close; " + linuxCardsOff + "; again"
+	ran, det, failRun = nil, nil, false
+	disconnectThisComputer("linux", true, true, run, detached)
+	failRun = true
+	disconnectThisComputer("linux", true, true, run, detached)
+	if ran[0][len(ran[0])-1] != want || len(det) != 1 || det[0][2] != "sleep 10; "+want {
+		t.Fatalf("linux, what its programs had opened: %v %v", ran, det)
 	}
 	// The loopback stays, and only cards that are devices of their own are set down.
 	if !strings.Contains(linuxCardsOff, `[ "$n" = lo ] && continue`) || !strings.Contains(linuxCardsOff, `[ -e "$d/device" ] || continue`) || strings.Contains(linuxCardsOff, "poweroff") || strings.Contains(linuxCardsOff, "rm ") {

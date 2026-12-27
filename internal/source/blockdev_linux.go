@@ -200,6 +200,126 @@ func lowerDisks(sys string, disks map[string]bool, depth int) (out []string) {
 	return out
 }
 
+// joined: those of disks of which the system has made one thing: a volume group, a
+// RAID set, a cache before a disk, a Btrfs over several. None when no disk is on
+// USB: then there is nothing to tell apart.
+func joined(sysBlock string, disks []inventory.Disk) (sets [][]string) {
+	name, have, some := map[string]string{}, map[string]bool{}, false
+	for _, d := range disks {
+		dev := sysDev(sysBlock, d.Name)
+		name[dev], have[dev], some = d.Name, true, some || d.Bus == "usb"
+	}
+	if !some {
+		return nil
+	}
+	of := map[string][]string{}
+	put := func(set, dev string) {
+		if have[dev] {
+			of[set] = append(of[set], name[dev])
+		}
+	}
+	// In the boot image no volume group is put together: what the disks say of
+	// themselves. A part that one of the machine's own disks has too is a copy of it.
+	met := map[string]bool{}
+	for _, usb := range []bool{false, true} {
+		for _, d := range disks {
+			if (d.Bus == "usb") != usb {
+				continue
+			}
+			f, err := os.Open(d.Path)
+			if err != nil {
+				continue
+			}
+			for _, p := range inventory.LVMParts(f, d.SectorSize) {
+				if !met[p.ID] {
+					met[p.ID] = true
+					put(p.Group, sysDev(sysBlock, d.Name))
+				}
+			}
+			f.Close()
+		}
+	}
+	ents, _ := os.ReadDir(sysBlock)
+	for _, e := range ents {
+		set := e.Name()
+		// "LVM-", the id of the volume group and the one of the volume.
+		if u := readTrim(filepath.Join(sysBlock, set, "dm/uuid")); strings.HasPrefix(u, "LVM-") && len(u) > 36 {
+			set = u[:36]
+		}
+		for _, l := range lowerDisks(filepath.Join(sysBlock, e.Name()), have, 0) {
+			put(set, l)
+		}
+	}
+	devs, _ := filepath.Glob(filepath.Join(filepath.Dir(sysBlock), "fs/btrfs/*/devices/*"))
+	for _, l := range devs {
+		at, err := filepath.EvalSymlinks(l)
+		if err != nil {
+			continue
+		}
+		if _, err := os.Stat(at + "/partition"); err == nil {
+			at = filepath.Dir(at)
+		}
+		put(filepath.Dir(l), filepath.Base(at))
+	}
+	for _, s := range of {
+		if len(s) > 1 {
+			sets = append(sets, s)
+		}
+	}
+	return sets
+}
+
+// besides says of a device ("8:17") that all it lies on are disks this machine
+// knows and this copy reads none of. In doubt it does not: for a loop device, whose
+// file can be anywhere, a driver that does not say what is under it, and when one
+// of the copy's disks is not found here by its name.
+func besides(sysBlock string, copied []transfer.SourceDisk) func(dev string) bool {
+	// down notes what the device at a place in /sys lies on, itself first, and says
+	// whether that ends at disks: those have their hardware there.
+	var down func(at string, depth int, met map[string]bool) bool
+	down = func(at string, depth int, met map[string]bool) bool {
+		if _, err := os.Stat(at + "/partition"); err == nil {
+			at = filepath.Dir(at)
+		}
+		met[filepath.Base(at)] = true
+		under, _ := os.ReadDir(at + "/slaves")
+		if len(under) == 0 || depth > 8 {
+			_, err := os.Stat(at + "/device")
+			return err == nil && depth <= 8
+		}
+		known := true
+		for _, e := range under {
+			to, err := filepath.EvalSymlinks(filepath.Join(at, "slaves", e.Name()))
+			known = err == nil && down(to, depth+1, met) && known
+		}
+		return known
+	}
+	read := map[string]bool{}
+	for _, d := range copied {
+		i := d.Info()
+		for _, name := range []string{sysDev(sysBlock, i.Name), sysName(trackedAs(i))} {
+			at, err := filepath.EvalSymlinks(filepath.Join(sysBlock, name))
+			if err != nil {
+				return func(string) bool { return false }
+			}
+			down(at, 0, read)
+		}
+	}
+	return func(dev string) bool {
+		at, err := filepath.EvalSymlinks(filepath.Join(filepath.Dir(sysBlock), "dev/block", dev))
+		met := map[string]bool{}
+		if err != nil || !down(at, 0, met) {
+			return false
+		}
+		for name := range met {
+			if read[name] {
+				return false
+			}
+		}
+		return true
+	}
+}
+
 // liesOn: lower are disks of these, and nothing else.
 func liesOn(lower []string, disks map[string]bool) bool {
 	for _, l := range lower {

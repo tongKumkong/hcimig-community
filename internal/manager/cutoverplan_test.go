@@ -190,3 +190,32 @@ func TestPlannedCutoversAreCounted(t *testing.T) {
 		t.Fatal("the note of a missed plan was not cleared")
 	}
 }
+
+// The planned cutover of a machine that is paused does not start: its page and the messages say
+// why, it starts when the machine is resumed in time, and when not it is dropped with that reason
+// (before, its time went by and nobody was told).
+func TestThePlannedCutoverOfAPausedMachine(t *testing.T) {
+	m, j, src := lateRig(t)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src.LastSeen = time.Now()
+	past := time.Now().Add(-10 * time.Minute)
+	j.CutoverPlan, j.Paused = &past, true
+	m.cutoverPlanTick()
+	m.cutoverPlanTick()
+	if j.CutoverPlan == nil || j.State != "synced" || j.PlanWait != "it is paused: nothing starts by itself until it is resumed" ||
+		strings.Count(strings.Join(j.Log, "\n"), "the planned cutover waits: it is paused") != 1 {
+		t.Fatalf("plan %v, %s, waits %q\n%s", j.CutoverPlan, j.State, j.PlanWait, strings.Join(j.Log, "\n"))
+	}
+	gone := time.Now().Add(-cutoverPlanGrace - time.Minute)
+	j.CutoverPlan = &gone
+	m.cutoverPlanTick()
+	if j.CutoverPlan != nil || j.State != "synced" || j.PlanMissed == nil || !strings.Contains(j.PlanMissed.Why, "it is paused") {
+		t.Fatalf("an hour later: plan %v, %s, missed %+v", j.CutoverPlan, j.State, j.PlanMissed)
+	}
+	j.CutoverPlan, j.PlanMissed, j.Paused = &past, nil, false
+	m.cutoverPlanTick()
+	if j.State != "cutover" && !j.ThenCutover {
+		t.Errorf("resumed in time: %s, waits %q", j.State, j.PlanWait)
+	}
+}

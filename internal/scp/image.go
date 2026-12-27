@@ -166,57 +166,95 @@ func (c *Client) CreateImage(ctx context.Context, spec ImageSpec) (id, taskID st
 	return string(r.ID), string(r.TaskID), nil
 }
 
-// UploadImage sends the file of an image made by CreateImage
-// (PUT /janus/20180725/images/{id}/upload, the file itself as the body).
-// The signature covers the body's SHA-256, so the file is read twice: once
-// to hash it, then from the start again to send it; it is never held in
+// uploadPath: the two ways to send an image. SCP's gateway checks the
+// signature of the documented one against the whole file, and holds the file
+// in memory for that: about 600 MB for the 231 MB of the boot image, of the
+// 1 GB the gateway may use. On the lab's SCP (6.12, 2026-12-26) that was too
+// much twice on one day: the gateway's process was killed 20 s into the
+// upload, with whatever else it was serving. The other one is SCP's own path
+// for large files: the gateway passes the file on as it comes, and the
+// signature is made over an empty body.
+func uploadPath(id string, stream bool) string {
+	if stream {
+		return "/janus/files/20180725/images/" + url.PathEscape(id) + "/upload"
+	}
+	return "/janus/20180725/images/" + url.PathEscape(id) + "/upload"
+}
+
+// UploadImage sends the file of an image made by CreateImage, the file itself
+// as the body, by SCP's path for large files; an SCP that refuses that one
+// gets it by the documented path (uploadPath). The file is never held in
 // memory. size must be the file's length. An upload that breaks off is not
 // repeated here (a NoAnswerError): SCP fails an interrupted upload, so the
-// image is deleted and made again (EnsureImage does). Returns the
-// distribution task id if SCP gives one.
+// image is deleted and made again (EnsureImage does), and goes the other way
+// then. Returns the distribution task id if SCP gives one.
 func (c *Client) UploadImage(ctx context.Context, id string, file io.ReadSeeker, size int64) (string, error) {
 	if id == "" || file == nil {
 		return "", errors.New("scp: UploadImage needs the image id and the file")
 	}
-	path := "/janus/20180725/images/" + url.PathEscape(id) + "/upload"
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("reading the image file: %v", err)
-	}
-	h := sha256.New()
-	n, err := io.Copy(h, file)
+	n, err := file.Seek(0, io.SeekEnd)
 	if err != nil {
 		return "", fmt.Errorf("reading the image file: %v", err)
 	}
 	if size > 0 && n != size {
 		return "", fmt.Errorf("the image file has %d bytes, not the %d expected: has it changed?", n, size)
 	}
-	size = n
-	if size == 0 {
+	if n == 0 {
 		return "", errors.New("the image file is empty")
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", fmt.Errorf("reading the image file: %v", err)
-	}
-	sum := hex.EncodeToString(h.Sum(nil))
-
 	if err := c.writePace.wait(ctx); err != nil { // one write, however long it takes
 		return "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.uploadTime)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.base+path, io.LimitReader(file, size))
-	if err == nil && c.host != "" {
-		req.Host = c.host
+	stream := !c.wholeUpload.Load()
+	task, err := c.sendImage(ctx, id, file, n, stream)
+	if err != nil && stream && !Unanswered(err) {
+		c.tr.Event(trace.Info, "api.scp", fmt.Sprintf("this SCP does not take image %s by its path for large files (%v): sent by the documented one", id, err), trace.F{"image": id})
+		stream = false
+		task, err = c.sendImage(ctx, id, file, n, stream)
 	}
+	c.wholeUpload.Store(stream == (err != nil)) // the way that worked stays, after one that did not comes the other
+	return task, err
+}
+
+// sendImage is one PUT of an image's file (uploadPath).
+func (c *Client) sendImage(ctx context.Context, id string, file io.ReadSeeker, size int64, stream bool) (string, error) {
+	path, h := uploadPath(id, stream), sha256.New()
+	if !stream { // the signature covers the file: it is read twice
+		if s, ok := file.(*sentReader); ok {
+			s.quiet = true
+			defer func() { s.quiet = false }()
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return "", fmt.Errorf("reading the image file: %v", err)
+		}
+		if n, err := io.Copy(h, file); err != nil || n != size {
+			return "", fmt.Errorf("reading the image file: %d of %d bytes: %v", n, size, err)
+		}
+		if s, ok := file.(*sentReader); ok {
+			s.quiet = false
+		}
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("reading the image file: %v", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.base+path, io.LimitReader(file, size))
 	if err != nil {
 		return "", err
+	}
+	if c.host != "" {
+		req.Host = c.host
 	}
 	req.ContentLength = size
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Client-Token", newClientToken())
+	if stream {
+		req.Header.Set("Expect", "100-continue") // an SCP without this path says so before the file is sent
+	}
 	if c.sk != "" {
-		auth, date := signSum(c.ak, c.sk, http.MethodPut, req.URL.EscapedPath(), sum, c.now())
+		auth, date := signSum(c.ak, c.sk, http.MethodPut, req.URL.EscapedPath(), hex.EncodeToString(h.Sum(nil)), c.now())
 		req.Header.Set("Authorization", auth)
 		req.Header.Set("X-Amz-Date", date)
 	} else {
@@ -258,6 +296,40 @@ func (c *Client) UploadImage(ctx context.Context, id string, file io.ReadSeeker,
 	}
 	json.Unmarshal(env.Data, &r)
 	return string(r.TaskID), nil
+}
+
+// sentReader is an image file as UploadImage reads it: to send it, and on one of the two
+// ways once more before that for its hash (quiet). every hears of the sending only.
+type sentReader struct {
+	io.ReadSeeker
+	size, at int64
+	last     int
+	quiet    bool
+	every    func(percent int)
+}
+
+// Sent returns file for EnsureImage and UploadImage, and tells every how much of it is
+// sent, in percent.
+func Sent(file io.ReadSeeker, size int64, every func(percent int)) io.ReadSeeker {
+	return &sentReader{ReadSeeker: file, size: size, every: every}
+}
+
+func (s *sentReader) Seek(off int64, whence int) (int64, error) {
+	n, err := s.ReadSeeker.Seek(off, whence)
+	s.at = n
+	return n, err
+}
+
+func (s *sentReader) Read(b []byte) (int, error) {
+	n, err := s.ReadSeeker.Read(b)
+	s.at += int64(n)
+	if !s.quiet && s.size > 0 {
+		if p := int(s.at * 100 / s.size); p != s.last {
+			s.last = p
+			s.every(p)
+		}
+	}
+	return n, err
 }
 
 // EnsureImage returns the active image it made before from spec and a

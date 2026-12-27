@@ -5,8 +5,10 @@ package nutanix
 // The cluster takes the request for one also when it can make none of this VM
 // (a virtual TPM before AOS 7.3, a passed-through card, a disk in a container
 // that keeps one copy of the data) and says so only in an alert of the
-// domain. So the domain's alerts are read while waiting, and the first new one
-// about this VM ends it. No alert: the waiting ends after pdSnapWait, or three
+// domain. So the domain's alerts are read while waiting, and a new one about this
+// VM ends it, once a snapshot that is on its way would have been there
+// (alertGrace): an alert may be about something else, that the domain has no
+// schedule, for one. No alert: the waiting ends after pdSnapWait, or three
 // times as long as the slowest snapshot of this cluster so far. A final copy
 // does not wait at all when the copy before it got no snapshot this way: its
 // source is off, and there is nothing to compare with in the domain anyway.
@@ -194,7 +196,7 @@ func (s *Session) waitPDSnap(ctx context.Context, pd, sched string, watch *pdWat
 			}
 		}
 		over := time.Since(start) > limit
-		if n%3 == 0 || over {
+		if n%3 == 0 && time.Since(start) > c.alertGrace || over {
 			if why := watch.fresh(); why != "" {
 				return nil, fmt.Errorf("the cluster made no snapshot of protection domain %q and raised an alert: %s", pd, why)
 			}

@@ -28,23 +28,27 @@ func DiskRefs(disks []inventory.Disk) []DiskRef {
 	return out
 }
 
+// toldBy is what tells two disks apart, as each of them has it: the platform's
+// identity where both have one, else what stays with the disk, else the name.
+func toldBy(was, is DiskRef) (a, b string) {
+	if was.ID != "" && is.ID != "" {
+		return was.ID, is.ID
+	}
+	if was.Place != "" && is.Place != "" {
+		return was.Place, is.Place
+	}
+	return was.Name, is.Name
+}
+
 // exchanged says of each disk of a pass that is another one than the pass of
-// this memo read in the same place what that was. Known by the platform's
-// identity where both passes have it, else by what stays with the disk, else by
-// the name.
+// this memo read in the same place what that was.
 func (m *PassMemo) exchanged(now []DiskRef) map[int]string {
 	out := map[int]string{}
 	if m == nil || len(m.Disks) != len(now) {
 		return out
 	}
 	for i, d := range now {
-		a, b := m.Disks[i].ID, d.ID
-		if a == "" || b == "" {
-			a, b = m.Disks[i].Place, d.Place
-		}
-		if a == "" || b == "" {
-			a, b = m.Disks[i].Name, d.Name
-		}
+		a, b := toldBy(m.Disks[i], d)
 		if a != "" && b != "" && !strings.EqualFold(a, b) {
 			out[i] = fmt.Sprintf("it is another disk than the last copy read in this place (%s then, %s now)", a, b)
 		}
@@ -90,10 +94,10 @@ func DisksNamed(set []DiskRef) bool {
 // whose first copy was made before identities were kept is held to names
 // and number until a good copy records them, see the manager).
 func CheckDiskSet(expect []DiskRef, now []inventory.Disk, names bool) error {
-	if len(expect) == 0 {
+	what := DiskSetChange(expect, now, names)
+	if what == "" {
 		return nil
 	}
-	names = names && DisksNamed(expect)
 	list := func(l []DiskRef) string {
 		var s []string
 		for _, d := range l {
@@ -101,6 +105,17 @@ func CheckDiskSet(expect []DiskRef, now []inventory.Disk, names bool) error {
 		}
 		return strings.Join(s, ", ")
 	}
+	return fmt.Errorf("%s (%s). Earlier: %s. Now: %s. Nothing was copied this time: each disk goes to its place on the new VM by its position, so a copy now would write one disk over another's copy and leave an old copy behind. "+
+		"If a disk was taken away or added on the source by mistake, put it back as it was and copy again. If the change is meant, remove this migration and add the machine again, so that the new VM is made for the disks the source has now",
+		DiskSetChanged, what, list(expect), list(DiskRefs(now)))
+}
+
+// DiskSetChange: what is another set now ("": nothing is; CheckDiskSet).
+func DiskSetChange(expect []DiskRef, now []inventory.Disk, names bool) string {
+	if len(expect) == 0 {
+		return ""
+	}
+	names = names && DisksNamed(expect)
 	cur := DiskRefs(now)
 	var gone, added []string
 	if names {
@@ -145,7 +160,7 @@ func CheckDiskSet(expect []DiskRef, now []inventory.Disk, names bool) error {
 			}
 		}
 		if len(replaced) == 0 {
-			return nil
+			return ""
 		}
 	}
 	what := fmt.Sprintf("there were %d, there are %d now", len(expect), len(cur))
@@ -164,7 +179,5 @@ func CheckDiskSet(expect []DiskRef, now []inventory.Disk, names bool) error {
 			what += "new: " + strings.Join(added, ", ")
 		}
 	}
-	return fmt.Errorf("%s (%s). Earlier: %s. Now: %s. Nothing was copied this time: each disk goes to its place on the new VM by its position, so a copy now would write one disk over another's copy and leave an old copy behind. "+
-		"If a disk was taken away or added on the source by mistake, put it back as it was and copy again. If the change is meant, remove this migration and add the machine again, so that the new VM is made for the disks the source has now",
-		DiskSetChanged, what, list(expect), list(cur))
+	return what
 }

@@ -22,6 +22,7 @@ func TestDecideRoleWaitsUntilTheManagerSays(t *testing.T) {
 	}
 	i, slept := 0, 0
 	var said []string
+	var silent []int // the waits after a question that nobody answered: another way to the manager is looked for only then
 	got := decideRole(func(macs []string) (*manager.RoleAnswer, error) {
 		if len(macs) != 1 || macs[0] != "fe:fc:fe:00:00:01" {
 			t.Fatalf("%v", macs)
@@ -35,9 +36,13 @@ func TestDecideRoleWaitsUntilTheManagerSays(t *testing.T) {
 			return nil
 		}
 		return []string{"fe:fc:fe:00:00:01"}
-	}, func(s string) { said = append(said, s) }, func(time.Duration) { slept++ })
-	if got != "source" || slept != 7 {
-		t.Fatalf("%s after %d waits", got, slept)
+	}, func(s string) { said = append(said, s) }, func(_ time.Duration, answered bool) {
+		if slept++; !answered {
+			silent = append(silent, slept)
+		}
+	})
+	if got != "source" || slept != 7 || len(silent) != 1 || silent[0] != 3 {
+		t.Fatalf("%s after %d waits, without an answer: %v", got, slept, silent)
 	}
 	all := strings.Join(said, "\n")
 	for _, want := range []string{"Nothing is written", "no network card", "cannot be reached", "older than this image", "refused the question", "\"copy-everything\"", "still preparing", "SOURCE VM web01"} {
@@ -70,6 +75,14 @@ func TestPickManagerTakesTheFirstAddressThatAnswers(t *testing.T) {
 	if len(urls) != 2 || urls[0] != own || urls[1] != public {
 		t.Fatalf("%v", urls)
 	}
+	// A manager with a name: its IP comes right after it, for a network without DNS.
+	name, ip := "https://hcimig.example.com:8443#sha256=aa", own
+	if got := managerURLs(bootConfig{Manager: name, ManagerIP: ip, ManagerPublic: public}); len(got) != 3 || got[0] != name || got[1] != ip || got[2] != public {
+		t.Fatalf("a manager with a name: %v", got)
+	}
+	if got := managerURLs(bootConfig{Manager: ip, ManagerIP: ip, ManagerLocal: name}); len(got) != 2 || got[0] != name || got[1] != ip {
+		t.Fatalf("after its IP was taken: %v", got)
+	}
 	var said []string
 	say := func(s string) { said = append(said, s) }
 	slept := 0
@@ -83,7 +96,7 @@ func TestPickManagerTakesTheFirstAddressThatAnswers(t *testing.T) {
 		}
 		return nil
 	}, say, sleep)
-	if got != public || slept != 0 || len(said) != 1 || !strings.Contains(said[0], "using its public address (https://mgr.example.com:443)") || strings.Contains(said[0], "sha256") {
+	if got != public || slept != 0 || len(said) != 1 || !strings.Contains(said[0], "using its address https://mgr.example.com:443") || strings.Contains(said[0], "sha256") {
 		t.Fatalf("only the public one answers: %s, said %v, %d waits", got, said, slept)
 	}
 	said, tries := nil, 0

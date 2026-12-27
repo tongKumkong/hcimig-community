@@ -1,0 +1,11 @@
+#!/bin/bash
+# Started by hcimig-look.service, and only by the manager's word (run-receiver):
+# this VM was cut over and does not start. Its disks belong to a system that is
+# in use. They are read here to say why it does not start, and nothing else is
+# done with them in this start of the image.
+#
+# Closed for writing before anything opens them: what the kernel puts together
+# from them (a RAID set, a volume group) writes no marks of its own then.
+udevadm settle -t 10 2>/dev/null
+for d in $(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}'); do blockdev --setro "$d" 2>/dev/null; done
+exec /usr/bin/hcimig look --config /run/hcimig/config.json --task /run/hcimig/look.json --probe /usr/lib/hcimig/probe-guest

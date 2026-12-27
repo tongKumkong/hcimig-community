@@ -107,6 +107,7 @@ type Target struct {
 
 	unitAttention int32
 	readCount     int32
+	cutReads      int32
 
 	mu          sync.Mutex
 	logins      int // normal sessions that reached full feature phase
@@ -276,6 +277,16 @@ func (tg *Target) DropConnections() {
 	for c := range tg.conns {
 		c.Close()
 	}
+}
+
+// CutReads: from now on (on) every READ ends its connection after the first
+// piece of its answer; logins go on working.
+func (tg *Target) CutReads(on bool) {
+	n := int32(0)
+	if on {
+		n = 1
+	}
+	atomic.StoreInt32(&tg.cutReads, n)
 }
 
 // Silence makes every open connection stop answering without closing it,
@@ -1171,7 +1182,7 @@ func (fc *fconn) read(itt uint32, lun uint64, data []byte, ok bool, bs int, cdb 
 		}
 	}
 	drop := 0
-	if no == cfg.DropAtRead {
+	if no == cfg.DropAtRead || atomic.LoadInt32(&tg.cutReads) != 0 {
 		drop = 1
 	}
 	start := int(lba) * bs

@@ -774,24 +774,24 @@ func (d *winDisk) ProbeRead(off int64) (time.Duration, error) {
 }
 
 // DiskLoad: what Windows has counted on the drives this disk lies on
-// (IOCTL_DISK_PERFORMANCE; transfer.SharedDisk). Some systems do not count.
-func (d *winDisk) DiskLoad() (l transfer.DiskLoad, ok bool) {
+// (IOCTL_DISK_PERFORMANCE; transfer.SharedDisk). It counts from when somebody first
+// asks for its performance data: at the latest while a write record runs (wintrack).
+func (d *winDisk) DiskLoad() (transfer.DiskLoad, bool) {
+	var drives [][]byte
 	for _, num := range d.drives() {
 		h, err := openHandle(fmt.Sprintf(`\\.\PhysicalDrive%d`, num), 0)
 		if err != nil {
-			return l, false
+			return transfer.DiskLoad{}, false
 		}
-		out := make([]byte, 88)
+		out := make([]byte, diskPerformanceSize)
 		_, err = ioctl(h, ioctlDiskPerformance, nil, out)
 		syscall.CloseHandle(h)
 		if err != nil {
-			return l, false
+			return transfer.DiskLoad{}, false
 		}
-		// DISK_PERFORMANCE: BytesRead at 0, WriteCount (32 bits) at 44.
-		l.ReadBytes += uint64(le64(out))
-		l.Writes += uint64(le32(out[44:]))
+		drives = append(drives, out)
 	}
-	return l, true
+	return winLoad(drives), true
 }
 
 func (d *winDisk) close() error {
@@ -1072,7 +1072,7 @@ func (s shadowRecords) Record(num int64) ([]byte, error) {
 	// Windows answers with the nearest record in use at or below the one
 	// asked for: the one asked for is not in use when another comes back.
 	if ref := le64(out) & 0xFFFFFFFFFFFF; ref != num {
-		return nil, fmt.Errorf("file record %d is not in use (Windows answered with record %d)", num, ref)
+		return nil, fmt.Errorf("file record %d is %w (Windows answered with record %d)", num, errRecordFree, ref)
 	}
 	n := int64(le32(out[8:]))
 	if n < 48 || 12+n > int64(got) {
@@ -1392,8 +1392,13 @@ func localNICs() ([]inventory.NIC, []string, []cardFacts) {
 		if a, ok := ids[uint32(i.Index)]; ok {
 			k := `SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\` + a.guid
 			on, known := regDword(k, "EnableDHCP")
-			f = winCard(regString(`SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}\`+a.guid+`\Connection`, "PnPInstanceId"),
+			pnp := regString(`SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}\`+a.guid+`\Connection`, "PnPInstanceId")
+			f = winCard(pnp, inventory.SoftAdapter(liveRegistry{}, a.guid, pnp),
 				a.typ, i.Flags&net.FlagUp != 0, !known || on != 0, regMultiString(k, "IPAddress"), regMultiString(k, "DefaultGateway"))
+			f.guid, f.gateway = a.guid, a.gw
+			if !known || on != 0 {
+				f.leased = regString(k, "DhcpIPAddress")
+			}
 		}
 		l := strings.ToLower(i.Name)
 		for _, s := range []string{"loopback", "isatap", "teredo", "bluetooth", "wan miniport", "vethernet", "pseudo"} {
@@ -1408,14 +1413,23 @@ func localNICs() ([]inventory.NIC, []string, []cardFacts) {
 }
 
 // adapterIDs: by interface index, the id under which Windows keeps an
-// adapter's settings, and its type. Empty when Windows does not say.
+// adapter's settings, its type, and the default gateway it has now. Empty when
+// Windows does not say.
 func adapterIDs() map[uint32]struct {
 	guid string
 	typ  uint32
+	gw   string
 } {
 	type id = struct {
 		guid string
 		typ  uint32
+		gw   string
+	}
+	word := func(b []byte) string {
+		if i := bytes.IndexByte(b, 0); i >= 0 {
+			b = b[:i]
+		}
+		return string(b)
 	}
 	out := map[uint32]id{}
 	n := uint32(16 << 10)
@@ -1427,11 +1441,11 @@ func adapterIDs() map[uint32]struct {
 		}
 		if err == nil {
 			for a := (*syscall.IpAdapterInfo)(unsafe.Pointer(&buf[0])); a != nil; a = a.Next {
-				g := a.AdapterName[:]
-				if i := bytes.IndexByte(g, 0); i >= 0 {
-					g = g[:i]
+				gw := word(a.GatewayList.IpAddress.String[:])
+				if gw == "0.0.0.0" {
+					gw = ""
 				}
-				out[a.Index] = id{string(g), a.Type}
+				out[a.Index] = id{word(a.AdapterName[:]), a.Type, gw}
 			}
 			runtime.KeepAlive(buf)
 		}
@@ -1440,13 +1454,9 @@ func adapterIDs() map[uint32]struct {
 	return out
 }
 
-// localPhysical: by what the firmware calls the machine. The processor's
-// word is no sign on Windows: it says "hypervisor" on a PC whose Windows
-// protects itself with one, too.
-func localPhysical(*inventory.Machine) bool {
+func localHardware() *inventory.Hardware {
 	const bios = `HARDWARE\DESCRIPTION\System\BIOS`
-	name := strings.TrimSpace(regString(bios, "SystemManufacturer") + " " + regString(bios, "SystemProductName"))
-	return name != "" && inventory.VirtualPlatform(name) == ""
+	return inventory.WindowsHardware(regString(bios, "SystemManufacturer"), regString(bios, "SystemProductName"), firmwareTables())
 }
 
 // localNotes lists storage that needs a decision before migrating.
@@ -1454,10 +1464,10 @@ func localNotes(disks []inventory.Disk) []string {
 	var notes []string
 	for _, d := range disks {
 		if d.Bus == "iscsi" || d.Bus == "fc" {
-			notes = append(notes, "disk "+d.Name+" ("+transfer.Human(d.Size)+") is a SAN LUN ("+d.Bus+"): it is copied like a local disk unless you leave it out")
+			notes = append(notes, "disk "+d.Name+" ("+transfer.Human(d.Size)+") lies on a SAN ("+map[string]string{"iscsi": "iSCSI", "fc": "Fibre Channel"}[d.Bus]+"). It is copied like a local disk. If the new VM is to use the SAN itself, leave this disk out when you add this machine")
 		}
 	}
-	if regString(`SYSTEM\CurrentControlSet\Services\ClusSvc`, "ImagePath") != "" {
+	if clusterNode() && !ownDisksCluster() {
 		notes = append(notes, "this is a Windows failover cluster node: shared cluster disks and the other nodes need a migration plan of their own; do not copy a shared disk from every node")
 	}
 	// Volumes made of several pieces of disk (dynamic disks): first, they
@@ -1880,11 +1890,27 @@ func localDisks(o *Options) ([]inventory.Disk, error) {
 	var out []inventory.Disk
 	denied := false
 	sysDisk := -1
+	var starts map[string]bool // the disks this Windows starts from
+	started := func(ps []VolPiece) {
+		for _, p := range ps {
+			if starts == nil {
+				starts = map[string]bool{}
+			}
+			starts[fmt.Sprintf("PhysicalDrive%d", p.Disk)] = true
+		}
+	}
 	if sd := os.Getenv("SystemDrive"); sd != "" {
 		// A mirrored system volume has a piece on each of two disks: the
 		// first one listed is taken.
 		if ps, err := volumePieces(`\\.\` + sd); err == nil {
 			sysDisk = ps[0].Disk
+			started(ps)
+		}
+	}
+	// The partition with the files that start it (\Device\HarddiskVolume1).
+	if sp := regString(`SYSTEM\Setup`, "SystemPartition"); sp != "" {
+		if ps, err := volumePieces(`\\?\GLOBALROOT` + sp); err == nil {
+			started(ps)
 		}
 	}
 	var vols []volume
@@ -1928,12 +1954,13 @@ func localDisks(o *Options) ([]inventory.Disk, error) {
 				return strings.TrimSpace(string(desc[off:e]))
 			}
 			d.Model = strings.TrimSpace(cstr(le32(desc[12:])) + " " + cstr(le32(desc[16:])))
+			d.Serial = cstr(le32(desc[24:]))
 			if desc[10] != 0 {
 				d.Removable = true
 			}
 			switch le32(desc[28:]) {
 			case busTypeUSB:
-				d.Bus, d.Removable = "usb", true // external disks are not migrated unless named
+				d.Bus = "usb"
 			case 9:
 				d.Bus = "iscsi"
 			case 6:
@@ -1953,7 +1980,9 @@ func localDisks(o *Options) ([]inventory.Disk, error) {
 				d.Bus = "scsi"
 			}
 		}
-		if d.Size > 0 {
+		// A stick with the hcimig image, plugged into the machine it is for next,
+		// is none of its disks.
+		if d.Size > 0 && !(d.Bus == "usb" && inventory.IsBootImage(handleReader{p})) {
 			d.Table, d.HasESP, d.Bootable, d.BIOSBoot = inventory.ProbeDisk(handleReader{p}, d.SectorSize)
 			if enc := inventory.EncryptedVolumes(handleReader{p}, d.SectorSize); len(enc) > 0 {
 				if !listed {
@@ -1975,7 +2004,34 @@ func localDisks(o *Options) ([]inventory.Disk, error) {
 	if len(out) == 0 && denied {
 		return nil, errors.New("access denied opening the physical drives: run from an elevated (Administrator) prompt")
 	}
-	return followPlaces(out, o, driveLess)
+	// No release before copied a disk on USB of a Windows that nobody had named,
+	// and a restart can give one the name of a disk that was copied.
+	o.ReadBefore = nil
+	out, err := followPlaces(out, o, driveLess)
+	asideUSB(out, starts, nil, o)
+	return out, err
+}
+
+// localShares: the folders that this Windows shares, when it does.
+func localShares() []sharedFolder {
+	if st, ok := regDword(`SYSTEM\CurrentControlSet\Services\LanmanServer`, "Start"); !inventory.ServiceCounts(st, ok) {
+		return nil
+	}
+	return sharedFolders(regValues(sharesKey))
+}
+
+// folderDisks: the disks that a folder lies on, by their names.
+func folderDisks(path string) (out []string) {
+	vol := finalPath(path) // \\?\Volume{...}\Scan
+	i := strings.IndexByte(vol, '}')
+	if i < 0 {
+		return nil
+	}
+	ps, _ := volumePieces(vol[:i+1])
+	for _, p := range ps {
+		out = append(out, fmt.Sprintf("PhysicalDrive%d", p.Disk))
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -2287,7 +2343,8 @@ func takeShadowSet(o *Options, want []shadowVol, w *shadowWait) *shadowSet {
 			w.rest = try
 			open, openRO := vssOpener(openVSS), vssOpener(openReadOnlyVSS)
 			if o.Final { // what Windows holds of its registry in memory goes along (regflush.go)
-				open, openRO = flushedBefore(open, o.flushRegistry), flushedBefore(openRO, o.flushRegistry)
+				hives := func() { o.flushRegistry(hivesBeforeSet) }
+				open, openRO = flushedBefore(open, hives), flushedBefore(openRO, hives)
 			}
 			if o.ReadOnlySet {
 				set = readOnlySet(openRO, open, want, w)
@@ -2479,7 +2536,7 @@ func openLocal(s *Session, o *Options) error {
 		// way of its own: the manager heard nothing of it, so no cutover
 		// was held, and the record called the copy "crash-consistent at
 		// best", which a copy of a running volume is not.
-		o.logf("no shadow copies are made (--no-snapshot): every volume is read while Windows runs. What is written while a copy reads may not fit together on the new VM")
+		o.logf("no shadow copies are made (--no-snapshot): every volume is read while Windows runs")
 	} else {
 		stale = cleanStaleShadows(o)
 		s.onClose(func() error {
@@ -2517,23 +2574,38 @@ func openLocal(s *Session, o *Options) error {
 		}
 		allVols, multiVols = append(av, plainEntries...), mv
 	}
+	// Those that this copy reads while Windows runs, because it was ordered so.
+	var running map[string]bool
+	var runningNames []string
+	if o.ReadLive && !o.Final && !o.NoSnapshot {
+		running, runningNames = readRunning(o, s, byNum, allVols, multiVols)
+	}
 	// One shadow copy set of every volume that is read from a shadow copy
 	// (shadowset.go): all of them from the same moment, with the
 	// applications' writers. A volume the set does not hold gets a shadow
 	// copy of its own below, as every volume did before.
 	var want []shadowVol
+	apart := o.NoSnapshot // one that has a path is read from another moment than the set's (Options.Apart)
+	readApart := func(name string) { apart = apart || volumeHasPath(name, volumeLabel(name)) }
 	for _, m := range multiVols {
-		if m.fs != "NTFS" && m.fs != "ReFS" || shadowLosses.live(m.name, o.Final) != nil {
+		if m.fs != "NTFS" && m.fs != "ReFS" {
 			continue
 		}
-		if _, _, err := mapMultiVolume(m, 0); err == nil {
-			want = append(want, shadowVolOf(m.name))
+		if _, _, err := mapMultiVolume(m, 0); err != nil || shadowLosses.live(m.name, o.Final) != nil {
+			readApart(m.name)
+			continue
 		}
+		want = append(want, shadowVolOf(m.name))
 	}
 	for _, v := range allVols {
-		if byNum[v.disk] != nil && (v.fs == "NTFS" || v.fs == "ReFS") && shadowLosses.live(v.name, o.Final) == nil {
-			want = append(want, shadowVolOf(v.name))
+		if byNum[v.disk] == nil || running[v.name] || v.fs != "NTFS" && v.fs != "ReFS" {
+			continue
 		}
+		if shadowLosses.live(v.name, o.Final) != nil {
+			readApart(v.name)
+			continue
+		}
+		want = append(want, shadowVolOf(v.name))
 	}
 	wait := newShadowWait(o.Final, func(l string) { o.logf("%s", l) }, o.Stopped)
 	mu.Lock()
@@ -2549,7 +2621,13 @@ func openLocal(s *Session, o *Options) error {
 	if wait.stopped() {
 		return errOpenStopped
 	}
+	if apart || !set.holds(want) {
+		if err := o.notOneMoment(set); err != nil {
+			return err
+		}
+	}
 	s.Shadow = &set.note
+	s.Shadow.ByRecord = runningNames
 	// A set with the writers: they may have written into it (writerareas.go).
 	writerSet := set.writtenInto()
 	var stores []appStore // read once, when first needed
@@ -2592,13 +2670,13 @@ func openLocal(s *Session, o *Options) error {
 			return "", unanswered
 		}
 		if o.Final {
-			o.flushRegistry()
+			o.flushRegistry(hivesBeforeSet)
 		}
 		began := time.Now()
 		id, dev, err := createShadow(name)
 		err = wait.free(err, func() (err error) {
 			if o.Final {
-				o.flushRegistry()
+				o.flushRegistry(hivesBeforeSet)
 			}
 			began = time.Now()
 			id, dev, err = createShadow(name)
@@ -2643,6 +2721,23 @@ func openLocal(s *Session, o *Options) error {
 		liveFull[disk] = append(liveFull[disk], e)
 		liveNames[disk] = append(liveNames[disk], label)
 	}
+	// The volumes among them that people see (livesettle.go). What is said of
+	// each waits until it is known whether anybody has to do something about it.
+	end := &liveEnd{}
+	var said []liveSaid
+	readLive := func(name, label, fs, why, text string, parts ...VolPiece) {
+		if fs == "NTFS" || fs == "ReFS" {
+			readApart(name)
+		}
+		mu.Lock()
+		set.note.readLive(label, why)
+		mu.Unlock()
+		said = append(said, liveSaid{label, text})
+		end.vols = append(end.vols, liveVol{name: name, label: label, fs: fs, parts: parts})
+		for _, p := range parts {
+			readFull(p.Disk, label, transfer.Extent{Offset: p.Start, Length: p.Length})
+		}
+	}
 	// Volumes without a drive letter or mount folder that no shadow copy
 	// is made of (the EFI system partition): said quietly, once per disk.
 	quiet := map[int][]string{}
@@ -2684,15 +2779,8 @@ func openLocal(s *Session, o *Options) error {
 		// lie in it and the data on the disks agree with that; else read
 		// while Windows runs, and said at every copy.
 		label := volumeLabel(m.name)
-		lvl := "WARNING: "
 		live := func(why string) {
-			o.logf("%s%s", lvl, multiVolumeNote(label, m.fs, m.pieces, why))
-			mu.Lock()
-			set.note.readLive(label, why)
-			mu.Unlock()
-			for _, p := range m.pieces {
-				readFull(p.Disk, label, transfer.Extent{Offset: p.Start, Length: p.Length})
-			}
+			readLive(m.name, label, m.fs, why, multiVolumeLine(label, m.fs, m.pieces, why), m.pieces...)
 		}
 		if m.fs != "NTFS" && m.fs != "ReFS" {
 			live("a shadow copy needs NTFS or ReFS")
@@ -2704,9 +2792,7 @@ func openLocal(s *Session, o *Options) error {
 		}
 		dev, err := shadowOf(m.name)
 		if err != nil {
-			if set.note.later(label, err) {
-				lvl = ""
-			}
+			set.note.later(label, err)
 			live("no shadow copy: " + err.Error())
 			continue
 		}
@@ -2919,6 +3005,11 @@ func openLocal(s *Session, o *Options) error {
 			continue
 		}
 		vext := transfer.Extent{Offset: v.start, Length: v.length}
+		if running[v.name] {
+			readFull(v.disk, "", vext)
+			continue
+		}
+		part := VolPiece{Disk: v.disk, Start: v.start, Length: v.length}
 		if v.fs != "NTFS" && v.fs != "ReFS" {
 			// No shadow copy is asked for (liveVolumeWhy). Until release
 			// 142 such a volume was passed over in silence: read live, in
@@ -2934,11 +3025,7 @@ func openLocal(s *Session, o *Options) error {
 				readFull(v.disk, "", vext)
 				continue
 			}
-			o.logf("WARNING: %s", liveVolumeLine(label, v.fs, v.length, d.info.Name, why))
-			mu.Lock()
-			set.note.readLive(label, why)
-			mu.Unlock()
-			readFull(v.disk, label, vext)
+			readLive(v.name, label, v.fs, why, liveVolumeLine(label, v.fs, v.length, d.info.Name, why), part)
 			continue
 		}
 		dev, err := shadowOf(v.name)
@@ -2952,15 +3039,10 @@ func openLocal(s *Session, o *Options) error {
 			continue
 		}
 		if err != nil {
-			mu.Lock()
-			lvl := "WARNING: "
-			if set.note.later(volumeLabel(v.name), err) {
-				lvl = ""
-			}
-			set.note.readLive(volumeLabel(v.name), "no shadow copy: "+err.Error())
-			mu.Unlock()
-			o.logf("%svolume %s (%s) on %s: %v; this volume is read live (in full at the first copy, then where the record of writes names a write)", lvl, v.name, v.fs, d.info.Name, err)
-			readFull(v.disk, volumeLabel(v.name), vext)
+			label := volumeLabel(v.name)
+			set.note.later(label, err)
+			readLive(v.name, label, v.fs, "no shadow copy: "+err.Error(),
+				fmt.Sprintf("volume %s (%s) on %s: %v; this volume is read live (in full at the first copy, then where the record of writes names a write)", v.name, v.fs, d.info.Name, err), part)
 			if err := laySealed(o, s, d, v, volumeLabel(v.name), err.Error()); err != nil {
 				return err
 			}
@@ -2969,11 +3051,8 @@ func openLocal(s *Session, o *Options) error {
 		}
 		pool, err := newHandlePool(dev, readHandles)
 		if err != nil {
-			o.logf("WARNING: cannot open shadow copy %s: %v; volume %s is read live (in full at the first copy, then where the record of writes names a write)", dev, err, v.name)
-			mu.Lock()
-			set.note.readLive(volumeLabel(v.name), "its shadow copy cannot be opened: "+err.Error())
-			mu.Unlock()
-			readFull(v.disk, volumeLabel(v.name), vext)
+			readLive(v.name, volumeLabel(v.name), v.fs, "its shadow copy cannot be opened: "+err.Error(),
+				fmt.Sprintf("cannot open shadow copy %s: %v; volume %s is read live (in full at the first copy, then where the record of writes names a write)", dev, err, v.name), part)
 			if err := laySealed(o, s, d, v, volumeLabel(v.name), "it cannot be opened: "+err.Error()); err != nil {
 				return err
 			}
@@ -3123,9 +3202,26 @@ func openLocal(s *Session, o *Options) error {
 	if err := set.note.missed(o.NeedShadow, wait.gaveUp); err != nil {
 		return err
 	}
+	if apart { // one that is in the set could not be read from it
+		if err := o.notOneMoment(set); err != nil {
+			return err
+		}
+	}
 	diskEdges(o, byNum, allVols, multiVols, liveFull, liveNames, quiet)
 	cutTracked(o, tracked, false)
+	if err := settleLive(o, s, end, said); err != nil {
+		return err
+	}
 	rememberFree(tracked)
+	if !o.Final { // (nothing is added to a cutover for it: the copies before have said it)
+		stores, _ := StoresNotRead(s.Volumes)
+		var err error
+		if s.Versions, err = set.versions(stores); err != nil {
+			o.logf("whether Windows keeps earlier states of its files for its users is not known: %v", err)
+		} else if l := versionsLine(s.Versions); l != "" {
+			o.logf("%s", l)
+		}
+	}
 	return nil
 }
 
@@ -3137,6 +3233,11 @@ func runningFree(v volume, sector int) (*volumeFree, error) {
 		return nil, fmt.Errorf("the running volume cannot be opened: %v", err)
 	}
 	defer syscall.CloseHandle(h)
+	return freeBy(h, v, sector)
+}
+
+// freeBy is runningFree through an open handle of the volume.
+func freeBy(h syscall.Handle, v volume, sector int) (*volumeFree, error) {
 	length := v.length
 	if sl, err := deviceLength(h); err == nil && sl > 0 && sl < length {
 		length = sl
@@ -3254,18 +3355,8 @@ func diskEdges(o *Options, byNum map[int]*winDisk, vols []volume, multi []multiV
 			}
 		}
 		if full := liveFull[n]; len(full) > 0 {
-			var sum int64
-			for _, e := range full {
-				sum += e.Length
-			}
-			var named []string
-			for _, l := range liveNames[n] {
-				if l != "" {
-					named = append(named, l)
-				}
-			}
-			if len(named) > 0 {
-				o.logf("%s", liveAreasLine(d.info.Name, sum, named, byRecord))
+			if l := liveAreasLine(d.info.Name, full, liveNames[n], byRecord); l != "" {
+				o.logf("%s", l)
 			}
 			if byRecord {
 				d.live = append(d.live, full...)
@@ -3496,6 +3587,9 @@ func localTracker(o *Options) *wintrack.Tracker {
 	}
 	return tracking.t
 }
+
+// EndRecord: ordered on Linux only.
+func EndRecord() {}
 
 // StopTracking ends write tracking for good in this process: the kernel
 // trace session is stopped, so that nothing keeps tracing the disks after

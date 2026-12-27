@@ -1,0 +1,4 @@
+# hcimig: this machine only listens (-r). It does not announce itself to a network that is
+# not its own, and two machines started from this image on one virtual switch do not take
+# each other for the switch. -c: Cisco switches that speak CDP only are heard too.
+DAEMON_ARGS="-r -c"

@@ -41,6 +41,8 @@ type fakeHCI struct {
 	toolsLoads []string        // VMs the tools image was loaded into (mnt_vtool)
 	starts     int
 	failStart  string // a start is refused with this sentence
+	failStop   string // a stop, too
+	deaf       int    // so many orders to stop a VM come to nothing
 	// vcpuType, vcpuAll, vcpuSupported: the cluster's vCPU setting and
 	// model lists as HCI 6.12 answers them (all empty: the calls are not
 	// known, as on another version).
@@ -49,6 +51,7 @@ type fakeHCI struct {
 	onCreate               func(form map[string]string) // sees the form of each VM creation
 	denyMAC                bool
 	macSeq                 int
+	groups                 []map[string]interface{} // the port groups; empty: one, the default of the edge
 	// Clones (clone_test.go): each clone call's body; failClone refuses
 	// one; cloneAsBIOS: the clone comes out with BIOS firmware whatever was
 	// sent; keepNet: an edit leaves the network cards as they are.
@@ -56,6 +59,7 @@ type fakeHCI struct {
 	failClone   string
 	cloneAsBIOS bool
 	keepNet     bool
+	cardsStay   bool // a card that an edit leaves out stays in the VM (else: it is gone)
 	keepIDE     bool // an edit leaves "Support VirtIO" as it is
 	// winAsHCI: a Windows guest type whose tools are not installed, as HCI
 	// 6.12 treats it: "Support VirtIO" reads "no" whatever the disk is on
@@ -132,7 +136,10 @@ func (f *fakeHCI) answer(w http.ResponseWriter, r *http.Request) {
 	case "/vapi/extjs/network/v1.0/evswitches":
 		f.ok(w, map[string]interface{}{"evswitches": []map[string]string{{"id": "edge-1", "name": "DefaultEdge"}}})
 	case "/vapi/extjs/network/v1.1/vlan-groups":
-		f.ok(w, map[string]interface{}{"vlan_groups": []map[string]interface{}{{"id": "pg-1", "name": "DefaultGroup", "evs_id": "edge-1", "default": 1}}})
+		if len(f.groups) == 0 {
+			f.groups = []map[string]interface{}{{"id": "pg-1", "name": "DefaultGroup", "evs_id": "edge-1", "default": 1}}
+		}
+		f.ok(w, map[string]interface{}{"vlan_groups": f.groups})
 	case "/vapi/extjs/network/v1.0/assembly-line/vm-iface":
 		f.ok(w, map[string]interface{}{"vm_links": []map[string]string{
 			{"name": "DefaultEdge", "id": "edge-1", "type": "evs"},
@@ -304,6 +311,21 @@ func TestBootImageIsUploadedOnce(t *testing.T) {
 	}
 	if len(f.uploaded) != 1 || opens != before {
 		t.Fatalf("uploads=%d opens=%d", len(f.uploaded), opens-before)
+	}
+	// A new VM that waits for the upload hears so, the next one does not wait.
+	uploaded = uploadSet{}
+	f.uploaded = map[string][]byte{}
+	var said []int
+	up := func(percent int) { said = append(said, percent) }
+	if _, err := d.newVMsISO(c, st, true, up); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(said); n < 3 || said[0] != 0 || said[n-2] != 100 || said[n-1] != -1 {
+		t.Fatalf("said while the image went up: %v", said)
+	}
+	said = nil
+	if _, err := d.newVMsISO(c, st, true, up); err != nil || len(said) != 0 {
+		t.Fatalf("the next VM: %v, said %v", err, said)
 	}
 	// HCI's wrapped messages are shown as the sentence they contain.
 	if got := plainMessage("\x011151msg1120未找到节点可访问目标位置，请检查存储网络domain04perlproduct03HCI"); got != "未找到节点可访问目标位置，请检查存储网络" {

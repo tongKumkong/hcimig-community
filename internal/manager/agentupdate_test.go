@@ -62,13 +62,13 @@ func TestAgentUpdatesItselfBetweenCopies(t *testing.T) {
 	// "started" line (the lab, release 145's start: one every 15 s).
 	m.mu.Lock()
 	at := time.Now().Add(time.Minute)
-	j.State, j.LostPass, j.RetryAt, j.RetryNo = "failed", 1, &at, 1
+	j.State, j.LostPass, j.RetryAt, j.RetryNo, j.RetryMax = "failed", 1, &at, 1, 5
 	m.mu.Unlock()
 	if c := cmds(n); len(c) != 0 {
 		t.Fatalf("asked while a lost copy may still run: %v", c)
 	}
 	m.mu.Lock()
-	j.LostPass, j.RetryAt, j.RetryNo = 0, nil, 0
+	j.LostPass, j.RetryAt, j.RetryNo, j.RetryMax = 0, nil, 0, 0
 	// Between copies: asked once, with the manager's version.
 	j.State = "synced"
 	m.mu.Unlock()
@@ -91,12 +91,12 @@ func TestAgentUpdatesItselfBetweenCopies(t *testing.T) {
 	m.Nodes["rcv-u"] = &Node{ID: "rcv-u", Kind: "receiver", Name: "vm-u", LastSeen: time.Now(), Secret: "x", JobID: j.ID, IPs: []string{"192.0.2.77"}, wake: make(chan struct{}, 1)}
 	j.Receiver = "rcv-u"
 	due := time.Now().Add(-time.Second)
-	j.State, j.RetryAt, j.RetryNo = "failed", &due, 1
+	j.State, j.RetryAt, j.RetryNo, j.RetryMax = "failed", &due, 1, 5
 	before := len(j.Passes)
 	m.runRetry(j)
 	waits := j.State == "failed" && j.RetryAt != nil && len(j.Passes) == before && strings.Contains(j.Detail, "is updating itself") && !strings.Contains(strings.Join(j.Log, "\n"), "automatic try")
 	said := fmt.Sprintf("state %q, retry %v, passes %d (before %d), detail %q\n%s", j.State, j.RetryAt != nil, len(j.Passes), before, j.Detail, strings.Join(j.Log, "\n"))
-	j.State, j.RetryAt, j.RetryNo, j.Detail = "synced", nil, 0, ""
+	j.State, j.RetryAt, j.RetryNo, j.RetryMax, j.Detail = "synced", nil, 0, 0, ""
 	m.mu.Unlock()
 	if !waits {
 		t.Fatalf("a try that only waits: %s", said)
@@ -110,10 +110,11 @@ func TestAgentUpdatesItselfBetweenCopies(t *testing.T) {
 	if u != nil || why != "" {
 		t.Fatalf("after the update: %+v %q", u, why)
 	}
-	// Development builds are never compared.
+	// Development builds are never compared. (The copy that waited for the update had
+	// begun with its end; no poll took the order for it, so this enrolment gives it again.)
 	m.cfg.Version = "dev"
 	n = reg("2026.12.03.0133", true)
-	if c := cmds(n); len(c) != 0 {
+	if c := cmds(n); strings.Join(c, " ") != "sync" {
 		t.Fatalf("a development manager asked: %v", c)
 	}
 }

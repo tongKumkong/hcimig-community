@@ -11,11 +11,12 @@ import (
 // hcimig's list of applications is never complete: what serves other
 // machines and is on no list is named, so that no line means nothing found.
 func TestProgramsWithoutAdviceAreNamed(t *testing.T) {
+	roles := inventory.GuestFacts{Procs: []string{"postgres"}}.Roles()
 	line := func(listens []inventory.Listen) (out string) {
-		for _, l := range Preflight(&inventory.Machine{Platform: "linux", Disks: []inventory.Disk{{Name: "sda", Size: 1 << 30, Boot: true, Bootable: true}}, NICs: []inventory.NIC{{Name: "eth0"}}, Listens: listens}) {
+		for _, l := range Preflight(&inventory.Machine{Platform: "linux", Roles: roles, Disks: []inventory.Disk{{Name: "sda", Size: 1 << 30, Boot: true, Bootable: true}}, NICs: []inventory.NIC{{Name: "eth0"}}, Listens: listens}) {
 			if strings.Contains(l, "no advice of its own") {
 				out += l
-			} else if l != "no problems found" {
+			} else if l != "no problems found" && !strings.HasPrefix(l, "this machine runs PostgreSQL (") {
 				t.Errorf("also said: %q", l)
 			}
 		}
@@ -24,6 +25,9 @@ func TestProgramsWithoutAdviceAreNamed(t *testing.T) {
 	own := []inventory.Listen{{Port: 22, By: "sshd", Unit: "sshd.service"}, {Port: 2049}, {Port: 5432, By: "postgres", Unit: "postgresql.service"}}
 	if l := line(own); l != "" {
 		t.Errorf("a system's own programs and a known database: %q", l)
+	}
+	if l := line(append(own, inventory.Listen{Port: 3306, By: "mysqld"})); !strings.Contains(l, "other machines use: mysqld, port 3306.") {
+		t.Errorf("a database that no role tells of: %q", l)
 	}
 	if l := line(append(own, inventory.Listen{Port: 8080, By: "java", Unit: "shop.service"}, inventory.Listen{Port: 9000, By: "minio"}, inventory.Listen{Port: 9001, By: "node", Unit: "session-4.scope"})); !strings.Contains(l, "which other machines use: shop.service (java, port 8080); minio, port 9000; node, port 9001. After the cutover") {
 		t.Errorf("%q", l)

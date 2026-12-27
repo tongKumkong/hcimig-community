@@ -14,6 +14,7 @@ func TestCauseWords(t *testing.T) {
 		"source-offline:local":        {"cause.source-offline.local", nil},
 		"source-offline:site-east":    {"cause.source-offline", map[string]string{"where": "site-east"}},
 		"source-set-back":             {"cause.source-set-back", nil},
+		"source-put-back":             {"cause.source-put-back", nil},
 		"receiver-offline:hci-a":      {"cause.receiver-offline", map[string]string{"destination": "hci-a"}},
 		"connection-locked:vc-north":  {"cause.connection-locked", map[string]string{"connection": "vc-north"}},
 		"destination-blocked:hci-a":   {"cause.destination-blocked", map[string]string{"destination": "hci-a"}},

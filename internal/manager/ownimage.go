@@ -99,7 +99,7 @@ func (m *Manager) ownImageScope(c *JoinCode, j *Job, r *RegisterReq, remote stri
 		return nil, e
 	}
 	if sameCards(j, was, r) {
-		if had && was.Remote != "" && !sameNet(was.Remote, remote) {
+		if had && was.Remote != "" && !sameNet(was.Remote, remote) && !(sameBoard(was, r) && m.idTells(j)) {
 			// Its code was used already: good for a restart where it ran, as
 			// a collector's is (codeReclaim).
 			return nil, refuse("code-used", fmt.Sprintf("it reported from %s before, and this boot image was used there already. If the new VM was moved to another network, %s", hostOf(was.Remote), freshImage))

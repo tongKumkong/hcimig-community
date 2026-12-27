@@ -315,6 +315,15 @@ func (s *sender) judgeEarlier(i int, d SourceDisk, named []Extent, good *GoodCop
 	if s.o.Final && !s.o.Audit && len(later) > 0 {
 		missed, later = addOffsets(missed, s.notWrittenSince(i, d, later)), nil
 	}
+	if len(missed) > 0 {
+		free, l := s.lookOn(i, d.Info().Size), missed
+		missed = nil
+		for _, off := range l {
+			if !overlaps(free, off, int64(s.bs)) { // else it may read otherwise without a write
+				missed = append(missed, off)
+			}
+		}
+	}
 	return missed, later
 }
 

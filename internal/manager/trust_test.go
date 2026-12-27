@@ -293,9 +293,9 @@ func TestCompareBeforePlannedCutover(t *testing.T) {
 	m.mu.Lock()
 	starts := m.compareStarts()
 	m.mu.Unlock()
-	// 20 min each, with half again to spare: 30 min; ends 15 min before.
+	// 20 min each, with half again to spare: 30 min; ends 15 min before. At a round time.
 	end := plan.Add(-compareMargin)
-	near := func(a, b time.Time) bool { d := a.Sub(b); return d < time.Second && d > -time.Second }
+	near := func(a, b time.Time) bool { d := b.Sub(a); return d < startsEvery+time.Second && d > -time.Second }
 	if !near(starts["b"], end.Add(-30*time.Minute)) || !near(starts["a"], end.Add(-60*time.Minute)) || !near(starts["c"], end.Add(-30*time.Minute)) {
 		t.Fatalf("compare starts: a %v b %v c %v (plan %v)", starts["a"], starts["b"], starts["c"], plan)
 	}

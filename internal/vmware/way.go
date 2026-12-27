@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
 
@@ -153,7 +154,7 @@ func (d *Disk) chooseWay() {
 			// NFC leaves zeros out: only areas that hold data count for it.
 			ra, rb = float64(a.all)/a.took.Seconds(), float64(b.data)/b.took.Seconds()
 			if rb < ra {
-				no("disks on %s are read through %s: %.0f MB/s, over NFC %.0f", host, c.host(), ra/1e6, rb/1e6)
+				no("disks on %s are read through %s: %s MB/s, over NFC %s", host, c.host(), trace.Num(ra/1e6, 0), trace.Num(rb/1e6, 0))
 				return
 			}
 		}
@@ -177,7 +178,7 @@ func (d *Disk) chooseWay() {
 	}
 	if !known {
 		c.ways.Store(host, true)
-		c.logf("vmware: disks on %s are read over NFC from now on (%s): %.0f MB/s, through %s %.0f, with the same bytes", host, n.at(), rb/1e6, c.host(), ra/1e6)
+		c.logf("vmware: disks on %s are read over NFC from now on (%s): %s MB/s, through %s %s, with the same bytes", host, n.at(), trace.Num(rb/1e6, 0), c.host(), trace.Num(ra/1e6, 0))
 	}
 	d.nfc.Store(n)
 }

@@ -6,8 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"hcimig/internal/addrlook"
 	"hcimig/internal/dest"
 	"hcimig/internal/inventory"
+	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
 
@@ -236,6 +238,15 @@ func TestAddressLookDecides(t *testing.T) {
 		t.Fatalf("detail: %s", j.Detail)
 	}
 
+	// Of a source that is read through its platform only the cards are known. A bridge inside
+	// it answers with an address of its own (the lab, 2026-12-27: "another machine, not the
+	// source", and it was the source): what is not known is not said.
+	j, _, _ = c.job("outside", "scp", foreign, func(j *Job, _ *Node) { j.SourceAfter = "keep" })
+	if j.State != "failed" || j.SourceHold == nil || j.SourceHold.Addrs[0].Source || !j.SourceHold.Addrs[0].Outside ||
+		!strings.Contains(j.Detail, " (no card of the source: another machine, or a bridge inside the source) on its network") {
+		t.Fatalf("read from outside: %q hold=%+v detail: %s", j.State, j.SourceHold, j.Detail)
+	}
+
 	// The source answers and this cutover is to shut it down next: that is
 	// expected, the cutover goes on and starts the new VM when the source
 	// is off, as before. Without its word it does not: the two are on one
@@ -295,6 +306,60 @@ func TestAddressLookDecides(t *testing.T) {
 	}
 }
 
+// A new VM that a person starts: its line names what comes before that. Once its system has reported
+// in, or a person says that it is in order, the line does not ask for the start any more.
+func TestTheLineOfANewVMThatAPersonStarts(t *testing.T) {
+	c := newAddrCase(t)
+	c.m.mu.Lock()
+	c.m.Dests["hand"] = &Destination{Name: "hand", Driver: "manual"}
+	c.m.mu.Unlock()
+	const off, start = `" switches itself off. `, "Set it to boot from disk 1, or take the boot image out of its CD drive, then start it."
+	for id, x := range map[string]struct{ look, first string }{
+		"free":  {"clear 192.0.2.10#0=-", ""},
+		"taken": {"answered 192.0.2.10#0=" + srcMAC + "@eth0", "Do not start the new VM yet: 192.0.2.10 answers from " + srcMAC + " (the source itself) on its network. Take that machine off the network first. "},
+	} {
+		j, _, _ := c.job(id, "linux", x.look, func(j *Job, _ *Node) { j.Destination = "hand" })
+		c.m.mu.Lock()
+		if want := `The new VM "` + id + off + x.first + start; j.State != "done" || !strings.HasPrefix(j.Detail, want) {
+			t.Errorf("%s: %s %q, not %q", id, j.State, j.Detail, want)
+		}
+		if id == "free" {
+			c.m.checkUp(j, "the new system itself reported to the manager")
+		} else if err := c.m.checkedByPerson(j, ""); err != nil {
+			t.Error(err)
+		}
+		if j.Detail != "the new VM boots from its own disk" {
+			t.Errorf("%s: it runs, and its line says %q", id, j.Detail)
+		}
+		c.m.mu.Unlock()
+		if id == "free" {
+			continue
+		}
+		// The report: what was found, and not that "a person started it all the same", which nobody
+		// knows, nor that it must not be started, which is over (lab, 2026-12-27).
+		var said string
+		for _, l := range strings.Split(c.log(j), "\n") {
+			if strings.Contains(l, addrNotOurs) {
+				said = l
+			}
+		}
+		r := &reportMachine{Done: true, AddrLook: addrlook.Answered, AddrFound: "192.0.2.10", Trail: []reportFact{{Step: "address.look", Ph: trace.PhOK, Warn: true, Msg: said}}}
+		for _, lang := range []string{"en", "th"} {
+			w, ev := reportWords[lang], ""
+			for _, g := range (reportCtx{w: w, z: time.UTC}).checks(r) {
+				for _, row := range g.Rows {
+					if row.Key == "addr" && row.K == rsBad {
+						ev = row.Ev
+					}
+				}
+			}
+			if said == "" || !strings.HasSuffix(ev, strings.SplitN(w["p.addr.notours"], "%s", 2)[1]) {
+				t.Errorf("%s: the report says %q (record: %q)", lang, ev, said)
+			}
+		}
+	}
+}
+
 // How old the data on a held new VM is counts from the final copy's moment, not from the
 // end of its adaptation (the lab, 2026-12-25: "3s ago" for data of 55 seconds before).
 func TestAHeldCutoverSaysHowOldItsDataIs(t *testing.T) {
@@ -348,12 +413,15 @@ func TestAddressHoldActions(t *testing.T) {
 
 	// Look again: the boot image is told which addresses; while it has not
 	// answered a second order is refused.
+	m.mu.Lock()
+	j.VM.CopyMAC = copyCardMAC // nothing is asked on the card for the copy
+	m.mu.Unlock()
 	if err := m.Action("look", "boot", "look"); err != nil {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
 	cmd := told(rcv, "addr-probe")
-	if cmd == nil || cmd.Job != "look" || cmd.Options["addrs"] != "192.0.2.10#0" || cmd.Options["cards"] != "1" || cmd.Options["id"] == "" || j.SourceHold.Looking != cmd.Options["id"] {
+	if cmd == nil || cmd.Job != "look" || cmd.Options["copy_mac"] != copyCardMAC || cmd.Options["addrs"] != "192.0.2.10#0" || cmd.Options["cards"] != "1" || cmd.Options["id"] == "" || j.SourceHold.Looking != cmd.Options["id"] {
 		t.Fatalf("the order to the new VM: %+v hold=%+v", cmd, j.SourceHold)
 	}
 	id := cmd.Options["id"]
@@ -656,6 +724,7 @@ func TestAnEndedLeaseDoesNotHoldTheCutover(t *testing.T) {
 		held      bool
 	}{
 		{"lease", answered, false, "", false},
+		{"leasedns", strings.Replace(answered, "dhcp (nothing to restore)", "scheduled (Office: DHCP dns 192.0.2.53 routes 1)", 1), false, "", false},
 		{"mackept", answered, true, "", true},
 		{"given", answered, false, "192.0.2.10", true},
 		{"fixed", strings.Replace(answered, "dhcp (nothing to restore)", "scheduled (Ethernet0: 192.0.2.10/24)", 1), false, "", true},
@@ -676,4 +745,27 @@ func TestAnEndedLeaseDoesNotHoldTheCutover(t *testing.T) {
 			t.Errorf("%s: held %v, want %v (%q)", x.name, held, x.held, last)
 		}
 	}
+}
+
+// On a destination that a person operates the first cutover found the source at its address, so the new
+// VM's line said that it must not be started yet. The machine is cut over once more with the source
+// off: nobody answers, and that line has to be gone.
+func TestTheSecondCutoverForgetsWhoAnsweredAtTheFirst(t *testing.T) {
+	c := newAddrCase(t)
+	under(c.m, func() { c.m.Dests["hand"] = &Destination{Name: "hand", Driver: "manual"} })
+	j, _, _ := c.job("files", "linux", "answered 192.0.2.10#0="+srcMAC+"@eth0", func(j *Job, _ *Node) { j.Destination = "hand" })
+	under(c.m, func() {
+		if j.State != "done" || !strings.Contains(j.Detail, "Do not start the new VM yet") {
+			t.Fatalf("first cutover: %s %q", j.State, j.Detail)
+		}
+		if err := c.m.goBack(j, "files"); err != nil || j.State != "failed" {
+			t.Fatalf("go back: %v, %s %q", err, j.State, j.Detail)
+		}
+		j.State, j.PassNo = "cutover", j.PassNo+1
+		j.Passes = append(j.Passes, Pass{No: j.PassNo, Final: true, Start: time.Now().Add(-20 * time.Second)})
+		c.m.passDone(j, &transfer.SendResult{FinalizeOK: true, FinalizeLog: addrLog("clear 192.0.2.10#0=-")}, "")
+		if j.State != "done" || strings.Contains(j.Detail, "Do not start the new VM yet") {
+			t.Errorf("second cutover: %s %q", j.State, j.Detail)
+		}
+	})
 }

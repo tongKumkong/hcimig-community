@@ -61,7 +61,7 @@ func TestPreviewLineWithoutDecided(t *testing.T) {
 			map[string]interface{}{"state": "update", "name": "web-01", "ref": "vm-1", "destination": "scp-demo-vrc", "wave": "W1"},
 			map[string]interface{}{"state": "add", "name": "db-01", "ref": "vm-2", "destination": "hci-a", "decided": "the list"},
 		}}
-	s := stdoutOf(t, func() { printOutcome(o, false) })
+	s := stdoutOf(t, func() { printOutcome(o, false, nil) })
 	if strings.Contains(s, "()") || !strings.Contains(s, "wave W1; to scp-demo-vrc") || !strings.Contains(s, "to hci-a (the list)") {
 		t.Fatalf("printed:\n%s", s)
 	}

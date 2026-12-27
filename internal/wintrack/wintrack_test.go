@@ -27,6 +27,10 @@ type fake struct {
 	// arrivals: which disk has a number ("" = not known).
 	arrivals map[uint32]string
 	noCount  bool
+	// onDemand: the disks are counted only when somebody has asked for it, as on
+	// Windows. asked: by the tracker (session.count), until it ends.
+	onDemand, asked bool
+	countErr        error
 	// how the probe's write comes back: "ok", "none", "shift", "other",
 	// "half", "elsewhere"
 	echo string
@@ -34,8 +38,18 @@ type fake struct {
 	// feed events while a cut drains.
 	onMarker func()
 	onRead   func() // runs before a disk's counters are read
+	onFlush  func() // runs at each flush
 	closed   bool
 	ordinary bool // not one of the kernel's sessions (session.strict)
+	// way: what is on its way to a disk (nil: nothing). readEcho: how a step's
+	// read of the disk comes back: "" as it was made, "none", "elsewhere".
+	way func(disk uint32) (uint32, error)
+	// tookTimes: the trace says that read to have taken so many times as long (0: once).
+	readEcho  string
+	readErr   error
+	tookTimes int64
+	inOrder   sync.Mutex        // see event
+	hold      func(show func()) // takes an event instead of showing it
 }
 
 const probeOff = 100 << 20
@@ -85,7 +99,12 @@ func (f *fake) probeWrite(whole bool) error {
 	}
 	return nil
 }
-func (f *fake) flush() error { return nil }
+func (f *fake) flush() error {
+	if f.onFlush != nil {
+		f.onFlush()
+	}
+	return nil
+}
 func (f *fake) lost() (uint64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -97,14 +116,67 @@ func (f *fake) written(d uint32) (uint64, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.noCount {
+	if f.noCount || f.onDemand && !f.asked {
 		return 0, errors.New("no counters")
 	}
 	return f.counts[d], nil
 }
+func (f *fake) count() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.asked = true
+	return f.countErr
+}
+
+// event has an event timed and shown in one go: Windows hands over no buffer in
+// which one is still being written, so none is shown before one that was timed
+// earlier and flushed with it.
+func (f *fake) event(rec func(ts int64) Record) (ts int64) {
+	f.inOrder.Lock()
+	defer f.inOrder.Unlock()
+	ts = f.now()
+	r := rec(ts)
+	if f.hold != nil {
+		f.hold(func() { f.t.Record(r) })
+		return ts
+	}
+	f.t.Record(r)
+	return ts
+}
+func (f *fake) underWay(d uint32) (uint32, error) {
+	f.mu.Lock()
+	off := f.onDemand && !f.asked
+	f.mu.Unlock()
+	if off {
+		return 0, errors.New("no counters")
+	}
+	if f.way == nil {
+		return 0, nil
+	}
+	return f.way(d)
+}
+func (f *fake) readMark(d uint32, off uint64) error {
+	switch {
+	case f.readErr != nil:
+		return f.readErr
+	case f.readEcho == "elsewhere":
+		off ^= 1 << 20
+	case f.readEcho == "none":
+		return nil
+	}
+	began := f.now()
+	f.event(func(ts int64) Record {
+		n := ts - began
+		if f.tookTimes > 0 {
+			n *= f.tookTimes
+		}
+		return took(readRec(d, off, markSize, ts), n)
+	})
+	return nil
+}
 func (f *fake) arrival(d uint32) string { return f.arrivals[d] }
 func (f *fake) strict() bool            { return f.ordinary }
-func (f *fake) close() error            { f.closed = true; return nil }
+func (f *fake) close() error            { f.closed, f.asked = true, false; return nil }
 func (f *fake) describe() string        { return "fake" }
 
 const (
@@ -114,6 +186,12 @@ const (
 
 func writeRec(disk uint32, off, n uint64, ts int64) Record {
 	return Record{Provider: DiskIoGUID, Opcode: opDiskWrite, Version: 2, Time: ts, Data: DiskIoWritePayload(disk, off, uint32(n))}
+}
+
+// took has the event say how long the read or write took.
+func took(r Record, ticks int64) Record {
+	binary.LittleEndian.PutUint64(r.Data[40:], uint64(ticks))
+	return r
 }
 
 func start(t *testing.T, f *fake, cfg Config) (*Tracker, []string) {
@@ -139,6 +217,8 @@ func start(t *testing.T, f *fake, cfg Config) (*Tracker, []string) {
 	if err := tr.begin(f); err != nil {
 		t.Fatalf("begin: %v", err)
 	}
+	lmu.Lock()
+	defer lmu.Unlock()
 	return tr, logs
 }
 
@@ -167,12 +247,25 @@ func TestDecode(t *testing.T) {
 	if _, k := decode(r); k != recWrite {
 		t.Fatalf("version 3: %v", k)
 	}
+	// How long it took lies behind two pointers.
+	for n, at := range map[int]int{24: 0, 40: 32, 44: 32, 48: 40, 52: 40} {
+		r := writeRec(3, 4096, 8192, 77)
+		if r.Data = r.Data[:n]; at > 0 {
+			binary.LittleEndian.PutUint64(r.Data[at:], 55)
+		}
+		if ev, k := decode(r); k != recWrite || (ev.Took == 55) != (at > 0) || (ev.Took == 0) != (at == 0) {
+			t.Errorf("a payload of %d bytes: %v %+v", n, k, ev)
+		}
+	}
 	cases := []struct {
 		name string
 		r    Record
 		want recKind
 	}{
-		{"read", Record{Provider: DiskIoGUID, Opcode: opDiskRead, Version: 2, Data: DiskIoWritePayload(0, 0, 512)}, recOther},
+		{"read", Record{Provider: DiskIoGUID, Opcode: opDiskRead, Version: 2, Data: DiskIoWritePayload(0, 0, 512)}, recRead},
+		{"short read", Record{Provider: DiskIoGUID, Opcode: opDiskRead, Version: 2, Data: make([]byte, 20)}, recOther},
+		{"read of an old version", Record{Provider: DiskIoGUID, Opcode: opDiskRead, Version: 1, Data: DiskIoWritePayload(0, 0, 512)}, recOther},
+		{"flush", Record{Provider: DiskIoGUID, Opcode: 14, Version: 2, Data: DiskIoWritePayload(0, 0, 512)}, recOther},
 		{"short", Record{Provider: DiskIoGUID, Opcode: opDiskWrite, Version: 2, Data: make([]byte, 20)}, recBad},
 		{"old version", Record{Provider: DiskIoGUID, Opcode: opDiskWrite, Version: 1, Data: DiskIoWritePayload(0, 0, 512)}, recBad},
 		{"zero size", Record{Provider: DiskIoGUID, Opcode: opDiskWrite, Version: 2, Data: DiskIoWritePayload(0, 0, 0)}, recOther},
@@ -960,5 +1053,25 @@ func TestFirstPhysicalAndStraightArea(t *testing.T) {
 	got, err = straightArea(Area{Offset: 3 << 30, Length: 4096}, 3, 1<<20, 3, 1<<20+4096-512)
 	if err != nil || got.VolStart != 0 || got.Disk != 3 || got.Offset != 1<<20 {
 		t.Fatalf("later piece: %+v, %v", got, err)
+	}
+}
+
+// No session outlives a restart of Windows: the marker that hcimig started the NT Kernel
+// Logger says nothing about who holds it after one.
+func TestAMarkerFromBeforeTheRestart(t *testing.T) {
+	now := time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		name string
+		ago  time.Duration
+		up   time.Duration
+		want bool
+	}{
+		{"since the start", time.Hour, 2 * time.Hour, true},
+		{"before it", 3 * time.Hour, 2 * time.Hour, false},
+		{"not known how long it is up", 3 * time.Hour, 0, true},
+	} {
+		if got := sinceStart(now.Add(-c.ago), now, c.up); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
 	}
 }

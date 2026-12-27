@@ -11,6 +11,10 @@ package manager
 // meanwhile. The platform check of the connection says what waits, and for
 // what. A person is told once, and only when the cluster refuses hcimig: other
 // people's snapshots end by themselves.
+//
+// The same VM may be migrated again at any time, and a new migration uses the
+// same names on the cluster. A try that runs then ends, and the first copy waits
+// for its end (keptGate): it would lose its snapshot to it.
 
 import (
 	"context"
@@ -91,12 +95,70 @@ func (m *Manager) readsOn(conn, ref string) bool {
 	return false
 }
 
+// removingOn: the reader of VM ref of conn still removes what the last copy made
+// there. What was kept for a next copy goes after that: the two would meet at the
+// same snapshots. m.mu held.
+func (m *Manager) removingOn(conn, ref string) bool {
+	for _, j := range m.Jobs {
+		if s := m.Nodes[j.SourceNode]; s != nil && s.Conn == conn && s.VMRef == ref && s.online() && j.removing() {
+			return true
+		}
+	}
+	return false
+}
+
+// readsVM: a migration that is not finished reads the Nutanix VM ref, through
+// whatever connection (a removed one is often added again, under another name).
+// m.mu held.
+func (m *Manager) readsVM(ref string) bool {
+	for _, j := range m.Jobs {
+		if s := m.Nodes[j.SourceNode]; s != nil && s.VMRef == ref && s.Machine != nil && s.Machine.Platform == "nutanix" && j.State != "done" {
+			return true
+		}
+	}
+	return false
+}
+
+// keptRun is one try. used: a migration reads the VM (again), before the try or
+// since it began; what is kept is its own now, and err says nothing then.
+func (m *Manager) keptRun(c *Connection, ref string) (used bool, err error) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	m.mu.Lock()
+	if m.readsVM(ref) {
+		m.mu.Unlock()
+		return true, nil
+	}
+	if m.keptRuns == nil {
+		m.keptRuns = map[string]context.CancelFunc{}
+	}
+	m.keptRuns[ref] = stop
+	m.mu.Unlock()
+	err = nutanixGiveBack(ctx, m, c, ref)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.keptRuns, ref)
+	return m.readsVM(ref), err
+}
+
+// keptGate: why a copy of src has to wait ("": it can start): what an earlier
+// migration of the same VM kept on the cluster is being removed. That ends now;
+// the copy starts when it has ended (sourceGate). m.mu held.
+func (m *Manager) keptGate(src *Node) string {
+	stop := m.keptRuns[src.VMRef]
+	if stop == nil || src.VMRef == "" {
+		return ""
+	}
+	stop()
+	return "hcimig is still removing the snapshot that it kept on the cluster for an earlier migration of " + src.Name
+}
+
 // keptTick starts the tries that are due. m.mu held.
 func (m *Manager) keptTick() {
 	for _, c := range m.Conns {
 		for _, k := range append([]*KeptThere(nil), c.Kept...) {
 			switch {
-			case k.busy || m.now().Before(k.Next):
+			case k.busy || m.now().Before(k.Next) || m.removingOn(c.Name, k.VM):
 			case m.readsOn(c.Name, k.VM):
 				// Read by another reader, or migrated again: its copies need
 				// what is kept, and the end of that migration comes here again.
@@ -114,11 +176,14 @@ func (m *Manager) keptTick() {
 
 // keptTry is one try of task k.
 func (m *Manager) keptTry(c *Connection, k *KeptThere) {
-	err := nutanixGiveBack(m, c, k.VM)
+	used, err := m.keptRun(c, k.VM)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c = m.curConn(c)
 	k.busy = false
+	if used {
+		return // keptTick looks whose it is
+	}
 	m.keptSaid(c, k, err)
 	if err == nil {
 		// Unless the VM was read, and its reader stopped, once more meanwhile.
@@ -160,13 +225,13 @@ func (m *Manager) keptSaid(c *Connection, k *KeptThere, err error) {
 
 // nutanixGiveBack takes away what hcimig keeps on c's cluster for VM ref (a
 // variable for tests).
-var nutanixGiveBack = func(m *Manager, c *Connection, ref string) error {
+var nutanixGiveBack = func(ctx context.Context, m *Manager, c *Connection, ref string) error {
 	cl, err := m.nutanixClient(c)
 	if err != nil {
 		return err
 	}
 	defer cl.Close()
-	return cl.RemoveKept(context.Background(), ref, m.ID)
+	return cl.RemoveKept(ctx, ref, m.ID)
 }
 
 // keptGoodbye: c is removed, and its sign-in with it. What still lies on its
@@ -182,7 +247,10 @@ func (m *Manager) keptGoodbye(c *Connection) {
 			var err error
 			for _, wait := range []time.Duration{first, keptWaits[1], keptWaits[2]} {
 				time.Sleep(wait)
-				if err = nutanixGiveBack(m, &cc, k.VM); err == nil {
+				var used bool
+				if used, err = m.keptRun(&cc, k.VM); used {
+					return // the cluster was added again: the end of that migration takes it away
+				} else if err == nil {
 					break
 				}
 			}

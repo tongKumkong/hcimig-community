@@ -56,7 +56,7 @@
       if (X.total == null && !X.loading && !X.err) fetch();
       var page = el('div', { class: 'page page-archive' }, K.back('#/settings?g=house', t('set.g.house')));
       page.appendChild(el('div', { class: 'page-head' }, el('div', null, el('h1', { class: 'page-title' }, t('hk.arch.list')),
-        el('p', { class: 'page-sub', 'data-archive-total': X.total == null ? '' : String(X.total) }, X.total == null ? t('common.loading') : tn('hk.arch.sub', X.total, { n: X.total, days: opts().archive_after_days || 30 })))));
+        el('p', { class: 'page-sub', 'data-archive-total': X.total == null ? '' : String(X.total) }, X.total == null ? t('common.loading') : f.q || f.wave ? (X.total ? tn('hk.arch.found', X.total, { n: X.total }) : '') : tn('hk.arch.sub', X.total, { n: X.total, days: opts().archive_after_days || 30 })))));
       var timer = null;
       var go = function () { A.archive = null; K.replaceHash(K.hashWith('/archive', { q: f.q, wave: f.wave })); K.render(); };
       var s = U.input(f, 'q', { type: 'search', placeholder: t('hk.arch.searchPh'), key: 'arch-q', onInput: function () { if (timer) root.clearTimeout(timer); timer = root.setTimeout(go, 300); }, onEnter: go });
@@ -66,7 +66,7 @@
         ws.length ? U.field(t('fl.dim.wave'), U.select(f, 'wave', [['', t('hk.arch.anyWave')]].concat(ws.map(function (w) { return [w.name, w.name]; })), { key: 'arch-wave', onChange: go }), { cls: 'field-inline' }) : null));
       if (X.err) { page.appendChild(U.problem(t('hk.arch.err'), X.err.message, null, [button(t('act.retry'), { variant: 'secondary', onClick: function () { A.archive = null; K.render(); } })])); return page; }
       if (X.total == null) { page.appendChild(el('div', { class: 'card' }, U.skeleton(4, t('load.archive')))); return page; }
-      if (!X.total) { page.appendChild(U.empty('box', t(f.q || f.wave ? 'table.noneTitle' : 'hk.arch.emptyTitle'), t(f.q || f.wave ? 'table.noneText' : 'hk.arch.emptyText'))); return page; }
+      if (!X.total) { page.appendChild(U.empty('box', t(f.q || f.wave ? 'table.noneTitle' : 'hk.arch.emptyTitle'), t(f.q || f.wave ? 'hk.noneText' : 'hk.arch.emptyText'))); return page; }
       page.appendChild(el('div', { class: 'table-wrap' }, el('table', { class: 'table arch-table', 'data-archive-rows': String(X.items.length) },
         el('thead', null, el('tr', null, ['col.machine', 'col.dest', 'fl.dim.wave', 'hk.arch.done', 'hk.arch.at'].map(function (k) { return el('th', { scope: 'col' }, t(k)); }))),
         el('tbody', null, X.items.map(function (x) {
@@ -88,9 +88,9 @@
     function backupCard() {
       var card = el('section', { class: 'card set-card', 'data-backup-card': '1', 'aria-labelledby': 'bk-t' }, head('download', 'hk.bk.title', 'hk.bk.intro', 'bk-t'));
       var kept = !!opts().keep_signins;
-      card.appendChild(U.callout('warn', t('hk.bk.warnTitle'), el('p', null, t(kept ? 'hk.bk.warnKept' : 'hk.bk.warn')), { icon: 'key', cls: 'callout-sm', role: 'note' }));
+      // What is in the file is said where a person takes it.
       card.appendChild(el('div', { class: 'row' }, button(t('hk.bk.get'), { variant: 'secondary', size: 'sm', icon: 'download', key: 'bk-get', onClick: function () {
-        return U.dialog({ title: t('hk.bk.askTitle'), intro: t(kept ? 'hk.bk.warnKept' : 'hk.bk.warn'), icon: 'key', confirm: t('hk.bk.getIt') }).then(function (ok) { if (ok) K.download('/api/backup', 'hcimig-backup.json'); });
+        return U.dialog({ title: t('hk.bk.askTitle'), intro: t(kept ? 'hk.bk.warnKept' : 'hk.bk.warn'), lines: [t('hk.bk.warnTitle')], icon: 'key', confirm: t('hk.bk.getIt') }).then(function (ok) { if (ok) K.download('/api/backup', 'hcimig-backup.json'); });
       } })));
       // Restore: the file is checked and staged; it applies at the next start.
       var R = A.restore || (A.restore = { staged: null, err: null });
@@ -104,16 +104,15 @@
           try { body = JSON.parse(String(rd.result || '')); } catch (e) { R.err = t('hk.rs.notJson'); K.render(); return; }
           U.dialog({ title: t('hk.rs.askTitle'), intro: t('hk.rs.askIntro'), lines: [file.name], icon: 'alert', confirm: t('hk.rs.stage') }).then(function (ok) {
             if (!ok) return;
-            return K.api('/api/restore', { method: 'POST', body: body }).then(function (r) { R.staged = r; R.err = null; K.render(); }, function (e) { R.err = e.message; K.render(); });
+            return K.api('/api/restore', { method: 'POST', body: body }).then(function (r) { R.staged = r; R.err = null; K.render(); }, function (e) { R.err = C.managerText(e.message); K.render(); });
           });
         };
         rd.readAsText(file);
         pick.value = '';
       });
-      card.appendChild(el('div', { class: 'hk-restore' }, el('h4', { class: 'acct-k' }, t('hk.rs.title')), el('p', { class: 'small muted' }, t('hk.rs.intro')),
-        R.staged ? U.callout(R.staged.note ? 'warn' : 'ok', t('hk.rs.staged'), el('div', null, el('p', { class: 'server-text', 'data-restore-applies': '1' }, R.staged.applies),
-          el('p', { class: 'small muted' }, t('hk.rs.what', { jobs: R.staged.jobs, archived: R.staged.archived, id: R.staged.manager_id })),
-          R.staged.note ? el('p', { class: 'server-text', 'data-restore-note': '1' }, R.staged.note) : null), { icon: 'clock', role: 'status' }) : null,
+      card.appendChild(el('div', { class: 'hk-restore' }, el('h4', { class: 'acct-k' }, t('hk.rs.title')), R.staged ? null : el('p', { class: 'small muted' }, t('hk.rs.intro')),
+        R.staged ? U.callout(R.staged.note ? 'warn' : 'ok', t('hk.rs.staged'), el('div', null, el('p', { 'data-restore-applies': '1' }, tn('hk.rs.what', R.staged.jobs, { n: R.staged.jobs, archived: R.staged.archived, id: R.staged.manager_id })),
+          R.staged.note ? el('p', { class: 'server-text', 'data-restore-note': '1' }, C.managerText(R.staged.note)) : null), { icon: 'clock', role: 'status' }) : null,
         R.err ? el('p', { class: 'field-error server-text', role: 'alert', 'data-restore-refusal': '1' }, icon('alert'), R.err) : null,
         el('div', { class: 'row' }, pick, el('label', { for: 'rs-file', class: 'btn btn-secondary btn-sm', tabindex: '0', role: 'button', 'data-restore-pick': '1',
           on: { keydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick.click(); } } } }, icon('refresh'), el('span', { class: 'btn-label' }, t('hk.rs.pick'))))));
@@ -130,7 +129,7 @@
       // of it, and the next page by "before"; an older one is filtered here.
       var server = K.feat && K.feat('audit.filters');
       // The days asked for (since/until are the manager's from its first audit: no feature to ask for).
-      var q = '&target=' + enc(f.target || '') + (server ? '&actor=' + enc(f.actor || '') + '&action_prefix=' + enc(f.family ? f.family + '.' : '') : '') +
+      var q = '&q=' + enc(f.target || '') + (server ? '&actor=' + enc(f.actor || '') + '&action_prefix=' + enc(f.family ? f.family + '.' : '') : '') +
         '&since=' + enc(dayEdge(f.from, false)) + '&until=' + enc(dayEdge(f.to, true));
       var key = q + '|' + (server ? '' : f.limit);
       var X = A.audit && A.audit.key === key && !force ? A.audit : (A.audit = { key: key, server: server, entries: null, next: '', loading: null, err: null });
@@ -159,20 +158,22 @@
     // auditLabel: what was asked, in words. The manager's own id of the
     // action (job.sync, mappings.set) stays as the title on hover and in
     // data-audit; an action nobody named here shows its id as before.
-    function auditLabel(a) {
-      if (HC.hasText('hk.au.a.' + a)) return t('hk.au.a.' + a);
-      var m = /^job\.(.+)$/.exec(a || '');
-      if (m && HC.hasText('fl.act.' + m[1])) return String(t('fl.act.' + m[1])).replace(/\u2026$/, '');
-      return '';
+    function auditLabel(a, f) {
+      // Until 2026-12-26 machines taken out of a wave or group had the name of its end.
+      if (/^(wave|app-group)\.remove$/.test(a || '') && f && f.done !== undefined) a += '-machines';
+      // One order for many machines, carried out in the background: its start, and its end before all had their turn.
+      var many = /^(machines\.[a-z-]+)\.(start|stop)$/.exec(a || '');
+      if (many && HC.hasText('hk.au.a.' + many[1])) return t('hk.au.many.' + many[2], { what: t('hk.au.a.' + many[1]) });
+      return HC.hasText('hk.au.a.' + a) ? t('hk.au.a.' + a) : '';
     }
     function auditRows(list) {
       return el('ul', { class: 'audit-list' }, list.map(function (x) {
-        var bad = !!x.result, label = auditLabel(x.action);
+        var bad = !!x.result, label = auditLabel(x.action, x.f);
         return el('li', { class: 'audit-row' + (bad ? ' is-bad' : ''), 'data-audit': x.action },
           el('span', { class: 'audit-time small muted', title: x.at }, C.when(x.at, Date.now())),
           el('span', { class: 'audit-who' }, icon(x.actor === 'admin' ? 'key' : 'users'), ' ', x.actor),
-          el('span', { class: 'audit-what' }, label ? el('span', { class: 'audit-act', title: x.action, 'data-audit-action': 'named' }, label) : el('code', { 'data-audit-action': 'raw' }, x.action), x.target ? [' ', /^[0-9a-z]{6,}$/.test(x.target) && /^(job|scp)/.test(x.action) ? el('a', { href: '#/machine/' + enc(x.target) }, x.target) : el('span', { class: 'muted' }, x.target)] : null),
-          bad ? el('span', { class: 'audit-res small bad-text server-text' }, x.result) : el('span', { class: 'audit-res small muted' }, t('hk.au.ok')),
+          el('span', { class: 'audit-what' }, label ? el('span', { class: 'audit-act', title: x.action, 'data-audit-action': 'named' }, label) : el('code', { 'data-audit-action': 'raw' }, x.action), x.target ? [' ', x.name && /^(job|scp|machines|report)\b/.test(x.action) || /^[0-9a-z]{6,}$/.test(x.target) && /^(job|scp)/.test(x.action) ? el('a', { href: '#/machine/' + enc(x.target), title: x.name ? x.target : null }, x.name || x.target) : el('span', { class: 'muted' }, x.name || x.target)] : null),
+          bad ? el('span', { class: 'audit-res small bad-text server-text' }, x.result) : null, // an order that was taken is not said to be done: what came of it is on the machine's page
           auditDetail(x) ? el('span', { class: 'audit-detail small muted server-text', 'data-audit-detail': '1' }, auditDetail(x)) : null);
       }));
     }
@@ -203,14 +204,14 @@
           U.field(t('hk.au.from'), U.input(f, 'from', { type: 'date', key: 'au-from', onInput: redraw }), { cls: 'field-inline' }),
           U.field(t('hk.au.to'), U.input(f, 'to', { type: 'date', key: 'au-to', onInput: redraw }), { cls: 'field-inline' })),
         U.checkbox(f, 'refused', t('hk.au.refusedOnly'), null, { key: 'au-refused', onChange: redraw })));
-      if (f.from && f.to && f.from > f.to) page.appendChild(el('p', { class: 'field-error', role: 'alert', 'data-audit-range-bad': '1' }, icon('alert'), t('hk.au.rangeBad')));
+      if (f.from && f.to && f.from > f.to) { page.appendChild(el('p', { class: 'field-error', role: 'alert', 'data-audit-range-bad': '1' }, icon('alert'), t('hk.au.rangeBad'))); return page; }
       if (X.err) { page.appendChild(U.problem(t('hk.au.err'), X.err.message, null, [button(t('act.retry'), { variant: 'secondary', onClick: function () { A.audit = null; K.render(); } })])); return page; }
       if (!X.entries) { page.appendChild(el('div', { class: 'card' }, U.skeleton(6, t('load.audit')))); return page; }
       var shown = all.filter(function (x) {
         return (!f.family || x.action.split('.')[0] === f.family || x.action.indexOf(f.family + '.') === 0) && (!f.actor || x.actor === f.actor) && (!f.refused || x.result);
       });
-      page.appendChild(el('p', { class: 'muted small', role: 'status', 'data-audit-shown': String(shown.length) }, shown.length === all.length ? tn('hk.au.countAll', all.length, { n: all.length }) : t('hk.au.countSome', { shown: shown.length, n: all.length })));
-      page.appendChild(shown.length ? el('div', { class: 'card audit-card' }, auditRows(shown)) : U.empty('search', t('table.noneTitle'), t('hk.au.noneMatch')));
+      if (shown.length) page.appendChild(el('p', { class: 'muted small', role: 'status', 'data-audit-shown': String(shown.length) }, shown.length === all.length ? tn('hk.au.countAll', all.length, { n: all.length }) : t('hk.au.countSome', { shown: shown.length, n: all.length })));
+      page.appendChild(shown.length ? el('div', { class: 'card audit-card' }, auditRows(shown)) : U.empty('search', t('hk.au.noneTitle'), t((X.server ? X.next : all.length >= f.limit && f.limit < 1000) ? 'hk.au.noneMatch' : 'hk.noneText')));
       if (X.server) { if (X.next) page.appendChild(el('div', { class: 'add-more' }, button(t('hk.au.older'), { variant: 'secondary', size: 'sm', key: 'au-more', onClick: function () { fetchAudit(X, 200, X.q, X.next); } }))); }
       else if (all.length >= f.limit && f.limit < 1000) page.appendChild(el('div', { class: 'add-more' }, button(t('hk.au.more'), { variant: 'secondary', size: 'sm', key: 'au-more', onClick: function () { f.limit = 1000; A.audit = null; K.render(); } })));
       return page;
@@ -225,28 +226,79 @@
       }
       return X;
     }
+    // How machines call this manager: by its IP, or by a name that a person gives it
+    // (/api/manager/address). For every manager, also where the operating system has the
+    // network settings, and without anything about other sites.
+    function loadName() {
+      var X = A.mgrName || (A.mgrName = { data: null, loading: null, at: 0 });
+      var over = function () { X.at = Date.now(); X.loading = null; };
+      if (!X.loading && Date.now() - X.at > 5000) X.loading = K.api('/api/manager/address').then(function (r) { X.data = r; over(); K.requestRender(); }, over);
+      return X;
+    }
+    function nameBox() {
+      if (!K.feat('manager.address')) return null;
+      var X = loadName(), N = X.data, f = A.forms.mgrName;
+      if (!N) return null;
+      var save = function (name, anyway) {
+        return K.api('/api/manager/address', { method: 'POST', body: { name: name, anyway: anyway } }).then(function (r) {
+          A.forms.mgrName = null; X.data = r; X.at = Date.now(); U.toast(t('hk.name.saved', { at: r.called }), 'ok'); K.render();
+        }, function (e) {
+          var c = e.status === 409 && (e.body || {}).check;
+          if (!f) { K.failToast(e, 'err.action'); return; }
+          f.err = c ? t('hk.name.' + c, { name: name, to: (e.body.leads_to || []).join(', '), ip: N.ip || '?' }) : e.message;
+          f.anyway = c ? name : ''; K.render();
+        });
+      };
+      var box = el('div', { class: 'stack', 'data-mgr-name': N.name || 'none' }, N.moved ? movedBox(N.moved, 'own') : null,
+        U.dl([[t('hk.name.at'), el('span', null, el('b', null, N.called || '—'), N.name && N.ip ? el('span', { class: 'muted' }, ' (' + N.ip + ')') : null)]]));
+      if (f) {
+        box.appendChild(el('div', { class: 'stack', 'data-form': 'mgrname' },
+          U.field(t('hk.name.field'), U.input(f, 'name', { key: 'mgrname-in', placeholder: 'hcimig.example.com' }), { hint: t('hk.name.hint', { ip: N.ip || '?' }), error: f.err || null }),
+          el('div', { class: 'row' }, button(t('act.save'), { variant: 'primary', size: 'sm', key: 'mgrname-save', onClick: function () { return save(String(f.name || '').trim(), false); } }),
+            f.anyway ? button(t('hk.name.anyway'), { variant: 'secondary', size: 'sm', key: 'mgrname-anyway', onClick: function () { return save(f.anyway, true); } }) : null,
+            button(t('common.cancel'), { variant: 'quiet', size: 'sm', key: 'mgrname-cancel', onClick: function () { A.forms.mgrName = null; K.render(); } }))));
+        return box;
+      }
+      if (!N.name) box.appendChild(el('p', { class: 'muted small' }, t(N.fixed ? 'hk.name.fixed' : 'hk.name.why')));
+      box.appendChild(el('div', { class: 'row' },
+        button(t(N.name ? 'hk.name.change' : 'hk.name.give'), { variant: 'secondary', size: 'sm', icon: 'gear', key: 'mgrname-open', onClick: function () { A.forms.mgrName = { name: N.name || N.suggest || '', err: '' }; K.render(); } }),
+        N.name ? button(t('hk.name.ip'), { variant: 'quiet', size: 'sm', key: 'mgrname-ip', onClick: function () { return save('', false); } }) : null));
+      return box;
+    }
+    // Machines that know this manager only at an address of before (the "moved" of
+    // /api/manager/address and /api/wan), by what brings them back.
+    function movedBox(mv, kind) {
+      var by = {}, l = mv.not || [];
+      l.forEach(function (x) { (by[x['do']] = by[x['do']] || []).push(x.name); });
+      return U.callout('warn', tn('hk.moved.' + kind, l.length, { n: l.length, was: mv.was }), el('div', { class: 'stack small', 'data-moved': kind },
+        kind === 'public' ? el('p', null, t('hk.moved.keep')) : null,
+        ['install', 'screen', 'itself'].map(function (d) {
+          var names = by[d];
+          return names ? el('p', { 'data-moved-do': d }, t('hk.moved.' + d), ' ', el('b', null, names.slice(0, 6).join(', ') + (names.length > 6 ? ' ' + t('hk.moved.more', { n: names.length - 6 }) : '')),
+            d === 'install' ? [' ', el('a', { href: '#/add' }, t('hk.moved.cmd'))] : null) : null;
+        })), { icon: 'net', cls: 'callout-sm', role: 'note' });
+    }
     function networkCard() {
       var X = loadNet(), N = X.data;
-      var card = el('section', { class: 'card set-card', 'data-network-card': '1', 'aria-labelledby': 'net-t' }, head('net', 'hk.net.title', 'hk.net.intro', 'net-t'));
+      var card = el('section', { class: 'card set-card', 'data-network-card': '1', 'aria-labelledby': 'net-t' }, head('net', 'hk.net.title', X.err && !N || N && N.managed === false ? 'hk.name.intro' : 'hk.net.intro', 'net-t'), nameBox());
       if (X.err && !N) {
         card.appendChild(X.err.status === 409 || X.err.status === 404 ? el('p', { class: 'quiet-line small', 'data-network-os': '1' }, icon('info'), ' ', t('hk.net.os'), ' ', el('span', { class: 'muted server-text' }, X.err.status === 409 ? X.err.message : ''))
           : U.problem(t('hk.net.err'), X.err.message));
         return card;
       }
       if (!N) { card.appendChild(U.skeleton(2, t('load.network'))); return card; }
-      var st = N.settings || {};
-      card.appendChild(U.dl([[t('hk.net.mode'), t(st.net === 'dhcp' ? 'hk.net.dhcp' : 'hk.net.static')], [t('hk.net.addr'), (N.addresses || []).map(function (a) { return a.addr + ' (' + a.nic + ')'; }).join(', ') || st.ip],
+      var st = N.settings || {}, f = A.forms.net;
+      // While they are being changed they stand in the form, and only there.
+      if (!f || N.pending) card.appendChild(U.dl([N.managed === false ? null : [t('hk.net.mode'), t(st.net === 'dhcp' ? 'hk.net.dhcp' : 'hk.net.static')], [t('hk.net.addr'), (N.addresses || []).map(function (a) { return a.addr + ' (' + a.nic + ')'; }).join(', ') || st.ip],
         [t('hk.net.gw'), N.gateway || st.gw || '—'], [t('hk.net.dns'), (N.dns || []).join(', ') || el('span', { class: 'warn-text' }, t('hk.net.noDns'))],
-        [t('hk.net.kept'), t(N.kept ? 'hk.net.keptYes' : 'hk.net.keptNo')]]));
+        N.managed === false || N.kept ? null : [t('hk.net.kept'), t('hk.net.keptNo')]].filter(Boolean)));
+      if (N.managed === false) { card.appendChild(el('p', { class: 'quiet-line small', 'data-network-os': '1' }, icon('info'), ' ', t('hk.net.os'))); return card; } // nothing to change here
       // The manager does not say it rolled back: a change this page saw
       // pending, not kept, and no longer pending after its deadline was.
       if (N.pending) { A.netWasPending = N.pending.rolls_back_at; card.appendChild(pendingBox(N)); return card; }
       var rolled = A.netWasPending && Date.now() > Date.parse(A.netWasPending);
       if (rolled) card.appendChild(el('p', { class: 'warn-text small', 'data-net-rolled': '1' }, t('hk.net.rolledBack')));
-      var f = A.forms.net;
       if (!f) { card.appendChild(el('div', { class: 'row' }, button(t('hk.net.change'), { variant: 'secondary', size: 'sm', icon: 'gear', key: 'net-open', onClick: function () { A.forms.net = { net: st.net || 'static', ip: st.ip || '', gw: st.gw || '', dns: st.dns || '', nic: st.nic || '', err: '' }; K.render(); } }))); return card; }
-      // Before the change: what happens, in order.
-      card.appendChild(U.callout('info', t('hk.net.howTitle'), el('ol', { class: 'small net-steps' }, el('li', null, t('hk.net.how1')), el('li', null, t('hk.net.how2')), el('li', null, t('hk.net.how3'))), { icon: 'clock', cls: 'callout-sm', role: 'note' }));
       var form = el('div', { class: 'stack', 'data-form': 'net' },
         el('fieldset', { class: 'fs fs-inner' }, el('legend', { class: 'field-label' }, t('hk.net.mode')), U.radios(f, 'net', [['static', t('hk.net.static')], ['dhcp', t('hk.net.dhcp'), t('hk.net.dhcpHint')]], { label: t('hk.net.mode'), key: 'net-mode', onChange: function () { K.render(); } })),
         f.net === 'static' ? U.field(t('hk.net.addr'), U.input(f, 'ip', { key: 'net-ip', placeholder: '192.0.2.50/24' }), { hint: t('hk.net.addrHint') }) : null,
@@ -290,7 +342,7 @@
       var card = el('section', { class: 'card set-card', 'data-tz-card': cur || 'none', 'aria-labelledby': 'tz-t' }, head('clock', 'hk.tz.title', 'hk.tz.intro', 'tz-t'));
       card.appendChild(el('p', { class: 'small' }, cur ? t('hk.tz.set', { tz: cur }) : t('hk.tz.unset', { tz: mine || 'UTC' })));
       var save = function (v) {
-        return saveOption({ time_zone: v }, function () { A.forms.tz = null; U.toast(v ? t('hk.tz.saved', { tz: v }) : t('hk.tz.cleared'), 'ok'); }).catch(function (e) { f.err = e.message; K.render(); });
+        return saveOption({ time_zone: v }, function () { A.forms.tz = null; U.toast(v ? t('hk.tz.saved', { tz: v }) : t('hk.tz.cleared'), 'ok'); }).catch(function (e) { f.err = e.status === 400 ? t('hk.tz.bad', { tz: v }) : C.managerText(e.message); K.render(); });
       };
       var inp = U.input(f, 'tz', { key: 'tz-in', placeholder: mine || 'Asia/Bangkok', onEnter: function () { save(String(f.tz || '').trim()); } });
       // The field with its hint, then the buttons: Save stood between the
@@ -302,6 +354,6 @@
       return card;
     }
 
-    return { archiveCard: archiveCard, archiveScreen: archiveScreen, backupCard: backupCard, auditCard: auditCard, auditScreen: auditScreen, networkCard: networkCard, timeZoneCard: timeZoneCard, browserZone: browserZone };
+    return { archiveCard: archiveCard, archiveScreen: archiveScreen, backupCard: backupCard, auditCard: auditCard, auditScreen: auditScreen, networkCard: networkCard, movedBox: movedBox, timeZoneCard: timeZoneCard, browserZone: browserZone };
   } };
 })(typeof window !== 'undefined' ? window : globalThis);

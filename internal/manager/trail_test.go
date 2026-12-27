@@ -427,6 +427,57 @@ func TestFailStepPrefersSpecific(t *testing.T) {
 	_ = errors.New
 }
 
+// A copy that stops because the connection between the two machines ended says so: the disk
+// that was being read or written at that moment is not what failed. A disk that answers with
+// an error is, also when the other side then only sees its connection close.
+func TestLostConnectionIsNoFailedDisk(t *testing.T) {
+	m, srv := testManager(t)
+	a := addAgent(t, m, "web01", "00:11:22:33:44:01")
+	j := addJob(t, m, a)
+	rcv := &Node{ID: "rcv1", Kind: "receiver", Name: "web01-new", Secret: "s3", JobID: j.ID, LastSeen: time.Now(), wake: make(chan struct{}, 1)}
+	m.mu.Lock()
+	m.Nodes[rcv.ID] = rcv
+	j.Receiver, j.PassNo = rcv.ID, 1
+	m.mu.Unlock()
+	const (
+		reset = "giving up after 21 attempts: read tcp 192.0.2.5:7443->192.0.2.9:51522: connection reset by peer"
+		full  = "write errors on /dev/vda: write /dev/vda: input/output error"
+	)
+	type said struct{ step, err string }
+	seq := uint64(0)
+	for _, c := range []struct {
+		was  string
+		said []said
+		want string
+	}{
+		{"", []said{{"disk.write", "unexpected EOF"}}, "pass.done"},
+		{"", []said{{"disk.write", "the sender disconnected before finishing"}, {"disk.send", reset}}, "pass.done"},
+		{"", []said{{"disk.write", full}, {"disk.send", reset}}, "disk.write"},
+		{"", []said{{"disk.send", reset}, {"disk.write", full}}, "disk.write"},
+		{"", []said{{"disk.write", "write errors on /dev/vda: write /dev/vda: connection timed out"}}, "disk.write"},
+		{"", []said{{"disk.send", `read \\.\PhysicalDrive1 at 4096: The semaphore timeout period has expired.`}}, "disk.send"},
+		{"source.freeze", []said{{"disk.write", "unexpected EOF"}}, "source.freeze"},
+		{"", []said{{"connect", "connection refused"}}, "connect"},
+	} {
+		m.mu.Lock()
+		j.FailedStep = c.was
+		m.mu.Unlock()
+		for _, s := range c.said {
+			seq++
+			ev := trace.Event{Seq: seq, T: time.Now(), Level: trace.Error, Job: j.ID, Step: s.step, Ph: trace.PhFail, Pass: 1, Msg: "it failed", Err: s.err, Role: "receiver"}
+			if code, _ := ship(t, srv, rcv, "rcv", ev); code != 200 {
+				t.Fatal(code)
+			}
+		}
+		m.mu.Lock()
+		got := j.FailedStep
+		m.mu.Unlock()
+		if got != c.want {
+			t.Errorf("%q, then %q: stopped at %q, want %q", c.was, c.said, got, c.want)
+		}
+	}
+}
+
 // How long the new VM took to adapt the copied system is kept with the
 // job, and the state gives the typical time: the console says it while the
 // next adaptation runs, which cannot be stopped.

@@ -69,6 +69,10 @@ type BackupState struct {
 // real SCP was seen refusing one.)
 const PortWords = "Failed to create the disk resource."
 
+// OddCores is what SCP says to a VM, made or edited, whose processors have 3, 5, …
+// cores each (SCP 6.12, seen 2026-12-27; its task runs for 42 s before that).
+const OddCores = "The number of CPU cores can be set only to 1 or an even number."
+
 // RefusePort makes the next n askings for a port of this disk fail (-1: all).
 func (f *Fake) RefusePort(server, disk string, n int) {
 	f.mu.Lock()
@@ -224,10 +228,17 @@ func (f *Fake) PlatformBacksUp(server string, n int) {
 	defer f.mu.Unlock()
 	f.bk(server).busy = n
 	if s := f.server(server); s != nil && n > 0 {
-		s["_status_before"] = s["status"]
-		s["status"] = "run_backup"
+		backingUp(s)
 	} else if s != nil && s["_status_before"] != nil {
 		s["status"] = s["_status_before"]
+	}
+}
+
+// backingUp: the record of a VM that runs says so. That of one that is off says "stopped" all
+// the same: only the list of the VMs, and what SCP refuses, tell (SCP 6.12, 2026-12-27).
+func backingUp(s map[string]interface{}) {
+	if s["_status_before"] = s["status"]; s["power_state"] != "off" {
+		s["status"] = "run_backup"
 	}
 }
 
@@ -373,6 +384,10 @@ func (f *Fake) backup(w http.ResponseWriter, r *http.Request, p string, parts []
 		case r.Method == "GET" && len(parts) == 6 && parts[4] == "cbt" && parts[5] == "changed-areas":
 			f.changedAreas(w, s, v, q.Get("disk_id"), q.Get("snapshot_id"), q.Get("checkpoint_id"), q.Get("start_offset"))
 		case r.Method == "POST" && len(parts) == 5 && parts[4] == "snapshots":
+			if v.lock != "" {
+				f.reply(w, 201, 0, "", f.newTask("failure", "This operation is not allowed due to the VM status (Backing up)."))
+				return true
+			}
 			if v.busy > 0 {
 				v.busy--
 				if v.busy == 0 {
@@ -451,7 +466,7 @@ func (f *Fake) backup(w http.ResponseWriter, r *http.Request, p string, parts []
 		v := f.bk(id)
 		f.nextID++
 		v.lock, v.lockSecs = fmt.Sprintf("cluster-1:lock-%04d", f.nextID), int(toF(in["lock_time"]))
-		s["_status_before"], s["status"] = s["status"], "run_backup"
+		backingUp(s)
 		t := f.newTask("finish", "Created the backup resource")
 		f.reply(w, 201, 0, "", map[string]interface{}{"task_id": t["task_id"], "resource_id": v.lock})
 	case len(rest) == 1 && rest[0] != "disk-resources":

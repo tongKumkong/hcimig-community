@@ -123,6 +123,36 @@ func TestOurSnapshotDeletedByAnother(t *testing.T) {
 	}
 }
 
+// The same for a copy whose quiesced snapshot failed, so that it took a second one without
+// quiescing: its end stops what reads or looks at the VM, and tells of the snapshot that is gone.
+func TestACopyThatWasNotQuiescedEndsAsAnyOther(t *testing.T) {
+	f := newFake(t)
+	vm, _ := f.webVM("vm-1", "poweredOn")
+	vm.toolsMissing, vm.tools = true, "guestToolsRunning"
+	c := connect(t, f)
+	c.backoff = time.Microsecond
+	s, err := c.Open("vm-1", Options{Quiesce: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, s.Disks[0])
+	f.mu.Lock()
+	vm.snaps = nil
+	f.mu.Unlock()
+	if err := s.Sound(); !errors.Is(err, ErrSnapshotDeleted) {
+		t.Errorf("its snapshot was deleted by another: %v", err)
+	}
+	if !stopped(s.done) {
+		t.Error("what reads and watches the VM goes on after the copy")
+	}
+	if n, err := s.Disks[0].ReadAt(make([]byte, 512), 0); err == nil {
+		t.Errorf("%d bytes were read after the end", n)
+	}
+	if err := s.Close(); !errors.Is(err, ErrSnapshotDeleted) {
+		t.Errorf("closed: %v", err)
+	}
+}
+
 // A snapshot of another program: a young one is a backup at work, and the
 // copy waits for it; an old one was made to stay, and a person decides.
 func TestAnotherProgramsSnapshot(t *testing.T) {

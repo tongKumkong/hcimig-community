@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+
+	"hcimig/internal/inventory"
 )
 
 // ServerSpec describes a VM to make through SCP: the route for a tenant
@@ -218,6 +220,7 @@ type Network struct {
 
 	// An edge's VLAN port group (Kind "edge").
 	PortID, PortName, PortType, VLAN string
+	Carries                          *inventory.Carries // what it hands to a card; nil: SCP does not say
 }
 
 // Label is a short text for a picker.
@@ -300,7 +303,7 @@ func (c *Client) Networks(ctx context.Context, tenantID, poolID string) ([]Netwo
 					continue
 				}
 				out = append(out, Network{Kind: "vpc", TenantID: tenantID, PoolID: poolID, VPCID: v.ID, VPCName: v.Name,
-					SubnetID: s.ID, SubnetName: s.Name, CIDR: s.CIDR, Gateway: s.Gateway, DHCP: s.DHCP, Ranges: s.Ranges})
+					SubnetID: s.ID, SubnetName: s.Name, CIDR: s.CIDR, Gateway: s.Gateway, DHCP: s.DHCP, Ranges: s.Ranges, Carries: &inventory.Carries{}})
 			}
 		}
 	}
@@ -323,8 +326,12 @@ func EdgeNetworks(edges []Edge, tenantID, poolID string) []Network {
 			continue
 		}
 		for _, g := range e.Groups {
+			vlans := g.VLAN
+			if g.Type == "trunk" {
+				vlans = g.Range
+			}
 			n := Network{Kind: "edge", TenantID: tenantID, PoolID: poolID, SwitchID: e.ID, SwitchName: e.Name,
-				PortID: g.ID, PortName: g.Name, PortType: g.Type, VLAN: g.VLAN}
+				PortID: g.ID, PortName: g.Name, PortType: g.Type, VLAN: g.VLAN, Carries: inventory.PortGroupCarries(g.Name, g.Type, vlans, g.Native)}
 			if strings.HasPrefix(g.Name, "acmp-") {
 				scps = append(scps, n)
 			} else {

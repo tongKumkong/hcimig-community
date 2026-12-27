@@ -13,7 +13,10 @@ import (
 )
 
 // appGroup runs "hcimig ctl app-group [<verb> <group> ...]".
-func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
+// turn: "at once", "in turn" or "": whether machines of a group that stand in for each other
+// are cut over together. word: what is typed (--arg) to give up a cutover whose new VMs were
+// started, or to go back after it.
+func (c *ctl) appGroup(pos []string, tier int, note, turn, word string, yes bool) {
 	verb := ""
 	if len(pos) > 0 {
 		verb = pos[0]
@@ -34,6 +37,9 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 	post := func(name, action string, body interface{}) map[string]interface{} {
 		out, err := c.call("POST", path(name, action), body)
 		if err != nil {
+			if why, typed, ok := strings.Cut(err.Error(), "To confirm, type: "); ok {
+				fatal("%sTo confirm, repeat with --arg %q", why, typed)
+			}
 			fatal("%v", err)
 		}
 		return out
@@ -47,6 +53,10 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 			fatal("app-group %s: name at least one machine", verb)
 		}
 		return l
+	}
+	order := map[string]interface{}{} // of a cutover, now or planned
+	if turn != "" {
+		order["at_once"] = turn == "at once"
 	}
 	refused := func(out map[string]interface{}) int {
 		l, _ := out["refused"].([]interface{})
@@ -77,9 +87,14 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 			}
 		})
 	case "show":
-		out, err := c.call("GET", path(need(1, "<group>")), nil)
+		name := need(1, "<group>")
+		out, err := c.call("GET", path(name), nil)
 		if err != nil {
 			fatal("%v", err)
+		}
+		// Who is connected to its machines and in no group (a manager of before does not say).
+		if t, err := c.call("GET", path(name, "together"), nil); err == nil {
+			out["together"] = t["machines"]
 		}
 		c.emit(out, func() { printGroup(out) })
 	case "create":
@@ -130,11 +145,20 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 		if err != nil {
 			fatal("%v", err)
 		}
+		if t, err := c.call("GET", path(name)+"/cutover-time", nil); err == nil { // also without --yes: there is time for it yet
+			notes := dueNotes(t, "now", "wait until it is through")
+			if f := finishNote(obj(t, "finish")); f != "" {
+				notes = append([]string{f}, notes...)
+			}
+			for _, n := range notes {
+				fmt.Fprintln(os.Stderr, "note:", n)
+			}
+		}
 		if !yes {
 			printGroup(g)
 			fatal("app-group cutover %s changes production for every machine of the group: repeat with --yes to confirm", name)
 		}
-		out, err := c.call("POST", path(name, "cutover"), nil)
+		out, err := c.call("POST", path(name, "cutover"), order)
 		if err != nil {
 			// Refused: which machines are not ready, as the manager says it.
 			fmt.Fprintln(os.Stderr, "hcimig:", err)
@@ -149,13 +173,21 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 			os.Exit(1)
 		}
 		c.emit(out, func() {
+			if w := str(out, "cutover_waits"); w != "" {
+				fmt.Printf("ordered: the cutover of application group %s has not begun. It waits: %s. It starts by itself as soon as that is over%s\n   hcimig ctl app-group plan %s off takes it back; app-group cutover %s --at-once --yes does not wait: both can be off at the same time\n",
+					name, localTimes(w), untilWords(out), name, name)
+				return
+			}
 			fmt.Println("the cutover of application group", name, "started: final copies in reverse start order, no new VM is started until every machine is ready, then the new VMs tier by tier from tier 1")
+			if l := strs(obj(out, "cutover"), "later"); len(l) > 0 {
+				fmt.Printf("some of its machines stand in for each other and are not off together: %s follow by themselves when the others are checked\n", strings.Join(l, ", "))
+			}
 			fmt.Println("follow it with: hcimig ctl app-group show", name)
 		})
 	case "plan":
 		name := need(1, "<group>")
 		v := need(2, "<YYYY-MM-DD HH:MM>|off")
-		body := map[string]interface{}{}
+		body := order
 		if v != "off" {
 			var at time.Time
 			var err error
@@ -167,6 +199,7 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 			if err != nil {
 				fatal("give the time as \"2006-01-02 15:04\" (local time), or off")
 			}
+			c.noteTime(path(name), at, "hcimig ctl app-group plan "+name)
 			body["at"] = at.Format(time.RFC3339)
 		}
 		out := post(name, "plan", body)
@@ -180,23 +213,39 @@ func (c *ctl) appGroup(pos []string, tier int, note string, yes bool) {
 		if n := refused(out); n > 0 && !c.json {
 			fmt.Fprintf(os.Stderr, "  (%d machine(s) would refuse the cutover if its time were now)\n", n)
 		}
-	case "retry", "start-good", "give-up":
+	case "retry", "start-good", "give-up", "go-back":
 		name := need(1, "<group>")
 		if verb != "retry" && !yes {
-			what := "starts the new VMs of the machines that are good without the others"
-			if verb == "give-up" {
-				what = "takes the cutover back: sources that were shut down or disconnected come back in start order, new VMs go back to the boot image"
+			what := "goes on without the machines that are not good"
+			switch verb {
+			case "give-up":
+				what = "takes the cutover back: new VMs that were started are powered off, sources that were shut down or disconnected come back in start order, the other new VMs go back to the boot image"
+			case "go-back":
+				what = "takes the whole group back after its cutover: its new VMs are powered off (not deleted), then the sources come back in start order"
 			}
 			fatal("app-group %s %s %s: repeat with --yes to confirm", verb, name, what)
 		}
-		out := post(name, verb, nil)
+		var body interface{}
+		if (verb == "give-up" || verb == "go-back") && word != "" {
+			body = map[string]string{"confirm": word}
+		}
+		out := post(name, verb, body)
 		c.emit(out, func() {
-			fmt.Println(map[string]string{"retry": "trying again; the group goes on by itself when what failed is good",
+			said := map[string]string{"retry": "trying again; the group goes on by itself when what failed is good",
 				"start-good": "decided and recorded: the machines that are good are started in their order, without the others",
-				"give-up":    "the cutover is being taken back; no new VM was started"}[verb])
+				"give-up":    "the cutover is being taken back; no new VM was started",
+				"go-back":    "the group goes back: its new VMs are powered off, then the sources come back in start order"}[verb]
+			cut := obj(out, "cutover")
+			switch back := str(cut, "phase") == "giving-up"; {
+			case back && verb == "start-good":
+				said = "decided and recorded: the other machines are taken back without it"
+			case back && num(cut, "started")+num(cut, "went_back") > 0:
+				said = "the cutover is being taken back: the new VMs that were started are powered off, then the sources come back in start order"
+			}
+			fmt.Println(said)
 		})
 	default:
-		fatal("app-group: unknown %q (list, show, create, add, remove, tier, cutover, plan, retry, start-good, give-up, delete)", verb)
+		fatal("app-group: unknown %q (list, show, create, add, remove, tier, cutover, plan, retry, start-good, give-up, go-back, delete)", verb)
 	}
 }
 
@@ -213,18 +262,21 @@ func orDash(a, b string) string {
 // groupCutLine: a group's cutover in one line (the list, and the head of show).
 func groupCutLine(g map[string]interface{}) string {
 	cut, _ := g["cutover"].(map[string]interface{})
+	own, planned := g, ""
+	if gg := obj(g, "group"); gg != nil {
+		own = gg
+	}
+	if p := str(own, "cutover_plan"); p != "" {
+		planned = "planned for " + localWhen(p)
+		if str(own, "plan_by") != "" { // for now, and it waits
+			planned = "ordered at " + localWhen(p) + ", starts by itself"
+		}
+		if w := str(own, "plan_wait"); w != "" {
+			planned += " (waits: " + w + ")"
+		}
+	}
 	if cut == nil {
-		if p := str(g, "cutover_plan"); p != "" {
-			s := "planned for " + localWhen(p)
-			if w := str(g, "plan_wait"); w != "" {
-				s += " (waits: " + w + ")"
-			}
-			return s
-		}
-		if gg, ok := g["group"].(map[string]interface{}); ok && str(gg, "cutover_plan") != "" {
-			return "planned for " + localWhen(gg["cutover_plan"])
-		}
-		return "-"
+		return orDash(planned, "")
 	}
 	s := fmt.Sprintf("%s: %d of %d ready, %d started, %d up", str(cut, "phase"), num(cut, "ready"), num(cut, "machines"), num(cut, "started"), num(cut, "up"))
 	if n := num(cut, "went_back"); n > 0 {
@@ -243,6 +295,18 @@ func groupCutLine(g map[string]interface{}) string {
 	if w := str(cut, "why"); w != "" {
 		s += " (" + w + ")"
 	}
+	if l := strings.Join(strs(cut, "later"), ", "); l != "" {
+		switch {
+		case cut["active"] == true:
+			s += "; " + l + " follow by themselves when these are checked"
+		case planned != "":
+			s += "; the rest, " + l + ": " + planned
+		default:
+			s += "; not cut over: " + l
+		}
+	} else if planned != "" && cut["active"] != true {
+		s += "; " + planned
+	}
 	return s
 }
 
@@ -255,6 +319,9 @@ func printGroup(out map[string]interface{}) {
 		fmt.Println("  note:", n)
 	}
 	fmt.Println("  cutover:", localTimes(groupCutLine(out)))
+	if f := finishNote(obj(out, "finish")); f != "" {
+		fmt.Println("  " + f)
+	}
 	if cut, ok := out["cutover"].(map[string]interface{}); ok {
 		notes, _ := cut["notes"].([]interface{})
 		for _, n := range notes {
@@ -304,12 +371,63 @@ func printGroup(out map[string]interface{}) {
 		}
 		fmt.Println("  " + localTimes(pauseHoldWords(str(m, "name"), str(m, "id"), ph)))
 	}
+	if p := obj(out, "parts"); p != nil {
+		how := "one after the other: " + strings.Join(strs(p, "first"), ", ") + " first, then by themselves " + strings.Join(strs(p, "later"), ", ") + " (all at once: --at-once)"
+		if p["at_once"] == true {
+			how = "at once, as chosen (one after the other: --in-turn)"
+		}
+		fmt.Println("  machines of this group stand in for each other. They are cut over", how)
+	}
+	some := func(key, words string) {
+		if s := obj(out, key); s != nil {
+			names := strings.Join(strs(s, "names"), ", ")
+			if n := num(s, "count") - int64(len(strs(s, "names"))); n > 0 {
+				names += fmt.Sprintf(" and %d more", n)
+			}
+			fmt.Printf("  %s: %s\n", words, names)
+		}
+	}
+	some("bring_back", "their sources did not come back by themselves; hcimig ctl job <job> says what to do on each")
+	some("restart_waits", "Windows waits for a restart, to finish updates or a changed feature; restart these before the cutover")
+	some("shutdown_needs", "their systems cannot be asked to shut down (hcimig ctl job <job> says what is missing)")
+	if d := obj(out, "dhcp"); d != nil {
+		some("dhcp", "these have their addresses from DHCP. With other MAC addresses the new VMs may get other ones. To give them the same ones: hcimig ctl act settings --ids "+
+			strings.Join(strs(d, "ids"), ",")+` --arg '{"keep_mac":true}' --yes`)
+	}
+	some("same_name", "another machine that comes into the same network has the computer name of these (hcimig ctl job <job> says which, and what to do)")
+	some("attached", "a device or a licence of these does not come along to the new VM (hcimig ctl job <job> says which, and what to do before the cutover)")
 	nr, _ := out["not_ready"].([]interface{})
 	for _, x := range nr {
 		if r, ok := x.(map[string]interface{}); ok {
 			fmt.Printf("  not ready for a cutover: %s: %s\n", orDash(str(r, "name"), str(r, "id")), localTimes(str(r, "reason")))
 		}
 	}
+	if s := str(out, "state"); s != "cutting-over" && s != "held" && s != "going-back" && s != "done" {
+		if l := connectedTo(out); len(l) > 0 {
+			fmt.Printf("  connected to these machines, and in no group: %s\n  add one: hcimig ctl app-group add %s <job>... --tier N\n", strings.Join(l, ", "), str(g, "name"))
+		}
+	}
+}
+
+// connectedTo names the machines that may be missing in a group, each with the connection
+// that says so.
+func connectedTo(out map[string]interface{}) (l []string) {
+	ms, _ := out["together"].([]interface{})
+	for _, x := range ms {
+		b, _ := x.(map[string]interface{})
+		if b["suggested"] != true {
+			continue
+		}
+		how, port := "connects to ", ""
+		if b["called"] == true {
+			how = "used by "
+		}
+		if n := num(b, "port"); n > 0 {
+			port = fmt.Sprintf(", port %d", n)
+		}
+		l = append(l, str(b, "name")+" ("+how+str(b, "peer")+port+")")
+	}
+	return l
 }
 
 // pauseHoldWords: whether a machine's writes stay paused until its source

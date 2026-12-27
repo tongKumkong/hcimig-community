@@ -29,9 +29,10 @@ import (
 
 // A running machine with three disks (ext4, XFS, Btrfs) and programs at work on
 // all of them is copied with hcimig's own code: a first copy, then a final copy
-// at 2 MB/s, without a pause. What arrives is then started as a new machine
-// would start it: every file system has to be whole, every file readable, and
-// what the programs wrote has to end at one moment, over all three disks.
+// at 2 MB/s, or as fast as the programs write, without a pause. What arrives is
+// then started as a new machine would start it: every file system has to be whole,
+// every file readable, and what the programs wrote has to end at one moment, over
+// all three disks.
 // Needs root, tracefs and loop devices: scripts/test-live-linux.sh runs it.
 // HCIMIG_LIVE_AS=before makes the final copy as it was made before
 // 2026-12-24 (nothing read again), which has to be found damaged;
@@ -81,10 +82,11 @@ var liveKinds = []struct {
 	make  []string
 	check []string
 }{
-	{"ext4", []string{"mkfs.ext4", "-q", "-F"}, []string{"e2fsck", "-fn"}},
+	// None of them clears the disk first (nodiscard, -K): liveOld has to stay.
+	{"ext4", []string{"mkfs.ext4", "-q", "-F", "-E", "nodiscard"}, []string{"e2fsck", "-fn"}},
 	// Without what kernels before 6.14 do not mount.
-	{"xfs", []string{"mkfs.xfs", "-q", "-f", "-m", "metadir=0", "-i", "exchange=0,nrext64=0", "-n", "parent=0"}, []string{"xfs_repair", "-n"}},
-	{"btrfs", []string{"mkfs.btrfs", "-q", "-f", "-O", "^block-group-tree"}, []string{"btrfs", "check", "--readonly"}},
+	{"xfs", []string{"mkfs.xfs", "-q", "-f", "-K", "-m", "metadir=0", "-i", "exchange=0,nrext64=0", "-n", "parent=0"}, []string{"xfs_repair", "-n"}},
+	{"btrfs", []string{"mkfs.btrfs", "-q", "-f", "-K", "-O", "^block-group-tree"}, []string{"btrfs", "check", "--readonly"}},
 }
 
 func run(name string, a ...string) (string, error) {
@@ -149,10 +151,9 @@ func liveMachine(t *testing.T, k int, as string) (faults []string, note string) 
 		binary.LittleEndian.PutUint32(mbr[446+8:], 2048)
 		binary.LittleEndian.PutUint32(mbr[446+12:], liveSize/512-2048)
 		mbr[510], mbr[511] = 0x55, 0xAA
-		if err := os.WriteFile(img, mbr, 0o600); err != nil {
-			return []string{err.Error()}, ""
+		if err := liveOld(img, mbr); err != nil {
+			return []string{"filling the disk of the " + kind.fs + ": " + err.Error()}, ""
 		}
-		os.Truncate(img, liveSize)
 		loop, part, err := liveDisk(img)
 		if err != nil {
 			return []string{err.Error()}, ""
@@ -171,11 +172,6 @@ func liveMachine(t *testing.T, k int, as string) (faults []string, note string) 
 			return []string{"mount " + kind.fs + ": " + out}, ""
 		}
 		mounts, parts = append(mounts, mnt), append(parts, part)
-		// Its free space holds what was deleted there: a copy that leaves it out
-		// brings zeros, and that is no write the record missed.
-		if err := liveRemains(mnt); err != nil {
-			return []string{"filling the " + kind.fs + ": " + err.Error()}, ""
-		}
 		s.Machine.Disks = append(s.Machine.Disks, inventory.Disk{Name: filepath.Base(loop), Path: loop, Size: liveSize, SectorSize: 512, Boot: i == 0, Bootable: i == 0})
 		dst := filepath.Join(dir, fmt.Sprintf("dst%d", i))
 		tg, err := transfer.OpenImageTarget(dst, liveSize)
@@ -205,6 +201,7 @@ func liveMachine(t *testing.T, k int, as string) (faults []string, note string) 
 	}
 	r := &transfer.Receiver{Disks: targets}
 	var memo *transfer.PassMemo
+	limit := int64(2e6)
 	pass := func(final bool) error {
 		z := &Session{Machine: s.Machine}
 		o := Options{TrackWrites: true, TrackName: liveTrace(as), Final: final && as != "before", Logf: func(string, ...interface{}) {}}
@@ -245,7 +242,7 @@ func liveMachine(t *testing.T, k int, as string) (faults []string, note string) 
 			so.Last = nil
 		}
 		if final {
-			so.LimitBytesPerSec, so.Settle, so.RefuseMixed = 2e6, z.Settle, true
+			so.LimitBytesPerSec, so.Settle, so.RefuseMixed = limit, z.Settle, true
 		}
 		t0 := time.Now()
 		res, err := transfer.Send(snd, z.Machine, z.Disks, so)
@@ -278,7 +275,7 @@ func liveMachine(t *testing.T, k int, as string) (faults []string, note string) 
 			}
 		}
 		if memo = res.Memo; final {
-			if note = fmt.Sprintf("final copy in %s", time.Since(t0).Round(100*time.Millisecond)); res.Moment != nil {
+			if note = fmt.Sprintf("final copy in %s at %s/s", time.Since(t0).Round(100*time.Millisecond), transfer.Human(limit)); res.Moment != nil {
 				note += fmt.Sprintf(", %d round(s), %s read again, exact %v, apart %d ms, paused %d ms", res.Moment.Rounds, transfer.Human(res.Moment.Again), res.Moment.Exact, res.Moment.SpanMS, res.Moment.PausedMS)
 			}
 			if st, ok := z.Settle.(*liveStop); ok {
@@ -289,10 +286,18 @@ func liveMachine(t *testing.T, k int, as string) (faults []string, note string) 
 	}
 	err := pass(false)
 	if err == nil {
+		// A copy that is slower than the programs write comes to no end, and is
+		// refused: rightly, but that is not what is tested here.
+		had := liveWritten(s.Machine.Disks)
 		time.Sleep(5 * time.Second)
+		if rate := (liveWritten(s.Machine.Disks) - had) / 5; rate > limit {
+			limit = rate
+		}
 		for i, mnt := range mounts {
 			if err := liveScattered(mnt); err != nil {
 				fail("writing here and there on the %s: %v", liveKinds[i].fs, err)
+			} else if n := liveShows(filepath.Join(dir, fmt.Sprintf("src%d", i)), images[i]); n < 10 {
+				fail("the %s has %d block(s) that would show a record taken for more than it says: this tests nothing", liveKinds[i].fs, n)
 			}
 		}
 		if as == "trimmed" {
@@ -319,7 +324,13 @@ func liveMachine(t *testing.T, k int, as string) (faults []string, note string) 
 	left := make([]map[string]string, len(mounts))
 	for i, mnt := range mounts {
 		left[i], _ = liveTree(mnt)
-		run("umount", mnt)
+		held, err := liveUnmount(mnt)
+		if held != "" {
+			t.Logf("machine %d: the source's %s: %s", k, liveKinds[i].fs, held)
+		}
+		if err != nil {
+			t.Errorf("machine %d: the source's %s: %v", k, liveKinds[i].fs, err)
+		}
 		if liveKinds[i].fs == "btrfs" { // or the kernel takes the source's newer state for the copy's
 			run("btrfs", "device", "scan", "--forget", parts[i])
 		}
@@ -378,41 +389,128 @@ func liveMachine(t *testing.T, k int, as string) (faults []string, note string) 
 	return faults, note
 }
 
-// liveRemains writes a file as large as half the disk and deletes it. It is text:
-// the final copies here send little per second, and blocks go over with what is
-// left in them.
-func liveRemains(mnt string) error {
-	f, err := os.Create(mnt + "/old")
+// liveUnmount takes a file system of the source off and waits until the kernel has let
+// go of it: of two XFS with one UUID the second one is refused, and a copy was once
+// called damaged for that. Another machine beside this one can have it open for a
+// moment: when services have stopped, hcimig writes out every file system it sees
+// (flushDisks). held: what stood in the way at first.
+func liveUnmount(mnt string) (held string, err error) {
+	dev, _ := run("findmnt", "-n", "-o", "SOURCE", mnt)
+	began := time.Now()
+	for {
+		out, err := run("umount", mnt)
+		if err == nil {
+			break
+		}
+		if held == "" {
+			held = out
+			open, _ := filepath.Glob("/proc/[0-9]*/fd/*")
+			for _, fd := range open {
+				if l, _ := os.Readlink(fd); l == mnt || strings.HasPrefix(l, mnt+"/") {
+					held += fmt.Sprintf("; open: %s, by %s (this is %d)", l, fd, os.Getpid())
+				}
+			}
+		}
+		if time.Since(began) > 2*time.Minute {
+			return held, fmt.Errorf("it cannot be unmounted, so its copy is not tested: %s", out)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	for off := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat("/sys/fs/xfs/" + filepath.Base(dev)); err != nil {
+			break // gone, or no XFS
+		}
+		if held == "" {
+			held = "unmounted here, and mounted somewhere else still"
+		}
+		if time.Since(off) > 2*time.Minute {
+			return held, fmt.Errorf("the kernel does not let go of it, so its copy is not tested")
+		}
+	}
+	if held != "" {
+		held = fmt.Sprintf("off after %s: %s", time.Since(began).Round(10*time.Millisecond), held)
+	}
+	return held, nil
+}
+
+// liveWritten is what has been written to the disks, by the kernel's count.
+func liveWritten(disks []inventory.Disk) (n int64) {
+	for _, d := range disks {
+		b, _ := os.ReadFile("/sys/block/" + d.Name + "/stat")
+		if f := strings.Fields(string(b)); len(f) > 6 {
+			sectors, _ := strconv.ParseInt(f[6], 10, 64)
+			n += sectors * 512
+		}
+	}
+	return n
+}
+
+// liveOld makes a disk that has been in use: whatever a file system does not write there
+// holds old data. A copy that leaves free space out brings zeros for it, and that is no
+// write the record missed. It is text: the final copies here send little per second, and
+// blocks go over with what is left in them.
+func liveOld(img string, mbr []byte) error {
+	f, err := os.Create(img)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	b := bytes.Repeat([]byte("deleted "), 1<<17)
-	for i := 0; i < liveSize>>21; i++ {
+	for i := 0; i < liveSize>>20; i++ {
 		if _, err := f.Write(b); err != nil {
 			return err
 		}
 	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	return os.Remove(mnt + "/old")
+	_, err = f.WriteAt(append(mbr, make([]byte, 1<<20-len(mbr))...), 0)
+	return err
 }
 
-// liveScattered makes a file with holes, a page in every third MiB: on ext4 the
-// pages lie as far from each other as in the file, each in a block that was free.
+// liveScattered makes a file whose room is there before anything is written to it, as
+// databases do, and writes a page in every second MiB of it: each lies in a block that
+// was free, beside old data that nobody has written over.
 func liveScattered(mnt string) error {
 	f, err := os.Create(mnt + "/scattered")
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	for at := int64(0); at < liveSize/4; at += 3 << 20 {
+	const room = liveSize / 8 // it stays taken, and a Btrfs of this size is soon full
+	if err := syscall.Fallocate(int(f.Fd()), 0, 0, room); err != nil {
+		return err
+	}
+	for at := int64(0); at < room; at += 2 << 20 {
 		if _, err := f.WriteAt(bytes.Repeat([]byte("a page. "), 512), at); err != nil {
 			return err
 		}
 	}
 	return f.Sync()
+}
+
+// liveShows counts the blocks that the first copy left out and that have a page of
+// liveScattered since, with old data beside it. If one of them is taken for a block that
+// is the same on both sides but for that page, the record is called wrong.
+func liveShows(src, dst string) (n int) {
+	s, err := os.Open(src)
+	if err != nil {
+		return 0
+	}
+	defer s.Close()
+	d, err := os.Open(dst)
+	if err != nil {
+		return 0
+	}
+	defer d.Close()
+	has, got, zeros := make([]byte, 1<<20), make([]byte, 1<<20), make([]byte, 1<<20)
+	for off := int64(0); off < liveSize; off += 1 << 20 {
+		if _, err := s.ReadAt(has, off); err != nil {
+			return n
+		}
+		if _, err := d.ReadAt(got, off); err == nil && bytes.Equal(got, zeros) &&
+			bytes.Contains(has, []byte("a page. a page. ")) && bytes.Contains(has, []byte("deleted deleted ")) {
+			n++
+		}
+	}
+	return n
 }
 
 // liveTrim is fstrim.
@@ -578,8 +676,8 @@ func livePaymentsWhole(mounts []string) string {
 		}
 		for back := uint64(0); back < last[i] && back < livePages; back++ {
 			n := last[i] - back
-			if o := livePlace(i, n); binary.LittleEndian.Uint64(data[i][o:]) != n {
-				return fmt.Sprintf("payments: disk %d has payment %d but not %d", i+1, last[i], n)
+			if o := livePlace(i, n); o+8 > int64(len(data[i])) || binary.LittleEndian.Uint64(data[i][o:]) != n {
+				return fmt.Sprintf("payments: disk %d has payment %d but not %d in its place", i+1, last[i], n)
 			}
 		}
 	}

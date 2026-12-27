@@ -30,6 +30,7 @@ import (
 type reqInfo struct {
 	actor   string
 	account *Account // nil: the admin token or the console password
+	setup   bool     // it has to set up its second factor before anything else (secondfactor.go)
 	audited bool
 	as      *auditNote // what the handler says its call is (auditnames.go)
 }
@@ -79,7 +80,7 @@ type ArchivedJob struct {
 // asJob: the archived machine as far as the scope of an account and the
 // choice of a report look at it.
 func (a *ArchivedJob) asJob() *Job {
-	return &Job{ID: a.ID, Name: a.Name, Account: a.Account, Origin: a.Origin, Destination: a.Destination, Target: a.Target, Wave: a.Wave}
+	return &Job{ID: a.ID, Name: a.Name, State: "done", Account: a.Account, Origin: a.Origin, Destination: a.Destination, Target: a.Target, Wave: a.Wave}
 }
 
 func (m *Manager) archivePath() string { return filepath.Join(m.cfg.DataDir, "archive.json") }
@@ -129,6 +130,9 @@ func (m *Manager) archiveTick(now time.Time) int {
 		}
 		if j.Test != nil {
 			continue // its test VM is still on the platform: the job stays where that is said
+		}
+		if j.nsOpen() {
+			continue // its new VM has to get its own disk back first
 		}
 		a := &ArchivedJob{ID: j.ID, Account: j.Account, Name: j.Name, SourceRef: j.SourceRef, Origin: j.Origin, Destination: j.Destination, Target: j.Target, Wave: j.Wave,
 			State: j.State, Detail: j.Detail, Created: j.Created, DoneAt: doneAt(j), ArchivedAt: now.UTC()}
@@ -230,6 +234,10 @@ type Backup struct {
 	// Signins: the kept sign-ins (and their key), only when the manager
 	// keeps sign-ins (Settings): then this file holds passwords.
 	Signins map[string][]byte `json:"signins,omitempty"`
+	// SecondFactorKey opens the app keys of the accounts' second factors in the state
+	// (secondfactor.go): without it nobody could sign in with a code on the manager that
+	// this is restored on.
+	SecondFactorKey []byte `json:"second_factor_key,omitempty"`
 	// JobLogs: each job's whole log (round 6: the logs are no longer in
 	// the state). A backup of an older build has them in the state.
 	JobLogs map[string][]string `json:"job_logs,omitempty"`
@@ -262,7 +270,7 @@ const noBackupCert = "the backup is of an earlier release and does not hold the 
 
 const (
 	backupNotice = "This file holds the manager's certificate with its private key and every job's token (with them a copy can stand in for this manager), the connections' names, addresses and users, " +
-		"the accounts' password hashes and the archive of finished machines. Keep it like a password; only an admin may download it."
+		"the accounts' password hashes, the keys of their second factors and the archive of finished machines. Keep it like a password; only an admin may download it."
 	backupNoticeSignins = "It also holds the kept sign-ins (passwords of the connections) and the key that opens them."
 )
 
@@ -306,6 +314,7 @@ func (m *Manager) hBackup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	m.mu.Unlock()
+	b.SecondFactorKey, _ = os.ReadFile(m.factorKeyFile())
 	cf, kf := proto.CertFiles(m.cfg.DataDir)
 	cb, cerr := os.ReadFile(cf)
 	kb, kerr := os.ReadFile(kf)
@@ -486,6 +495,9 @@ func applyRestore(dataDir string) error {
 			continue
 		}
 		os.WriteFile(filepath.Join(dataDir, name), c, 0o600)
+	}
+	if len(b.SecondFactorKey) > 0 {
+		os.WriteFile(factorKeyFile(dataDir), b.SecondFactorKey, 0o600)
 	}
 	if c := b.Certificate; c != nil {
 		cf, kf := proto.CertFiles(dataDir)

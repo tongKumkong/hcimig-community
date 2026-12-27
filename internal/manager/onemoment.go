@@ -1,6 +1,7 @@
 package manager
 
-// One moment for the final copy of a running Linux machine.
+// One moment for the final copy of a running machine: a Linux one, and the volumes
+// of a Windows one that are read without a shadow copy (shadowlive.go).
 //
 // Its own agent reads it while its programs write. The end of a final copy
 // reads again what was written meanwhile, until the copy shows the disks as
@@ -31,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"hcimig/internal/platform"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -57,10 +59,14 @@ type SourceMoment struct {
 type MomentNote struct {
 	// Disks: SourceMoment.Unrecorded, known from a copy before the cutover.
 	// Empty: the final copy of At ended without one moment.
-	Disks []string  `json:"disks,omitempty"`
-	Why   string    `json:"why"`
-	At    time.Time `json:"at"`
-	Pass  int       `json:"pass"`
+	Disks []string `json:"disks,omitempty"`
+	// Of: the volumes ("D:") of a Windows machine that this was about.
+	Of []string `json:"of,omitempty"`
+	// Off: because that is switched off for this kind of machine (oldRecord).
+	Off  bool      `json:"off,omitempty"`
+	Why  string    `json:"why"`
+	At   time.Time `json:"at"`
+	Pass int       `json:"pass"`
 	// Paused: that final copy had the machine's writes paused, and something
 	// wrote all the same.
 	Paused bool `json:"paused,omitempty"`
@@ -83,9 +89,13 @@ func liveLinux(src *Node) bool { return pauseHoldMachine(src) }
 // momentSaid takes a copy's word on the record of the machine's writes.
 // m.mu held.
 func (m *Manager) momentSaid(j *Job, s *SourceMoment) {
-	if s == nil || j.final {
-		return
+	if s != nil && !j.final {
+		m.noteMoment(j, s)
 	}
+}
+
+// noteMoment: that is how it is with the record from now on. m.mu held.
+func (m *Manager) noteMoment(j *Job, s *SourceMoment) {
 	old := j.OneMoment
 	if len(s.Unrecorded) == 0 {
 		if old != nil && len(old.Disks) > 0 {
@@ -101,8 +111,12 @@ func (m *Manager) momentSaid(j *Job, s *SourceMoment) {
 		}
 		disks = append(disks, clipWords(d, 300))
 	}
-	n := &MomentNote{Disks: disks, At: time.Now().UTC(), Pass: j.PassNo, PauseMax: s.PauseMax,
-		Why: "the writes to its disks are not recorded: " + strings.Join(disks, "; ")}
+	n := &MomentNote{Disks: disks, At: time.Now().UTC(), Pass: j.PassNo, PauseMax: s.PauseMax}
+	why := saidOnce(disks)
+	if src := m.Nodes[j.SourceNode]; recordKind(src) == platform.LinuxOld && !m.oldRecordOn(src) {
+		n.Off, why = true, platform.LinuxOldOff // one reason for all of them
+	}
+	n.Why = "the writes to its disks are not recorded: " + why
 	same := old != nil && liveLabels(old.Disks) == liveLabels(disks)
 	if old != nil && old.AcceptedAt != nil && (same || len(old.Disks) == 0) && !old.Used {
 		n.AcceptedAt, n.AcceptedBy, n.Paused = old.AcceptedAt, old.AcceptedBy, old.Paused // the word stands
@@ -113,6 +127,22 @@ func (m *Manager) momentSaid(j *Job, s *SourceMoment) {
 	if j.OneMoment = n; !same {
 		j.logStep(trace.Warn, "source.moment", "", "this machine is read while it runs, and "+n.Why+". Its final copy is of one point in time only when its writes are paused for as long as that copy takes. "+momentWays, trace.F{"disks": disks})
 	}
+}
+
+// saidOnce: a reason that holds for several disks is not repeated, "sda, sdb (why)".
+func saidOnce(disks []string) string {
+	var out []string
+	last := ""
+	for _, d := range disks {
+		_, why, _ := strings.Cut(d, " ")
+		if n := len(out) - 1; why != "" && why == last {
+			out[n] = strings.TrimSuffix(out[n], " "+why) + ", " + d
+		} else {
+			out = append(out, d)
+		}
+		last = why
+	}
+	return strings.Join(out, "; ")
 }
 
 // momentWays: what a person can do.
@@ -128,6 +158,9 @@ func (m *Manager) noteMixed(j *Job, errText string) {
 		return
 	}
 	j.OneMoment = &MomentNote{Why: why, At: time.Now().UTC(), Pass: j.PassNo, Paused: j.Freeze}
+	if j.Shadow != nil {
+		j.OneMoment.Of = j.Shadow.Settles
+	}
 	j.failStep("source.moment")
 }
 
@@ -135,7 +168,8 @@ func (m *Manager) noteMixed(j *Job, errText string) {
 // up now: it is read while it runs, and its writes are not paused for that, or
 // that did not help. m.mu held.
 func (m *Manager) momentApplies(j *Job) bool {
-	return j.OneMoment.stands(j) && liveLinux(m.Nodes[j.SourceNode])
+	src := m.Nodes[j.SourceNode]
+	return j.OneMoment.stands(j) && (liveLinux(src) || src != nil && byWindowsAgent(src.Machine))
 }
 
 func (n *MomentNote) stands(j *Job) bool { return n != nil && !n.Used && (!j.Freeze || n.Paused) }
@@ -210,14 +244,14 @@ func momentWhy(n *MomentNote) string {
 // momentAsked is what the order for a final copy says of its moment. m.mu
 // held.
 func momentAsked(j *Job) string {
-	if n := j.OneMoment; n.stands(j) && n.AcceptedAt != nil {
+	if _, word, _ := liveWord(j); word != nil && len(needMoment(j)) == 0 {
 		return MomentAny
 	}
 	return MomentOne
 }
 
-// acceptMoment is accept-live for this: yes, or not. ok: it was this that a
-// word was asked for. m.mu held.
+// acceptMoment is accept-live for this: yes, or not. ok: there is something that
+// a word can be given for. m.mu held.
 func (m *Manager) acceptMoment(j *Job, yes bool) (ok bool) {
 	n := j.OneMoment
 	if n != nil && !yes {
@@ -289,13 +323,25 @@ func (m *Manager) momentPassed(j *Job, p *Pass, res *transfer.SendResult) {
 			j.OneMoment = nil
 		}
 	}
-	if mm := res.Moment; mm != nil && mm.Mixed() {
+	if mm := res.Moment; mm == nil {
+		return
+	} else if mm.Mixed() {
 		j.logStep(trace.Warn, "source.moment", "", "the final copy is not of one point in time ("+mixedSpan(mm)+": "+mm.Why+"). The cutover goes on, as a person chose; its check afterwards asks for a look: check the file systems and databases on the new VM before it takes over the work", trace.F{"moment": mm})
+	} else if laterThanRest(mm) {
+		j.logStep(trace.Warn, "source.moment", "", "the final copy shows "+mm.Of+" as of "+clockAt(mm.At)+", without a shadow copy, and the other volumes as of their shadow copies, made before that. An application that keeps data on both may find that it does not fit together: check it on the new VM before people work on it", trace.F{"moment": mm})
 	}
 }
 
+// laterThanRest: some volumes were brought to one moment at the end of the final
+// copy and had been written to until then; the others are of its beginning.
+func laterThanRest(m *transfer.Moment) bool { return m.Exact && m.Of != "" && m.Again > 0 }
+
 func mixedSpan(m *transfer.Moment) string {
-	return "parts of it are up to " + durWords(float64(m.SpanMS)/1000, nil) + " later than others"
+	of := m.Of
+	if of == "" {
+		of = "it"
+	}
+	return "parts of " + of + " are up to " + durWords(float64(m.SpanMS)/1000, nil) + " later than others"
 }
 
 // rowMoment: the check's row for a final copy without one moment; rowUnwritten:

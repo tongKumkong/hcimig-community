@@ -40,7 +40,8 @@
   };
   // planRowsOf: the rows the demo "reads" from any file: three VMs already
   // added, nine not added yet (seven with a wave and a destination), one
-  // machine that is on no connection and one template. A newer list (old:
+  // machine that is on no connection and one template. One goes into another
+  // network, with its new address in the list. A newer list (old:
   // the rows before it) plans one more of them and has one more VM.
   W.planRowsOf = function (old) {
     var self = this, conn = this.planSource(), vms = conn ? this.vmsOf(conn, {}).vms : [];
@@ -50,7 +51,7 @@
       return { key: 'r:' + v.ref + '|' + v.name.toLowerCase(), name: v.name, ref: v.ref, datacenter: o.datacenter || '', cluster: o.cluster || '', host: o.host || '', folder: o.folder || '',
         power: v.power === 'poweredOn' ? 'on' : 'off', os: v.guest || '', cpus: v.cpus || 2, memory_mb: v.memory_mb || 4096, disks: v.disks || 1, nics: 1,
         provisioned_mb: mb, used_mb: Math.round(mb * 0.6), guest_used_mb: -1, platform: 'vmware',
-        wave: wave, group: i < 3 ? 'shop' : '', order: i < 3 ? i + 1 : 0, destination: planned ? dest : '', owner: i < 3 ? 'A. Person' : '',
+        new_address: i === 1 ? '192.168.40.47/24' : undefined, wave: wave, group: i < 3 ? 'shop' : '', order: i < 3 ? i + 1 : 0, destination: planned ? dest : '', owner: i < 3 ? 'A. Person' : '',
         system: s[0], verdict: s[1], route: 'agentless', why: s[2] ? [s[2]] : [] };
     };
     if (old) {
@@ -137,7 +138,7 @@
         else if (!r.wave && !r.destination) { it.state = 'not-planned'; it.reason = 'the list gives it no wave and no destination: fill one in to add it from the list'; }
         else if (lim && r.wave && !(self.waves || {})[r.wave]) { it.state = 'refused'; it.reason = 'wave ' + r.wave + ' does not exist yet: an admin makes waves'; }
         else if (lim && r.destination && (sc.destinations || []).indexOf(r.destination) < 0 && (sc.destinations || []).indexOf('*') < 0) { it.state = 'refused'; it.reason = 'your account ' + self.session.name + ' may not migrate to destination ' + r.destination; }
-        else { it.state = 'add'; it.destination = r.destination; it.decided = 'the list'; var d = dests[r.destination] || (dests[r.destination] = { destination: r.destination, machines: 0, cpus: 0, memory_mb: 0, disk_mb: 0 }); d.machines++; d.cpus += v.cpus || 0; d.memory_mb += v.memory_mb || 0; d.disk_mb += Math.round((v.disk_bytes || 0) / MB); }
+        else { it.state = 'add'; it.destination = r.destination; it.decided = 'the list'; if (r.new_address) it.addresses = [{ card: 1, address: r.new_address }]; if (v.power === 'poweredOff') it.off = true; var d = dests[r.destination] || (dests[r.destination] = { destination: r.destination, machines: 0, cpus: 0, memory_mb: 0, disk_mb: 0 }); d.machines++; d.cpus += v.cpus || 0; d.memory_mb += v.memory_mb || 0; d.disk_mb += Math.round((v.disk_bytes || 0) / MB); }
         if ((it.state === 'add' || it.state === 'update') && r.wave) {
           var ex = (self.waves || {})[r.wave], w = waves[r.wave] || (waves[r.wave] = { name: r.wave, exists: !!ex, make: !ex && !lim, machines: 0 });
           w.machines++;
@@ -156,6 +157,7 @@
     if (q.refresh === '1') conn._listedAt = Date.now();
     return { list: p.meta.id, version: p.meta.version, connection: conn.name, listed_at: iso(conn._listedAt || Date.now() - 42000), counts: counts,
       waves: Object.keys(waves).sort().map(function (k) { return waves[k]; }), destinations: Object.keys(dests).sort().map(function (k) { return dests[k]; }),
+      off: all.filter(function (it) { return it.off; }).length,
       total: sel.length, page: page, page_size: size, items: sel.slice((page - 1) * size, page * size), applied: false, all: all };
   };
   W.planApply = function (p, body) {
@@ -174,19 +176,20 @@
       if (it.state === 'update' && self.jobs[it.job]) { self.jobs[it.job].wave = it.wave; updated++; }
       if (it.state === 'add') { var k = (it.wave || '') + '\n' + it.destination; (byWave[k] = byWave[k] || []).push(it.ref); }
     });
-    // The demo's batch takes one wave and one destination: the largest
-    // group goes through it, the others are added the same way after it.
-    var batch = '';
+    this.listAddrs = {};
+    o.all.forEach(function (it) { if (it.addresses) self.listAddrs[it.ref] = it.addresses; });
+    // The demo's batch takes one wave and one destination: one for each of them, and the first says for all how far they are.
+    var batch = null;
     Object.keys(byWave).sort(function (a, b) { return byWave[b].length - byWave[a].length; }).forEach(function (k, i) {
       var parts = k.split('\n');
-      var setup = Object.assign({ freeze: true, start_destination: true, path: 'auto' }, body.setup || {}, { destination: parts[1] });
+      var setup = Object.assign({}, body.setup || { freeze: true, start_destination: true, off_stays_off: true, path: 'auto' }, { destination: parts[1] });
       var r = self.startBatch({ connection: body.connection, refs: byWave[k], wave: parts[0], setup: setup, key: body.key ? body.key + '-' + i : '' });
-      if (!batch) batch = r.batch.id;
+      if (batch) batch.also.push(r.batch); else { batch = r.batch; batch.also = []; }
     });
     this.changed();
     delete o.all;
     o.applied = true;
-    if (batch) o.batch = batch;
+    if (batch) o.batch = batch.id;
     if (made.length) o.waves_made = made;
     if (updated) o.updated = updated;
     return o;

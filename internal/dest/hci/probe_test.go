@@ -17,6 +17,7 @@ import (
 
 	"hcimig/internal/compat"
 	"hcimig/internal/dest"
+	"hcimig/internal/inventory"
 	"hcimig/internal/trace"
 )
 
@@ -137,6 +138,10 @@ func (f *fakeHCI) probeCall(w http.ResponseWriter, r *http.Request) bool {
 			fail("The number of vCPUs exceeds the limit.")
 			return true
 		}
+		if oddCores(r.Form) {
+			fail("The number of CPU cores can be set only to 1 or an even number.")
+			return true
+		}
 		f.mu.Lock()
 		f.nextVM++
 		id := fmt.Sprint(1000 + f.nextVM)
@@ -217,6 +222,10 @@ func (f *fakeHCI) probeCall(w http.ResponseWriter, r *http.Request) bool {
 		case "config":
 			f.ok(w, cfg)
 		case "edit":
+			if oddCores(r.Form) {
+				fail("The number of CPU cores can be set only to 1 or an even number.")
+				return true
+			}
 			if f.failEdit != nil {
 				if msg := f.failEdit(r.Form); msg != "" {
 					fail(msg)
@@ -247,6 +256,11 @@ func (f *fakeHCI) probeCall(w http.ResponseWriter, r *http.Request) bool {
 					continue
 				}
 				cfg[k] = r.Form.Get(k)
+			}
+			for k := range cfg {
+				if _, sent := r.Form[k]; isSlot(k, "net") && !sent && !f.cardsStay {
+					delete(cfg, k)
+				}
 			}
 			if f.winAsHCI {
 				f.realBus[id] = r.Form.Get("use_vblk")
@@ -289,6 +303,19 @@ func (f *fakeHCI) probeCall(w http.ResponseWriter, r *http.Request) bool {
 			f.starts++
 			f.ok(w, upid("qmstart", id))
 		case "status/stop":
+			if f.failStop != "" {
+				fail(f.failStop)
+				return true
+			}
+			if f.busy[id] > 0 {
+				fail("the VM is not running")
+				return true
+			}
+			if f.deaf > 0 { // taken, and nothing comes of it
+				f.deaf--
+				f.ok(w, upid("qmstop", id))
+				return true
+			}
 			delete(f.running, id)
 			f.ok(w, upid("qmstop", id))
 		case "delete":
@@ -665,8 +692,8 @@ func TestBootImageOutOfCDBeforeTheSystemStarts(t *testing.T) {
 }
 
 // A job that keeps the source's MAC addresses: the VM is created with
-// addresses of its own, and gets the source's in an edit of its own after
-// the switch to its disk. Should HCI refuse them, the switch still stands
+// addresses of its own, and gets the source's at the switch to its disk.
+// Should HCI refuse them, the switch still stands
 // and the record says what to set by hand.
 func TestSourceMACsAreSetAtTheSwitchToDisk(t *testing.T) {
 	f, u := newProbeFake(t)
@@ -697,10 +724,10 @@ func TestSourceMACsAreSetAtTheSwitchToDisk(t *testing.T) {
 	if err := d.BootDisk(vm, dest.BootOptions{OS: spec.OS, MACs: []string{"00:50:56:aa:bb:01", ""}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(f.edits) != 2 || f.edits[0].Get("net0") != before || f.edits[0].Get("boot") != "cd" {
-		t.Fatalf("the switch edit changed: %v", f.edits)
+	if len(f.edits) != 1 {
+		t.Fatalf("edits: %v", f.edits)
 	}
-	e := f.edits[1]
+	e := f.edits[0]
 	want := strings.Replace(before, "FE:FC:FE:12:34:00", "00:50:56:AA:BB:01", 1)
 	if e.Get("net0") != want || e.Get("ip_net0") != "net0=00:50:56:AA:BB:01,ip=,mask=,gateway=,dns1=,dns2=" || !strings.HasPrefix(e.Get("ip6_net0"), "net0=00:50:56:AA:BB:01,") ||
 		!strings.Contains(e.Get("net1"), "=FE:FC:FE:12:34:01,") || e.Get("boot") != "cd" || e.Get("ide2") != "none,media=cdrom" {
@@ -709,7 +736,7 @@ func TestSourceMACsAreSetAtTheSwitchToDisk(t *testing.T) {
 	if !strings.Contains(rec.String(), "given the source's MAC addresses (card 1: 00:50:56:AA:BB:01 instead of FE:FC:FE:12:34:00)") {
 		t.Fatalf("record: %s", rec.String())
 	}
-	// Again (a retry of the cutover): nothing left to change, no third edit.
+	// Again (a retry of the cutover): nothing left to change.
 	f.edits = nil
 	if err := d.BootDisk(vm, dest.BootOptions{OS: spec.OS, MACs: []string{"00:50:56:aa:bb:01", ""}}); err != nil || len(f.edits) != 1 {
 		t.Fatalf("retry: %v edits=%d", err, len(f.edits))
@@ -747,6 +774,41 @@ func firmwareAsHCI(cfg map[string]interface{}) {
 	if _, ok := cfg["uefi_bios"]; ok {
 		delete(cfg, "biosfile")
 		cfg["uefi_bios"] = "0"
+	}
+}
+
+// What the port groups of an edge hand to a card, as HCI 6.12 lists them (read on the lab,
+// 2026-12-26): for the choice of a network, and told by every check.
+func TestWhatTheNetworksCarry(t *testing.T) {
+	f, u := newProbeFake(t)
+	group := func(id, name string, def int, kind string, vlans []string, pvid interface{}) map[string]interface{} {
+		return map[string]interface{}{"id": id, "name": name, "description": "", "evs_id": "edge-1", "default": def, "type": kind, "vlan_range": vlans, "pvid": pvid, "revision_number": 1}
+	}
+	f.groups = []map[string]interface{}{group("pg-1", "Trunk_All", 1, "trunk", []string{"all"}, 1), group("pg-2", "vlan100", 0, "access", []string{"100"}, nil),
+		group("pg-3", "acmp-vpc-trunk-1", 0, "trunk", []string{"all"}, 1), {"id": "pg-4", "name": "old", "evs_id": "edge-1", "default": 0}, group("pg-5", "gone", 0, "access", []string{"7"}, nil)}
+	f.groups[4]["evs_id"] = "edge-2"
+	c, err := Login(u, "admin", probePass, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := c.Options()
+	if err != nil {
+		t.Fatal(err)
+	}
+	said := func(k map[string]*inventory.Carries) string {
+		b, _ := json.Marshal(k)
+		return string(b)
+	}
+	const want = `{"DefaultEdge":{"vlan":1,"tagged":"all"},"DefaultEdge/vlan100":{"vlan":100}}`
+	if n := strings.Join(o.Networks, ", "); n != "DefaultEdge, DefaultEdge/acmp-vpc-trunk-1, DefaultEdge/old, DefaultEdge/vlan100, copy-net, lab__aaaaaaaaaa, lab__bbbbbbbbbb" {
+		t.Errorf("networks: %s", n)
+	}
+	if got := said(o.Carries); got != want {
+		t.Errorf("carries:\n got %s\nwant %s", got, want)
+	}
+	told := ""
+	if r := Probe(ProbeOptions{URL: u, User: "admin", Password: probePass, Nets: func(k map[string]*inventory.Carries) { told = said(k) }}); r.Verdict != compat.Ready || told != want {
+		t.Errorf("a check: %s, told %s", r.Verdict, told)
 	}
 }
 

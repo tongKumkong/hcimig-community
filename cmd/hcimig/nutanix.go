@@ -21,6 +21,7 @@ import (
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
 	"hcimig/internal/nutanix"
+	"hcimig/internal/platform"
 	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
@@ -77,7 +78,7 @@ func nutanixSource(a *agentFlags) *passSource {
 	c := nutanixClient(a)
 	vm, err := c.FindVM(context.Background(), a.vm)
 	if err != nil {
-		fatal("%v", err)
+		fatal("%s%v", endMark(err), err)
 	}
 	logf("Nutanix: VM %q (%s) is %s", vm.Name, vm.UUID, vm.PowerState)
 	var ps *passSource
@@ -96,7 +97,7 @@ func nutanixSource(a *agentFlags) *passSource {
 			supportEvent(lt, "nutanix")
 			ps.space, ps.spaceBefore, ps.spaceWord = nil, nil, "snapshot"
 			if quiesce {
-				lt.Infof("Nutanix snapshots through this API are crash-consistent: the guest is not quiesced. For an application-consistent final copy choose that the source is shut down at the cutover: that is done before the final copy.")
+				lt.Infof("Nutanix snapshots through this API are crash-consistent: the guest of a VM that runs is not quiesced. For an application-consistent final copy choose that the source is shut down at the cutover: that is done before the final copy.")
 			}
 			owner, _, adopt := getReaderOwner()
 			// Prism Element answers changed regions only between
@@ -113,7 +114,7 @@ func nutanixSource(a *agentFlags) *passSource {
 				mode = a.nxPD
 			}
 			cfg := ps.spaceCfg
-			s, err := c.Open(vm.UUID, nutanix.Options{Trace: lt, Logf: logf, Owner: owner, Adopt: adopt,
+			s, err := c.Open(vm.UUID, nutanix.Options{Trace: lt, Logf: logf, Owner: owner, Adopt: adopt, NoISCSI: ps.encryptedOnly,
 				LastPass: ps.final, ProtectionDomain: nutanix.PDMode(mode), Space: &cfg,
 				IgnoreAllocated: atomic.LoadInt32(&allocDistrust) == 1})
 			if low := asSpaceLow(err); low != nil {
@@ -122,23 +123,33 @@ func nutanixSource(a *agentFlags) *passSource {
 			if err != nil {
 				return nil, nil, nil, err
 			}
+			ps.way, ps.wasOff = s.Way, s.WasOff
 			if before := s.SpaceBefore(); len(before) > 0 {
 				ps.space, ps.spaceBefore = s.Space, before
 			}
-			m, sd, perr := pickForJob(s.Machine, s.Disks, disks, s.Close)
+			looked := ps.looked
+			cleanup := func() error {
+				looked.tell(nil, s.Takes())
+				return s.Close()
+			}
+			m, sd, perr := pickForJob(s.Machine, s.Disks, disks, cleanup)
 			if perr != nil {
 				return nil, nil, nil, perr
 			}
-			return m, sd, s.Close, nil
+			return m, sd, cleanup, nil
 		},
 		// The source is switched off through Prism: the guest is asked to
-		// shut down, and powered off when it does not within ten minutes.
-		shutdown: func() error {
+		// shut down, and powered off when it had its time and does nothing.
+		shutdown: func(still stillFunc) (string, error) {
 			logf("shutting down source VM %q through Prism", vm.Name)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
-			defer cancel()
-			return c.Shutdown(ctx, vm.UUID, 10*time.Minute)
+			return c.Shutdown(context.Background(), vm.UUID, offUsual, still)
 		},
+		load: func() (platform.Load, error) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			return c.Load(ctx, vm.UUID)
+		},
+		cut: func() (bool, error) { return c.CutPower(context.Background(), vm.UUID) },
 		isOff: func() (bool, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()

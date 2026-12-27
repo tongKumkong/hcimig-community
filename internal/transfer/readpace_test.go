@@ -366,10 +366,58 @@ func TestPaceAsksWhoseFaultItIs(t *testing.T) {
 		wg.Wait()
 		p.Close()
 		mu.Lock()
-		if c.gave != (len(said) == 1) || c.gave && (!strings.Contains(said[0], "MB/s now") || !strings.Contains(said[0], "copy_priority=normal")) {
+		if c.gave != (len(said) == 1) || c.gave && (!strings.Contains(said[0], "MB/s now") || !strings.Contains(said[0], "Set to full speed")) {
 			t.Errorf("%s: said %q", c.name, said)
 		}
 		mu.Unlock()
+	}
+}
+
+// A copy that gives way on a slow disk crawls. The lines about that do not say that it reads
+// 0 MB/s: whoever reads that takes it for one that hangs.
+func TestACopyThatGivesWaySaysWhatItStillReads(t *testing.T) {
+	const ms = time.Millisecond
+	for _, c := range []struct {
+		gives, top    float64 // bytes a second
+		reads, writes string  // what the line about the programs' reads says, and that about their writes
+	}{
+		{0.42e6, 0.42e6, " and reads less than 1 MB/s now. ", " and reads less than 1 MB/s now. "},
+		{0.42e6, 0.8e6, " and reads less than 1 MB/s now, 0.8 at the best so far. ", " and reads less than 1 MB/s now. "},
+		{38.4e6, 96e6, " and reads about 38 MB/s now, 96 at the best so far. ", " and reads about 10 MB/s now. "}, // it stands still for three quarters of the time
+		{0, 0, "gives way. ", "gives way. "}, // not known yet
+	} {
+		var said string
+		var f map[string]interface{}
+		pace := func() *ReadPace {
+			said, f = "", nil
+			p := newReadPace(PaceConfig{Disk: &sharedDisk{}, Size: 1 << 30, Start: 1, Yield: true, Say: func(_ bool, msg string, x map[string]interface{}) { said, f = msg, x }})
+			p.held, p.c.top, p.c.seen = false, c.top, make([]paceSeen, len(paceSteps))
+			p.c.seen[p.c.step].gives = c.gives
+			if c.gives > 0 {
+				p.c.seen[p.c.step].views = 1
+			}
+			return p
+		}
+		is := func(which, want string) {
+			t.Helper()
+			mb, _ := f["mb_per_s"].(float64)
+			if !strings.Contains(said, want) || (mb > 0) != (c.gives > 0) {
+				t.Errorf("%.2f MB/s, the line about their %s: %q (mb_per_s %v), want %q", c.gives/1e6, which, said, f["mb_per_s"], want)
+			}
+		}
+		p := pace()
+		p.changed(time.Now(), p.c.step, 0, 40*ms, 5*ms, true)()
+		is("reads", c.reads)
+		if left := (&sender{}).hoursAt(&sendDisk{size: 1 << 40, plan: 1 << 40}, f); strings.Contains(left, "the rest of the disk takes about") != (c.gives > 0) {
+			t.Errorf("%.2f MB/s: %q of the hours that are left", c.gives/1e6, left)
+		}
+		p = pace()
+		on, off := paceFlow{secs: 5, writes: 2, took: 900 * ms, waiting: true}, paceFlow{secs: 0.25, writes: 4, took: 60 * ms, waiting: true}
+		p.heed(time.Now(), 250*ms, 40, 840*ms, on, off)()
+		is("writes", c.writes)
+		if !strings.Contains(said, "(0.4 a second beside it, 16 without;") || f["writes_per_s"] != 0.4 {
+			t.Errorf("their writes: %q, %v", said, f["writes_per_s"])
+		}
 	}
 }
 
@@ -524,6 +572,91 @@ func TestPaceRemembersTheQuietDisk(t *testing.T) {
 	}
 }
 
+// While another disk is on trial small reads are made without the copy's, too, in the moment
+// for which it lets its reads end anyway. Not before that, and not after it.
+func TestPaceReadsALittleWithoutTheCopyWhenAsked(t *testing.T) {
+	quickPace(t)
+	const alone, beside = 300 * time.Microsecond, 900 * time.Microsecond
+	d := &sharedDisk{}
+	d.ask = func() (time.Duration, error) {
+		if atomic.LoadInt32(&d.reading) > 0 {
+			return beside, nil
+		}
+		return alone, nil
+	}
+	p := NewReadPace(PaceConfig{Disk: d, Size: 1 << 30, Start: 1, Yield: true})
+	defer p.Close()
+	var stop int32
+	var wg sync.WaitGroup
+	defer func() { atomic.StoreInt32(&stop, 1); wg.Wait() }()
+	for w := 0; w < 3; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for atomic.LoadInt32(&stop) == 0 {
+				n := p.Begin(0)
+				d.read()
+				p.End(n, 200*time.Microsecond)
+			}
+		}()
+	}
+	of := func(views int, ask bool) []time.Duration { // those that come while the pace judges so often
+		var c sideCount
+		p.tell(time.Now(), &c, ask)
+		for from, end := p.Stats().Views, time.Now().Add(20*time.Second); p.Stats().Views < from+views; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("the pace judges nothing any more")
+			}
+		}
+		p.tell(time.Now(), &c, ask)
+		return c.still
+	}
+	for i, ask := range []bool{false, true, false} {
+		of(2, ask) // what was under way is over
+		still := of(5, ask)
+		if ask != (len(still) > 0) {
+			t.Errorf("%d, asked for %v: %d small reads without the copy's", i, ask, len(still))
+		}
+		for _, took := range still {
+			if took != alone {
+				t.Errorf("one that was made without the copy's took %v", took)
+				break
+			}
+		}
+	}
+	if n := len(of(100/paceProbes+5, true)); n > 100 {
+		t.Errorf("%d are made, and nobody takes them", n)
+	}
+}
+
+// What was found holds for one number of disks that are read (Among): with another one it is
+// found anew, and when it is the former number again it is back at once.
+func TestPaceKeepsWhatItFoundForEachNumberOfDisks(t *testing.T) {
+	p := newReadPace(PaceConfig{Disk: &sharedDisk{}, Size: 1 << 30, Start: 1, Yield: true})
+	set := func(step int, quiet time.Duration) {
+		p.c.step, p.c.here, p.c.hold = step, 7, 5
+		p.looks = []paceLook{{at: time.Now(), quiet: quiet}}
+		p.c.seen = append(p.c.seen[:0], paceSeen{views: step})
+	}
+	is := func(when string, step, here int, quiet time.Duration, views int) {
+		t.Helper()
+		if p.c.step != step || p.c.here != here || len(p.looks) != 1 || p.looks[0].quiet != quiet || p.c.seen[0].views != views {
+			t.Errorf("%s: step %d for %d views, %v, step 0 seen %d times; want %d for %d, %v, %d", when, p.c.step, p.c.here, p.looks, p.c.seen[0].views, step, here, quiet, views)
+		}
+	}
+	p.Among(1)
+	set(5, 2*time.Millisecond)
+	p.Among(2)
+	is("beside another disk for the first time", 5, 0, 2*time.Millisecond, 0)
+	set(2, 9*time.Millisecond)
+	p.Among(2) // said at every look
+	is("the same number", 2, 7, 9*time.Millisecond, 2)
+	p.Among(1)
+	is("alone again", 5, 7, 2*time.Millisecond, 5)
+	p.Among(2)
+	is("beside another disk again", 2, 7, 9*time.Millisecond, 2)
+}
+
 // Behind a platform nobody can be asked how long others wait. The copy's own
 // reads tell: when they take much longer than in the minutes before, half as much
 // is asked, down to one read at once, and later more again.
@@ -559,6 +692,14 @@ func TestPaceThroughAPlatform(t *testing.T) {
 	wanted = true
 	if n := view(paceHoldMost+20, 30); n != 16 {
 		t.Errorf("as usual again, and each read more brings more: %d", n)
+	}
+	p.SetFull(true)
+	if n := view(5, 200); n != 16 {
+		t.Errorf("much slower, with nobody to give way to: %d", n)
+	}
+	p.SetFull(false)
+	if n := view(1, 900); n != 8 {
+		t.Errorf("much slower, and it gives way again: %d", n)
 	}
 	q := newReadPace(PaceConfig{Size: 1 << 40, Through: true})
 	if n := paceSteps[q.c.step]; n.reads != 1 || n.bytes != 1<<20 {

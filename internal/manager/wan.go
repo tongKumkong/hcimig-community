@@ -53,6 +53,8 @@ type WANSettings struct {
 	NewVMs bool `json:"new_vms,omitempty"`
 	// LastRemote is the last time a node talked to the public listener.
 	LastRemote time.Time `json:"last_remote,omitempty"`
+	// Moved: PublicAddress was another one before (movedView).
+	Moved *AddrChange `json:"moved,omitempty"`
 }
 
 // DefaultPublicListen is the public listener's port when none is set.
@@ -145,7 +147,7 @@ type publicServer struct {
 
 // normPublicAddress turns "https://mgr.example.com/", "mgr.example.com" or
 // "203.0.113.10:443" into host:port (port 443 when none is given).
-func normPublicAddress(s string) (string, error) {
+func normPublicAddress(s, port string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", nil
@@ -157,7 +159,7 @@ func normPublicAddress(s string) (string, error) {
 		return "", fmt.Errorf("%q: give a host name or address with an optional port, like mgr.example.com:443", s)
 	}
 	s = strings.TrimRight(s, "/")
-	host, port := s, "443"
+	host := s
 	if h, p, err := net.SplitHostPort(s); err == nil {
 		host, port = h, p
 	} else if strings.Count(s, ":") > 1 && net.ParseIP(s) == nil {
@@ -193,6 +195,31 @@ func normListen(s string) (string, error) {
 	return s, nil
 }
 
+// ownHost: host is an address of this machine itself. A name is not: over there it can lead
+// to a firewall that forwards.
+func (m *Manager) ownHost(host string) bool {
+	return net.ParseIP(host) != nil && contains(m.lookAddrs(), net.ParseIP(host).String())
+}
+
+// publicRule: what the firewall between this manager and the machines there has to do.
+// Mostly it forwards the port of the public address. Between two networks of one
+// organisation often no address is changed on the way: the public address is then this
+// manager's own, nobody forwards, and the port there is the one that it listens on.
+func publicRule(host string, port int, to string, listens int, own bool) map[string]interface{} {
+	r := map[string]interface{}{"external_host": host, "external_port": port, "internal_host": to, "internal_port": listens}
+	switch {
+	case !own:
+		r["text"] = fmt.Sprintf("Forward TCP port %d of %s to %s port %d", port, host, to, listens)
+	case port == listens:
+		r["own"], r["internal_host"] = true, host
+		r["text"] = fmt.Sprintf("Let TCP port %d through, from those machines to %s", listens, host)
+	default:
+		r["own"], r["internal_host"] = true, host
+		r["text"] = fmt.Sprintf("%s is this manager itself, and it listens there on port %d, not on %d: give %s as the public address", host, listens, port, net.JoinHostPort(host, strconv.Itoa(listens)))
+	}
+	return r
+}
+
 // publicReady: remote nodes can be given the public address. m.mu held.
 func (m *Manager) publicReady() bool { return m.WAN.Enabled && m.WAN.PublicAddress != "" }
 
@@ -226,12 +253,17 @@ func (m *Manager) imagePublicURL() string {
 
 // errNewVMsOff is what a new VM is told when it comes with its key through
 // the public listener while that is not allowed.
-const errNewVMsOff = "this manager does not take new VMs through its public address: switch on Settings > Other sites (WAN) > New VMs report in through the public address"
+const errNewVMsOff = "this manager does not take new VMs through its public address: switch on Settings > Other sites and closed networks > New VMs report in through the public address"
 
-// relayFor is the relay address a node is given. m.mu held.
+// relayFor is the relay address a node is given: at another site the public one, else
+// where it reached this manager. A new VM whose network does not know the manager's name
+// came by an IP, and finds the relay there too. m.mu held.
 func (m *Manager) relayFor(n *Node) string {
 	if n != nil && n.WAN && m.publicReady() {
 		return m.publicRelay()
+	}
+	if n != nil && !n.WAN && n.cameTo != "" {
+		return net.JoinHostPort(n.cameTo, strconv.Itoa(m.cfg.RelayPort))
 	}
 	return m.relayAddr()
 }
@@ -345,8 +377,10 @@ func (m *Manager) PublicHandler() http.Handler {
 	mux.HandleFunc("/api/node/report", m.pubNode(m.hReport))
 	mux.HandleFunc("/api/node/install", m.pubNode(m.hNodeInstall))
 	mux.HandleFunc("/api/node/logs", m.pubNode(m.hNodeLogs))
+	mux.HandleFunc(ToolsPath, m.pubNode(m.hNodeTools))
 	mux.HandleFunc("/api/node/child-code", m.pubNode(m.hChildCode))
 	mux.HandleFunc("/api/node/role", m.hRoleOn(true))
+	mux.HandleFunc("/api/node/look", m.hNodeLook) // with a code of its own, as the first start's report
 	mux.HandleFunc("/api/node/relay", m.hRelayUpgrade)
 	mux.HandleFunc("/api/tools-report", m.hToolsReport)
 	mux.HandleFunc("/dl/", m.hPublicDownload)
@@ -412,19 +446,15 @@ func claimedID(id string) string {
 	return "(malformed)"
 }
 
-// noteRemote records that a node talks through the public listener, from
-// address ip (its site's address when it is behind NAT).
+// noteRemote records that a node talked through the public listener, from
+// address ip (its site's address when it is behind NAT). Which door is its own
+// say its polls (calledAt).
 func (m *Manager) noteRemote(n *Node, ip string) {
 	m.mu.Lock()
-	first := !n.WAN
-	n.WAN = true
+	defer m.mu.Unlock()
 	m.WAN.LastRemote = m.now()
 	if m.pub != nil {
 		m.pub.ln.nodeSeen(ip, n.ID)
-	}
-	m.mu.Unlock()
-	if first {
-		m.tr.Event(trace.Info, "wan.node", fmt.Sprintf("%s %q now talks to the manager through the public listener", n.Kind, n.Name), trace.F{"node_id": n.ID, "kind": n.Kind})
 	}
 }
 
@@ -680,7 +710,7 @@ func (m *Manager) hRegisterOn(public bool) http.HandlerFunc {
 				// A true key at a door that is not open for it: said in
 				// words, and not counted as a guess (it comes again every
 				// few seconds, from an address other machines may share).
-				m.refuse(r.RemoteAddr, "new-vm-on-public", "public listener: a new VM came with its key, which the public address is not switched on for (Settings > Other sites)", nil)
+				m.refuse(r.RemoteAddr, "new-vm-on-public", "public listener: a new VM came with its key, which the public address is not switched on for (Settings > Other sites and closed networks)", nil)
 				fail(w, http.StatusForbidden, errors.New(errNewVMsOff))
 				return
 			}
@@ -727,6 +757,11 @@ func (m *Manager) hRegisterOn(public bool) http.HandlerFunc {
 				return
 			}
 			var ee errEnrol
+			if errors.As(err, &ee) && ee.reason == "source-elsewhere" {
+				// It waits for a person (askElsewhere, which has said it).
+				askAgain(w, elsewhereAsks, ee.msg)
+				return
+			}
 			if errors.As(err, &ee) {
 				m.enrolRefused(w, r, ee)
 				return
@@ -755,10 +790,10 @@ func askAgain(w http.ResponseWriter, wait time.Duration, why string) {
 }
 
 func (m *Manager) enrolRefused(w http.ResponseWriter, r *http.Request, e errEnrol) {
-	if e.reason == "set-back" || e.reason == "copied-agent" {
-		// No guess either (oldsecret.go and registerScoped, which have said it). It
-		// asks every two minutes, and a lockout would meet the install command that is
-		// the cure, and the other machines behind that address.
+	if e.reason == "set-back" || e.reason == "copied-agent" || e.reason == "source-other" {
+		// No guess either (oldsecret.go, registerScoped and fromElsewhere, which have
+		// said it). It asks every two minutes, and a lockout would meet the install
+		// command that is the cure, and the other machines behind that address.
 		fail(w, http.StatusUnauthorized, e)
 		return
 	}
@@ -957,20 +992,24 @@ func (m *Manager) RevokeCode(id string) error {
 	return nil
 }
 
-var errWANOff = errors.New("machines at other sites are not switched on: open Settings > Other sites (WAN), switch it on and give the public address")
+var errWANOff = errors.New("machines at other sites are not switched on: open Settings > Other sites and closed networks, switch it on and give the public address")
 
 // ---------------------------------------------------------------------------
 // Admin API
 
 // SetWAN validates and stores settings, then applies them.
 func (m *Manager) SetWAN(in WANSettings) error {
-	addr, err := normPublicAddress(in.PublicAddress)
+	addr, err := normPublicAddress(in.PublicAddress, "443")
 	if err != nil {
 		return err
 	}
 	listen, err := normListen(in.Listen)
 	if err != nil {
 		return err
+	}
+	if h, _, _ := net.SplitHostPort(addr); m.ownHost(h) {
+		_, p, _ := net.SplitHostPort(listen)
+		addr, _ = normPublicAddress(in.PublicAddress, p) // nobody forwards 443 to it there
 	}
 	var allow []string
 	for _, a := range in.Allow {
@@ -986,10 +1025,20 @@ func (m *Manager) SetWAN(in WANSettings) error {
 	}
 	m.mu.Lock()
 	was := m.WAN
+	moves := was.PublicAddress != "" && addr != "" && !sameHostPort(was.PublicAddress, addr)
+	if moves {
+		m.WAN.Moved = &AddrChange{Was: was.PublicAddress, At: m.now().UTC()}
+	}
 	m.WAN.Enabled, m.WAN.PublicAddress, m.WAN.Listen, m.WAN.Allow, m.WAN.NewVMs = in.Enabled, addr, listen, allow, in.NewVMs
 	m.syncImagePublic()
 	m.save()
 	m.mu.Unlock()
+	if moves && in.Enabled {
+		// While the old one still works: its listener may be another one after this.
+		told, of := m.tell()
+		m.tr.Event(trace.Info, "wan.moved", fmt.Sprintf("the public address was %s and is %s now: %d of %d machines that report and can be told know it", was.PublicAddress, addr, told, of),
+			trace.F{"was": was.PublicAddress, "now": addr, "told": told, "of": of})
+	}
 	m.tr.Event(trace.Info, "wan.settings", fmt.Sprintf("machines at other sites: enabled=%v, public address %q, listening on %s, %d allow-list entries, new VMs through the public address=%v", in.Enabled, addr, listen, len(allow), in.NewVMs),
 		trace.F{"enabled": in.Enabled, "public_address": addr, "listen": listen, "allow": allow, "new_vms": in.NewVMs, "was_enabled": was.Enabled, "was_new_vms": was.NewVMs})
 	m.applyWAN()
@@ -1007,16 +1056,18 @@ func (m *Manager) WANView() map[string]interface{} {
 	listen, _ := normListen(m.WAN.Listen)
 	v := map[string]interface{}{"enabled": m.WAN.Enabled, "listen": listen, "public_address": m.WAN.PublicAddress, "allow": nonNil(m.WAN.Allow),
 		"new_vms": m.WAN.NewVMs, "running": running, "error": perr, "public_url": m.publicURL(), "rule": nil, "refused": m.wanRefused}
+	ih, ip, _ := net.SplitHostPort(listen)
+	if ih == "" || ih == "0.0.0.0" || ih == "::" {
+		ih = m.advertise()
+	}
+	if own := firstOf(m.liveIP(), ih); own != "" {
+		v["own_address"] = net.JoinHostPort(own, ip)
+	}
 	if m.WAN.PublicAddress != "" {
 		eh, ep, _ := net.SplitHostPort(m.WAN.PublicAddress)
-		ih, ip, _ := net.SplitHostPort(listen)
-		if ih == "" || ih == "0.0.0.0" || ih == "::" {
-			ih = m.advertise()
-		}
 		epn, _ := strconv.Atoi(ep)
 		ipn, _ := strconv.Atoi(ip)
-		v["rule"] = map[string]interface{}{"external_host": eh, "external_port": epn, "internal_host": ih, "internal_port": ipn,
-			"text": fmt.Sprintf("Forward TCP port %d of %s to %s port %d", epn, eh, ih, ipn)}
+		v["rule"] = publicRule(eh, epn, ih, ipn, m.ownHost(eh))
 	}
 	nodes := []map[string]interface{}{}
 	for _, n := range m.Nodes {
@@ -1026,6 +1077,9 @@ func (m *Manager) WANView() map[string]interface{} {
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i]["name"].(string) < nodes[j]["name"].(string) })
 	v["remote_nodes"] = nodes
+	if mv := m.movedView(); mv != nil {
+		v["moved"] = mv
+	}
 	v["connected"] = !m.WAN.LastRemote.IsZero()
 	if m.WAN.LastRemote.IsZero() {
 		v["last_remote"] = nil

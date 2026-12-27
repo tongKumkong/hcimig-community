@@ -1,6 +1,7 @@
 package trace
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -144,45 +145,209 @@ const secretKeyText = `[a-z0-9_.-]*(?:token|password|passwd|secret|ticket|enroll
 type rule struct {
 	re   *regexp.Regexp
 	repl string
+	need sign // all of these: without them the rule finds nothing
+}
+
+// sign: what a text holds of what the rules look for. A rule costs about 100 ns
+// for each byte of a text, and hardly any text has something for it: of the two
+// minutes that a manager took for its diagnostics nearly all went into the rules
+// (the lab, 2026-12-25). So a text is read once for the words the rules begin
+// with (signs), and a rule runs only on a text with its word.
+type sign uint16
+
+const (
+	signAuth   sign = 1 << iota // authorization
+	signCookie                  // cookie
+	signHeader                  // x-hcimig-
+	signFlag                    // --token, --enroll, --pass, --secret
+	signBearer                  // bearer
+	signKey                     // a word of secretKeyText, and = or : after it
+	signShort                   // sk, psk, pwd, passwd as a word of its own, and = or : after it
+	signURL                     // ://
+	signAt                      // @
+	signJoin                    // hj1
+	signTag                     // <password, <sessionid, <token, <key
+	signMask                    // ***
+	signAll    = 1<<iota - 1
+)
+
+// signs reads a text once. The rules know no upper and lower case, and to them
+// the long s and the Kelvin sign are an s and a k too: a text with one of these
+// gets every rule.
+func signs(s string) (has sign) {
+	at := func(i int, word string) bool {
+		if len(s)-i < len(word) {
+			return false
+		}
+		for k := 0; k < len(word); k++ {
+			c := s[i+k]
+			if 'A' <= c && c <= 'Z' {
+				c |= 0x20
+			}
+			if c != word[k] {
+				return false
+			}
+		}
+		return true
+	}
+	valued := func(i int) bool { // "?\s*[=:]
+		if i < len(s) && s[i] == '"' {
+			i++
+		}
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\f') {
+			i++
+		}
+		return i < len(s) && (s[i] == '=' || s[i] == ':')
+	}
+	begins := func(i int) bool { // \b before a letter
+		if i == 0 {
+			return true
+		}
+		c := s[i-1]
+		return !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '_')
+	}
+	key := func(i int, words ...string) {
+		for _, w := range words {
+			if at(i, w) && valued(i+len(w)) {
+				has |= signKey
+			}
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case 'a', 'A':
+			if at(i, "authorization") {
+				has |= signAuth
+			}
+			key(i, "apikey", "api_key")
+		case 'b', 'B':
+			if at(i, "bearer") {
+				has |= signBearer
+			}
+		case 'c', 'C':
+			if at(i, "cookie") {
+				has |= signCookie
+				key(i, "cookie")
+			}
+		case 'e', 'E':
+			key(i, "enroll")
+		case 'h', 'H':
+			if at(i, "hj1") {
+				has |= signJoin
+			}
+			key(i, "hcimig_admin")
+		case 'p', 'P':
+			key(i, "password", "passwd")
+			for _, w := range [...]string{"psk", "pwd", "passwd"} {
+				if at(i, w) && begins(i) && valued(i+len(w)) {
+					has |= signShort
+				}
+			}
+		case 's', 'S':
+			key(i, "secret", "soap_session", "sessionid")
+			if at(i, "sk") && begins(i) && valued(i+2) {
+				has |= signShort
+			}
+		case 't', 'T':
+			key(i, "token", "ticket")
+		case 'x', 'X':
+			if at(i, "x-hcimig-") {
+				has |= signHeader
+			}
+		case '_':
+			key(i, "_pass")
+		case '-':
+			if at(i, "--token") || at(i, "--enroll") || at(i, "--pass") || at(i, "--secret") {
+				has |= signFlag
+			}
+		case ':':
+			if at(i, "://") {
+				has |= signURL
+			}
+		case '@':
+			has |= signAt
+		case '<':
+			if at(i, "<password") || at(i, "<sessionid") || at(i, "<token") || at(i, "<key") {
+				has |= signTag
+			}
+		case '*':
+			if at(i, Mask) {
+				has |= signMask
+			}
+		case 0xc5:
+			if at(i, "\u017f") {
+				return signAll
+			}
+		case 0xe2:
+			if at(i, "\u212a") {
+				return signAll
+			}
+		}
+	}
+	return has
 }
 
 var rules = []rule{
 	// Authorization headers: "Authorization: Bearer xyz", "Authorization: Basic xyz".
-	{regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)(?:(bearer|basic|negotiate|digest)\s+)?[^\s"',;]+`), "${1}${2} " + Mask},
+	{regexp.MustCompile(`(?i)(authorization\s*[:=]\s*)(?:(bearer|basic|negotiate|digest)\s+)?[^\s"',;]+`), "${1}${2} " + Mask, signAuth},
 	// Whole cookie headers.
-	{regexp.MustCompile(`(?i)((?:set-)?cookie\s*:\s*)[^\r\n]+`), "${1}" + Mask},
+	{regexp.MustCompile(`(?i)((?:set-)?cookie\s*:\s*)[^\r\n]+`), "${1}" + Mask, signCookie},
 	// Our own node headers.
-	{regexp.MustCompile(`(?i)(x-hcimig-(?:node|enroll)\s*:\s*)\S+`), "${1}" + Mask},
+	{regexp.MustCompile(`(?i)(x-hcimig-(?:node|enroll)\s*:\s*)\S+`), "${1}" + Mask, signHeader},
 	// Command line flags: --token X, --enroll=X, --password X.
-	{regexp.MustCompile(`(?i)(--(?:token|enroll|password|pass|secret)(?:\s+|=))("[^"]*"|'[^']*'|\S+)`), "${1}" + Mask},
+	{regexp.MustCompile(`(?i)(--(?:token|enroll|password|pass|secret)(?:\s+|=))("[^"]*"|'[^']*'|\S+)`), "${1}" + Mask, signFlag},
 	// Bearer tokens in prose.
-	{regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}`), "${1}" + Mask},
+	{regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}`), "${1}" + Mask, signBearer},
 	// key=value, key: value, "key":"value" where the key names a secret:
 	// token=, HCIMIG_TOKEN=, HCIMIG_ENROLL=, password=, VSPHERE_PASS=,
 	// CSRFPreventionToken, LoginAuthCookie=, PVEAuthCookie=, ticket=,
 	// vmware_soap_session=, hcimig_admin=, secret=, enroll=. A quoted value
 	// is masked whole, spaces included; then an unquoted one up to the next
 	// space or separator.
-	{regexp.MustCompile(`(?i)\b(` + secretKeyText + `"?\s*[=:]\s*)"[^"\r\n]*"`), "${1}\"" + Mask + "\""},
-	{regexp.MustCompile(`(?i)\b(` + secretKeyText + `"?\s*[=:]\s*)'[^'\r\n]*'`), "${1}'" + Mask + "'"},
-	{regexp.MustCompile(`(?i)\b(` + secretKeyText + `"?\s*[=:]\s*["']?)([^\s"'&;,<>)\]}]+)`), "${1}" + Mask},
+	{regexp.MustCompile(`(?i)\b(` + secretKeyText + `"?\s*[=:]\s*)"[^"\r\n]*"`), "${1}\"" + Mask + "\"", signKey},
+	{regexp.MustCompile(`(?i)\b(` + secretKeyText + `"?\s*[=:]\s*)'[^'\r\n]*'`), "${1}'" + Mask + "'", signKey},
+	{regexp.MustCompile(`(?i)\b(` + secretKeyText + `"?\s*[=:]\s*["']?)([^\s"'&;,<>)\]}]+)`), "${1}" + Mask, signKey},
 	// Short key names (sk=, psk=, pwd=, passwd=) only as whole words, so that
 	// disk=0 stays.
-	{regexp.MustCompile(`(?i)(\b(?:sk|psk|pwd|passwd)"?\s*[=:]\s*)"[^"\r\n]*"`), "${1}\"" + Mask + "\""},
-	{regexp.MustCompile(`(?i)(\b(?:sk|psk|pwd|passwd)"?\s*[=:]\s*["']?)([^\s"'&;,<>)\]}]+)`), "${1}" + Mask},
+	{regexp.MustCompile(`(?i)(\b(?:sk|psk|pwd|passwd)"?\s*[=:]\s*)"[^"\r\n]*"`), "${1}\"" + Mask + "\"", signShort},
+	{regexp.MustCompile(`(?i)(\b(?:sk|psk|pwd|passwd)"?\s*[=:]\s*["']?)([^\s"'&;,<>)\]}]+)`), "${1}" + Mask, signShort},
 	// Passwords in URLs (proxy settings): scheme://user:password@host.
-	{regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@"']*:)[^@\s/"']+(@)`), "${1}" + Mask + "${2}"},
+	{regexp.MustCompile(`(?i)(\b[a-z][a-z0-9+.-]*://[^/\s:@"']*:)[^@\s/"']+(@)`), "${1}" + Mask + "${2}", signURL | signAt},
 	// Join codes (hj1-xxxxx-...), also ones this process never registered.
-	{regexp.MustCompile(`(?i)\bhj1-?[a-z2-7]{5}(?:-?[a-z2-7]{1,6}){4,6}\b`), Mask},
+	{regexp.MustCompile(`(?i)\bhj1-?[a-z2-7]{5}(?:-?[a-z2-7]{1,6}){4,6}\b`), Mask, signJoin},
 	// Proxy credentials in headers.
-	{regexp.MustCompile(`(?i)(proxy-authorization\s*:\s*)[^\r\n]+`), "${1}" + Mask},
+	{regexp.MustCompile(`(?i)(proxy-authorization\s*:\s*)[^\r\n]+`), "${1}" + Mask, signAuth},
 	// XML elements carrying secrets (SOAP Login body, session ids).
-	{regexp.MustCompile(`(?i)(<(?:password|sessionid|token|key)>)[^<]*(</)`), "${1}" + Mask + "${2}"},
+	{regexp.MustCompile(`(?i)(<(?:password|sessionid|token|key)>)[^<]*(</)`), "${1}" + Mask + "${2}", signTag},
 }
 
 // Redact masks secrets in a text: every registered secret value and every
 // value that follows a secret-looking key, header or flag.
-func Redact(s string) string {
+func Redact(s string) string { return redact(s, 0) }
+
+// RedactLines is Redact for a log of many records, one per line. A line that
+// begins with a space or a tab belongs to the record before it (so journalctl
+// writes a text of several lines): a value in the line after its key is found
+// there as in one text. Only a record with something to mask costs time.
+func RedactLines(b []byte) []byte {
+	out := make([]byte, 0, len(b))
+	for len(b) > 0 {
+		end := 0
+		for end < len(b) && (end == 0 || b[end] == ' ' || b[end] == '\t') {
+			if k := bytes.IndexByte(b[end:], '\n'); k >= 0 {
+				end += k + 1
+			} else {
+				end = len(b)
+			}
+		}
+		out = append(out, Redact(string(b[:end]))...)
+		b = b[end:]
+	}
+	return out
+}
+
+// redact: also has the rules run whose words are not in the text (for the test).
+func redact(s string, also sign) string {
 	if s == "" {
 		return s
 	}
@@ -206,8 +371,14 @@ func Redact(s string) string {
 			s = strings.ReplaceAll(s, v, Mask)
 		}
 	}
+	has := signs(s) | also
+	if has == 0 {
+		return s
+	}
 	for _, r := range rules {
-		s = r.re.ReplaceAllString(s, r.repl)
+		if has&r.need == r.need {
+			s = r.re.ReplaceAllString(s, r.repl)
+		}
 	}
 	// "Bearer  ***" from the first rule when no scheme was given.
 	s = strings.Replace(s, ":  "+Mask, ": "+Mask, -1)

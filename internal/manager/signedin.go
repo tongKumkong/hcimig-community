@@ -20,6 +20,26 @@ type NodePeople struct {
 	ActiveAt *time.Time `json:"active_at,omitempty"`
 }
 
+// OpenFiles is its word on the people who work with files of this Windows from their
+// own machines: how many files others have open in its shared folders and may write to,
+// and how many machines have them open (0: not known). No names.
+type OpenFiles struct {
+	Files     int `json:"files"`
+	Computers int `json:"computers,omitempty"`
+}
+
+// noteOpenFiles takes it from a poll; nil: none are open, or this agent does not say it.
+func (m *Manager) noteOpenFiles(id, secret string, o *OpenFiles) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n := m.Nodes[id]; n != nil && n.Kind == "agent" && m.secretOK(n, secret) {
+		if o != nil && (o.Files <= 0 || o.Computers < 0) {
+			o = nil
+		}
+		n.OpenFiles = o
+	}
+}
+
 // noteSignedIn takes it from a poll; nil: this agent does not say it, or not
 // any more.
 func (m *Manager) noteSignedIn(id, secret string, s *SignedIn) {

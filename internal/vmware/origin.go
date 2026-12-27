@@ -52,10 +52,11 @@ func place(s *VMSummary, ents map[string]entity, parent, host moRef, datastores 
 	if ents == nil {
 		return
 	}
+	at := host.Value
 	if h, ok := ents[host.Value]; ok {
 		s.Host = h.name
 		if p, ok := ents[h.parent.Value]; ok && p.typ == "ClusterComputeResource" {
-			s.Cluster = p.name
+			s.Cluster, at = p.name, h.parent.Value
 		}
 	}
 	var folders []string
@@ -92,5 +93,6 @@ func place(s *VMSummary, ents map[string]entity, parent, host moRef, datastores 
 			name = e.name
 		}
 		s.Networks = append(s.Networks, name)
+		s.on = append(s.on, cardOn{group: nic.PGKey, name: nic.Network, host: host, at: at})
 	}
 }

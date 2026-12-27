@@ -250,6 +250,17 @@ func (m *Manager) oldToolsNote(j *Job, started bool) {
 	}
 }
 
+// oldToolsFromNow: the new VM starts now for the first time (toolsFromNow). m.mu held.
+func (j *Job) oldToolsFromNow() {
+	for i := range j.OldTools {
+		if j.OldTools[i].State == "scheduled" {
+			now := time.Now()
+			j.OldToolsSince = &now
+			return
+		}
+	}
+}
+
 // oldToolsTick: a scheduled uninstall that has said nothing oldToolsWait
 // after the new VM's start. Once per job; a report that comes later still
 // changes the line. m.mu held.

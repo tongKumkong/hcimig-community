@@ -12,7 +12,9 @@ package hyperv
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -38,12 +40,26 @@ func dirOf(file string) string {
 	return filepath.Dir(file)
 }
 
-// volumes reads the volumes the given disk files lie on, each once.
-func (c *Client) volumes(files []string) ([]spaceguard.Store, error) {
+// volumeOf reads the volume a disk file lies on.
+func (c *Client) volumeOf(file string) (spaceguard.Store, error) {
 	look := c.cfg.VolumeSpace
 	if look == nil {
 		look = volumeSpace
 	}
+	d := dirOf(file)
+	v, err := look(d)
+	if err != nil {
+		return spaceguard.Store{}, fmt.Errorf("hyperv: the free space of the volume of %s could not be read: %w", d, err)
+	}
+	name := v.Root
+	if name == "" {
+		name = d
+	}
+	return spaceguard.Store{Name: name, Kind: "volume", Capacity: v.Capacity, Free: v.Free}, nil
+}
+
+// volumes reads the volumes the given disk files lie on, each once.
+func (c *Client) volumes(files []string) ([]spaceguard.Store, error) {
 	seen := map[string]bool{}
 	var out []spaceguard.Store
 	dirs := map[string]bool{}
@@ -53,19 +69,15 @@ func (c *Client) volumes(files []string) ([]spaceguard.Store, error) {
 			continue
 		}
 		dirs[strings.ToLower(d)] = true
-		v, err := look(d)
+		v, err := c.volumeOf(f)
 		if err != nil {
-			return nil, fmt.Errorf("hyperv: the free space of the volume of %s could not be read: %w", d, err)
+			return nil, err
 		}
-		name := v.Root
-		if name == "" {
-			name = d
-		}
-		if seen[strings.ToLower(name)] {
+		if seen[strings.ToLower(v.Name)] {
 			continue
 		}
-		seen[strings.ToLower(name)] = true
-		out = append(out, spaceguard.Store{Name: name, Kind: "volume", Capacity: v.Capacity, Free: v.Free})
+		seen[strings.ToLower(v.Name)] = true
+		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
@@ -152,6 +164,37 @@ func (c *Client) spaceNotes(v *psVMInfo, plans []diskPlan) []string {
 	return notes
 }
 
+// inFileNotes: a line for each volume that holds a disk of a running VM and lies
+// in a virtual disk file itself, mounted on this host. Each read of such a disk
+// goes through Windows' driver for virtual disk files twice. Twice on a real host
+// that driver never answered a request while a copy read under load: the copy and
+// the VM stood still until the host was restarted (2026-12-26; not in more than 40
+// other copies there, and never on an ordinary volume).
+func (c *Client) inFileNotes(v *psVMInfo, plans []diskPlan) (notes []string) {
+	if !isRunning(v.State) {
+		return nil
+	}
+	in := c.cfg.VolumeInFile
+	if in == nil {
+		in = volumeInFile
+	}
+	seen := map[string]bool{}
+	for _, p := range plans {
+		if p.skip != "" {
+			continue
+		}
+		vol, err := c.volumeOf(p.d.Path)
+		if err != nil || seen[strings.ToLower(vol.Name)] {
+			continue
+		}
+		seen[strings.ToLower(vol.Name)] = true
+		if in(vol.Name) {
+			notes = append(notes, fmt.Sprintf("The volume \"%s\" is a virtual disk file itself, mounted on this host. A running VM on it can stand still while it is copied, until the host is restarted. Move the VM's files to an ordinary volume first, or use the agent inside the VM", vol.Name))
+		}
+	}
+	return notes
+}
+
 // CheckSpace looks at the volumes a checkpoint of the VM would grow on,
 // before anything is done for a copy: a *spaceguard.LowError when one is
 // under the floor and the VM runs. A look that cannot be made is not a
@@ -186,7 +229,109 @@ func (s *Session) Space() ([]spaceguard.Store, error) {
 	if !s.taken || !s.Running || atomic.LoadInt32(&s.closed) == 1 {
 		return nil, nil
 	}
-	return s.c.volumes(pathsOf(s.before))
+	stores, err := s.c.volumes(pathsOf(s.before))
+	if err == nil && s.RCT && !s.final {
+		s.mergeRoom(stores)
+	}
+	return stores, err
+}
+
+// lastMerge: the sizes of a disk's own file and of its checkpoint's when the
+// checkpoint was given up to be merged.
+type lastMerge struct{ own, diff int64 }
+
+// sizes reads both files of a disk; ok is false when one cannot be read. file is
+// its own: the first of the chain that Hyper-V has not merged away meanwhile
+// (AskPart), into which the checkpoint's is merged.
+func (s *Session) sizes(d *Disk) (file string, own, diff int64, ok bool) {
+	size := s.c.cfg.FileSize
+	if size == nil {
+		size = fileSize
+	}
+	err := errors.New("no file")
+	for _, file = range d.chain() {
+		if own, err = size(file); err == nil {
+			break
+		}
+	}
+	if err != nil {
+		return "", 0, 0, false
+	}
+	diff, err = size(s.diffs[d.slot])
+	return file, own, diff, err == nil
+}
+
+// noteMerge keeps the sizes from before the merge, for the next copy's
+// mergeRoom. A checkpoint that held little (a copy that broke off at once) says
+// nothing about a large one: what is known of that stays.
+func (s *Session) noteMerge() {
+	s.c.mergeMu.Lock()
+	defer s.c.mergeMu.Unlock()
+	if s.c.merges == nil {
+		s.c.merges = map[string]lastMerge{}
+	}
+	for _, d := range s.disks {
+		file, own, diff, ok := s.sizes(d)
+		if file = strings.ToLower(file); ok && diff >= s.c.merges[file].diff/2 {
+			s.c.merges[file] = lastMerge{own, diff}
+		}
+	}
+}
+
+// mergeRoom adds to each volume the most that removing this session's checkpoint
+// can need there. Hyper-V writes what the VM wrote since then into the disk's own
+// file, and deletes the checkpoint's file when that is done. A disk file that
+// grows on demand is larger by then: by no more than the checkpoint's file, and by
+// no more than it lacks to its full size. With less free than that the volume can
+// fill up during the merge, which pauses every VM on it, and the merge itself
+// fails.
+//
+// How much it will be cannot be told from here: what the VM wrote over older data
+// needs nothing. So the most counts, until a merge has shown it: as much as the
+// last checkpoint held and the disk's file did not grow by was written over, and
+// is taken to be again. Without that a database, which fills its checkpoint with
+// the same blocks each time, would be ended at the same size at every part of
+// its copy.
+//
+// Only for a VM with change tracking: its next copy goes on from where this one
+// is ended. Another would begin at the first block, for a room that is most
+// often not needed; there the floor stands alone.
+func (s *Session) mergeRoom(stores []spaceguard.Store) {
+	for _, d := range s.disks {
+		file, own, need, ok := s.sizes(d)
+		if !ok {
+			continue
+		}
+		s.c.mergeMu.Lock()
+		last := s.c.merges[strings.ToLower(file)]
+		s.c.mergeMu.Unlock()
+		if grew := own - last.own; grew >= 0 && grew < last.diff {
+			need -= last.diff - grew
+		}
+		if grow := d.info.Size - own; need > grow {
+			need = grow
+		}
+		if need <= 0 {
+			continue
+		}
+		v, err := s.c.volumeOf(file)
+		if err != nil {
+			continue
+		}
+		for i := range stores {
+			if strings.EqualFold(stores[i].Name, v.Name) {
+				stores[i].Merge += need
+			}
+		}
+	}
+}
+
+func fileSize(path string) (int64, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	return st.Size(), nil
 }
 
 // SpaceBefore is what the look before the checkpoint found (nil: no look).

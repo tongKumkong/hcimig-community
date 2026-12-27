@@ -6,9 +6,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"hcimig/internal/transfer"
 )
 
 // callAs: one API call with a session token (or the admin token).
@@ -265,9 +268,41 @@ func TestRefusedVerifyChangesNothing(t *testing.T) {
 	}
 }
 
+// An order on a machine that is refused stands in its record with the reason; a page that
+// asks for something that is not there does not.
+func TestARefusedOrderSaysWhy(t *testing.T) {
+	m, base, j := apiJob(t)
+	m.mu.Lock()
+	j.State, j.Receiver = "ready", ""
+	m.mu.Unlock()
+	code, b := apiPost(t, m, base+"/api/jobs/"+j.ID+"/verify", "")
+	if code < 400 {
+		t.Fatalf("a verify without a new VM was accepted: %d %s", code, b)
+	}
+	var said struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(b, &said); err != nil || said.Error == "" {
+		t.Fatalf("the refusal has no reason: %s", b)
+	}
+	log := func() string {
+		_, b := apiGet(t, m, base+"/api/jobs/"+j.ID+"/trail")
+		return string(b)
+	}
+	if l := log(); !strings.Contains(l, "was refused (verify): "+said.Error) || strings.Contains(l, `"msg":"admin POST`) {
+		t.Fatalf("the record does not say why: %s", l)
+	}
+	apiGet(t, m, base+"/api/jobs/"+j.ID+"/nothing-of-the-kind")
+	if l := log(); strings.Contains(l, "nothing-of-the-kind") {
+		t.Fatalf("a page's question is in the record: %s", l)
+	}
+}
+
 // A network change that does not send "dns" keeps the DNS servers; one
 // that sends it empty removes them.
 func TestNetworkChangeKeepsTheDNSNotSent(t *testing.T) {
+	defer func(d time.Duration) { netAnswer = d }(netAnswer)
+	netAnswer = time.Millisecond
 	m, srv := testManager(t)
 	dir := t.TempDir()
 	env := &netEnv{modeFile: filepath.Join(dir, "mode.manager"), static: filepath.Join(dir, "net", "10-hcimig-static.network"),
@@ -283,6 +318,7 @@ func TestNetworkChangeKeepsTheDNSNotSent(t *testing.T) {
 	if got, _ := os.ReadFile(env.static); !strings.Contains(string(got), "DNS=192.0.2.53") || !strings.Contains(string(got), "Gateway=192.0.2.2") {
 		t.Fatalf("a gateway change dropped the DNS servers: %s", got)
 	}
+	time.Sleep(50 * time.Millisecond)
 	if code, b := apiPost(t, m, srv.URL+"/api/manager/network/confirm", `{}`); code != 200 {
 		t.Fatalf("confirm: %d %s", code, b)
 	}
@@ -322,6 +358,60 @@ func TestNoNextSyncIsLeftOut(t *testing.T) {
 	for _, p := range []string{"/api/jobs/" + j.ID, "/api/state"} {
 		if _, b := apiDo(t, m, "GET", url+p, ""); !strings.Contains(string(b), `"next_sync":"`+at.Format(time.RFC3339)+`"`) {
 			t.Fatalf("%s: %s", p, b)
+		}
+	}
+}
+
+// The page of a machine and "hcimig ctl job" ask for that one machine only, so what the state says
+// of a job its own answer says too. How long the running copy still takes was missing there.
+func TestTheAnswerForOneJobSaysWhatTheStateSays(t *testing.T) {
+	m, url, j := apiJob(t)
+	m.mu.Lock()
+	now := m.now()
+	j.State, j.PassNo = "syncing", 1
+	for s := int64(60); s >= 0; s -= 10 {
+		j.Progress = &transfer.Progress{Phase: "syncing", TotalSize: 100 << 30, TotalDone: (60 - s) << 24}
+		j.leftSeen(j.Progress, 1, now.Add(-time.Duration(s)*time.Second))
+	}
+	m.mu.Unlock()
+	var all struct {
+		Jobs []struct {
+			ID   string `json:"id"`
+			Left int64  `json:"left_s"`
+		}
+	}
+	var one struct {
+		Left int64 `json:"left_s"`
+	}
+	_, b := apiDo(t, m, "GET", url+"/api/state", "")
+	json.Unmarshal(b, &all)
+	_, b = apiDo(t, m, "GET", url+"/api/jobs/"+j.ID, "")
+	json.Unmarshal(b, &one)
+	if len(all.Jobs) != 1 || all.Jobs[0].Left == 0 || one.Left != all.Jobs[0].Left {
+		t.Errorf("the state says %+v, the job's own answer %+v", all.Jobs, one)
+	}
+
+	// And every field that is added to the one is added to the other.
+	fields := func(file, from, to string) map[string]bool {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, s, _ := strings.Cut(string(b), from)
+		s, _, ok := strings.Cut(s, to)
+		if !ok {
+			t.Fatalf("%s: no %q before a %q", file, from, to)
+		}
+		out := map[string]bool{}
+		for _, f := range regexp.MustCompile(`json:"([a-z_0-9]+)`).FindAllStringSubmatch(s, -1) {
+			out[f[1]] = true
+		}
+		return out
+	}
+	has := fields("server.go", "b = lockedJSON(struct {", "}{aheadView:")
+	for f := range fields("manager.go", "type jobView struct {", "\n\t}\n") {
+		if !has[f] && f != "pass_count" && f != "last_pass" { // these two stand for passes, which it has whole
+			t.Errorf("%s is in the state and not in the job's own answer", f)
 		}
 	}
 }
@@ -645,7 +735,7 @@ func TestJobActionsListMatchesAction(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(src)
-	i := strings.Index(s, "func (m *Manager) Action(id, action string, arg string) error {")
+	i := strings.Index(s, "func (m *Manager) Action(id, action string, arg string) (err error) {")
 	end := strings.Index(s[i:], "\n}\n")
 	if i < 0 || end < 0 {
 		t.Fatal("Action not found")

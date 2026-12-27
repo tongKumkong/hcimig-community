@@ -13,15 +13,20 @@ import (
 // page. A person may then put the image back by hand in the platform's
 // console: the cutover would find it (tools.load asks again), but the page
 // went on saying it is missing (a site, 2026-12-08). So the manager asks the
-// platform again, every noToolsEvery, until the cutover, and the note goes
-// when the image is there. Read only; one stream of questions per
+// platform again, every noToolsEvery, until the cutover, and the note goes when
+// the image is there. Where many questions wait for the platform the others come
+// first: once in noToolsRow will do (restTurn). SCP is only asked whether the
+// image is there; HCI is asked to load it. One stream of questions per
 // destination, as for the tools reports.
-var noToolsEvery = 2 * time.Minute
+var (
+	noToolsEvery = 2 * time.Minute
+	noToolsRow   = time.Hour
+)
 
 // noToolsTick: m.mu held; the questions are asked without it.
 func (m *Manager) noToolsTick() {
-	now := time.Now()
-	batch := map[string][]string{}
+	now := m.now()
+	batch, rows := map[string][]string{}, map[string]string{}
 	loaders := map[string]dest.ToolsLoader{}
 	for _, j := range m.Jobs {
 		if j.VM == nil || !j.VM.NoTools || j.State == "done" || j.noToolsAsking || now.Sub(j.noToolsAsked) < noToolsEvery {
@@ -39,17 +44,27 @@ func (m *Manager) noToolsTick() {
 			}
 			loaders[j.Destination] = tl
 		}
+		questions := 1
+		if m.Dests[j.Destination].Driver == "hci" {
+			questions = 2 // the state of the VM, and the order to load the image
+		}
+		rows[j.Destination] = m.restPlat(j)
+		if !m.restTurn(rows[j.Destination], "image "+j.ID, noToolsRow, questions) {
+			continue
+		}
 		j.noToolsAsking, j.noToolsAsked = true, now
 		batch[j.Destination] = append(batch[j.Destination], j.ID)
 	}
 	for d, ids := range batch {
-		go func(tl dest.ToolsLoader, ids []string) {
+		go func(tl dest.ToolsLoader, row string, ids []string) {
 			for _, id := range ids {
 				m.mu.Lock()
 				j := m.Jobs[id]
 				var vm dest.VM
 				if j != nil && j.VM != nil {
 					vm = *j.VM
+				} else {
+					m.restOver(row)
 				}
 				m.mu.Unlock()
 				if vm.ID == "" {
@@ -57,6 +72,7 @@ func (m *Manager) noToolsTick() {
 				}
 				err := tl.LoadTools(&vm)
 				m.mu.Lock()
+				m.restOver(row)
 				if j := m.Jobs[id]; j != nil {
 					j.noToolsAsking = false
 					if err == nil && j.VM != nil && j.VM.NoTools && j.VM.ID == vm.ID {
@@ -69,6 +85,6 @@ func (m *Manager) noToolsTick() {
 				}
 				m.mu.Unlock()
 			}
-		}(loaders[d], ids)
+		}(loaders[d], rows[d], ids)
 	}
 }

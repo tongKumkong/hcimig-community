@@ -12,6 +12,7 @@ import (
 
 	"hcimig/internal/inventory"
 	"hcimig/internal/manager"
+	"hcimig/internal/sockets"
 	"hcimig/internal/trace"
 )
 
@@ -207,8 +208,8 @@ type pausedOff struct {
 }
 
 // offWhilePaused carries out the order that ends the cutover for a source
-// whose pause is parked. In this order: the manager is told, the cards go
-// down, the writes are released, it is written down that the stopped services stay
+// whose pause is parked. In this order: the manager is told, what the programs had
+// opened to other machines is closed, the cards go down, the writes are released, it is written down that the stopped services stay
 // stopped, the cards are kept down by the system's own network service, hcimig
 // removes itself, the machine shuts down.
 // false: no pause was parked, or it could not be used: the caller goes the
@@ -324,7 +325,14 @@ func pausedOffHere(c *mgrClient, st *agentBusy, files *inventory.AgentFiles, src
 			}
 			return err
 		},
-		down: cardsDown,
+		down: func(cards []string) []string {
+			n, again := sockets.HangUp()
+			defer again()
+			if n > 0 {
+				logf("%d connections that programs of this machine had opened to other machines are closed", n)
+			}
+			return cardsDown(cards)
+		},
 		stay: func() error { return servicesStayOff(cmd.Job) },
 		persist: func(then string) error {
 			if !uninstall {

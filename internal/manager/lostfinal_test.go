@@ -353,9 +353,9 @@ func TestAnAnswerDoesNotTakeAGivenUpCopyUp(t *testing.T) {
 	}
 }
 
-// A person stops or pauses a cutover, or asks for a copy instead, while its
-// source is not heard. The final copy that ends there later does not start the
-// new VM, and the source is told to end it when it is heard again.
+// A person stops or pauses a cutover while its source is not heard. The final copy
+// that ends there later does not start the new VM, and the source is told to end it
+// when it is heard again. The same with a copy that is asked for: it waits for the source.
 func TestACutoverThatWasStoppedWhileItsSourceWasAwayStaysStopped(t *testing.T) {
 	for _, over := range []bool{false, true} { // the automatic tries are over
 		for _, do := range []string{"stop", "stop-retry", "pause", "sync"} {
@@ -364,13 +364,13 @@ func TestACutoverThatWasStoppedWhileItsSourceWasAwayStaysStopped(t *testing.T) {
 				a.triesOver()
 			}
 			a.with(func(*Manager) { a.src.LastSeen = time.Now().Add(-time.Hour) })
-			if err := a.m.Action("db", do, ""); err != nil && do != "sync" { // (no copy of a source that is away)
+			if err := a.m.Action("db", do, ""); err != nil { // a copy: it waits for the source
 				t.Errorf("%s, tries over %v: %v", do, over, err)
 			}
 			a.with(func(*Manager) {
 				a.src.LastSeen = time.Now()
 				if l := ordersOf(a.src, "abort"); len(l) != 1 || l[0].Pass != a.j.PassNo {
-					t.Errorf("%s, tries over %v: the source is not told to end the copy: %+v", do, over, a.src.queue)
+					t.Errorf("%s, tries over %v: what the source is told of the copy: %+v", do, over, a.src.queue)
 				}
 			})
 			a.says(Report{Done: true, Result: goodFinal()})
@@ -415,7 +415,10 @@ func TestACutoverThatIsPutOffDoesNotGoOnBefore(t *testing.T) {
 			}
 			a.src.LastSeen = time.Now()
 		})
-		a.do("cutover-at", "off") // no plan to take back: the cutover is not put off
+		// No plan to take back: the cutover is not put off, and that is said.
+		if err := a.m.Action("db", "cutover-at", "off"); err == nil || !has(err, "the cutover has begun") {
+			t.Errorf("lost %v: off: %v", lost, err)
+		}
 		a.with(func(*Manager) {
 			if a.j.RetryAt == nil || lost && a.j.LostPass == 0 {
 				t.Errorf("lost %v: \"no plan\" ended the cutover that runs", lost)
@@ -513,7 +516,7 @@ func TestALateEndOfACopyThatReadASourceAtWork(t *testing.T) {
 			off := a.newVMOnlyAfterSource()
 			a.do("cutover", "")
 			a.away()
-			if st, d := a.state(); !strings.Contains(d, stillOff) {
+			if st, d := a.state(); !strings.Contains(d, srcBackMayWait) {
 				t.Fatalf("not the case that is meant: %s %q", st, d)
 			}
 			if anew {

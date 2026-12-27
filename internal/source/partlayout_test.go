@@ -227,7 +227,17 @@ func TestOutsideVolumes(t *testing.T) {
 		t.Fatalf("%v %s", read, l)
 	}
 	live := mergeExtents(append(append([]transfer.Extent(nil), out...), transfer.Extent{Offset: 8169455616, Length: 300 * mib}))
-	if l := liveAreasLine("PhysicalDrive1", 300*mib, []string{"F:"}, true); !strings.Contains(l, "300.0 MiB of volumes read without a shadow copy (F:) are read where the record") {
+	// Only of those that it names: a volume that is read without a shadow copy because
+	// that was ordered has a line of its own. (The lab, 2026-12-26: "99.0 GiB of volumes
+	// read without a shadow copy (F:)", where F: had 4 and D:, not named, the rest.)
+	fd := []transfer.Extent{{Offset: 16 * mib, Length: 95 << 30}, {Offset: 8169455616, Length: 300 * mib}}
+	if l := liveAreasLine("PhysicalDrive1", fd, []string{"", "F:"}, true); !strings.Contains(l, "300.0 MiB of volumes read without a shadow copy (F:) are read where the record") {
+		t.Fatal(l)
+	}
+	if l := liveAreasLine("PhysicalDrive1", fd, []string{"D:", "F:"}, false); !strings.Contains(l, "95.3 GiB of volumes read without a shadow copy (D:, F:) are read and compared in full") {
+		t.Fatal(l)
+	}
+	if l := liveAreasLine("PhysicalDrive1", fd, []string{"", ""}, true); l != "" {
 		t.Fatal(l)
 	}
 	// What one copy reads of them: where the record named a write (1 MiB
@@ -275,7 +285,7 @@ func TestLiveVolumeWords(t *testing.T) {
 		t.Fatal(why)
 	}
 	l := liveVolumeLine("F:", "FAT32", 300*mib, "PhysicalDrive1", why)
-	if !strings.HasPrefix(l, "volume F: (FAT32, 300.0 MiB) on PhysicalDrive1 is read while Windows runs") || !strings.Contains(l, "read in full at the first copy and then where the record of writes names a write") || !strings.Contains(l, "accept-live yes") {
+	if !strings.HasPrefix(l, "volume F: (FAT32, 300.0 MiB) on PhysicalDrive1 is read while Windows runs") || !strings.HasSuffix(l, "read in full at the first copy and then where the record of writes names a write") {
 		t.Fatal(l)
 	}
 	q := quietLine("PhysicalDrive0", []string{quietVolume("FAT32", 100*mib)}, true)

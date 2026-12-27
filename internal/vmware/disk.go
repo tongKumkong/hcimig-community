@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"hcimig/internal/inventory"
+	"hcimig/internal/trace"
 	"hcimig/internal/transfer"
 )
 
@@ -998,11 +999,11 @@ func (d *Disk) chunkFor(idx, at int64, need bool) *raChunk {
 // took notes a request of n bytes that was answered. Over NFC the sessions
 // are what is tuned, not the requests at once (nfcDisk.read).
 func (d *Disk) took(n int64, took time.Duration) {
-	if d.nfc.Load() != nil || d.s != nil && d.s.eased.Load() != 0 {
+	if d.nfc.Load() != nil || d.s != nil && d.s.easesBy() != 0 {
 		return // a copy that holds back measures itself (vmwait.go)
 	}
 	if changed, now, rate := d.tune.done(n, took, time.Now()); changed {
-		d.c.logf("vmware: disk %q: %d read requests at once now (%.0f MB/s with the number before)", d.info.Name, now+1, rate/1e6)
+		d.c.logf("vmware: disk %q: %d read requests at once now (%s MB/s with the number before)", d.info.Name, now+1, trace.Num(rate/1e6, 0))
 	}
 }
 

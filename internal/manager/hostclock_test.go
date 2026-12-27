@@ -119,20 +119,27 @@ func TestAWrongHostClockHoldsTheFirstCopyOnly(t *testing.T) {
 
 	// The word is not taken when the copy cannot start.
 	m.mu.Lock()
-	rcv := m.Nodes[j.Receiver]
-	seen := rcv.LastSeen
-	rcv.LastSeen = seen.Add(-time.Hour)
+	j.Claimed = &ClaimNote{At: time.Now(), From: "198.51.100.7"}
 	m.mu.Unlock()
 	if err := m.Action(j.ID, "accept-clock", ""); err == nil || j.HostClock == nil || j.HostClock.AcceptedAt != nil {
-		t.Errorf("its new VM is silent: %v, %+v", err, j.HostClock)
+		t.Errorf("another machine claims to be its new VM: %v, %+v", err, j.HostClock)
 	}
+	// It is while the new VM is silent: the copy starts when that is back.
 	m.mu.Lock()
-	rcv.LastSeen = seen
+	rcv := m.Nodes[j.Receiver]
+	j.Claimed, rcv.LastSeen = nil, time.Now().Add(-time.Hour)
 	m.mu.Unlock()
 	if err := m.Action(j.ID, "accept-clock", ""); err != nil {
 		t.Fatal(err)
 	}
 	m.noteCutoverBy(j.ID, "accept-clock", "", "alice")
+	if c := r.ordered(); c != nil || j.SourceWait == nil {
+		t.Fatalf("its new VM is silent: %+v, %s", c, j.Detail)
+	}
+	m.mu.Lock()
+	rcv.LastSeen = time.Now()
+	m.mu.Unlock()
+	m.schedulerTick()
 	c := r.ordered()
 	if c == nil || c.AskClock || j.State != "syncing" || j.HostClock == nil || j.HostClock.AcceptedAt == nil || j.HostClock.AcceptedBy != "alice" {
 		t.Fatalf("after the word: %+v, %s, %+v", c, j.State, j.HostClock)

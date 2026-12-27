@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // hcimig ctl notify / hooks through ctlMain against a fake manager: what
@@ -77,11 +78,21 @@ func TestCtlNotifyAndHooksSendTheRightBody(t *testing.T) {
 	if d["kind"] != "email" || d["host"] != "relay.example.invalid" || d["password"] != "smtp-pass-word" || len(d["to"].([]interface{})) != 2 || d["port"] != nil || d["tls"] != nil {
 		t.Fatalf("add-email sent %v", d)
 	}
+	run("notify", "add-line", "--name", "night shift", "--line-token-file", file("line", "tok/EN+of-the-channel="), "--to", "U0123456789abcdef0123456789abcdef,Cfedcba9876543210fedcba9876543210")
+	d, _ = take("POST /api/notifications")["destination"].(map[string]interface{})
+	if d["kind"] != "line" || d["token"] != "tok/EN+of-the-channel=" || len(d["to"].([]interface{})) != 2 || d["events"] != nil {
+		t.Fatalf("add-line sent %v", d)
+	}
 	// Changing one sends only what was given, by its id.
 	run("notify", "set", "ops chat", "--off", "--events", "")
 	d, _ = take("POST /api/notifications")["destination"].(map[string]interface{})
 	if d["id"] != "nd1" || d["off"] != true || d["url"] != nil || d["name"] != nil || len(d["events"].([]interface{})) != 0 {
 		t.Fatalf("set sent %v", d)
+	}
+	for want, events := range map[string][]interface{}{"everything": {}, "everything ": {"problem", "cutover-start"}, "problem": {"problem"}} {
+		if got := tellsOf(map[string]interface{}{"events": events}, []string{"problem", "cutover-start"}); got != strings.TrimSpace(want) {
+			t.Fatalf("%v is said as %q", events, got)
+		}
 	}
 	run("notify", "limits", "--per-hour", "12")
 	if s, _ := take("POST /api/notifications")["settings"].(map[string]interface{}); len(s) != 1 || s["per_hour"] != float64(12) {
@@ -114,5 +125,34 @@ func TestCtlNotifyAndHooksSendTheRightBody(t *testing.T) {
 		if !strings.Contains(all, want) {
 			t.Fatalf("no call %q among:\n%s", want, all)
 		}
+	}
+}
+
+// Of LINE it is said what is known: that it took the test, and its own count of the month, as long as
+// that month lasts.
+func TestCtlNotifyOnLINE(t *testing.T) {
+	d := map[string]interface{}{"name": "night shift", "kind": "line", "to": []interface{}{"U0123456789abcdef0123456789abcdef"}}
+	if s := testReached(d); !strings.HasPrefix(s, "LINE took the test message for night shift. ") || !strings.Contains(s, "add the account as a friend") {
+		t.Error(s)
+	}
+	d["to"] = []interface{}{"Cfedcba9876543210fedcba9876543210"}
+	if s := testReached(d); s != "the test message reached night shift" {
+		t.Error(s)
+	}
+	if s := lineMonth(d); s != "" {
+		t.Error(s)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	d["month"] = map[string]interface{}{"at": now, "used": 41.0, "limit": 300.0}
+	if s := lineMonth(d); s != "; LINE counts 41 of 300 messages this month" {
+		t.Error(s)
+	}
+	d["month"] = map[string]interface{}{"at": now, "used": 41.0, "limit": nil}
+	if s := lineMonth(d); s != "; LINE counts 41 messages this month" {
+		t.Error(s)
+	}
+	d["month"] = map[string]interface{}{"at": "2026-01-31T10:00:00Z", "used": 300.0, "limit": 300.0}
+	if s := lineMonth(d); s != "" {
+		t.Error("the count of another month: " + s)
 	}
 }

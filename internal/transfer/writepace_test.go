@@ -43,6 +43,8 @@ func TestPaceComparesWrites(t *testing.T) {
 		{"fewer were written just now", paceFlow{secs: 1, writes: 42, took: ms(4)}, paceFlow{secs: 1, writes: 59, took: ms(1.7)}, 1.37, ms(6.3)},
 		{"each a little longer", paceFlow{secs: 1, writes: 200, took: ms(6)}, paceFlow{secs: 1, writes: 200, took: ms(1.7)}, 0, 0},
 		{"each far longer", paceFlow{secs: 1, writes: 200, took: ms(14)}, paceFlow{secs: 1, writes: 200, took: ms(2)}, 7, ms(12)},
+		{"fewer than half come, each not much longer than a small read may wait", paceFlow{secs: 1, writes: 160, took: ms(5.9)}, paceFlow{secs: 1, writes: 500, took: ms(1.9)}, 3.1, ms(4.2)},
+		{"fewer than half on a quick disk", paceFlow{secs: 1, writes: 400, took: ms(2.4)}, paceFlow{secs: 1, writes: 2000, took: ms(0.4)}, 0, 0},
 		{"none is done beside the copy", paceFlow{secs: 2, waiting: true}, paceFlow{secs: 0.25, writes: 10, took: ms(500)}, 80, ms(1975)},
 	} {
 		x, more := heldUp(c.on, c.off, ms(5))
@@ -55,6 +57,12 @@ func TestPaceComparesWrites(t *testing.T) {
 	f := paceFlowOf(paceLoad{timed: true, at: at, writes: 10, writeMS: 1<<32 - 100}, paceLoad{timed: true, at: at.Add(2 * time.Second), writes: 20, writeMS: 50, waiting: 3})
 	if f != (paceFlow{secs: 2, writes: 10, took: 15 * time.Millisecond, waiting: true}) {
 		t.Errorf("%+v", f)
+	}
+	// So does its count of the writes, on Windows and on Linux with 32 bits: that look
+	// says nothing.
+	f = paceFlowOf(paceLoad{timed: true, at: at, writes: 1<<32 - 5}, paceLoad{timed: true, at: at.Add(2 * time.Second), writes: 5})
+	if f != (paceFlow{}) {
+		t.Errorf("more writes than there can be: %+v", f)
 	}
 }
 
@@ -85,9 +93,9 @@ func TestPaceGivesWritesTime(t *testing.T) {
 			}
 			was := g.level
 			if x >= paceHeldUp {
-				g.held(x >= paceHeldFar, at, tm)
+				g.held(x >= paceHeldFar, 100, at, tm)
 			} else {
-				g.fine(at, tm, 0)
+				g.fine(100, at, tm, 0)
 			}
 			if gap *= 2; gap > tm.look {
 				gap = tm.look
@@ -107,7 +115,7 @@ func TestPaceGivesWritesTime(t *testing.T) {
 		}
 		for i := 0; i < 100 && (g.level > 0 || g.trial); i++ {
 			at = at.Add(5 * time.Second)
-			g.fine(at, tm, 0)
+			g.fine(100, at, tm, 0)
 		}
 		if g.level != 0 {
 			t.Errorf("%s: level %d when nothing holds the writes up any more", c.name, g.level)
@@ -187,6 +195,166 @@ func TestPaceHeedsWrites(t *testing.T) {
 	}
 	if level := see(1, 5, usual); level != 2 || paceSteps[p.c.step].reads != 1 {
 		t.Errorf("far too slow: level %d, %d reads at once", level, paceSteps[p.c.step].reads)
+	}
+}
+
+// So many comparisons have to say that the writes are held up: two, and three where few
+// writes are done in a pause, which may have come together by chance.
+func TestPaceComparesOnceMoreWhereFewAreWritten(t *testing.T) {
+	quickPace(t)
+	paceEvery.first, paceEvery.watch, paceEvery.watchMost, paceEvery.blink = time.Hour, 40*time.Millisecond, 80*time.Millisecond, time.Millisecond
+	paceEvery.look, paceEvery.keepLevel, paceEvery.keepMost = time.Hour, time.Hour, time.Hour
+	for _, c := range []struct {
+		name   string
+		pauses []uint64 // so many writes are done in each, and none beside the copy
+		held   bool
+	}{
+		{"none", []uint64{0}, false},
+		{"few, by chance", []uint64{8, 8, 0}, false},
+		{"few, each time", []uint64{8, 8, 8}, true},
+		{"many, by chance", []uint64{40, 0}, false},
+		{"many", []uint64{40, 40}, true},
+	} {
+		var p *ReadPace
+		var pause time.Time
+		var l DiskLoad
+		n, first := 0, false
+		d := &sharedDisk{load: func() (DiskLoad, bool) {
+			p.mu.Lock()
+			at := p.seen // the copy has stood still since then
+			p.mu.Unlock()
+			if first = at != pause; first {
+				pause, n = at, n+1
+			} else if l.Waiting = 0; n <= len(c.pauses) && c.pauses[n-1] > 0 {
+				l.Writes += c.pauses[n-1]
+				c.pauses[n-1] = 0
+			}
+			return l, true
+		}}
+		l.Timed = true
+		p = newReadPace(PaceConfig{Disk: d, Size: 1 << 40, Start: 1, Yield: true})
+		p.held = false
+		p.wrote, p.marks = time.Now(), []paceLoad{{timed: true, at: time.Now().Add(-time.Second)}}
+		want := len(c.pauses)
+		p.look()
+		if held := p.g.level > 0; n != want || held != c.held {
+			t.Errorf("%s: held up %v after %d comparisons, want %v after %d", c.name, held, n, c.held, want)
+		}
+	}
+	few, many := paceFlow{secs: 0.25, writes: 11, took: 3 * time.Millisecond}, paceFlow{secs: 0.25, writes: 12, took: 3 * time.Millisecond}
+	slow := paceFlow{secs: 1, writes: 7, took: 140 * time.Millisecond, waiting: true}
+	for i, c := range []struct {
+		n    int
+		x    float64
+		off  paceFlow
+		want bool
+	}{
+		{1, 1.4, many, false}, {1, 1.6, many, true}, {2, 1.6, many, false},
+		{2, 1.6, few, true}, {2, 1.4, few, false}, {3, 9, few, false},
+		{1, 1.3, slow, true}, {1, 1.2, slow, false}, {2, 9, slow, false},
+	} {
+		if got := askAgain(c.n, c.x, c.off); got != c.want {
+			t.Errorf("%d. %.1f times after %d comparisons, %.0f writes: another one %v, want %v", i+1, c.x, c.n, c.off.writes, got, c.want)
+		}
+		// A look at the writes to all disks asks as often while one is read, and three times beside several.
+		s := &sideLook{rounds: c.n, sideHeld: sideHeld{x: c.x, off: c.off}}
+		if s.sure(1) == c.want || s.sure(2) != (c.n == 3) {
+			t.Errorf("%d. sure after %d comparisons: %v beside one disk, %v beside two", i+1, c.n, s.sure(1), s.sure(2))
+		}
+	}
+}
+
+// What was found of a program holds while it writes as much as then. When it ends, or
+// writes half as much by itself, the copy stands still for less from the second look on, and
+// not only a minute after its last try. A program that goes on as before is left in peace
+// for that minute: what one look finds is not what it writes.
+func TestPaceTriesLessWhenLessIsWritten(t *testing.T) {
+	type look struct{ beside, without float64 } // so many writes a second come
+	as, held := look{100, 100}, look{25, 60}
+	for _, c := range []struct {
+		name  string
+		looks []look // once they are not held up any more; the last goes on
+		soon  int    // the copy takes no more breaks two looks after this one; 0: it keeps to them
+	}{
+		{"it ends at once", []look{{0, 0}}, 1},
+		{"it ends", []look{as, as, as, {0, 0}}, 4},
+		{"half as many", []look{as, as, as, {50, 50}}, 4},
+		{"it goes on", []look{as}, 0},
+		{"it goes on, and at first there is what had piled up", []look{{200, 330}, as}, 0},
+		{"four fifths", []look{as, as, {80, 80}}, 0},
+		{"one look finds few by chance", []look{as, as, {30, 30}, as, {30, 30}, as}, 0},
+		{"two pauses find few by chance", []look{as, as, {100, 40}, {100, 40}, as}, 0},
+		{"half as many, and still held up with shorter breaks", []look{as, as, {50, 50}, {50, 50}, held, {50, 50}}, 0},
+	} {
+		p := newReadPace(PaceConfig{Disk: &sharedDisk{}, Size: 1 << 30, Start: 1, Yield: true})
+		p.held = false
+		now := time.Now()
+		see := func(l look) {
+			on, off := paceFlow{secs: 1, writes: l.beside, took: 3 * time.Millisecond}, paceFlow{secs: 0.25, writes: l.without / 4, took: 3 * time.Millisecond}
+			x, more := heldUp(on, off, 0)
+			if say := p.heed(now, 250*time.Millisecond, x, more, on, off); say != nil {
+				say()
+			}
+			now = p.nextLook
+		}
+		for i := 0; i < 2; i++ {
+			see(look{100, 330})
+		}
+		if p.g.level != 2 {
+			t.Fatalf("%s: level %d at first", c.name, p.g.level)
+		}
+		p.g.keep = p.tm.keepMost // tries with less have failed
+		from, n := now, 0
+		for ; p.g.level > 0 && n < 50; n++ {
+			i := n
+			if i >= len(c.looks) {
+				i = len(c.looks) - 1
+			}
+			if n+1 == c.soon {
+				from = now
+			}
+			see(c.looks[i])
+		}
+		if took := now.Sub(from); c.soon > 0 && (n != c.soon+2 || took != 3*p.tm.first) || c.soon == 0 && took < p.tm.keepMost {
+			t.Errorf("%s: no more breaks after %d looks, %v later", c.name, n, took)
+		}
+	}
+}
+
+// The program that wrote has ended, and another one goes on reading. Nobody asks for the
+// writes then, and the copy stood still for nobody for as long as somebody read.
+func TestPaceStandsStillForNobodyWhoReads(t *testing.T) {
+	p := newReadPace(PaceConfig{Disk: &sharedDisk{}, Size: 1 << 40, Start: 1, Yield: true})
+	now := time.Now()
+	p.last = paceLoad{ok: true, timed: true, at: now}
+	second := func(writes uint64) {
+		now = now.Add(time.Second)
+		p.load = p.last
+		p.load.at, p.load.bytes, p.load.writes = now, p.load.bytes+1<<20, p.load.writes+writes
+		p.reads, p.bytes = 100, 100<<20
+		p.judge(now)
+	}
+	second(100)
+	p.g.level, p.c.stands = 2, paceBreaks[2]
+	for i := 0; i < 20; i++ {
+		second(0)
+	}
+	if p.g.level != 2 {
+		t.Errorf("level %d while it may just rest", p.g.level)
+	}
+	for i := 0; i < 20; i++ {
+		second(0)
+	}
+	if p.g.level != 0 || p.c.stands != 0 || !p.c.others {
+		t.Errorf("level %d, %.0f times as long as it reads, 40 s after the last write; somebody at work: %v", p.g.level, p.c.stands, p.c.others)
+	}
+	// One that writes a little now and then is there.
+	p.g.level, p.c.stands = 2, paceBreaks[2]
+	for i := 0; i < 100; i++ {
+		second(uint64(1 - (i%25+24)/25))
+	}
+	if p.g.level != 2 {
+		t.Errorf("level %d while somebody writes every 25 s", p.g.level)
 	}
 }
 

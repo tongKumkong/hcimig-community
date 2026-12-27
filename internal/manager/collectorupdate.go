@@ -66,6 +66,9 @@ type CollectorUpdate struct {
 
 // Options are the operator's switches in Settings.
 type Options struct {
+	// Own: the name by which machines call this manager, or the card (addresses.go;
+	// default: by the IP of its first card).
+	Own *ownSet `json:"own,omitempty"`
 	// NoCollectorAutoUpdate: collectors are updated only when someone asks
 	// (default: by themselves when idle).
 	NoCollectorAutoUpdate bool `json:"no_collector_auto_update,omitempty"`
@@ -76,6 +79,9 @@ type Options struct {
 	// typed again after every restart (default: kept on the data disk, see
 	// vault.go).
 	ForgetSignins bool `json:"forget_signins,omitempty"`
+	// SecondFactorMust: who may order something needs a second factor to sign in
+	// (secondfactor.go), from their next sign-in.
+	SecondFactorMust bool `json:"second_factor_must,omitempty"`
 	// NoChangeTracking: changed-block tracking is not switched on on VMware
 	// source VMs. Default: it is (a setting of the VM that backup products
 	// switch on too), so that a later copy of a running VM, and its
@@ -89,6 +95,10 @@ type Options struct {
 	// is trusted: off | checked | trusted; absent: the default (trusted when
 	// the record is proven on real systems, else checked). trust.go.
 	ChangeRecord map[string]string `json:"change_record,omitempty"`
+	// WindowsLiveCopies: copies of a Windows machine with the agent are read
+	// while Windows runs, without shadow copies, where the record of its writes
+	// is trusted (readlive.go). Default off: every copy makes a shadow copy set.
+	WindowsLiveCopies bool `json:"windows_live_copies,omitempty"`
 	// NoGuestTools: the destination platform's guest tools are not
 	// installed in the migrated system (default: they install themselves
 	// at its first start).
@@ -152,10 +162,16 @@ type Options struct {
 	// (reportmore.go).
 	ReportCustomer string `json:"report_customer,omitempty"`
 	ReportLogo     string `json:"report_logo,omitempty"`
+	// ReportPaper: what else stands on every report (reportpaper.go).
+	ReportPaper ReportPaper `json:"report_paper"`
 	// CarryTags: after a hand-over to SCP the source VM's tags are put on
 	// the new VM as SCP tags (handoff.go, scp.AddTags). Default off: the
 	// calls are from SCP's document and were never run on a real SCP.
 	CarryTags bool `json:"carry_tags,omitempty"`
+	// Times: how fast copies go, and when, for all of them together; SiteTimes:
+	// for those of the agents that report from one place (timesfor.go).
+	Times     *Times            `json:"times,omitempty"`
+	SiteTimes map[string]*Times `json:"site_times,omitempty"`
 }
 
 // versionOlder says whether build version a is older than b. Versions are
@@ -887,6 +903,7 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			CollectorAutoUpdate *bool `json:"collector_auto_update"`
 			AgentAutoUpdate     *bool `json:"agent_auto_update"`
 			KeepSignins         *bool `json:"keep_signins"`
+			SecondFactorMust    *bool `json:"second_factor_required"`
 			SkipUnused          *bool `json:"skip_unused"`
 			TrackChanges        *bool `json:"track_changes"`
 			// ChangeRecord: kind -> off | checked | trusted | default.
@@ -898,6 +915,7 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			AnswerLook       *bool             `json:"answer_look"`
 			CheckTellMinutes *int              `json:"check_tell_minutes"`
 			CarryTags        *bool             `json:"carry_tags"`
+			WindowsLive      *bool             `json:"windows_live_copies"`
 			CopiesPerHost    *int              `json:"copies_per_host"`
 			CopiesPerHostMax *int              `json:"copies_per_host_max"`
 			// Ceilings (0 = default).
@@ -938,6 +956,20 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			[]*int{in.SourceFreePct, in.SourceFreeGiB}); err != nil {
 			fail(w, 400, err)
 			return
+		}
+		if in.SecondFactorMust != nil {
+			a := acctOf(r)
+			m.mu.Lock()
+			// Not before it is known to work here, for the one who asks for it. (The
+			// admin token has none: a program.)
+			if *in.SecondFactorMust && *m.factorOf(a) == nil && (a != nil || m.validSession(sessionOf(r))) {
+				m.mu.Unlock()
+				fail(w, 409, errors.New("second_factor_required: set up the second factor of your own sign-in first, so that it is known to work before everybody needs one"))
+				return
+			}
+			m.Options.SecondFactorMust = *in.SecondFactorMust
+			m.save()
+			m.mu.Unlock()
 		}
 		if in.AgentAutoUpdate != nil {
 			m.mu.Lock()
@@ -1099,6 +1131,14 @@ func (m *Manager) hOptions(w http.ResponseWriter, r *http.Request) {
 			m.tr.Event(trace.Info, "api", fmt.Sprintf("putting a source VM's tags on its new VM in SCP switched %s", map[bool]string{true: "on", false: "off"}[*in.CarryTags]),
 				trace.F{"carry_tags": *in.CarryTags})
 		}
+		if in.WindowsLive != nil {
+			m.mu.Lock()
+			m.Options.WindowsLiveCopies = *in.WindowsLive
+			m.save()
+			m.mu.Unlock()
+			m.tr.Event(trace.Info, "api", fmt.Sprintf("reading the copies between of Windows machines while Windows runs, without shadow copies, switched %s", map[bool]string{true: "on", false: "off"}[*in.WindowsLive]),
+				trace.F{"windows_live_copies": *in.WindowsLive})
+		}
 		if in.TimeZone != nil {
 			tz := strings.TrimSpace(*in.TimeZone)
 			if tz != "" && zoneOf(tz) == nil {
@@ -1137,6 +1177,18 @@ func (m *Manager) optionsView() map[string]interface{} {
 		// Sent only when on (the default is off): the state every console
 		// reads at sign-in is at its size budget.
 		out["carry_tags"] = true
+	}
+	if m.Options.WindowsLiveCopies {
+		out["windows_live_copies"] = true // the same
+	}
+	if m.Options.SecondFactorMust {
+		out["second_factor_required"] = true // the same
+	}
+	if m.Options.Times != nil {
+		out["times"] = m.Options.Times
+	}
+	if len(m.Options.SiteTimes) > 0 {
+		out["site_times"] = m.Options.SiteTimes
 	}
 	return out
 }

@@ -48,6 +48,12 @@ class Fragment extends Node { constructor(doc) { super(doc); this.nodeType = 11;
 function matches(el, sel) {
   return sel.split(',').some((s) => {
     s = s.trim();
+    const in2 = /^(.+) ([^ \]]+|[^ ]*\[[^\]]*\])$/.exec(s); // "A B": a B somewhere within an A
+    if (in2) {
+      if (!matches(el, in2[2])) return false;
+      for (let x = el.parentNode; x && x.tagName; x = x.parentNode) if (matches(x, in2[1])) return true;
+      return false;
+    }
     const m = /^([a-zA-Z0-9]*)((?:\.[\w-]+)*)((?:\[[^\]]+\])*)$/.exec(s);
     if (!m) throw new Error('fakedom: unsupported selector ' + s);
     if (m[1] && el.tagName !== m[1].toUpperCase()) return false;

@@ -69,7 +69,7 @@ grep -q '^#   adapt=0 ' "$FIN" && ok "the option is in the script's list" || fai
 n=$(grep -c 'as_is_skip \(linux\|windows\)' "$FIN"); [ "$n" -ge 3 ] && ok "all three places of the walk ask first ($n)" || fail "walk places that ask: $n"
 awk '/^fix_esp\(\)/{f=1} END{exit !f}' "$FIN" && grep -q 'mark uefi skip "left as it is (adapt=0)"' "$FIN" && ok "the boot entry step is behind it" || fail "uefi step"
 # In the two functions that change a system, nothing is written before the switch is asked.
-awk '/^fix_linux_root\(\)/{f=1} f&&/ADAPT/{print "asked"; exit} f&&/(rebuild_initramfs|fix_device_names|fix_nics|tools_firstboot_linux|plain_md_conf)/{print "changed-first"; exit}' "$FIN" | grep -qx asked && ok "Linux: asked before anything is changed" || fail "Linux: a change comes before the switch"
-awk '/^fix_windows\(\)/{f=1} f&&/ADAPT/{print "asked"; exit} f&&/(hcimig-bak|hive_|win_put|win_virtio|tools_firstboot_windows)/{print "changed-first"; exit}' "$FIN" | grep -qx asked && ok "Windows: asked before anything is changed" || fail "Windows: a change comes before the switch"
+awk '/^fix_linux_root\(\)/{f=1} f&&/ADAPT/{print "asked"; exit} f&&/(linux_ramdisks|fix_device_names|fix_nics|tools_firstboot_linux|plain_md_conf)/{print "changed-first"; exit}' "$FIN" | grep -qx asked && ok "Linux: asked before anything is changed" || fail "Linux: a change comes before the switch"
+awk '/^fix_windows\(\)/{f=1} f&&/ADAPT/{print "asked"; exit} f&&/(hcimig-bak|hive_settle|hive_merge|hive_put|soft_write|win_put|win_virtio|tools_firstboot_windows)/{print "changed-first"; exit}' "$FIN" | grep -qx asked && ok "Windows: asked before anything is changed" || fail "Windows: a change comes before the switch"
 
 [ "$FAILS" = 0 ] && echo PASS || { echo "FAILED: $FAILS"; exit 1; }

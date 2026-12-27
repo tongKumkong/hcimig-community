@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 
 	"hcimig/internal/dest"
 	"hcimig/internal/inventory"
+	"hcimig/internal/platform"
 	"hcimig/internal/trace"
 )
 
@@ -174,8 +176,11 @@ func reportPageOf(t *testing.T, m *Manager, query string) string {
 	if w.Code != 200 {
 		t.Fatalf("%s: %d %s", query, w.Code, w.Body.String())
 	}
-	return w.Body.String()
+	return wholeName.ReplaceAllString(w.Body.String(), "$1")
 }
+
+// wholeName: a name that is kept on one line (namesHTML); the tests read the words.
+var wholeName = regexp.MustCompile(`<span class="nm">([^<]*)</span>`)
 
 // What one machine's page says, state by state: the verdict, what needs a
 // person, and what each statement rests on.
@@ -191,14 +196,14 @@ func TestReportPageSaysWhatEachStateIs(t *testing.T) {
 		"sql": {resLook, "bad", []string{"Needs a look", "Set the IP addresses of the new VM&#39;s network cards", "192.0.2.149/25", "MAC fe:fc:fe:3a:10:99",
 			"The system reported 1 of 2 cards set", "ordered by somchai", "Downtime", "nobody answered", "SQL Server", "finance-erp · Tier 1", "wave7.csv",
 			"lowest seen 412 GiB free", "It was shut down before the final copy", "Do yourself what the hook after the cutover does", "could not be told (3 tries)",
-			"Ask the application team to confirm that SQL Server", "PROD-A", "vm-1041", "vc-bkk.example.internal", "Same IP address", "Not reported",
+			"Let the people who use this one try it: SQL Server", "PROD-A", "vm-1041", "vc-bkk.example.internal", "Same IP address", "Not reported",
 			"hcimig does not test applications", "Looked through by", "community-supported tool, not a Sangfor product", "a record, not a guarantee"},
 			[]string{`class="verdict ok"`, "SECRET-sql", "addr-probe="}},
 		"app": {resChecked, "ok", []string{"the check after the cutover found its system up", "192.0.2.22 answered the manager", "2 of 2 disks are online", "Nothing needs you now"},
 			[]string{`class="need bad"`, `class="need warn"`, `class="check bad"`}},
 		"rpt": {resPending, "warn", []string{"Not checked yet", "Nothing has confirmed yet that its new system is up", "The record has no check after the cutover for this machine", "Check that the new system is up",
 			"Pool-A · finance · erp", "done: the VM is in its tenant"}, []string{`class="verdict ok"`, `class="need bad"`}},
-		"win": {resPending, "warn", []string{"the new system has not reported yet", "The source said it stopped: SQLSERVERAGENT, MSSQLSERVER", "Still stopped on the source, as chosen: SQLSERVERAGENT, MSSQLSERVER. The new VM starts them by itself",
+		"win": {resPending, "warn", []string{"The new system has not reported yet", "The source said it stopped: SQLSERVERAGENT, MSSQLSERVER", "Still stopped on the source, as chosen: SQLSERVERAGENT, MSSQLSERVER. The new VM starts them by itself",
 			"2 writer(s) took part", "Taken off the network (its cards), as chosen", "The check after the cutover did not look at this"},
 			[]string{`class="verdict ok"`}},
 		"dc": {resLook, "bad", []string{"It is a domain controller: the source was off before the final copy", "a person chose to cut over that way", "Check what this machine&#39;s role needs on the new VM",
@@ -224,6 +229,15 @@ func TestReportPageSaysWhatEachStateIs(t *testing.T) {
 		for _, s := range x.never {
 			if strings.Contains(h, s) {
 				t.Errorf("%s: the page has %q", id, s)
+			}
+		}
+		// What to do is the title of a point: the line below it says why, and not that again.
+		if _, need, ok := strings.Cut(h, "What needs you"); ok {
+			need, _, _ = strings.Cut(need, "From and to")
+			for _, s := range []string{"do yourself what that hook does", "before-start: refused", "what this role needs"} {
+				if strings.Contains(need, s) {
+					t.Errorf("%s: a point says twice what to do: %q", id, s)
+				}
 			}
 		}
 		m.mu.Lock()
@@ -257,6 +271,45 @@ func TestReportPageSaysWhatEachStateIs(t *testing.T) {
 	m.reportTrails([]*reportMachine{r})
 	if !r.sourceOffAt().IsZero() || strings.Contains(reportPageOf(t, m, "job=app"), "Downtime") {
 		t.Error("app: a time without the machine is given although nothing says the source went off first")
+	}
+}
+
+// A machine whose next try starts by itself (here: its source's storage was
+// short of free space) waits in the list of machines and needs nobody. Its
+// report said that it had failed, and asked a person to start it again.
+func TestReportOfAMachineThatTriesAgainByItself(t *testing.T) {
+	m := pageFixture(t)
+	m.mu.Lock()
+	j := m.Jobs["file"]
+	at := time.Now().Add(15 * time.Minute)
+	j.RetryAt, j.RetryNo, j.RetryMax, j.RetryWhy = &at, 1, 6, retryWhySpace
+	j.FailedStep, j.Detail = "source.space", spaceWaits+" (1 of 6)"
+	m.mu.Unlock()
+	for _, lang := range []string{"en", "th"} {
+		w := reportWords[lang]
+		one, all := reportPageOf(t, m, "job=file&lang="+lang), reportPageOf(t, m, "lang="+lang)
+		if !strings.Contains(one, `class="verdict none"`) || !strings.Contains(one, w["p.v.open"]) || strings.Contains(one, `class="need bad"`) || strings.Contains(one, w["p.v.failed"]) {
+			t.Errorf("%s: its page does not say that it is only not cut over yet", lang)
+		}
+		for name, h := range map[string]string{"its page": one, "the report of all": all} {
+			if w["st.waits"] == "" || !strings.Contains(h, w["st.waits"]) || strings.Contains(h, w["p.need.failed"]) || strings.Contains(h, w["p.res.failed"]) {
+				t.Errorf("%s: %s does not say that it goes on by itself, or asks a person to start it again", lang, name)
+			}
+		}
+	}
+	// Its source does not report: that is for a person, as in the list.
+	m.mu.Lock()
+	m.Nodes[j.SourceNode].LastSeen = time.Now().Add(-time.Hour)
+	m.mu.Unlock()
+	if h := reportPageOf(t, m, "job=file"); !strings.Contains(h, `class="need bad"`) || !strings.Contains(h, reportWords["en"]["p.need.problem"]) {
+		t.Error("the source does not report, and the page says nothing of it")
+	}
+	// The last try is over.
+	m.mu.Lock()
+	m.Nodes[j.SourceNode].LastSeen, j.RetryAt = time.Now(), nil
+	m.mu.Unlock()
+	if h := reportPageOf(t, m, "job=file"); !strings.Contains(h, "Not finished: failed") || !strings.Contains(h, "Find why it failed and start it again") {
+		t.Error("given up, and the page does not say so")
 	}
 }
 
@@ -339,6 +392,9 @@ func TestReportHoldsNoExternalResource(t *testing.T) {
 		}
 	}
 	th := reportPageOf(t, m, "job=sql&lang=th")
+	if why := reportWords["th"]["p.rec.lang"]; why == "" || !strings.Contains(th, why) || strings.Contains(reportPageOf(t, m, "job=sql&lang=en"), `<p class="sub"></p>`) {
+		t.Error("a Thai reader is not told why the record is in English, or an English one gets an empty line")
+	}
 	for _, s := range []string{"ตรวจแล้ว", "ต้องให้คนตรวจ", "ไม่ใช่ผลิตภัณฑ์ของ Sangfor", "สิ่งที่ต้องทำ", "ตั้ง IP ของการ์ดเครือข่ายบน VM ใหม่", "line-height:1.75", "ถามหา IP บนเครือข่ายของ VM ใหม่ก่อนเปิด: ไม่มีเครื่องใดตอบ"} {
 		if !strings.Contains(th, s) {
 			t.Errorf("the Thai page lacks %q", s)
@@ -351,13 +407,64 @@ func TestReportHoldsNoExternalResource(t *testing.T) {
 	}
 }
 
+// What holds up a machine is said in the report's language: every cause that the list of
+// machines knows, with the names that belong to it. English is causeText itself.
+func TestReportCausesInBothLanguages(t *testing.T) {
+	causes := []string{"other-manager:mgr-b", "collector-offline:col-1", "manager-moved:192.0.2.5", "sites-offline:4", "source-offline:local", "source-offline:host-9", causeSetBack, "receiver-offline:manual", "receiver-offline:hci-1",
+		"connection-locked:vc-1", "destination-blocked:hci-1", "destination-full:hci-1", "vm-late:hci-1", "handover:admin", "handover:finance",
+		"retrying:source.snapshot", "retrying:pass.done", "failed:power.dest-on", "failed:pass.done", "vm-claimed:192.0.2.7", "vm-new-address:192.0.2.7", "source-elsewhere:192.0.2.7",
+		"agent-service", "check-look", "source-off", "source-put-back", "went-back", causePlanHeld, causeNotThrough, "pass-session-ended"}
+	for _, w := range []*retryWait{spaceWait, heldWait, goneWait, silentWait, recordWait, movedWait, awayWait} {
+		causes = append(causes, "retrying:"+w.step)
+	}
+	for _, s := range []string{"address.look", "finalize.starts", "hook.before-start", "power.source-off", stepSvcStay, stepClock} {
+		causes = append(causes, "failed:"+s)
+	}
+	// A sentence more in causeText needs its line above and its Thai.
+	src, err := os.ReadFile("machines.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := string(src[bytes.Index(src, []byte("\nfunc causeText(")):])
+	if n := strings.Count(f[:strings.Index(f, "\n}\n")], "return ") - 1; n != len(causes) {
+		t.Errorf("causeText has %d sentences, this test knows %d", n, len(causes))
+	}
+	thai := regexp.MustCompile(`[\x{0E00}-\x{0E7F}]`)
+	for _, k := range causes {
+		en, th := reportCtx{w: reportWords["en"]}.causeSaid(k), reportCtx{w: reportWords["th"]}.causeSaid(k)
+		if en != causeText(k) || en == k {
+			t.Errorf("%s in English: %q", k, en)
+		}
+		if th == en || !thai.MatchString(th) || strings.ContainsAny(th, "{}") {
+			t.Errorf("%s in Thai: %q", k, th)
+		}
+		for _, v := range causeParts(k).Args {
+			if v != "manual" && !strings.Contains(v, ".") && !strings.Contains(th, v) {
+				t.Errorf("%s in Thai lacks %q: %q", k, v, th)
+			}
+		}
+		if strings.Contains(th, "manual") {
+			t.Errorf("%s in Thai: %q", k, th)
+		}
+	}
+}
+
 // A report of several machines: the first page is the sign-off, then one
 // line per machine with those that need a person first, then a page for
 // each machine that is not closed; full=1 gives every machine its page.
 func TestReportOfAWave(t *testing.T) {
 	m := pageFixture(t)
 	h := reportPageOf(t, m, "wave=W07+Finance&tz=420")
-	for _, s := range []string{"W07 Finance", "10 of 11 still open", "6 of 11 machines are cut over.", "2 need a look, 3 are not checked yet, 5 are not finished.",
+	plain := func(h string) string { return strings.Join(strings.Fields(tagsOf.ReplaceAllString(h, " ")), " ") }
+	for _, s := range []string{"1 Migrated and checked", "3 Not checked yet", "2 Needs a look", "5 Not finished", "Cutovers ran 21:10 to 22:58 2026-12-12 Cutover per machine"} {
+		if n := strings.Count(plain(h), s); n != 1 {
+			t.Errorf("the numbers of the wave's report: %q %d times", s, n)
+		}
+	}
+	if s := plain(reportPageOf(t, m, "wave=W07+Finance&tz=540")); !strings.Contains(s, "Cutovers ran 2026-12-12 to 2026-12-13 2026-12-12 23:10 to 2026-12-13 00:58 Cutover") {
+		t.Errorf("cutovers that ran past midnight: %.900s", s)
+	}
+	for _, s := range []string{"W07 Finance", "10 of 11 still open", "6 of 11 machines are cut over.",
 		"What needs a person", "Set the IP addresses of the new VM&#39;s network cards", "Check that the new system is up", "fin-rpt02 · fin-old01 · fin-arch01",
 		"Looked through by", "For the owner of the machines", "All 11 machines", "Application groups", "<b>finance-erp</b>", "SCP · finance",
 		"Cutover per machine", "8<small> min </small>26<small> s</small>", "SQL Server", "domain controller (1)", "community-supported tool, not a Sangfor product"} {
@@ -377,7 +484,8 @@ func TestReportOfAWave(t *testing.T) {
 		t.Errorf("order of the list: sql %d dc %d rpt %d gw %d app %d test %d", pos("fin-sql01"), pos("fin-ad01"), pos("fin-rpt02"), pos("fin-gw01"), pos("fin-app01"), pos("fin-test01"))
 	}
 	// Pages: not for the machine that is closed, nor for those that simply are not cut over yet.
-	for id, wantPage := range map[string]bool{"sql": true, "rpt": true, "win": true, "dc": true, "gw": true, "etl": true, "file": true, "arch": true, "app": false, "test": false, "web": false} {
+	// Nor for one that is only not checked yet: that is said once, with the machines.
+	for id, wantPage := range map[string]bool{"sql": true, "dc": true, "gw": true, "etl": true, "file": true, "rpt": false, "win": false, "arch": false, "app": false, "test": false, "web": false} {
 		if got := strings.Contains(h, `id="m-`+id+`"`); got != wantPage {
 			t.Errorf("page of %s in the brief report: %v, want %v", id, got, wantPage)
 		}
@@ -407,9 +515,9 @@ func TestReportOfAWave(t *testing.T) {
 
 // Lab r139 (ops 9): 74 machines made 355 A4 pages, the figure said "09:11 to
 // 13:28" for cutovers 8 days apart, and the page to sign ran on. In a report
-// not asked for in full, a machine's page is its verdict, what needs a
-// person and the check table; the figure names the days when they differ;
-// the page to sign lists at most reportTodoMax things left to do.
+// not asked for in full, a machine that needs a look or stopped has a few lines:
+// what needs a person and why; the figure names the days when they differ;
+// the page to sign has each thing left to do once.
 func TestReportOfSeveralStaysShort(t *testing.T) {
 	m := pageFixture(t)
 	brief := reportPageOf(t, m, "wave=W07+Finance&tz=420")
@@ -420,29 +528,31 @@ func TestReportOfSeveralStaysShort(t *testing.T) {
 			t.Fatalf("no page of %s", id)
 		}
 		p := h[i:]
-		if j := strings.Index(p[1:], `class="mpage"`); j >= 0 {
-			p = p[:j]
+		for _, next := range []string{`class="mpage"`, `class="mblock"`, `<p class="foot">`} {
+			if j := strings.Index(p[1:], next); j >= 0 {
+				p = p[:j]
+			}
 		}
 		return p
 	}
 	b, f := page(brief, "sql"), page(full, "sql")
-	for _, s := range []string{"What was checked", `class="verdict`, "are in its own report"} {
+	for _, s := range []string{"Set the IP addresses", "The system reported 1 of 2 cards set", "Needs a look", "192.0.2.149/25"} {
 		if !strings.Contains(b, s) {
 			t.Errorf("brief page of a machine lacks %q", s)
 		}
 	}
-	for _, s := range []string{"From and to", "Options chosen", "The record, first and last lines", "What hcimig changed", `<section class="pb">`, `class="tiles"`} {
+	for _, s := range []string{"From and to", "Options chosen", "The record, first and last lines", "What hcimig changed", `class="tiles"`, "What was checked"} {
 		if strings.Contains(b, s) {
 			t.Errorf("brief page of a machine still has %q", s)
 		}
-		if s != `<section class="pb">` && !strings.Contains(f, s) {
+		if !strings.Contains(f, s) {
 			t.Errorf("full page of a machine lacks %q", s)
 		}
 	}
-	if len(b)*3 > len(f)*2 {
+	if len(b)*5 > len(f) {
 		t.Errorf("brief page %d bytes, full %d", len(b), len(f))
 	}
-	if one := reportPageOf(t, m, "job=sql"); !strings.Contains(one, "From and to") || strings.Contains(one, "are in its own report") {
+	if one := reportPageOf(t, m, "job=sql"); !strings.Contains(one, "From and to") || strings.Contains(one, `class="mblock"`) {
 		t.Error("the report of one machine is not whole")
 	}
 	// The figure: clock times within a day, days across days.
@@ -468,9 +578,20 @@ func TestReportOfSeveralStaysShort(t *testing.T) {
 	if v := string(c.summary(l, reportOptions{Brief: true}).Tiles[0].V); !strings.Contains(v, "2026-12-12") || !strings.Contains(v, "2026-12-20") {
 		t.Errorf("eight days: %s", v)
 	}
-	// Things left to do: the most common first, the rest counted.
-	if s := c.summary(l, reportOptions{Brief: true}); len(s.Todo) > reportTodoMax+3 {
-		t.Errorf("%d lines left to do on the page to sign", len(s.Todo))
+	// The middle of an even number of cutovers lies between two of them.
+	l[0].CutoverSecs, l[1].CutoverSecs = 9, 19
+	for _, x := range c.summary(l, reportOptions{Brief: true}).Tiles {
+		if x.K == c.w["p.s.per"] && (!strings.HasPrefix(string(x.V), "14<") || !strings.Contains(x.D, "19 s")) {
+			t.Errorf("the median of 9 s and 19 s: %s, %s", x.V, x.D)
+		}
+	}
+	// Things left to do: each once, with the machines, however many there are.
+	seen := map[string]bool{}
+	for _, x := range c.summary(l, reportOptions{Brief: true}).Todo {
+		if seen[x.T] || !strings.Contains(x.Sub, "machine") {
+			t.Errorf("left to do: %+v", x)
+		}
+		seen[x.T] = true
 	}
 }
 
@@ -480,15 +601,21 @@ func TestReportCSVResult(t *testing.T) {
 	w := httptest.NewRecorder()
 	m.hMigrationReport(w, httptest.NewRequest("GET", "/api/migration-report?format=csv", nil))
 	rows := csvRows(t, w.Body.Bytes())
-	// "result" stays where it was: the column after it ("old_tools", the
-	// old platform's guest tools) was added behind it.
-	last := len(rows[0]) - 1
-	if len(rows) != 12 || rows[0][last-1] != "result" || rows[0][last] != "old_tools" || rows[0][4] != "state" {
-		t.Fatalf("%d rows, header ends %q %q", len(rows), rows[0][last-1], rows[0][last])
+	// "result" stays where it was: what came later ("old_tools", the old
+	// platform's guest tools, a person's word, a start without a final copy) was
+	// added behind it.
+	at := 0
+	for i, k := range rows[0] {
+		if k == "result" {
+			at = i
+		}
+	}
+	if len(rows) != 12 || strings.Join(rows[0][at:], " ") != "result old_tools checked_by checked_at checked_note from_copy_of windows_licence source_maker source_model source_serial_number source_asset_number planned_at expected_seconds disk_data_encrypted left_copies source_limits owner" || rows[0][4] != "state" {
+		t.Fatalf("%d rows, header ends %q", len(rows), rows[0][at:])
 	}
 	got := map[string]string{}
 	for _, r := range rows[1:] {
-		got[r[0]] = r[4] + "/" + r[last-1]
+		got[r[0]] = r[4] + "/" + r[at]
 	}
 	for name, want := range map[string]string{"fin-sql01": "done/needs-a-look", "fin-app01": "done/checked", "fin-rpt02": "done/not-checked-yet", "fin-old01": "done/not-checked-yet",
 		"fin-ad01": "done/needs-a-look", "fin-gw01": "failed/failed", "fin-web01": "cutover/cutover", "fin-test01": "synced/synced", "fin-arch01": "done/not-checked-yet"} {
@@ -512,7 +639,7 @@ func TestReportOfAMachineThatWentBack(t *testing.T) {
 		Source: "THE SOURCE IS STILL OFF: its reader is not reporting, so hcimig cannot start it. Start it on its own platform"}
 	for lang, want := range map[string][]string{
 		"en": {"Went back to the source", "Bring the source back yourself: hcimig could not", "was powered off through its platform", "THE SOURCE IS STILL OFF", "a person has to bring it back", "cut over 2026-", "taken back 2026-"},
-		"th": {"ย้อนกลับไปใช้ต้นทาง", "นำต้นทางกลับมาด้วยตนเอง", "THE SOURCE IS STILL OFF", "ย้อนกลับ 2026-"},
+		"th": {"ย้อนกลับไปใช้ต้นทาง", "นำต้นทางกลับมาด้วยตนเอง", "THE SOURCE IS STILL OFF", "ย้อนกลับ " + reportCtx{w: reportWords["th"], z: reportZone("420")}.short(j.Back.At)},
 	} {
 		h := reportPageOf(t, m, "job=app&tz=420&lang="+lang)
 		for _, s := range want {
@@ -534,11 +661,9 @@ func TestReportOfAMachineThatWentBack(t *testing.T) {
 	if h := reportPageOf(t, m, "wave=W07+Finance&tz=420"); !strings.Contains(h, "Went back to the source") {
 		t.Error("the wave's list does not say that the machine went back")
 	}
-	w := httptest.NewRecorder()
-	m.hMigrationReport(w, httptest.NewRequest("GET", "/api/migration-report?format=csv", nil))
-	for _, r := range csvRows(t, w.Body.Bytes())[1:] {
-		if r[0] == "fin-app01" && r[len(r)-2] != "went-back" { // "result": the column before the last
-			t.Errorf("CSV result of a machine that went back: %q", r[len(r)-2])
+	for _, r := range csvOfReport(t, m, "") {
+		if r["machine"] == "fin-app01" && r["result"] != "went-back" {
+			t.Errorf("CSV result of a machine that went back: %q", r["result"])
 		}
 	}
 }
@@ -600,13 +725,13 @@ func TestReportAtThousandsOfMachines(t *testing.T) {
 	}
 	brief := time.Since(t0)
 	h := string(b)
-	if n := strings.Count(h, `class="mpage"`); n != reportFullMax {
-		t.Errorf("%d pages in the brief report, want %d", n, reportFullMax)
+	if n := strings.Count(h, `class="mblock"`); n != reportFullMax || strings.Contains(h, `class="mpage"`) {
+		t.Errorf("%d machines with what they need in the brief report, want %d", n, reportFullMax)
 	}
 	if n := strings.Count(h, `class="need `); n < reportFullMax || strings.Count(h[:strings.Index(h, "All 6000 machines")], `class="need `) > 8 {
 		t.Errorf("the first page lists more than 8 things that need a person")
 	}
-	if !strings.Contains(h, "4800 of 6000 machines are cut over.") || !strings.Contains(h, "Still open and without a page of their own in this report: 1600 more machines.") || !strings.Contains(h, ">srv-05999<") {
+	if !strings.Contains(h, "4800 of 6000 machines are cut over.") || !strings.Contains(h, "Need a look or are not finished, and are not below: 1000 more machines.") || !strings.Contains(h, ">srv-05999<") {
 		t.Error("the first page or the list of 6000 machines is not whole")
 	}
 	if len(b) > 12<<20 {
@@ -648,6 +773,12 @@ func TestReportRenderSamples(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	m, _ = planFixture(t)
+	for _, lang := range []string{"en", "th"} {
+		if err := os.WriteFile(filepath.Join(dir, "plan-"+lang+".html"), []byte(reportPageOf(t, m, "format=plan&wave=W08+Shop&tz=420&lang="+lang)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 // The lab, 25 December 2026: a Linux machine whose writes stayed paused until it
@@ -672,7 +803,7 @@ func TestReportOfASourceThatRunsOnWithoutItsNetwork(t *testing.T) {
 		}
 		m.store.append(ev(1, "source", "source.freeze", "writes paused"), ev(2, "source", "power.source-off", "the source goes off"))
 		h := reportPageOf(t, m, "job=app&tz=0")
-		off, on := []string{"Source shut down", "No: the source was shut down after the final copy", "until it was shut down ("},
+		off, on := []string{"Source shut down", "No: the source was switched off after the final copy", "until it was switched off ("},
 			[]string{"Source taken off its network", "hcimig lets the writes go on once the source is off its network", "until it was taken off its network ("}
 		if after == "shutdown" {
 			off, on = on, off
@@ -686,6 +817,163 @@ func TestReportOfASourceThatRunsOnWithoutItsNetwork(t *testing.T) {
 			if strings.Contains(h, s) {
 				t.Errorf("%s: the page says %q", after, s)
 			}
+		}
+	}
+}
+
+// A source that did not shut down: its power was cut. The report says so with the
+// reason, in the steps, in the statement about the source and in what was chosen, and
+// nowhere that it was shut down. Where the final copy read such disks, what to check on
+// the new VM is open until somebody did it.
+func TestReportSaysThatThePowerOfTheSourceWasCut(t *testing.T) {
+	const disks, check = "The new VM&#39;s disks are as after a power cut.", "Check its databases and services."
+	for _, c := range []struct {
+		cut   PowerCut
+		first bool // before the final copy
+		lang  string
+		says  []string
+	}{
+		{PowerCut{platform.CutLate, 640}, true, "", []string{"Its power was cut after 11 min, because its system did not end by itself. " + disks, "It was told to shut down before the final copy.", check}},
+		{PowerCut{platform.CutUnasked, 3}, true, "", []string{"Its power was cut, because its system could not be asked to shut down. " + disks, check}},
+		{PowerCut{platform.CutOrdered, 2400}, true, "", []string{"Its power was cut after 40 min, as a person ordered. " + disks, check}},
+		{PowerCut{platform.CutLate, 640}, false, "", []string{"Its power was cut after 11 min, because its system did not end by itself."}},
+		{PowerCut{platform.CutLate, 640}, true, "&lang=th", []string{"ต้นทางถูก power off หลังสั่งปิดไป 11 นาที เพราะระบบปิดตัวเองไม่เสร็จ", "ถูก power off"}},
+	} {
+		m := pageFixture(t)
+		m.mu.Lock()
+		j := m.Jobs["app"]
+		p, line := j.Passes[len(j.Passes)-1], "the source goes off"
+		if j.SrcCut = &c.cut; c.first {
+			line = "the source is off: it " + j.offBefore()
+		}
+		end, pass := p.Start.Add(time.Duration(p.Seconds)*time.Second), j.PassNo
+		m.mu.Unlock()
+		m.store.append(&trace.Event{T: end, RT: end, Seq: 9001, Role: "manager", Job: "app", Pass: pass, Step: "power.source-off", Ph: trace.PhOK, Level: trace.Info, Msg: line})
+		h := reportPageOf(t, m, "job=app&tz=0"+c.lang)
+		if c.lang == "" {
+			c.says = append(c.says, "Power of the source cut", "its power was cut", "Switched off: its power was cut")
+		}
+		for _, s := range c.says {
+			if !strings.Contains(h, s) {
+				t.Errorf("%+v, before the final copy %v: the page does not say %q", c.cut, c.first, s)
+			}
+		}
+		for _, s := range []string{"was shut down", "Source shut down", "Shut down, as chosen", disks, check} {
+			if strings.Contains(h, s) && (s != disks && s != check || !c.first) {
+				t.Errorf("%+v, before the final copy %v: the page says %q", c.cut, c.first, s)
+			}
+		}
+		if p := openOfPage(t, m, "job=app").point("powercut"); (p.Open == 1) != c.first || c.first && p.Text != "Check the databases and services" {
+			t.Errorf("%+v, before the final copy %v: what is open: %+v", c.cut, c.first, p)
+		}
+	}
+}
+
+// Whether the old machine is off stood in three places of a machine's page and in a tile
+// of its wave, with two answers: told to shut down, so look; and off. An agent goes off
+// with its machine, so that it did is known only where something else saw it; a platform
+// says so before the new VM is started.
+func TestReportSaysOneThingAboutASourceThatWasShutDown(t *testing.T) {
+	seen := map[string][]string{"": {"The source is off. Delete the source", "switched off at the cutover, not deleted", "Yes, it is off"}, "&lang=th": {"ต้นทางปิดอยู่", "ปิดตอน Cutover ยังไม่ถูกลบ", "ใช่ ยังปิดอยู่"}}
+	told := map[string][]string{"": {"The source was told to shut down. Check that it is off.", "told to shut down at the cutover, not deleted", "Look whether it is off"}, "&lang=th": {"สั่งปิดต้นทางแล้ว", "สั่งปิดตอน Cutover ยังไม่ถูกลบ", "ให้ดูว่าปิดอยู่หรือไม่"}}
+	from := time.Date(2026, 12, 12, 14, 28, 0, 0, time.UTC)
+	ran := func(ro RanOn) func(j *Job) {
+		ro.How, ro.From, ro.To = "shutdown", from, from.Add(9*time.Second)
+		return func(j *Job) { j.RanOn = &ro }
+	}
+	off := from.Add(time.Hour)
+	unsure := func(off *time.Time) func(j *Job) {
+		return func(j *Job) { j.SrcUnsure = &SrcUnsure{At: from, Text: "nothing said so", Off: off} }
+	}
+	for _, c := range []struct {
+		name, platform string
+		off            bool
+		set            func(j *Job)
+	}{
+		{"its platform", "vmware", true, func(*Job) {}},
+		{"its platform, and it was not known at the start", "vmware", false, unsure(nil)},
+		{"its platform, and it was not known until later", "vmware", true, unsure(&off)},
+		{"its agent", "linux", false, func(*Job) {}},
+		{"its agent said that it goes", "linux", false, ran(RanOn{Said: true})},
+		{"its agent kept it paused until it went", "linux", false, ran(RanOn{Kept: true})},
+		{"its agent, and its address went silent", "linux", true, ran(RanOn{})},
+		{"its agent, before the final copy", "linux", true, func(j *Job) { j.OffBeforeFinal = "off" }},
+	} {
+		m := pageFixture(t)
+		m.mu.Lock()
+		m.Nodes["n-app"].Machine.Platform = c.platform
+		c.set(m.Jobs["app"])
+		m.mu.Unlock()
+		for _, lang := range []string{"", "&lang=th"} {
+			yes, no := told[lang], seen[lang]
+			if c.off {
+				yes, no = no, yes
+			}
+			h := reportPageOf(t, m, "job=app&tz=0"+lang)
+			for _, s := range yes {
+				if !strings.Contains(h, s) {
+					t.Errorf("%s%s: it does not say %q", c.name, lang, s)
+				}
+				h = strings.ReplaceAll(h, s, "") // one of the Thai words holds the other
+			}
+			for _, s := range no {
+				if strings.Contains(h, s) {
+					t.Errorf("%s%s: it says %q", c.name, lang, s)
+				}
+			}
+		}
+	}
+
+	m := pageFixture(t)
+	tile := func(wave, want string) {
+		h := reportPageOf(t, m, "wave="+wave+"&tz=0")
+		_, h, _ = strings.Cut(h, "Sources now")
+		if h = strings.Join(strings.Fields(tagsOf.ReplaceAllString(h, " ")), " "); !strings.HasPrefix(h, want) {
+			t.Errorf("sources of the wave %s: %.90q, want %q", wave, h, want)
+		}
+	}
+	tile("W07+Finance", "4 switched off 1 off the network · 1 left running · 5 not cut over Found")
+	m.mu.Lock()
+	m.Nodes["n-app"].Machine.Platform = "linux"
+	m.mu.Unlock()
+	tile("W07+Finance", "3 switched off 1 off the network · 1 left running · 1 told to shut down · 5 not cut over Found")
+	m.mu.Lock()
+	m.Jobs["app"].Wave = "W08"
+	m.mu.Unlock()
+	tile("W08", "1 told to shut down 0 off the network · 0 left running Application groups")
+}
+
+// The final copy is tried again by another reader, which finds the source off and
+// does not know why: hcimig had switched it off for this cutover, and the report has
+// that.
+func TestReportOfASourceThatAnEarlierTrySwitchedOff(t *testing.T) {
+	for _, cut := range []*PowerCut{nil, {platform.CutLate, 640}} {
+		m := pageFixture(t)
+		m.mu.Lock()
+		j := m.Jobs["app"]
+		p := j.Passes[len(j.Passes)-1]
+		j.SrcCut, j.OffBeforeFinal = cut, "off"
+		end, pass := p.Start.Add(time.Duration(p.Seconds)*time.Second), j.PassNo
+		said := "the source is off: it " + j.offBefore()
+		m.mu.Unlock()
+		m.store.append(&trace.Event{T: p.Start, RT: p.Start, Seq: 9001, Role: "source", Job: "app", Pass: pass, Step: "power.source-off", Ph: trace.PhOK, Level: trace.Info, Msg: "the source was off already", F: trace.F{"was_off": true}})
+		m.store.append(&trace.Event{T: end, RT: end, Seq: 9002, Role: "manager", Job: "app", Pass: pass, Step: "power.source-off", Ph: trace.PhOK, Level: trace.Info, Msg: said})
+		h, says := reportPageOf(t, m, "job=app&tz=0"), []string{"It was shut down before the final copy", "Source shut down", "Shut down, as chosen", "switched off at the cutover"}
+		if cut != nil {
+			says = []string{"Its power was cut after 11 min", "Power of the source cut", "Switched off: its power was cut", "switched off at the cutover"}
+		}
+		for _, s := range says {
+			if !strings.Contains(h, s) {
+				t.Errorf("cut %v: the page does not say %q", cut, s)
+			}
+		}
+		for _, s := range []string{"did not shut it down", "off already"} {
+			if strings.Contains(h, s) {
+				t.Errorf("cut %v: the page says %q", cut, s)
+			}
+		}
+		if n := openOfPage(t, m, "job=app").point("powercut").Open; (n == 1) != (cut != nil) {
+			t.Errorf("cut %v: %d such points are open", cut, n)
 		}
 	}
 }

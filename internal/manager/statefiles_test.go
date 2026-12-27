@@ -288,3 +288,31 @@ func (l *lockedBuf) String() string {
 	defer l.mu.Unlock()
 	return l.b.String()
 }
+
+// Close waits for a write that began before it: what it wrote afterwards lay in
+// a directory that was being taken away, or beside a manager started anew there.
+func TestCloseWaitsForTheWriteThatRuns(t *testing.T) {
+	m, _ := testManager(t)
+	if err := m.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	m.sv.mu.Lock()
+	m.sv.writing = true
+	m.sv.mu.Unlock()
+	closed := make(chan struct{})
+	go func() { m.Close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("closed while a write was under way")
+	case <-time.After(50 * time.Millisecond):
+	}
+	m.sv.mu.Lock()
+	m.sv.writing = false
+	m.sv.cond.Broadcast()
+	m.sv.mu.Unlock()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("not closed after the write had ended")
+	}
+}

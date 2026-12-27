@@ -12,7 +12,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"hcimig/internal/askonce"
 	"hcimig/internal/trace"
+	"hcimig/internal/transfer"
 )
 
 // Lists by the manager, not the browser: GET /api/machines (one page of
@@ -62,6 +64,10 @@ type machineRow struct {
 	// InSCP: cut over and handed over: the new VM is in its tenant (or its
 	// SCP group), so the list says "In SCP" and not "On HCI".
 	InSCP bool `json:"in_scp,omitempty"`
+	// NotAdapted: cut over, and nothing in the copied system was adapted
+	// (Job.NotAdapted), or it was left as it is by choice ("asked"): the
+	// lists say it as the machine's page does.
+	NotAdapted string `json:"not_adapted,omitempty"`
 	// Rule: the mapping rule (or default, or "the wave's target") that
 	// placed the machine; "" when a person chose its place.
 	Rule        string     `json:"rule,omitempty"`
@@ -106,28 +112,54 @@ type machineRow struct {
 	// "unseen" (yes / no).
 	Unseen bool `json:"unseen,omitempty"`
 	// Check: the state of the check after the cutover of a machine that is
-	// cut over (checked | pending | look; aftercheck.go). "look" makes the
+	// cut over (checked | pending | look | off; aftercheck.go). "look" makes the
 	// row the person's turn, with the cause check-look. Filter: unchecked
 	// (yes: cut over and not checked yet).
-	Check        string `json:"check,omitempty"`
-	QueueFor     string `json:"queue_for,omitempty"`
-	QueuePos     int    `json:"queue_pos,omitempty"`
-	QueueLen     int    `json:"queue_len,omitempty"`
-	QueuedBehind string `json:"queued_behind,omitempty"`
-	queued       bool
-	heard        time.Time // the last word of the reader or new VM whose silence is its trouble
-	missed       PlanMiss  // Job.PlanMissed: why its cutover did not start
-	atStart      bool      // Job.cutAtStart, of a manager started within the last minute
-	wrongs       int       // Job.wrongs
-	search       string    // lower case: name, source, IPs, connection, destination, ref
-	owner        string    // the account that created the job
-	scpTenant    string    // "<scp>/<tenant id>/<tenant name>" of an SCP target
-	nameKey      string    // lower-case name
-	ref          string
+	Check string `json:"check,omitempty"`
+	// LeftOff: its new VM is left off, or was, because its source is switched off
+	// (foundoff.go). Filter and facet "left_off" (yes / no).
+	LeftOff bool `json:"left_off,omitempty"`
+	// OtherNet: its new VM is on another network than the source, and nobody chose an
+	// address yet (newaddr.go). Filter and facet "other_network" (yes / no).
+	OtherNet bool `json:"other_network,omitempty"`
+	// AddrTaken: another machine has an address that its new VM is to get, and a cutover
+	// waits for that (addrahead.go). Filter and facet "address_taken" (yes / no).
+	AddrTaken bool `json:"address_taken,omitempty"`
+	// ToDecide: copied, and a cutover ordered now would be refused until a person has
+	// decided something on its page (Manager.decides). Filter and facet "to_decide"
+	// (yes / no).
+	ToDecide bool `json:"to_decide,omitempty"`
+	// Old: what is known of the old machine of one that is cut over: on | net-off |
+	// going | off (OldNow.State, oldback.go); "" = not known, or not cut over.
+	// OldOff: it can be shut down from here (action old-off). Filter and facet "old".
+	Old    string `json:"old,omitempty"`
+	OldOff bool   `json:"old_off,omitempty"`
+	// Attached: what of it a person has to see to before its cutover, because it does
+	// not come along: kinds of inventory.Attached, "licence" and "mac" (attached.go).
+	// Filter "attached" (yes / no).
+	Attached     []string `json:"attached,omitempty"`
+	QueueFor     string   `json:"queue_for,omitempty"`
+	QueuePos     int      `json:"queue_pos,omitempty"`
+	QueueLen     int      `json:"queue_len,omitempty"`
+	QueuedBehind string   `json:"queued_behind,omitempty"`
+	// QueueUntil: as on the job, and SpeedNow, while its copy runs.
+	QueueUntil *time.Time `json:"queue_until,omitempty"`
+	SpeedNow   *SpeedNow  `json:"speed_now,omitempty"`
+	queued     bool
+	heard      time.Time // the last word of the reader or new VM whose silence is its trouble
+	missed     PlanMiss  // Job.PlanMissed: why its cutover did not start (of a group's: the group's own reason)
+	atStart    bool      // Job.cutAtStart, of a manager started within the last minute
+	wrongs     int       // Job.wrongs
+	search     string    // lower case: name, source, IPs, connection, destination, ref
+	owner      string    // the account that created the job
+	whose      whose     // the customer behind it, for a message (whose.go)
+	scpTenant  string    // "<scp>/<tenant id>/<tenant name>" of an SCP target
+	nameKey    string    // lower-case name
+	ref        string
 }
 
 // The dimensions that filter and have facets.
-var machineDims = []string{"group", "site", "platform", "connection", "cluster", "host", "destination", "pool", "tenant", "wave", "rule", "plan", "cause", "queued", "paused", "test", "unseen", "unchecked"}
+var machineDims = []string{"group", "site", "platform", "connection", "cluster", "host", "destination", "pool", "tenant", "wave", "rule", "plan", "cause", "queued", "paused", "test", "unseen", "unchecked", "left_off", "other_network", "address_taken", "to_decide", "old", "attached", "yours"}
 
 func yesNo(b bool) string {
 	if b {
@@ -174,6 +206,20 @@ func (r *machineRow) dim(d string) string {
 		return yesNo(r.Unseen)
 	case "unchecked":
 		return yesNo(r.Check == checkPending)
+	case "left_off":
+		return yesNo(r.LeftOff)
+	case "other_network":
+		return yesNo(r.OtherNet)
+	case "address_taken":
+		return yesNo(r.AddrTaken)
+	case "to_decide":
+		return yesNo(r.ToDecide)
+	case "old":
+		return r.Old
+	case "attached":
+		return yesNo(len(r.Attached) > 0)
+	case "yours": // a person has the next step
+		return yesNo(r.Turn == "you")
 	}
 	return ""
 }
@@ -236,12 +282,15 @@ func (m *Manager) machines() *machineSet {
 // rowCtx is what every row needs, worked out once per build.
 type rowCtx struct {
 	now        time.Time
-	colOff     map[string]bool   // collectors / Hyper-V hosts that are offline, by name
+	colOff     map[string]bool    // collectors / Hyper-V hosts that are offline, by name
+	away       func(*Node) string // the common cause of a silent machine at this end (awayCause)
+	nodes      map[string]*Node
 	destCause  map[string]string // destination -> "destination-blocked:..." or ""
 	lockedConn map[string]bool
 	// lateAfter: a new VM that has not reported in this long after it was
 	// started is late (vmLateAfter).
 	lateAfter time.Duration
+	reads     map[string]bool // connection -> a reader of one of its VMs can be started now
 }
 
 var otherManagerRe = regexp.MustCompile(`manager .*\(([0-9a-f]{8})\) is copying this VM`)
@@ -307,6 +356,22 @@ func (m *Manager) rowContext() *rowCtx {
 			cx.colOff[n.Name] = true
 		}
 	}
+	hosts := map[string]*Node{}
+	for _, n := range m.Nodes {
+		if cx.colOff[n.Name] && (n.Kind == "collector" || n.Kind == "hyperv-host") {
+			hosts[n.Name] = n
+		}
+	}
+	cx.nodes = m.Nodes
+	cx.away = func(n *Node) string {
+		if n == nil {
+			return ""
+		}
+		if h := hosts[n.Via]; n.Via != "" && h != nil {
+			n = h // it is read there
+		}
+		return m.awayCause(n)
+	}
 	for name := range m.Dests {
 		if m.gateDestination(name) != nil {
 			cx.destCause[name] = "destination-blocked:" + name
@@ -318,6 +383,30 @@ func (m *Manager) rowContext() *rowCtx {
 		}
 	}
 	return cx
+}
+
+// oldRow: the row's words on the old machine of one that is cut over. m.mu held.
+func (m *Manager) oldRow(j *Job, src *Node, cx *rowCtx) (state string, can bool) {
+	if !tookOver(j) || src == nil || src.JobID != j.ID || leftAloneFor(src) == leftAloneFiles || j.Origin != nil && j.Origin.Gone {
+		return "", false
+	}
+	state = m.oldState(j)
+	if state == "off" || state == "going" {
+		return state, false
+	}
+	if src.online() || !readThrough(src) {
+		return state, src.online()
+	}
+	can, known := cx.reads[src.Conn]
+	if !known {
+		c := m.Conns[src.Conn]
+		can = c != nil && c.Kind != "hci" && m.noNewReader(c) == ""
+		if cx.reads == nil {
+			cx.reads = map[string]bool{}
+		}
+		cx.reads[src.Conn] = can
+	}
+	return state, can
 }
 
 func (r *machineRow) setOrigin(o *Origin) {
@@ -348,7 +437,7 @@ func nodeIPs(n *Node) []string {
 }
 
 func (r *machineRow) index() {
-	r.search = strings.ToLower(strings.Join(append([]string{r.Name, r.Source, r.Connection, r.Destination, r.Into, r.ref, r.ID}, r.IPs...), "\x00"))
+	r.search = strings.ToLower(strings.Join(append([]string{r.Name, r.Source, r.Connection, r.Destination, r.Into, r.ref, r.ID, r.whose.Owner}, r.IPs...), "\x00"))
 	r.nameKey = strings.ToLower(r.Name)
 }
 
@@ -394,9 +483,12 @@ func (m *Manager) sourceRow(n *Node, cx *rowCtx) *machineRow {
 		for _, d := range n.Machine.Disks {
 			r.DiskBytes += d.Size
 		}
+		r.Attached = attachedKinds(hangsOn(n), n.Machine.Roles, n.Machine, kept{})
 	}
 	r.setOrigin(n.Origin)
-	r.ShortCutover = m.shortCutover(n, nil)
+	if r.ShortCutover = m.shortCutover(n, nil); r.ShortCutover != nil && r.ShortCutover.Record == RecordOff {
+		r.ShortCutover.off()
+	}
 	if !r.Online {
 		r.Status, r.Group, r.heard = "src-offline-idle", "problem", n.LastSeen
 		r.Cause = offlineCause(n, cx)
@@ -427,24 +519,36 @@ func offlineCause(n *Node, cx *rowCtx) string {
 	if n.SetBack != nil {
 		return causeSetBack
 	}
+	if c := cx.away(n); c != "" {
+		return c
+	}
 	if n.Via != "" && cx.colOff[n.Via] {
 		return "collector-offline:" + n.Via
 	}
 	return "source-offline:" + nodeSite(n)
 }
 
+// silentSide: the side of j that does not report in, as a row's status says
+// it, and when it was last heard; "" while both do. A new VM that a copy
+// is written to is not asked: the copy says how it is. m.mu held.
+func (m *Manager) silentSide(j *Job) (string, time.Time) {
+	if src := m.Nodes[j.SourceNode]; src != nil && !src.online() {
+		return "src-offline", src.LastSeen
+	}
+	if rcv := m.Nodes[j.Receiver]; rcv != nil && !rcv.online() && j.State != "syncing" && j.State != "cutover" {
+		return "rcv-offline", rcv.LastSeen
+	}
+	return "", time.Time{}
+}
+
 // jobRow describes a job the way the console does (web/core.js
 // describeJob): status, whose turn it is, and the group. m.mu held.
 func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 	src := m.Nodes[j.SourceNode]
-	var rcv *Node
-	if j.Receiver != "" {
-		rcv = m.Nodes[j.Receiver]
-	}
 	d := m.Dests[j.Destination]
 	manual := d == nil || d.Driver == "manual"
 	r := &machineRow{ID: j.ID, Kind: "job", Name: j.Name, SourceID: j.SourceNode, State: j.State, Destination: j.Destination,
-		Wave: j.Wave, Created: j.Created, CutoverPlan: j.CutoverPlan, RetryAt: j.RetryAt, ref: j.SourceRef, owner: j.Account}
+		Wave: j.Wave, Created: j.Created, CutoverPlan: j.CutoverPlan, RetryAt: j.RetryAt, ref: j.SourceRef, owner: j.Account, whose: whoseJob(j)}
 	if t := j.Target; t != nil && t.Rule != "given" {
 		r.Rule = ruleName(t.Rule)
 	}
@@ -465,7 +569,7 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 		r.Source, r.Online, r.IPs, r.Site = src.Name, src.online(), nodeIPs(src), nodeSite(src)
 		if src.Machine != nil {
 			r.Platform, r.OS = src.Machine.Platform, src.Machine.OS
-			for _, dk := range src.Machine.Disks {
+			for _, dk := range src.Machine.WithUSB(j.Disks).Disks {
 				r.DiskBytes += dk.Size
 			}
 		}
@@ -486,6 +590,9 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 	r.atStart, r.wrongs = j.cutAtStart && time.Since(m.upSince) < time.Minute, j.wrongs
 	if j.PlanMissed != nil {
 		r.missed = *j.PlanMissed
+		if g := m.AppGroups[r.missed.Group]; g != nil && g.PlanMissed != nil {
+			r.missed.Why = g.PlanMissed.Why
+		}
 	}
 	if n := len(j.Passes); n > 0 {
 		t := j.Passes[n-1].Start
@@ -499,18 +606,24 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 	if j.State == "done" && j.Check != nil {
 		r.Check = j.Check.State
 	}
-	if j.IntervalMin > 0 && !j.NextSync.IsZero() {
-		t := j.NextSync
-		r.NextSync = &t
+	r.LeftOff = j.FoundOff != nil && j.State != "done" || j.newOff()
+	r.OtherNet, r.AddrTaken, r.ToDecide = j.needsAddress(), m.addressTaken(j), m.decides(j)
+	r.Old, r.OldOff = m.oldRow(j, src, cx)
+	r.Attached = m.jobKinds(j)
+	if j.IntervalMin > 0 {
+		r.NextSync = m.nextSyncOf(j)
 	}
 	if j.QueuedAt != nil && !j.QueuedAt.IsZero() {
-		r.queued = true
+		r.queued, r.QueueUntil = true, m.queueUntil(j)
 		r.QueueFor, r.QueuePos, r.QueueLen, r.QueuedBehind = j.QueueFor, j.QueuePos, j.QueueLen, j.QueuedBehind
 	}
 	busy := j.State == "syncing" || j.State == "cutover"
 	if p := j.Progress; p != nil && busy && p.TotalSize > 0 {
 		r.Percent = int(p.TotalDone * 100 / p.TotalSize)
-		r.LeftS = j.leftS(m.now())
+		r.LeftS = m.leftFor(j, m.now())
+	}
+	if j.State == "syncing" {
+		r.SpeedNow = m.speedNow(j)
 	}
 	if p := j.Progress; p != nil && busy {
 		r.Phase = p.Phase
@@ -530,7 +643,7 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 		}
 	case "new":
 		status = "create-vm"
-		if j.AutoStart && !manual {
+		if j.ordered() && !manual {
 			status = "vm-starting"
 		}
 	case "provisioned":
@@ -571,10 +684,10 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 	// Nor is it for a copy that waits for its PC (away.go).
 	held := cutoverHeld(j) || j.State == "failed" && (j.Back != nil && j.FailedStep == stepGoBack || j.RetryAt != nil && j.RetryWhy == retryWhyAway)
 	if status != "done" && !held {
-		if src != nil && !src.online() {
-			status, r.heard = "src-offline", src.LastSeen
-		} else if rcv != nil && !rcv.online() && !busy {
-			status, r.heard = "rcv-offline", rcv.LastSeen
+		if m.srcPutBack(j) {
+			status = "src-put-back"
+		} else if s, heard := m.silentSide(j); s != "" {
+			status, r.heard = s, heard
 		}
 	}
 	// A cutover whose hand-over to SCP failed: the VM is cut over but not in
@@ -593,6 +706,9 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 		r.Actions = []string{"accept-clock"}
 	}
 	r.InSCP = status == "done" && j.SCP != nil && j.SCP.State == "done"
+	if status == "done" {
+		r.NotAdapted = j.NotAdapted
+	}
 	r.Status = status
 	switch status {
 	case "done":
@@ -602,12 +718,12 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 	default:
 		r.Turn = "you"
 	}
-	r.Plan, r.orderView = planState(j), m.orderViewOf(j)
+	r.Plan, r.orderView = m.planState(j), m.orderViewOf(j)
 	r.CutoverWaits = truncRunes(r.CutoverWaits, 300)
 	if r.CutoverPlan == nil && j.State != "done" && j.State != "cutover" {
 		r.CutoverPlan = m.plannedAt(j) // with its application group
 	}
-	planned := status == "synced" && j.CutoverPlan != nil && !j.CutoverPlan.IsZero() || (status == "synced" || status == "ready") && r.Plan == "waiting"
+	planned := status == "synced" && r.CutoverPlan != nil && !r.CutoverPlan.IsZero() || (status == "synced" || status == "ready") && r.Plan == "waiting"
 	retrying := status == "failed" && j.RetryAt != nil && !j.RetryAt.IsZero()
 	if planned || retrying {
 		r.Turn = "auto"
@@ -644,6 +760,16 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 			// runs: it is ended and tried again by itself (passwatch.go).
 			r.Group, r.Cause = "problem", "pass-session-ended"
 		}
+		if j.Heard != nil && j.Heard.LineDown != nil {
+			if r.Detail = j.Heard.Text; r.Cause == "" {
+				r.Cause = "retrying:connect"
+			}
+		}
+		if j.lineOut() && (r.Cause == "" && (busy || status == "queued") || strings.HasPrefix(r.Cause, "retrying:")) {
+			// Also while the next try waits its turn or runs, until data gets
+			// through: it is one stretch of trouble, and told once (notify.go).
+			r.Group, r.Turn, r.Cause = "problem", "auto", causeNotThrough
+		}
 		if j.SrcDown != nil && !busy && r.Cause != "went-back" {
 			// Nothing serves: more pressing than what the cutover failed
 			// at (srcback.go).
@@ -657,19 +783,28 @@ func (m *Manager) jobRow(j *Job, cx *rowCtx) *machineRow {
 				r.Cause = "vm-new-address:" + j.Claimed.From
 			}
 		}
+		if m.elsewhereAsked(j) {
+			// It is silent because it is not let in before a person says that
+			// it is the source (elsewhere.go).
+			r.Group, r.Turn, r.Cause = "problem", "you", "source-elsewhere:"+j.SrcElsewhere.From
+		}
 		r.Why = reasonOf(r.Cause, j.Detail)
 		if r.Cause == causeSetBack {
 			r.Why = firstSentence(src.SetBack.words(), reasonLen)
 		}
 		if j.PlanHeld != "" && r.Group != "problem" {
 			r.planHeld(j.PlanHeld)
+			if cx.lockedConn[j.PlanHeldCard] {
+				r.Cause = "connection-locked:" + j.PlanHeldCard // one cause for all of them, and one thing to do
+			}
 		}
 	}
 	return r
 }
 
-// planState: where a job's planned cutover stands ("" = none). m.mu held.
-func planState(j *Job) string {
+// planState: where the planned cutover of j stands, its own or that of its application
+// group ("" = none). m.mu held.
+func (m *Manager) planState(j *Job) string {
 	switch {
 	case j.State == "done" || j.State == "cutover" || j.ThenCutover && (j.State == "syncing" || !copyStands(j)):
 		return ""
@@ -677,9 +812,15 @@ func planState(j *Job) string {
 		return "waiting"
 	case j.PlanHeld != "":
 		return "held"
-	case j.CutoverPlan != nil && !j.CutoverPlan.IsZero() && j.PlanWait != "":
+	}
+	at, wait := m.plannedAt(j), j.PlanWait
+	if at != nil && j.CutoverPlan == nil {
+		wait = m.AppGroups[j.AppGroup].PlanWait
+	}
+	switch {
+	case at != nil && !at.IsZero() && wait != "":
 		return "waiting"
-	case j.CutoverPlan != nil && !j.CutoverPlan.IsZero():
+	case at != nil && !at.IsZero():
 		return "planned"
 	case j.PlanMissed != nil:
 		return "missed"
@@ -708,9 +849,14 @@ func jobCause(j *Job, src *Node, d *Destination, status string, cx *rowCtx) stri
 		return "handover:" + orText(j.Target.TenantName, "admin")
 	}
 	switch status {
+	case "src-put-back":
+		return "source-put-back"
 	case "src-offline":
 		return offlineCause(src, cx)
 	case "rcv-offline":
+		if c := cx.away(cx.nodes[j.Receiver]); c != "" {
+			return c
+		}
 		return "receiver-offline:" + j.Destination
 	}
 	if j.Origin != nil && cx.lockedConn[j.Origin.Connection] {
@@ -763,6 +909,10 @@ type causeWords struct {
 	Args map[string]string `json:"args,omitempty"`
 }
 
+// causeNotThrough: a copy broke off in all of its tries, or for an hour, and is tried on (lineOut). It
+// starts by itself, and all the same somebody has to know: a line can be down for good.
+const causeNotThrough = "not-through"
+
 func causeParts(key string) causeWords {
 	k, v := key, ""
 	if i := strings.IndexByte(key, ':'); i >= 0 {
@@ -770,8 +920,9 @@ func causeParts(key string) causeWords {
 	}
 	arg := map[string]string{
 		"other-manager": "manager", "collector-offline": "collector", "source-offline": "where", "receiver-offline": "destination",
+		"manager-moved": "was", "sites-offline": "n",
 		"connection-locked": "connection", "destination-blocked": "destination", "destination-full": "destination",
-		"handover": "tenant", "retrying": "step", "failed": "step", "vm-late": "destination", "vm-claimed": "from", "vm-new-address": "from",
+		"handover": "tenant", "retrying": "step", "failed": "step", "vm-late": "destination", "vm-claimed": "from", "vm-new-address": "from", "source-elsewhere": "from",
 	}[k]
 	switch {
 	case k == "failed" && heldWhy(v) != "":
@@ -810,6 +961,10 @@ func causeText(key string) string {
 			return "The source is not reporting in"
 		}
 		return fmt.Sprintf("The source at %s is not reporting in", v)
+	case "manager-moved":
+		return fmt.Sprintf("No contact since this manager's IP changed (before: %s). With the agent: run the install command there once more. Started from the hcimig image: press 3 on its screen and type the new address. New VMs that hcimig operates are restarted by it", v)
+	case "sites-offline":
+		return fmt.Sprintf("%s other sites fell silent together. Check this end first: the internet line, the public address, the firewall rule", v)
 	case causeSetBack:
 		return "The source was set back to an earlier state, or a copy of it was started: install the agent again on the source"
 	case "receiver-offline":
@@ -830,6 +985,10 @@ func causeText(key string) string {
 			return "Cut over, not yet in its SCP group and networks"
 		}
 		return fmt.Sprintf("Cut over, not yet in tenant %s", v)
+	case causeNotThrough:
+		return "The copy breaks off in every try; tried again by itself"
+	case "pass-session-ended":
+		return "The new VM no longer takes this copy; it is ended and tried again by itself"
 	case "retrying":
 		switch waitStep(v) {
 		case retryWhySpace:
@@ -874,12 +1033,16 @@ func causeText(key string) string {
 		return fmt.Sprintf("Two machines say that they are the new VM (the second from %s): choose which one to keep", v)
 	case "vm-new-address":
 		return fmt.Sprintf("The new VM seems to have another IP address now (%s): say whether it is the same VM", v)
+	case "source-elsewhere":
+		return fmt.Sprintf("The source seems to have another address now (%s): say whether it is the same machine", v)
 	case "agent-service":
 		return "Installed, but its service has not reached the manager"
 	case "check-look":
 		return "Migrated, needs a look"
 	case "source-off":
 		return "The source is still off after a cutover that did not happen"
+	case "source-put-back":
+		return "Its source VM was put back: add it again to go on"
 	case "went-back":
 		return "A person went back after the cutover: decide what is next"
 	case causePlanHeld:
@@ -900,12 +1063,13 @@ type machineQuery struct {
 func machineQueryOf(r *http.Request) machineQuery {
 	v := r.URL.Query()
 	mq := machineQuery{q: strings.ToLower(strings.TrimSpace(v.Get("q"))), filter: map[string]map[string]bool{}}
+	var none machineRow
 	for _, d := range machineDims {
 		for _, x := range v[d] {
 			if mq.filter[d] == nil {
 				mq.filter[d] = map[string]bool{}
 			}
-			if d == "queued" || d == "paused" || d == "test" || d == "unseen" || d == "unchecked" {
+			if none.dim(d) == "no" { // a filter of yes and no
 				switch strings.ToLower(x) {
 				case "1", "true", "yes":
 					x = "yes"
@@ -1155,14 +1319,29 @@ type problemGroup struct {
 	shared sharedReason
 }
 
-// hSummary is GET /api/summary: what Today shows.
+// hSummary is GET /api/summary: what Today shows. Every page that shows it asks at the same
+// moment, when something has changed, and it takes 70 ms at 20,000 machines: those that come
+// while it is worked out share the next one. An account with a scope gets its own.
 func (m *Manager) hSummary(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		wrongMethod(w, "GET")
 		return
 	}
+	a := acctOf(r)
+	if a != nil && a.Role != RoleAdmin {
+		writeJSON(w, 200, m.summaryFor(a))
+		return
+	}
+	s, err := m.summaries.Get(r.Context(), "", askonce.Anew, 0, func() (map[string]interface{}, error) { return m.summaryFor(nil), nil })
+	if err == nil { // else the page has gone
+		writeJSON(w, 200, s)
+	}
+}
+
+// summaryFor: a is the account it is for, nil for one that sees everything.
+func (m *Manager) summaryFor(a *Account) map[string]interface{} {
 	t0 := time.Now()
-	set := m.scopedSet(m.machines(), acctOf(r))
+	set := m.scopedSet(m.machines(), a)
 	groups := map[string]int{"problem": 0, "ready": 0, "to-start": 0, "moving": 0, "done": 0}
 	turns := map[string]int{"you": 0, "auto": 0, "done": 0}
 	pg := map[string]*problemGroup{}
@@ -1173,7 +1352,7 @@ func (m *Manager) hSummary(w http.ResponseWriter, r *http.Request) {
 	unseen := 0 // cut over, system not seen started by the platform
 	copying := 0
 	// The check after the cutover, over the machines that are cut over.
-	checks := map[string]int{checkOK: 0, checkPending: 0, checkLook: 0}
+	checks := map[string]int{checkOK: 0, checkPending: 0, checkLook: 0, checkOff: 0}
 	for _, row := range set.rows {
 		if row.Test != "" {
 			tests++
@@ -1225,10 +1404,11 @@ func (m *Manager) hSummary(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	capacity := m.capacityWarnings()
-	waves := m.waveWindows(acctOf(r))
-	held := m.groupsHeld(acctOf(r))
-	misses := m.recordMisses(acctOf(r))
-	if a := acctOf(r); a != nil && a.Role != RoleAdmin {
+	waves := m.waveWindows(a)
+	held := m.groupsHeld(a)
+	misses := m.recordMisses(a)
+	licences := m.licenceWarnings(func(j *Job) bool { return m.seesJob(a, j) })
+	if a != nil && a.Role != RoleAdmin {
 		// Only what the account may see.
 		var s []string
 		for _, n := range signin {
@@ -1246,13 +1426,23 @@ func (m *Manager) hSummary(w http.ResponseWriter, r *http.Request) {
 		capacity = cw
 	}
 	m.mu.Unlock()
+	notes := m.notices()
+	if a != nil && a.Role != RoleAdmin {
+		all := notes
+		notes = []Notice{}
+		for _, n := range all {
+			if n.dest == "" || listHas(a.Scope.Destinations, n.dest) {
+				notes = append(notes, n)
+			}
+		}
+	}
 	sort.Strings(signin)
 	if signin == nil {
 		signin = []string{}
 	}
-	writeJSON(w, 200, map[string]interface{}{"total": len(set.rows), "groups": groups, "turns": turns, "copying": copying, "problems": problems,
+	return map[string]interface{}{"total": len(set.rows), "groups": groups, "turns": turns, "copying": copying, "problems": problems,
 		"connections_signin": map[string]interface{}{"count": len(signin), "names": signin},
-		"capacity":           capacity, "plans": plans, "test_vms": tests, "unseen_vms": unseen, "checks": checks, "waves": waves, "app_groups_held": held, "record_missed": misses, "notices": m.notices(), "version": m.cfg.Version, "built_at": set.at.UTC(), "took_ms": float64(time.Since(t0).Microseconds()) / 1000})
+		"capacity":           capacity, "licences": licences, "plans": plans, "test_vms": tests, "unseen_vms": unseen, "checks": checks, "waves": waves, "app_groups_held": held, "record_missed": misses, "notices": notes, "version": m.cfg.Version, "built_at": set.at.UTC(), "took_ms": float64(time.Since(t0).Microseconds()) / 1000}
 }
 
 // capacityWarning: a destination whose last capacity check says the
@@ -1306,19 +1496,42 @@ type nodeRow struct {
 	// Inc. PowerEdge R740)", "a VM (KVM)"); empty when it does not say.
 	Hardware string `json:"hardware,omitempty"`
 	Physical bool   `json:"physical,omitempty"`
+	// IPs, DiskData: of a new VM that is free to be picked: where it reports
+	// from, and which of its disks hold something.
+	IPs      []string           `json:"ips,omitempty"`
+	DiskData []bool             `json:"disk_data,omitempty"`
+	USBDisks []transfer.DiskRef `json:"usb_disks,omitempty"` // Node.USBDisks
+	// Off: a source that is switched off, and whose new VM is left off too when it is
+	// added with off_stays_off (foundoff.go).
+	Off bool `json:"off,omitempty"`
+	// MACs, Migrated: of a source, its network cards, and whether it was cut over: what
+	// tells two machines of one name from two entries of one machine.
+	MACs     []string `json:"macs,omitempty"`
+	Migrated bool     `json:"migrated,omitempty"`
 }
 
 // hNodes is GET /api/nodes[?kind=agent|receiver|collector|hyperv-host]:
 // the nodes without their inventories and statuses.
 // nodeRowOf: a node as GET /api/nodes lists it. m.mu held.
-func nodeRowOf(n *Node) nodeRow {
+func (m *Manager) nodeRowOf(n *Node) nodeRow {
 	row := nodeRow{ID: n.ID, Kind: n.Kind, Name: n.Name, Online: n.online(), Remote: n.Remote, Version: n.Version, LastSeen: n.LastSeen,
-		JobID: n.JobID, Via: n.Via, Connection: n.Conn, VMRef: n.VMRef, DiskMB: append([]int64(nil), n.DiskMB...), Origin: n.Origin.clone()}
+		JobID: n.JobID, Via: n.Via, Connection: n.Conn, VMRef: n.VMRef, DiskMB: append([]int64(nil), n.DiskMB...), Origin: n.Origin.clone(), Off: m.offNow(n)}
 	if hw := n.hardware(); hw != nil {
 		row.Hardware, row.Physical = hw.Text(), hw.Physical
 	}
 	if n.Machine != nil {
 		row.Platform, row.OS = n.Machine.Platform, n.Machine.OS
+		for _, c := range n.Machine.NICs {
+			if n.Kind == "agent" && c.MAC != "" {
+				row.MACs = append(row.MACs, c.MAC)
+			}
+		}
+	}
+	if j := m.jobAt(n); j != nil {
+		row.Migrated = j.State == "done"
+	}
+	if n.Kind == "receiver" {
+		row.IPs, row.DiskData, row.USBDisks = n.IPs, n.DiskData, n.USBDisks
 	}
 	return row
 }
@@ -1359,7 +1572,7 @@ func (m *Manager) hNodes(w http.ResponseWriter, r *http.Request) {
 		if limited && !m.seesNode(acct, n) {
 			continue
 		}
-		row := nodeRowOf(n)
+		row := m.nodeRowOf(n)
 		if len(words) > 0 {
 			hay := strings.ToLower(strings.Join(append([]string{row.Name, row.ID, row.Remote, row.OS, row.Platform, row.Connection, row.Via}, n.IPs...), " "))
 			if row.Origin != nil {
@@ -1428,6 +1641,27 @@ func vmLate(j *Job, now time.Time, after time.Duration) bool {
 	return j.State == "provisioned" && j.Receiver == "" && j.ProvisionedAt != nil && now.Sub(*j.ProvisionedAt) > after
 }
 
+// tenantNets: a cutover handed j's new VM to a tenant of SCP, and it copies once more: where it
+// is then, and what to do when it does not report in from there ("": it is not a tenant's).
+// The page says it with story.tenant.* (app.js).
+func tenantNets(j *Job) string {
+	t, h := j.Target, j.SCP
+	if t == nil || t.Tenant == "" || h == nil || !h.Allocated {
+		return ""
+	}
+	var nets []string
+	for _, c := range t.Cards {
+		if n := firstOf(c.Label, c.Network); n != "" && !contains(nets, n) {
+			nets = append(nets, n)
+		}
+	}
+	in := "The last cutover handed it to tenant " + orText(t.TenantName, t.Tenant)
+	if !h.Placed || len(nets) == 0 {
+		return in + ", and its network card is on no network there. Give it one in SCP from which it reaches the manager, then start it from the boot image again"
+	}
+	return in + ", on " + strings.Join(nets, ", ") + ". If it does not reach the manager from there, give its network card another network in SCP, then start it from the boot image again"
+}
+
 // warnLateVMs says once per job, in its trail and log, that its new VM was
 // started and has not reported in, and where to look. m.mu held.
 func (m *Manager) warnLateVMs() {
@@ -1447,8 +1681,14 @@ func (m *Manager) warnLateVMs() {
 		if j.VM != nil {
 			vmid = j.VM.ID
 		}
+		other := ""
+		if d := m.Dests[j.Destination]; d != nil && d.Driver == "hci" && copyNetOf(d) == "" {
+			other = ". If its network has no DHCP or no way to the manager, choose another one for the copy: Destinations, " + d.Name + ", Change settings, Copy over another network. hcimig then starts the new VM again by itself"
+		} else if in := tenantNets(j); in != "" {
+			other = ". " + in
+		}
 		m.jt(j).Event(trace.Warn, "provision.report-in", fmt.Sprintf("the new VM %q was started %s ago from the boot image and has not reported in (allowed: %s). "+
-			"Open its console on the platform: the boot image's screen says what is missing, usually a network card on the right network, an address (DHCP) or a way to the manager at %s port %d",
-			j.Name, now.Sub(*j.ProvisionedAt).Round(time.Second), after, m.advertise(), m.cfg.HTTPPort), trace.F{"vmid": vmid, "late_s": int64(now.Sub(*j.ProvisionedAt).Seconds())})
+			"Open its console on the platform: the boot image's screen says what is missing, usually a network card on the right network, an address (DHCP) or a way to the manager at %s port %d%s",
+			j.Name, now.Sub(*j.ProvisionedAt).Round(time.Second), after, m.advertise(), m.cfg.HTTPPort, other), trace.F{"vmid": vmid, "late_s": int64(now.Sub(*j.ProvisionedAt).Seconds())})
 	}
 }

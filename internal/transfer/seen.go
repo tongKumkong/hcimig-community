@@ -23,8 +23,9 @@ import (
 // pass without an interruption; what the source writes later is the next
 // pass's business either way.
 //
-// Half of each hash is kept (16 bytes: 16 MiB per TiB of source at 1 MiB
-// blocks).
+// Half of each hash is kept (8 bytes: 8 MiB per TiB of source at 1 MiB
+// blocks): two different contents of one place have the same half once in
+// 18 million million million.
 type Seen struct {
 	mu    sync.Mutex
 	bs    int
@@ -50,7 +51,7 @@ type seenDisk struct {
 	h    [][seenLen]byte
 }
 
-const seenLen = 16
+const seenLen = proto.HashSize / 2
 
 func (d *seenDisk) has(b int64) bool {
 	return b >= 0 && b < int64(len(d.h)) && d.have[b/64]&(1<<uint(b%64)) != 0

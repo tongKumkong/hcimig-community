@@ -1,6 +1,7 @@
 package hci
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -61,6 +62,16 @@ func TestRemoveGoesToTheRecycleBin(t *testing.T) {
 	f.mu.Unlock()
 	if asked != "1002 diskremain=1" {
 		t.Fatalf("delete calls: %q", asked)
+	}
+	// Somebody deleted it on HCI: that is said, and nothing is ordered.
+	if err := d.Remove(&dest.VM{ID: "1003", Name: "erp-03-hci"}); !errors.Is(err, dest.ErrVMGone) {
+		t.Fatalf("a VM that is not there: %v", err)
+	}
+	f.mu.Lock()
+	asked = strings.Join(f.deletes, "; ")
+	f.mu.Unlock()
+	if asked != "1002 diskremain=1" {
+		t.Fatalf("delete calls after that: %q", asked)
 	}
 	var rn dest.RemovalNoter = d
 	if n := rn.RemovedNote(); !strings.Contains(n, "Recycle Bin") || !strings.Contains(n, "restored") || !strings.Contains(n, "space") {

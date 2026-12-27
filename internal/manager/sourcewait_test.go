@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -108,6 +109,109 @@ func TestCopyAskedDuringAnAgentUpdateStartsAfterIt(t *testing.T) {
 	if c := w.polls(); len(c) != 1 || c[0] != "sync" {
 		t.Fatalf("the agent got %v", c)
 	}
+}
+
+// leaves: the agent's open call for work is cut, and none follows: its program ended, or its
+// line did.
+func (w *waitWorld) leaves() {
+	w.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := w.m.pollCtx(ctx, w.src.ID, w.src.Secret, nodeWord{}, time.Minute); err == nil {
+		w.t.Fatal("a call that was cut had an answer")
+	}
+}
+
+// A copy asked for right after the program that reads its source ended stood as running with
+// nothing read for three minutes and failed. It waits for that program, for as long as it
+// takes, and its next call for work has the order.
+func TestACopyWaitsForASourceThatLeft(t *testing.T) {
+	w := newWaitWorld(t, "2026.12.24.0900")
+	server := func(yes bool) {
+		w.m.mu.Lock()
+		defer w.m.mu.Unlock()
+		if w.src.Machine.OS = "Windows 11 Pro"; yes {
+			w.src.Machine.OS = "Windows Server 2022"
+		}
+	}
+	server(true)
+	w.leaves()
+	if err := w.act("sync", ""); err != nil {
+		t.Fatal(err)
+	}
+	const line = "waits: the hcimig that reads files01 was ended, or lost its connection, at "
+	w.want("nobody is there", "synced", 1, line)
+	w.m.schedulerTick()
+	w.want("a round later", "synced", 1, "; this copy starts by itself when it reports in. If it was ended by hand, start it again there")
+	w.m.mu.Lock()
+	w.src.LastSeen, w.src.cutAt = w.src.LastSeen.Add(-time.Hour), w.src.cutAt.Add(-time.Hour)
+	w.m.mu.Unlock()
+	w.clock(time.Hour)
+	w.m.schedulerTick()
+	w.want("an hour later", "synced", 1, line)
+	if c := w.polls(); len(c) != 1 || c[0] != "sync" {
+		t.Fatalf("it is back and was told %v", c)
+	}
+	w.want("it is back", "syncing", 2, "")
+
+	// Another call came in after the one that was cut: it is there.
+	w = newWaitWorld(t, "2026.12.24.0900")
+	server(true)
+	w.leaves()
+	w.polls()
+	if err := w.act("sync", ""); err != nil {
+		t.Fatal(err)
+	}
+	w.want("it is there", "syncing", 2, "")
+
+	// A PC goes to sleep or is switched off: that has a wait of its own (away.go).
+	w = newWaitWorld(t, "2026.12.24.0900")
+	server(false)
+	w.leaves()
+	if err := w.act("sync", ""); err != nil {
+		t.Fatal(err)
+	}
+	w.want("a PC", "syncing", 2, "")
+}
+
+// A cutover did not happen, the source starts again the services that were stopped for it,
+// which can take minutes, and a manager that was updated meanwhile told its older agent to
+// update itself: the agent ended in the middle of that, and the rest of them stayed stopped
+// until the new one had asked. The update waits for the agent's word that they run.
+func TestAnAgentIsUpdatedWhenItsServicesRunAgain(t *testing.T) {
+	stopped := func() *waitWorld {
+		w := newWaitWorld(t, "2026.12.20.0900")
+		w.m.mu.Lock()
+		w.src.Knows = []string{KnowsServices}
+		w.j.State, w.j.SrcServices, w.j.SrcSvcStopped = "failed", []string{"MSSQLSERVER"}, []string{"MSSQLSERVER"}
+		w.m.mu.Unlock()
+		return w
+	}
+	told := func(w *waitWorld, when, want string) {
+		t.Helper()
+		if got := strings.Join(w.polls(), " "); got != want {
+			t.Fatalf("%s: the agent is told %q, want %q", when, got, want)
+		}
+	}
+	w := stopped()
+	w.m.schedulerTick()
+	told(w, "the cutover did not happen", "start-services")
+	told(w, "it starts them", "")
+	if err := w.act("update-agent", ""); err == nil || !strings.Contains(err.Error(), "services on it are being started again") {
+		t.Errorf("a person orders the update meanwhile: %v", err)
+	}
+	w.says(Report{Pass: 1, Services: &ServicesReport{Back: true, Started: []string{"MSSQLSERVER"}}})
+	told(w, "they run", "update")
+
+	// Its migration is removed from hcimig: the same, for as long as the start may take.
+	w = stopped()
+	if err := w.act("delete", ""); err != nil {
+		t.Fatal(err)
+	}
+	told(w, "removed", "start-services")
+	told(w, "removed, and it starts them", "")
+	w.clock(svcAskMost + time.Second)
+	told(w, "a quarter of an hour later", "update")
 }
 
 // clock moves the manager's clock forward.
@@ -232,10 +336,16 @@ func TestCopyThatWaitsForItsSourceCanBeTakenBack(t *testing.T) {
 	w.m.mu.Unlock()
 	w.clock(sourceAskAgain + time.Second)
 	w.m.schedulerTick()
-	w.want("its program may be starting again", "synced", 2, "waits: ")
-	w.clock(sourceEndingMax)
+	const away = "waits: the PC may be asleep or switched off; this copy starts by itself when it is back"
+	w.want("its program may be starting again", "synced", 2, away)
+	w.clock(3 * 24 * time.Hour)
 	w.m.schedulerTick()
-	w.want("gone", "synced", 2, "the copy that waited for its source could not start")
+	w.want("gone", "synced", 2, away)
+	w.m.mu.Lock()
+	w.m.Nodes[w.src.ID].LastSeen = time.Now()
+	w.m.mu.Unlock()
+	w.m.schedulerTick()
+	w.want("back", "syncing", 3, "")
 }
 
 // A cutover ordered right after a stop waits the same way and starts by
@@ -285,8 +395,8 @@ func TestFinalCopyRefusedAsBusyWaits(t *testing.T) {
 	w.m.mu.Lock()
 	on, why := w.j.CutoverPlan != nil, w.j.PlanWait
 	w.m.mu.Unlock()
-	if s, p, _ := w.state(); s != "synced" || p != 1 || !on || !strings.Contains(why, "updating itself") {
-		t.Fatalf("after the refusal: %q pass %d, planned %v (%q)", s, p, on, why)
+	if s, p, d := w.state(); s != "synced" || p != 1 || d != "" || !on || !strings.Contains(why, "updating itself") {
+		t.Fatalf("after the refusal: %q pass %d, %q, planned %v (%q)", s, p, d, on, why)
 	}
 	// A machine that has no good copy yet cannot wait as a planned cutover:
 	// the person is told, and nothing is left behind.
@@ -352,5 +462,86 @@ func TestWaitForTheSourceIsKeptAndQuiet(t *testing.T) {
 	var back Job
 	if err := json.Unmarshal(b, &back); err != nil || back.SourceWait == nil {
 		t.Fatalf("not kept in the state: %v %v", err, back.SourceWait)
+	}
+}
+
+// A source is shut down or restarted in the middle of its copy, for an update: its program is told to
+// stop, says so with the end of the copy and is gone. The copy goes back to its place and starts when
+// the program is back, at once and however often that happens: nothing failed, and no person is asked.
+// A PC that its user switches off at the end of the day waits in its own words (away.go).
+func TestACopyGoesOnAfterItsSourceWasShutDown(t *testing.T) {
+	const said = "this program was told to stop while the copy ran: the copy is cut off here and nothing is retried"
+	for _, c := range []struct{ os, line string }{
+		{"Windows Server 2022", "waits: the hcimig that reads files01 was ended, or lost its connection, at "},
+		{"Windows 11 Pro", "waits: the PC may be asleep or switched off"},
+	} {
+		w := newWaitWorld(t, "2026.12.24.0900")
+		os := func() {
+			w.m.mu.Lock()
+			w.src.Machine.OS = c.os
+			w.m.mu.Unlock()
+		}
+		os()
+		if err := w.act("sync", ""); err != nil {
+			t.Fatal(err)
+		}
+		for i := 1; i <= 5; i++ {
+			pass := 1 + i
+			w.want(c.os+": it runs", "syncing", pass, "")
+			w.polls()
+			w.says(Report{Pass: pass, Done: true, Error: said})
+			w.polls() // its last call for work, before it ends
+			w.want(c.os+": it was shut down", "failed", pass, c.line)
+			w.m.schedulerTick()
+			w.want(c.os+": a round later", "failed", pass, c.line)
+			w.m.mu.Lock()
+			if w.src.online() || w.j.RetryNo != 0 && w.j.RetryWhy == "" || w.j.Passes[len(w.j.Passes)-1].Error != endedThere {
+				t.Fatalf("%s: it counts as there %v, try %d, and its copy ended with: %s", c.os, w.src.online(), w.j.RetryNo, w.j.Passes[len(w.j.Passes)-1].Error)
+			}
+			w.m.mu.Unlock()
+			up := func(sec int64) {
+				t.Helper()
+				if _, err := w.m.register(&RegisterReq{ID: w.src.ID, Secret: w.src.Secret, Kind: "agent", Name: "files01", Version: "2026.12.24.0900", Service: true, Up: sec,
+					Machine: &inventory.Machine{Hostname: "files01", Platform: "windows", OS: c.os, NICs: []inventory.NIC{{Name: "Ethernet0", MAC: "00:50:56:00:00:41"}}}}, "192.0.2.41"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			up(20)
+			w.m.schedulerTick()
+			if c.os == "Windows 11 Pro" { // it has a moment to say itself that it goes on
+				w.m.mu.Lock()
+				at := time.Now().Add(-time.Second)
+				if w.j.RetryAt == nil {
+					t.Fatalf("a PC, %d: %s", i, w.j.Detail)
+				}
+				w.j.RetryAt = &at
+				w.m.mu.Unlock()
+				w.m.schedulerTick()
+			}
+		}
+		w.want(c.os+": and on", "syncing", 7, "")
+	}
+
+	// Its cutover follows: tried again as after a line that broke, and given up in the end. The source
+	// is known to be away at once.
+	w := newWaitWorld(t, "2026.12.24.0900")
+	w.m.mu.Lock()
+	w.src.Machine.OS = "Windows Server 2022"
+	if err := w.m.startPass(w.j, true); err != nil {
+		t.Fatal(err)
+	}
+	w.m.mu.Unlock()
+	w.says(Report{Pass: 2, Done: true, Error: said})
+	w.want("the final copy", "failed", 2, endedThere+" \u2014 trying again at ")
+	w.m.mu.Lock()
+	defer w.m.mu.Unlock()
+	if w.src.online() || !w.j.RetryFinal || w.j.QueuedAt != nil || w.j.RetryNo != 1 {
+		t.Errorf("the final copy: there %v, tried again as a final one %v, in the line %v, try %d", w.src.online(), w.j.RetryFinal, w.j.QueuedAt, w.j.RetryNo)
+	}
+	// A program that is still heard after that lives on.
+	w.src.LastSeen = time.Now()
+	w.src.stopped = time.Now().Add(-stopGrace - time.Second)
+	if !w.src.online() || w.src.left() != "" {
+		t.Errorf("heard since: there %v: %s", w.src.online(), w.src.left())
 	}
 }
